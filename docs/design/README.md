@@ -4,7 +4,7 @@
 
 ![Два стани інтерфейсу](../assets/concept-04.svg)
 
-Вихідний [інтерактивний HTML-макет](concept-04.html) — копія узгодженого орієнтира з Google Drive. Його можна відкрити локально у браузері й перемикати головний екран та меню програм. Статичні SVG отримано безпосередньо з цього макета; показники умовні.
+Вихідний [інтерактивний HTML-макет](concept-04.html) — копія орієнтира. Його можна відкрити локально у браузері й перемикати головний екран та меню програм. Статичні SVG отримано безпосередньо з цього макета; показники умовні.
 
 ## Візуальні принципи
 
@@ -49,6 +49,6 @@
 
 ### Джерела оформлення
 
-- Узгоджений [HTML-макет №4](https://drive.google.com/file/d/1I9RrLbnQkh2gff7Fa4yLv93JOzFiOK8f/view).
-- [Башта — банер](https://github.com/sklo-dev/SKLO-Bashta/blob/main/docs/assets/bashta-banner.svg) і [README](https://github.com/sklo-dev/SKLO-Bashta/blob/main/README.md).
-- [Дорфель](https://github.com/sklo-dev/Dorfell/blob/main/README.md), [Пакунок](https://github.com/sklo-dev/Pakunok/blob/main/README.md) та [SKLO Media](https://github.com/sklo-dev/SKLO-Media/blob/main/README.md) — структура представлення продуктів і чесне позначення стану.
+- [HTML-макет №4](concept-04.html).
+- Банер і README Башти.
+- Дорфель, Пакунок та [SKLO Media](https://github.com/sklo-dev/SKLO-Media/blob/main/README.md) — структура представлення продуктів і чесне позначення стану.
