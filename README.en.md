@@ -14,7 +14,7 @@
 
 A personal home tablet based on Linux: a clear overview of the home, projects and useful tools in one touch interface.
 
-> **Early development · Private repository.** The product name is provisional. This repository's initial design and interface reference do not constitute a published OS implementation or an installable image. The mockups are not screenshots of a working shell.
+> **Early development · Public repository.** The product name is provisional. This repository's initial design and interface reference do not constitute a published OS implementation or an installable image. The mockups are not screenshots of a working shell.
 
 ## Purpose
 
@@ -60,7 +60,7 @@ Boot, drivers, touch, audio, Wi-Fi, power and suspend must be verified individua
 
 ## The SKLO family
 
-[Bashta](https://github.com/sklo-dev/SKLO-Bashta) · [Smart Home](https://github.com/sklo-dev/SKLO-Smart_Home) · [SKLO Media](https://github.com/sklo-dev/SKLO-Media) · [Dorfell](https://github.com/sklo-dev/Dorfell) · [Pakunok](https://github.com/sklo-dev/Pakunok)
+Bashta · Smart Home · [SKLO Media](https://github.com/sklo-dev/SKLO-Media) · Dorfell · Pakunok
 
 A common brand and design language do not mean shared code or merged products. Pad OS displays available information and provides access to the corresponding tools. Home network and device changes belong to their respective systems and require the owner's approval.
 
@@ -70,4 +70,4 @@ Local technical experiments on boot and system components are in progress. Conce
 
 **Privacy and safety.** The tablet is intended for home use, without external access to its services. Administrator passwords are not stored on the tablet; secrets and private data do not belong in this repository. System installation, flashing, partitioning and erasure require separate authorisation, a backup and a recovery path.
 
-**Licence:** not yet selected for this repository. Existing licences of Debian, Linux and other third-party components remain applicable. A private repository does not authorise publication of code or images.
+**Licence:** documentation and design are licensed under [CC BY-SA 4.0](LICENSE). A licence for code will be chosen when code is added to this repository. The SKLO name and logo are not covered by the licence. Existing licences of Debian, Linux and other third-party components remain applicable.
