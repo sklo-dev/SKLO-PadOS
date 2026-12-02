@@ -1,0 +1,183 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 640" width="480" height="640" font-family="Arial, DejaVu Sans, sans-serif">
+  <defs>
+    <linearGradient id="apps-sky4" x1="0" y1="0" x2=".85" y2="1">
+      <stop stop-color="#0A1723"/>
+      <stop offset=".55" stop-color="#153541"/>
+      <stop offset="1" stop-color="#09141F"/>
+    </linearGradient>
+    <radialGradient id="apps-glow4" cx=".2" cy=".2" r=".8">
+      <stop stop-color="#508D91" stop-opacity=".25"/>
+      <stop offset="1" stop-color="#508D91" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="apps-pane4" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#304A56" stop-opacity=".86"/>
+      <stop offset="1" stop-color="#142832" stop-opacity=".96"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="480" height="640" rx="8" fill="url(#apps-sky4)"/>
+  <rect x="0" y="0" width="480" height="640" rx="0" fill="url(#apps-glow4)"/>
+  <path d="M0 400 Q140 340 270 420 T480 380 V640 H0Z" fill="#0B1C28" opacity=".35"/>
+  <g fill="none" stroke="#E4EEEE" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M17 29h16l-2.5-5v-6a5.5 5.5 0 0 0-11 0v6z M22 32q3 4 6 0"/>
+    <circle cx="32" cy="14" r="3" fill="#7FE2CC" stroke="#10222F"/>
+    <rect x="44" y="17" width="16" height="11" rx="2" fill="none"/>
+    <path d="M45 19l7 5 7-5"/>
+    <path d="M319 18h4l5-4v16l-5-4h-4z M333 19l7 7 M340 19l-7 7"/>
+    <path d="M351 13v20l7-6-12-10 M351 13l7 6-12 10"/>
+    <path d="M367 19q10-9 20 0 M371 23q6-5 12 0 M375 27q2-2 4 0"/>
+    <circle cx="377" cy="30" r="0.7" fill="#E4EEEE"/>
+    <rect x="394" y="15" width="34" height="17" rx="4" fill="none"/>
+    <path d="M431 21v5"/>
+    <path d="M448 12h6l1 4 3 2 4-1 3 5-3 3v3l3 3-3 5-4-1-3 2-1 4h-6l-1-4-3-2-4 1-3-5 3-3v-3l-3-3 3-5 4 1 3-2z" transform="translate(0 -3) translate(451 23) scale(.8) translate(-451 -23)" fill="#B6C8CE" stroke="none"/>
+    <circle cx="451" cy="22.5" r="5.1" fill="#10222F" stroke="none"/>
+  </g>
+  <rect x="396" y="17" width="25" height="13" rx="2" fill="#BDE4D9"/>
+  <text x="411" y="27" font-size="10" fill="#10222F" font-weight="750" text-anchor="middle">84%</text>
+  <g id="apps-apps">
+    <text x="240" y="29" font-size="23" fill="#F2F6F5" font-weight="750" text-anchor="middle" letter-spacing="-.7">15:57</text>
+    <rect x="0" y="44" width="480" height="512" rx="0" fill="#0B1722" opacity=".78"/>
+    <rect x="119" y="72" width="242" height="34" rx="17" fill="#B1D7DD" fill-opacity=".1" stroke="#91A9B1" stroke-opacity=".25"/>
+    <circle cx="140" cy="87" r="5.5" fill="none" stroke="#A3BBC3" stroke-width="1.5"/>
+    <path d="M144 91l4 4" stroke="#A3BBC3" stroke-width="1.5"/>
+    <text x="155" y="94" font-size="13" fill="#A3BBC3" font-weight="400" text-anchor="start">Пошук програм</text>
+    <rect x="26" y="144" width="58" height="58" rx="15" fill="#145957" stroke="#FFFFFF" stroke-opacity=".22"/>
+    <g transform="translate(55 173)" stroke="#F0F6F6" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-16-2L0-16 16-2 M-12-5v19h24V-5 M-4 14V4h8v10"/>
+    </g>
+    <text x="55" y="221" font-size="11.5" fill="#F2F6F5" font-weight="400" text-anchor="middle">Розумний дім</text>
+    <rect x="139" y="144" width="58" height="58" rx="15" fill="#C87955" stroke="#FFFFFF" stroke-opacity=".22"/>
+    <g transform="translate(168 173)" stroke="#F0F6F6" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M0-4v-15" transform="rotate(0)"/>
+      <path d="M0-4v-15" transform="rotate(30)"/>
+      <path d="M0-4v-15" transform="rotate(60)"/>
+      <path d="M0-4v-15" transform="rotate(90)"/>
+      <path d="M0-4v-15" transform="rotate(120)"/>
+      <path d="M0-4v-15" transform="rotate(150)"/>
+      <path d="M0-4v-15" transform="rotate(180)"/>
+      <path d="M0-4v-15" transform="rotate(210)"/>
+      <path d="M0-4v-15" transform="rotate(240)"/>
+      <path d="M0-4v-15" transform="rotate(270)"/>
+      <path d="M0-4v-15" transform="rotate(300)"/>
+      <path d="M0-4v-15" transform="rotate(330)"/>
+    </g>
+    <text x="168" y="221" font-size="11.5" fill="#F2F6F5" font-weight="400" text-anchor="middle">Claude</text>
+    <rect x="252" y="144" width="58" height="58" rx="15" fill="#344957" stroke="#FFFFFF" stroke-opacity=".22"/>
+    <g transform="translate(281 173)" stroke="#F0F6F6" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-14-10l10 10-10 10 M2 10h12"/>
+    </g>
+    <text x="281" y="221" font-size="11.5" fill="#F2F6F5" font-weight="400" text-anchor="middle">Codex</text>
+    <rect x="365" y="144" width="58" height="58" rx="15" fill="#14535D" stroke="#FFFFFF" stroke-opacity=".22"/>
+    <g transform="translate(394 173)" stroke="#F0F6F6" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-15-12L0-17 15-12V0Q15 11 0 18-15 11-15 0Z M-7 1l5 5 9-11"/>
+    </g>
+    <text x="394" y="221" font-size="11.5" fill="#F2F6F5" font-weight="400" text-anchor="middle">Башта</text>
+    <rect x="26" y="256" width="58" height="58" rx="15" fill="#19578D" stroke="#FFFFFF" stroke-opacity=".22"/>
+    <g transform="translate(55 285)" stroke="#F0F6F6" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="-15" y="-13" width="30" height="11" rx="3" fill="none"/>
+      <rect x="-15" y="3" width="30" height="11" rx="3" fill="none"/>
+      <path d="M-10-7h4 M-10 9h4"/>
+    </g>
+    <text x="55" y="333" font-size="11.5" fill="#F2F6F5" font-weight="400" text-anchor="middle">TrueNAS</text>
+    <rect x="139" y="256" width="58" height="58" rx="15" fill="#BE3D49" stroke="#FFFFFF" stroke-opacity=".22"/>
+    <g transform="translate(168 285)" stroke="#F0F6F6" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-20 0l10-10L0 0-10 10z M0 0l10-10L20 0 10 10z"/>
+    </g>
+    <text x="168" y="333" font-size="11.5" fill="#F2F6F5" font-weight="400" text-anchor="middle">AnyDesk</text>
+    <rect x="252" y="256" width="58" height="58" rx="15" fill="#3B6676" stroke="#FFFFFF" stroke-opacity=".22"/>
+    <g transform="translate(281 285)" stroke="#F0F6F6" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-16-8L0-17 16-8 0 1z M-16 0L0 9 16 0 M-16 8L0 17 16 8"/>
+    </g>
+    <text x="281" y="333" font-size="11.5" fill="#F2F6F5" font-weight="400" text-anchor="middle">Проєкти</text>
+    <rect x="365" y="256" width="58" height="58" rx="15" fill="#327AA7" stroke="#FFFFFF" stroke-opacity=".22"/>
+    <g transform="translate(394 285)" stroke="#F0F6F6" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-17-12h13l5 5h16v20h-34z"/>
+    </g>
+    <text x="394" y="333" font-size="11.5" fill="#F2F6F5" font-weight="400" text-anchor="middle">Файли</text>
+    <rect x="26" y="368" width="58" height="58" rx="15" fill="#46767C" stroke="#FFFFFF" stroke-opacity=".22"/>
+    <g transform="translate(55 397)" stroke="#F0F6F6" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="0" cy="0" r="16" fill="none"/>
+      <path d="M-6 6l4-13 13-4-4 13z"/>
+    </g>
+    <text x="55" y="445" font-size="11.5" fill="#F2F6F5" font-weight="400" text-anchor="middle">Браузер</text>
+    <rect x="139" y="368" width="58" height="58" rx="15" fill="#15212B" stroke="#FFFFFF" stroke-opacity=".22"/>
+    <g transform="translate(168 397)" stroke="#F0F6F6" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-14-10l10 10-10 10 M2 10h12"/>
+    </g>
+    <text x="168" y="445" font-size="11.5" fill="#F2F6F5" font-weight="400" text-anchor="middle">Термінал</text>
+    <rect x="252" y="368" width="58" height="58" rx="15" fill="#56636D" stroke="#FFFFFF" stroke-opacity=".22"/>
+    <g transform="translate(281 397)" stroke="#F0F6F6" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="0" cy="0" r="12" fill="none"/>
+      <circle cx="0" cy="0" r="5" fill="none"/>
+      <path d="M0-13v-5" stroke-width="5" transform="rotate(0)"/>
+      <path d="M0-13v-5" stroke-width="5" transform="rotate(45)"/>
+      <path d="M0-13v-5" stroke-width="5" transform="rotate(90)"/>
+      <path d="M0-13v-5" stroke-width="5" transform="rotate(135)"/>
+      <path d="M0-13v-5" stroke-width="5" transform="rotate(180)"/>
+      <path d="M0-13v-5" stroke-width="5" transform="rotate(225)"/>
+      <path d="M0-13v-5" stroke-width="5" transform="rotate(270)"/>
+      <path d="M0-13v-5" stroke-width="5" transform="rotate(315)"/>
+    </g>
+    <text x="281" y="445" font-size="11.5" fill="#F2F6F5" font-weight="400" text-anchor="middle">Налаштування</text>
+    <circle cx="240" cy="530" r="3.5" fill="#E1EBEC"/>
+  </g>
+  <rect x="64" y="562" width="352" height="65" rx="21" fill="#66838F" fill-opacity=".23" stroke="#8EACB6" stroke-opacity=".4"/>
+  <rect x="75" y="570" width="46" height="46" rx="12" fill="#526777" stroke="#FFFFFF" stroke-opacity=".18"/>
+  <g transform="translate(98 593)" stroke="#F4F7F7" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="scale(.86)">
+      <rect x="-12" y="-12" width="6" height="6" rx="1.6" fill="#EDF4F4" stroke="none"/>
+      <rect x="-3" y="-12" width="6" height="6" rx="1.6" fill="#EDF4F4" stroke="none"/>
+      <rect x="6" y="-12" width="6" height="6" rx="1.6" fill="#EDF4F4" stroke="none"/>
+      <rect x="-12" y="-3" width="6" height="6" rx="1.6" fill="#EDF4F4" stroke="none"/>
+      <rect x="-3" y="-3" width="6" height="6" rx="1.6" fill="#EDF4F4" stroke="none"/>
+      <rect x="6" y="-3" width="6" height="6" rx="1.6" fill="#EDF4F4" stroke="none"/>
+      <rect x="-12" y="6" width="6" height="6" rx="1.6" fill="#EDF4F4" stroke="none"/>
+      <rect x="-3" y="6" width="6" height="6" rx="1.6" fill="#EDF4F4" stroke="none"/>
+      <rect x="6" y="6" width="6" height="6" rx="1.6" fill="#EDF4F4" stroke="none"/>
+    </g>
+  </g>
+  <rect x="131" y="570" width="46" height="46" rx="12" fill="#165C60" stroke="#FFFFFF" stroke-opacity=".18"/>
+  <g transform="translate(154 593)" stroke="#F4F7F7" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="scale(.86)">
+      <path d="M-16-2L0-16 16-2 M-12-5v19h24V-5 M-4 14V4h8v10"/>
+    </g>
+  </g>
+  <rect x="187" y="570" width="46" height="46" rx="12" fill="#C87955" stroke="#FFFFFF" stroke-opacity=".18"/>
+  <g transform="translate(210 593)" stroke="#F4F7F7" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="scale(.86)">
+      <path d="M0-4v-15" transform="rotate(0)"/>
+      <path d="M0-4v-15" transform="rotate(30)"/>
+      <path d="M0-4v-15" transform="rotate(60)"/>
+      <path d="M0-4v-15" transform="rotate(90)"/>
+      <path d="M0-4v-15" transform="rotate(120)"/>
+      <path d="M0-4v-15" transform="rotate(150)"/>
+      <path d="M0-4v-15" transform="rotate(180)"/>
+      <path d="M0-4v-15" transform="rotate(210)"/>
+      <path d="M0-4v-15" transform="rotate(240)"/>
+      <path d="M0-4v-15" transform="rotate(270)"/>
+      <path d="M0-4v-15" transform="rotate(300)"/>
+      <path d="M0-4v-15" transform="rotate(330)"/>
+    </g>
+  </g>
+  <rect x="243" y="570" width="46" height="46" rx="12" fill="#304C5A" stroke="#FFFFFF" stroke-opacity=".18"/>
+  <g transform="translate(266 593)" stroke="#F4F7F7" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="scale(.86)">
+      <path d="M-14-10l10 10-10 10 M2 10h12"/>
+    </g>
+  </g>
+  <rect x="299" y="570" width="46" height="46" rx="12" fill="#347DAA" stroke="#FFFFFF" stroke-opacity=".18"/>
+  <g transform="translate(322 593)" stroke="#F4F7F7" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="scale(.86)">
+      <path d="M-17-12h13l5 5h16v20h-34z"/>
+    </g>
+  </g>
+  <rect x="359" y="570" width="46" height="46" rx="12" fill="#204F71" stroke="#FFFFFF" stroke-opacity=".18"/>
+  <g transform="translate(382 593)" stroke="#F4F7F7" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="scale(.86)">
+      <circle cx="0" cy="0" r="16" fill="none"/>
+      <path d="M-6 6l4-13 13-4-4 13z"/>
+    </g>
+  </g>
+  <path d="M351 577v32" stroke="#B0C7CD" stroke-opacity=".3"/>
+  <rect id="apps-dock-toggle" x="72" y="565" width="52" height="58" fill="transparent" tabindex="0" role="button" aria-label="Перемкнути меню програм"/>
+</svg>
