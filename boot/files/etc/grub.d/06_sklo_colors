@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -u
+# Runs after both 00_header and 05_debian_theme have set their background/colors.
+# In gfxterm, a black background is transparent to the background image.
+# Keep an explicitly opened recovery menu legible.
+cat <<'EOF'
+if [ "${timeout_style}" = "hidden" ] && [ "${timeout}" = "0" ] && [ "${recordfail}" != "1" ] && [ "${sklo_menu}" != "1" ]; then
+  set color_normal=black/black
+  set color_highlight=black/black
+else
+  set color_normal=white/black
+  set color_highlight=black/light-gray
+fi
+set menu_color_normal=white/black
+set menu_color_highlight=black/light-gray
+export color_normal
+export color_highlight
+EOF

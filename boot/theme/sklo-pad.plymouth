@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=SKLO Pad OS
+Description=Заставка SKLO Pad OS: напис і три крапки на чорному (30.11)
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/sklo-pad
+ScriptFile=/usr/share/plymouth/themes/sklo-pad/sklo-pad.script

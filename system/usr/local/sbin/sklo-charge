@@ -1,0 +1,218 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SKLO Pad OS: керування заряджанням (логіка проєкту 29.11.2026, 15:41 і 18:14).
+# Відсотки — шкала SKLO (як показує sklo-battery).
+# «За замовчуванням»: надшвидка до 10 % (3,0 А), швидка до 20 % (2,0 А), звичайна до 60 % (1,5 А),
+#   повільна до 80 % (1,0 А); на 80 % зупинка (струм заряду 0), знову заряджати — з 77 %.
+# «Перед дорогою»: ті самі ступені без зупинки — до 100 % (кінцева 4,40 В).
+# «Швидка»: 2,0 А аж до 80 %, далі зупинка.
+# «Постійно на зарядці»: тримати 60 % (заряд до 60 %, поновлення з 57 %); якщо заряд вищий за 62 %,
+#   планшет тимчасово живиться від батареї (вхід чипа в режимі HiZ), доки не стане 60 %.
+#   Запобіжники: HiZ лише в цьому режимі, лише понад 58 %, не довше 6 год поспіль; при зупинці служби
+#   вхід вмикається знову (ExecStopPost). Режим зберігається після перезавантаження й коротких від'єднань;
+#   скасовується, якщо зарядку від'єднано на 30 хв і довше.
+# «Перед дорогою»/«Швидка» діють до від'єднання зарядки.
+# Пропозиція «Постійно на зарядці»: після 24 год безперервно на зарядці (режим «За замовчуванням»);
+#   якщо відмовитися — знову через 48 год, 4 доби, 7 діб, 14 діб, далі кожні 14 діб.
+#   Показує sklo-powerkey, коли екран увімкнено і не вночі (07–23).
+# Журнал: /var/log/sklo/charge.csv кожні 5 хв (до 2 МБ, потім .1).
+# Температура батареї: >40 °C — не більше 1,0 А; >45 °C або <10 °C — не більше 0,5 А.
+# Вимкнути службу без видалення: /etc/sklo/charge.off.
+# v3 (задача 002, 2026-12-01): зупинка на межі — не ICHG=0, а charge_behaviour=inhibit-charge (біт CHG_CONFIG):
+#   планшет живиться від блока, батарея стоїть. ICHG ніколи не пишеться нулем (після перезапуску драйвер
+#   з read-back брав би його за стелю). Якщо драйвер без charge_behaviour — не зупиняти, лише ALARM у журнал.
+#   ALARM, якщо constant_charge_current_max менший за потрібний ступінь.
+import os, time, json, subprocess, syslog
+
+CHG = os.environ.get('SKLO_CHG', '/sys/class/power_supply/bq25890-charger-0')
+BAT = os.environ.get('SKLO_BAT', '/sys/class/power_supply/bq27520-0')
+BEH = CHG + '/charge_behaviour'
+RUN = '/run/sklo-charge'
+MODE_F, ASK_F, STATE_F = RUN + '/mode', RUN + '/ask', RUN + '/state'
+ASKP_F, ANS_F = RUN + '/ask_perm', RUN + '/perm_answer'
+OFF, DB = '/etc/sklo/charge.off', '/var/lib/sklo/charge.json'
+LOG_DIR, LOG = '/var/log/sklo', '/var/log/sklo/charge.csv'
+MODES = ('default', 'travel', 'fast', 'perm')
+NAMES = {'default': 'За замовчуванням', 'travel': 'Перед дорогою', 'fast': 'Швидка', 'perm': 'Постійно на зарядці'}
+V_HOME, V_FULL = 4300000, 4400000
+ASK_STEPS = [24, 48, 96, 168, 336]  # години до наступної пропозиції (далі — останній крок)
+UNPLUG_RESET = 1800
+HIZ_MAX = 6 * 3600
+syslog.openlog('sklo-charge')
+
+def rd(p, d=None):
+    try: return open(p).read().strip()
+    except Exception: return d
+
+def rdi(p, d=None):
+    try: return int(rd(p))
+    except (TypeError, ValueError): return d
+
+def wr(p, v):
+    try: open(p, 'w').write(str(v)); return True
+    except Exception as e: syslog.syslog(f'write {p}={v}: {e}'); return False
+
+def load():
+    try: return json.load(open(DB))
+    except Exception: return {}
+
+def save(db):
+    try:
+        os.makedirs(os.path.dirname(DB), exist_ok=True)
+        tmp = DB + '.tmp'; json.dump(db, open(tmp, 'w')); os.replace(tmp, DB)
+    except Exception as e: syslog.syslog(f'save: {e}')
+
+def battery():
+    try:
+        out = subprocess.run(['/usr/local/bin/sklo-battery', '--raw'], capture_output=True, text=True, timeout=5).stdout.split()
+        return int(out[0]), int(out[1])
+    except Exception:
+        return None, None
+
+def tier(s):
+    if s < 10: return 3000000, 3000000, 'надшвидка'
+    if s < 20: return 2000000, 2000000, 'швидка'
+    if s < 60: return 1500000, 2000000, 'звичайна'
+    return 1000000, 2000000, 'повільна'
+
+ICHG_IDLE = 1000000  # струм, що лишається в регістрі під час зупинки / HiZ (ніколи не 0)
+
+def plan(mode, s, stopped):
+    """→ (vreg, ichg, iin, ступінь, stopped, hiz, inhibit)"""
+    if s is None: return V_HOME, 1000000, 2000000, 'невідомо', False, False, False
+    if mode == 'travel':
+        ichg, iin, name = tier(s)
+        return V_FULL, ichg, iin, name, False, False, False
+    stop, resume = (60, 57) if mode == 'perm' else (80, 77)
+    if mode != 'perm':  # перевірка: /run/sklo-charge/test_stop = "<межа> <поновлення>" (зникає після перезапуску)
+        try:
+            a, b = map(int, open(RUN + '/test_stop').read().split()); stop, resume = a, b
+        except Exception: pass
+    if mode == 'perm' and s > 62: return V_HOME, ICHG_IDLE, 2000000, 'живлення від батареї до 60 %', True, True, True
+    stopped = (s > resume) if stopped else (s >= stop)
+    if stopped: return V_HOME, ICHG_IDLE, 2000000, 'зупинка', True, False, True
+    if mode == 'fast': ichg, iin, name = 2000000, 2000000, 'швидка'
+    else: ichg, iin, name = tier(s)
+    return V_HOME, ichg, iin, name, False, False, False
+
+def derate(ichg, t):
+    if t is None or ichg == 0: return ichg
+    if t > 450 or t < 100: return min(ichg, 500000)
+    if t > 400: return min(ichg, 1000000)
+    return ichg
+
+def log_row(row):
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        if os.path.exists(LOG) and os.path.getsize(LOG) > 2_000_000: os.replace(LOG, LOG + '.1')
+        new = not os.path.exists(LOG)
+        with open(LOG, 'a') as f:
+            if new: f.write('time,sklo_pct,real_pct,volt_mV,bat_mA,temp_C,online,mode,step,ichg_mA,hiz\n')
+            f.write(','.join(map(str, row)) + '\n')
+    except Exception as e: syslog.syslog(f'log: {e}')
+
+def main():
+    os.makedirs(RUN, exist_ok=True)
+    db = load()
+    now = time.time()
+    wr(CHG + '/online', 1)  # запобіжник: після запуску вхід завжди ввімкнено (не HiZ)
+    if os.path.exists(BEH): wr(BEH, 'auto')  # і заряд дозволено
+    online = rd(CHG + '/online') == '1'
+    mode = db.get('mode', 'default')
+    if mode not in ('default', 'perm'): mode = 'default'  # разові режими не переживають перезапуску
+    if online and not db.get('online_since'): db['online_since'] = now
+    wr(MODE_F, mode)
+    was_online, stopped, last_key, last_apply, last_log = online, False, None, 0, 0
+    hiz, hiz_since = False, None
+    while True:
+        now = time.time()
+        if not hiz:
+            online = rd(CHG + '/online') == '1'
+            if online != was_online:
+                if online:
+                    away = now - db.get('unplug_since', now)
+                    if mode == 'perm' and away < UNPLUG_RESET: pass
+                    else: mode = 'default'
+                    if away >= UNPLUG_RESET or not db.get('online_since'):
+                        db.update(online_since=now, ask_n=0)
+                    db.pop('unplug_since', None)
+                    wr(MODE_F, mode); wr(ASK_F, '1'); syslog.syslog(f'plugged (away {away:.0f}s): mode {mode}, ask for charge mode')
+                else:
+                    db['unplug_since'] = now
+                    if mode in ('travel', 'fast'): mode = 'default'; wr(MODE_F, mode)
+                    for f in (ASK_F, ASKP_F):
+                        try: os.remove(f)
+                        except FileNotFoundError: pass
+                    syslog.syslog('unplugged')
+                save(db); last_apply = 0
+            was_online = online
+            if not online and mode == 'perm' and now - db.get('unplug_since', now) >= UNPLUG_RESET:
+                mode = 'default'; wr(MODE_F, mode); db['mode'] = mode; save(db); syslog.syslog('unplugged 30 min: perm -> default')
+        m = rd(MODE_F, mode)
+        if m in MODES and m != mode:
+            mode = m; syslog.syslog(f'mode -> {mode}'); last_apply = 0
+        if db.get('mode') != mode and mode in ('default', 'perm'): db['mode'] = mode; save(db)
+        # відповідь на пропозицію «Постійно на зарядці»
+        ans = rd(ANS_F)
+        if ans:
+            try: os.remove(ANS_F)
+            except FileNotFoundError: pass
+            n = db.get('ask_n', 0)
+            if ans == 'yes': mode = 'perm'; wr(MODE_F, mode); syslog.syslog('perm accepted')
+            elif ans == 'no': db['ask_n'] = n + 1; syslog.syslog(f'perm declined ({n + 1})')
+            else: db['ask_later'] = now + 3600  # не відповів — нагадати через годину, не рахуючи відмовою
+            db['ask_mark'] = now; save(db); last_apply = 0
+        # чи час запропонувати
+        if online and not hiz and mode == 'default' and db.get('online_since'):
+            n = db.get('ask_n', 0)
+            hours = sum(ASK_STEPS[:n + 1]) if n < len(ASK_STEPS) else sum(ASK_STEPS) + (n - len(ASK_STEPS) + 1) * ASK_STEPS[-1]
+            due = db['online_since'] + hours * 3600
+            if now >= due and now >= db.get('ask_later', 0) and not os.path.exists(ASKP_F):
+                wr(ASKP_F, '1'); db['ask_later'] = now + 3600; save(db); syslog.syslog(f'offer perm (on charger {(now - db["online_since"]) / 3600:.0f} h)')
+        if not os.path.exists(OFF) and now - last_apply >= 20:
+            last_apply = now
+            s, real = battery(); t = rdi(BAT + '/temp')
+            vreg, ichg, iin, step, stopped, want_hiz, inhibit = plan(mode, s, stopped)
+            # запобіжники HiZ
+            if want_hiz and (mode != 'perm' or s is None or s <= 58 or (hiz_since and now - hiz_since > HIZ_MAX)):
+                want_hiz = False; step = 'зупинка'; inhibit = True
+            if want_hiz != hiz:
+                wr(CHG + '/online', 0 if want_hiz else 1); hiz = want_hiz; hiz_since = now if hiz else None
+                syslog.syslog(f'hiz -> {int(hiz)}')
+            ichg = max(derate(ichg, t), 64000)  # ніколи не 0
+            alarm = ''
+            if os.path.exists(BEH):
+                beh = rd(BEH, '')
+                want = 'inhibit-charge' if inhibit else 'auto'
+                if f'[{want}]' not in beh: wr(BEH, want)
+            elif inhibit and not hiz:
+                alarm = 'no-charge_behaviour(no stop)'
+            imax = rdi(CHG + '/constant_charge_current_max')
+            if not inhibit and (imax is None or imax < ichg - 64000):
+                alarm = (alarm + ' ' if alarm else '') + f'ichg_max={imax}<need={ichg}'
+            vmax = rdi(CHG + '/constant_charge_voltage_max')
+            if vmax is None or vmax < vreg - 16000:
+                alarm = (alarm + ' ' if alarm else '') + f'vreg_max={vmax}<need={vreg}'
+            cur = (rdi(CHG + '/constant_charge_voltage'), rdi(CHG + '/constant_charge_current'), rdi(CHG + '/input_current_limit'))
+            def off(a, b, tol): return a is None or abs(a - b) > tol
+            if off(cur[0], vreg, 16000): wr(CHG + '/constant_charge_voltage', vreg)
+            if off(cur[1], ichg, 63999): wr(CHG + '/constant_charge_current', ichg)  # чип округлює вниз кроком 64 мА
+            if (online or hiz) and off(cur[2], iin, 50000): wr(CHG + '/input_current_limit', iin)
+            got = (rdi(CHG + '/constant_charge_voltage'), rdi(CHG + '/constant_charge_current'), rdi(CHG + '/input_current_limit'))
+            beh_now = rd(BEH, 'n/a') if os.path.exists(BEH) else 'n/a'
+            key = f'mode={mode} step={step} online={int(online)} hiz={int(hiz)} vreg={got[0]} ichg={got[1]} iin={got[2]} behaviour={beh_now}'
+            if alarm: key += f' ALARM: {alarm}'
+            if key != last_key:
+                syslog.syslog((syslog.LOG_WARNING if alarm else syslog.LOG_INFO), f'{key} sklo={s} bat_temp={t}')
+            last_key = key
+            on_h = (now - db['online_since']) / 3600 if online and db.get('online_since') else 0
+            wr(STATE_F, f'{key} sklo={s} bat_temp={t} on_charger_h={on_h:.1f}\nname={NAMES[mode]}\n')
+            if now - last_log >= 300:
+                last_log = now
+                cur_ma = rdi(BAT + '/current_now'); v = rdi(BAT + '/voltage_now')
+                log_row([time.strftime('%Y-%m-%d %H:%M:%S'), s, real, v // 1000 if v else '', cur_ma // 1000 if cur_ma is not None else '',
+                         t / 10 if t is not None else '', int(online), mode, step, (got[1] or 0) // 1000, int(hiz)])
+        time.sleep(2)
+
+if __name__ == '__main__':
+    main()

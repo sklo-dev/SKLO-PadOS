@@ -1,0 +1,2 @@
+188f4678d9f961ccb78faa8f92a7ed54b6a618895f2edd15899897971920cc00	drivers/power/supply/bq25890_charger.c	bq25890_charger.c
+a167ef07e528b282340e5ac5b526eefe758342b027b1dffae088e5ff6cd4b011	drivers/power/supply/bq27xxx_battery_i2c.c	bq27xxx_battery_i2c.c

@@ -384,8 +384,8 @@
     <circle cx="-86" cy="-59" r="3" fill="#7FE2CC" opacity=".85"/>
     <circle cx="-76" cy="-59" r="3" fill="#8AA1A8" opacity=".85"/>
     <text x="-64" y="-55" font-size="8.5" fill="#B9CED5" letter-spacing=".8">Terminal</text>
-    <text x="-96" y="-35" font-size="8" fill="#7FE2CC">$ ssh tower</text>
-    <text x="-96" y="-20" font-size="8" fill="#EDF4F4">tower: status nominal</text>
+    <text x="-96" y="-35" font-size="8" fill="#7FE2CC">$ uname -s</text>
+    <text x="-96" y="-20" font-size="8" fill="#EDF4F4">Linux</text>
     <text x="-96" y="-5" font-size="8" fill="#7FE2CC">$ git status</text>
     <text x="-96" y="10" font-size="8" fill="#EDF4F4">On branch main</text>
     <text x="-96" y="25" font-size="8" fill="#EDF4F4">working tree clean</text>

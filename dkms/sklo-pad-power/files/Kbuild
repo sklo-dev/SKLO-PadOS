@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += bq25890_charger.o
+obj-m += bq27xxx_battery_i2c.o

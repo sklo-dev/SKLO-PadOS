@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SKLO Pad OS: стан батареї за шкалою SKLO (справжні 3% = 1%, після цього вимкнення).
+B=${SKLO_BAT:-/sys/class/power_supply/bq27520-0}
+C=${SKLO_CHG:-/sys/class/power_supply/bq25890-charger-0}
+[ -r $B/capacity ] || { echo "Батарея: невідомо"; exit 1; }
+real=$(cat $B/capacity); st=$(cat $B/status); uv=$(cat $B/voltage_now)
+online=$(cat $C/online 2>/dev/null || echo 0)
+sklo=$(( (real - 2) * 100 / 98 )); [ $sklo -lt 0 ] && sklo=0; [ $sklo -gt 100 ] && sklo=100
+[ "$real" -ge 3 ] && [ $sklo -lt 1 ] && sklo=1
+case "$st" in
+  Charging) stu="заряджається" ;; Discharging) stu="розряджається" ;; Full) stu="повна" ;; "Not charging") stu="не заряджається" ;; *) stu="$st" ;;
+esac
+case "$1" in
+  --raw) echo "$sklo $real $uv $(echo "$st" | tr " " _) $online" ;;  # SKLO: статус одним словом (Not_charging)
+  *) echo "Батарея: ${sklo}% (справжні ${real}%), $(awk "BEGIN{printf \"%.2f\", $uv/1000000}") В, $stu, зарядка: $([ "$online" = 1 ] && echo так || echo ні)" ;;
+esac

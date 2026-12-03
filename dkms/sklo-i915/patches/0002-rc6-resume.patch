@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+--- a/drivers/gpu/drm/i915/gt/intel_gt_pm.c
++++ b/drivers/gpu/drm/i915/gt/intel_gt_pm.c
+@@ -290,6 +290,8 @@
+ 	}
+ 
+ 	intel_rc6_enable(&gt->rc6);
++	/* SKLO 30.11: re-arm RC6 now. CHV s2idle resume leaves RC_CONTROL=0 until the GT unparks; an idle console never unparks, so the GT stays powered and blocks S0i3. */
++	intel_rc6_unpark(&gt->rc6);
+ 
+ 	intel_uc_resume(&gt->uc);
+ 

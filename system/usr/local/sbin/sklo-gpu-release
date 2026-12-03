@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SKLO Pad OS: перед перезапуском/вимкненням від'єднати i915 від екрана.
+# Інакше на Mi Pad 2 планшет висне в момент, коли i915 гасить DSI-панель при перезапуску.
+D=0000:00:02.0
+if [ -e /sys/bus/pci/drivers/i915/$D ]; then
+  logger -t sklo-gpu-release "unbinding i915 before shutdown"
+  echo $D > /sys/bus/pci/drivers/i915/unbind
+fi
+exit 0

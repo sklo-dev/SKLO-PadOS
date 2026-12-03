@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SKLO Pad OS: одноразовий показ меню GRUB.
+# Ставить меню кнопки живлення (sklo-powerkey): grub-editenv /boot/grub/grubenv set sklo_menu=1
+cat <<'EOF'
+### SKLO Pad OS: одноразове меню ###
+if [ "${sklo_menu}" = 1 ] ; then
+  set sklo_menu=
+  save_env sklo_menu
+  set timeout_style=menu
+  set timeout=30
+fi
+EOF

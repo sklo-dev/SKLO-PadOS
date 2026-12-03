@@ -1,0 +1,66 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SKLO Pad OS: кольоровий світлодіод стану (рішення проєкту 28.11.2026).
+# червоний постійно  — заряд <=10% (шкала SKLO), без зарядки
+# помаранчевий        — на зарядці, заряд <=80%
+# зелений             — на зарядці, заряд >80% або заряд утримується на межі sklo-charge (можна знімати)
+# вимкнено            — на батареї, понад 10% (звичайний режим)
+# білий               — поки не використовується
+# синій блим-блим     — нове сповіщення: будь-яка програма кладе файл у /run/sklo-led/notify.d/
+#                       (служба блимає двічі й видаляє файл)
+import os, time, subprocess, syslog
+
+LED = '/sys/class/leds/mipad2:rgb:indicator'
+NOTIFY_DIR = '/run/sklo-led/notify.d'
+LEVEL = 96  # яскравість (макс. 192)
+COLORS = {'low': (255, 0, 0), 'charging': (255, 80, 0), 'good': (0, 255, 0), 'blue': (0, 0, 255)}
+syslog.openlog('sklo-led')
+
+def wr(p, v):
+    try: open(p, 'w').write(str(v)); return True
+    except Exception as e: syslog.syslog(f'write {p}: {e}'); return False
+
+def show(color):
+    wr(LED + '/trigger', 'none'); wr(LED + '/brightness', 0)
+    if color:
+        wr(LED + '/multi_intensity', ' '.join(map(str, COLORS[color])))
+        wr(LED + '/brightness', LEVEL)
+
+def battery():
+    try:
+        out = subprocess.run(['/usr/local/bin/sklo-battery', '--raw'], capture_output=True, text=True, timeout=5).stdout.split()
+        return int(out[0]), out[3], out[4] == '1'
+    except Exception:
+        return None, '', False
+
+def state():
+    sklo, st, online = battery()
+    if sklo is None: return None
+    if online and (sklo > 80 or st != 'Charging'): return 'good'  # SKLO: held at limit (sklo-charge)
+    if online: return 'charging'
+    if not online and sklo <= 10: return 'low'
+    return None
+
+def blink_blue(cur):
+    for _ in range(2):
+        show('blue'); time.sleep(0.25); show(None); time.sleep(0.25)
+    show(cur)
+
+def main():
+    os.makedirs(NOTIFY_DIR, exist_ok=True)
+    cur, last_check = 'init', 0
+    while True:
+        now = time.time()
+        if now - last_check >= 10:
+            s = state(); last_check = now
+            if s != cur:
+                show(s); syslog.syslog(f'led -> {s or "off"}'); cur = s
+        for f in sorted(os.listdir(NOTIFY_DIR)):
+            syslog.syslog(f'notify: {f}')
+            blink_blue(cur)
+            try: os.remove(os.path.join(NOTIFY_DIR, f))
+            except Exception: pass
+        time.sleep(1)
+
+if __name__ == '__main__':
+    main()

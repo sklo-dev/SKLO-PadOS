@@ -1,0 +1,984 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+import importlib.machinery
+import importlib.util
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+import struct
+import stat
+import sys
+
+SBIN = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "usr", "local", "sbin"))
+sys.path.insert(0, SBIN)
+
+from sklo_power_state import DEFAULTS, PowerConfig, PowerState, WakeRequest
+
+loader = importlib.machinery.SourceFileLoader('powerkey', os.path.join(SBIN, 'sklo-powerkey'))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+powerkey = importlib.util.module_from_spec(spec)
+loader.exec_module(powerkey)
+
+
+class PolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.state = PowerState(0, False)
+        self.config = dict(DEFAULTS)
+
+    def test_idle_120_seconds_battery_and_charger(self):
+        for charging in (False, True):
+            with self.subTest(charging=charging):
+                state = PowerState(0, charging)
+                self.assertIsNone(state.tick(119.99, self.config))
+                self.assertEqual(state.tick(120, self.config), 'off')
+                self.assertEqual(state.off_since, 120)
+
+    def test_activity_resets_idle(self):
+        for now in range(100, 1000, 100):
+            self.state.activity(now)
+            self.assertIsNone(self.state.tick(now + 99, self.config))
+        self.assertEqual(self.state.tick(1020, self.config), 'off')
+
+    def test_menu_and_held_input_prevent_blank(self):
+        self.assertIsNone(self.state.tick(1000, self.config, busy=True))
+        self.assertTrue(self.state.on)
+        self.assertIsNone(self.state.tick(1119, self.config))
+        self.assertEqual(self.state.tick(1120, self.config), 'off')
+
+    def test_idle_off_then_suspend_after_300(self):
+        self.state.tick(120, self.config)
+        self.assertIsNone(self.state.tick(419.99, self.config))
+        self.assertEqual(self.state.tick(420, self.config), 'suspend')
+
+    def test_button_off_then_suspend(self):
+        self.state.off(10)
+        self.assertIsNone(self.state.tick(309.99, self.config))
+        self.assertEqual(self.state.tick(310, self.config), 'suspend')
+
+    def test_never_suspend_on_charger(self):
+        self.state.charger(True, 1)
+        self.state.off(10)
+        for now in (310, 1000, 100000):
+            self.assertIsNone(self.state.tick(now, self.config))
+            self.assertFalse(self.state.on)
+
+    def test_plug_wakes_unplug_keeps_dark_and_switches_policy(self):
+        self.state.off(1)
+        self.assertTrue(self.state.charger(True, 10))
+        self.assertTrue(self.state.on)
+        self.assertEqual(self.state.last_activity, 10)
+        self.state.tick(130, self.config)
+        self.assertIsNone(self.state.tick(430, self.config))
+        self.assertTrue(self.state.charger(False, 500))
+        self.assertFalse(self.state.on)
+        self.assertEqual(self.state.off_since, 500)
+        self.assertIsNone(self.state.tick(799.99, self.config))
+        self.assertEqual(self.state.tick(800, self.config), 'suspend')
+
+    def test_unplug_while_awake_keeps_idle_deadline(self):
+        self.state.charger(True, 1)
+        self.assertTrue(self.state.charger(False, 100))
+        self.assertEqual(self.state.last_activity, 1)
+        self.assertIsNone(self.state.tick(120.99, self.config))
+        self.assertEqual(self.state.tick(121, self.config), 'off')
+        self.assertEqual(self.state.tick(421, self.config), 'suspend')
+
+    def test_unplug_dark_screen_gets_full_interval_without_repeated_reset(self):
+        self.state.charger(True, 1)
+        self.state.off(120)
+        self.state.charger(False, 121)
+        self.assertFalse(self.state.on)
+        self.assertFalse(self.state.charger(False, 400))
+        self.assertIsNone(self.state.tick(420.99, self.config))
+        self.assertEqual(self.state.tick(421, self.config), 'suspend')
+
+    def test_unchanged_charger_does_not_reset_idle(self):
+        self.assertFalse(self.state.charger(False, 119))
+        self.assertEqual(self.state.tick(120, self.config), 'off')
+
+    def test_physical_button_and_resume_wake_reset_idle(self):
+        for wake in ('activity', 'wake'):
+            self.state.off(1)
+            getattr(self.state, wake)(1000)
+            self.assertTrue(self.state.on)
+            self.assertIsNone(self.state.off_since)
+            self.assertIsNone(self.state.tick(1119, self.config))
+            self.assertEqual(self.state.tick(1120, self.config), 'off')
+
+    def test_zero_disables_idle_but_not_button_sleep(self):
+        self.config['SCREEN_OFF_AFTER'] = 0
+        self.assertIsNone(self.state.tick(100000, self.config))
+        self.state.off(100000)
+        self.assertEqual(self.state.tick(100300, self.config), 'suspend')
+
+    def test_live_timeout_change(self):
+        self.config['SCREEN_OFF_AFTER'] = 10
+        self.assertEqual(self.state.tick(10, self.config), 'off')
+        self.config['SLEEP_AFTER'] = 20
+        self.assertEqual(self.state.tick(30, self.config), 'suspend')
+
+    def test_unknown_charger_blocks_suspend_without_fabricated_wake(self):
+        self.state.off(1)
+        self.assertFalse(self.state.charger(None, 2))
+        self.assertFalse(self.state.on)
+        self.assertIsNone(self.state.tick(1000, self.config))
+        self.assertFalse(self.state.charger(False, 1001))
+        self.assertEqual(self.state.tick(1001, self.config), 'suspend')
+
+
+class WakeRequestTests(unittest.TestCase):
+    def test_file_consumed_once_and_checks_throttled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'wake')
+            request = WakeRequest(path)
+            self.assertFalse(request.poll(0))
+            with open(path, 'w') as stream:
+                stream.write('contents are ignored')
+            self.assertFalse(request.poll(0.99))
+            self.assertTrue(os.path.exists(path))
+            self.assertTrue(request.poll(1))
+            self.assertFalse(os.path.exists(path))
+            self.assertFalse(request.poll(2))
+
+    def test_removal_error_does_not_consume_request_or_crash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'wake')
+            with open(path, 'w'): pass
+            logs = []
+            request = WakeRequest(path, logs.append)
+            with patch('sklo_power_state.os.remove', side_effect=PermissionError('denied')) as remove:
+                self.assertFalse(request.poll(0))
+                self.assertFalse(request.poll(0.5))
+                remove.assert_called_once_with(path)
+                self.assertFalse(request.poll(1))
+            self.assertTrue(os.path.isfile(path))
+            self.assertEqual(len(logs), 1)
+
+    def test_creates_directory_0755_despite_umask(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = os.path.join(directory, 'runtime')
+            old_mask = os.umask(0o077)
+            try:
+                request = WakeRequest(os.path.join(runtime, 'wake'))
+            finally:
+                os.umask(old_mask)
+            self.assertTrue(request.enabled)
+            self.assertEqual(stat.S_IMODE(os.stat(runtime).st_mode), 0o755)
+            self.assertEqual(os.stat(runtime).st_uid, os.geteuid())
+
+    def test_existing_directory_permissions_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            os.chmod(directory, 0o700)
+            request = WakeRequest(os.path.join(directory, 'wake'))
+            self.assertTrue(request.enabled)
+            self.assertEqual(stat.S_IMODE(os.stat(directory).st_mode), 0o700)
+
+    def test_invalid_directory_or_symlink_disables_requests(self):
+        for kind in ('file', 'symlink'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                runtime = os.path.join(directory, 'runtime')
+                if kind == 'file':
+                    with open(runtime, 'w'): pass
+                else:
+                    os.symlink(directory, runtime)
+                    with open(os.path.join(directory, 'wake'), 'w'): pass
+                logs = []
+                request = WakeRequest(os.path.join(runtime, 'wake'), logs.append)
+                self.assertFalse(request.enabled)
+                self.assertFalse(request.poll(0))
+                self.assertFalse(request.poll(1))
+                self.assertEqual(len(logs), 1)
+                if kind == 'symlink':
+                    self.assertTrue(os.path.isfile(os.path.join(directory, 'wake')))
+
+    def test_nonregular_request_logs_once_and_can_be_replaced_by_file(self):
+        for kind in ('directory', 'symlink', 'fifo'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, 'wake')
+                if kind == 'directory': os.mkdir(path)
+                elif kind == 'symlink': os.symlink('target', path)
+                else: os.mkfifo(path)
+                logs = []
+                request = WakeRequest(path, logs.append)
+                for now in range(3): self.assertFalse(request.poll(now))
+                self.assertEqual(len(logs), 1)
+                self.assertTrue(os.path.lexists(path))
+                if kind == 'directory': os.rmdir(path)
+                else: os.unlink(path)
+                with open(path, 'w'): pass
+                self.assertTrue(request.poll(3))
+
+    def test_replaced_runtime_directory_symlink_disables_poll(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = os.path.join(directory, 'runtime')
+            logs = []
+            request = WakeRequest(os.path.join(runtime, 'wake'), logs.append)
+            os.rmdir(runtime)
+            os.symlink(directory, runtime)
+            with open(os.path.join(directory, 'wake'), 'w'): pass
+            self.assertFalse(request.poll(0))
+            self.assertFalse(request.poll(1))
+            self.assertTrue(os.path.isfile(os.path.join(directory, 'wake')))
+            self.assertEqual(len(logs), 1)
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = os.path.join(self.temp.name, 'power.conf')
+        self.logs = []
+        self.config = PowerConfig(self.path, self.logs.append)
+
+    def write(self, text):
+        with open(self.path, 'w') as stream:
+            stream.write(text)
+        # Explicit timestamp avoids dependence on filesystem time resolution.
+        stamp = os.stat(self.path).st_mtime_ns + 1000000000
+        os.utime(self.path, ns=(stamp, stamp))
+
+    def test_missing_file_defaults_and_logs_once(self):
+        self.assertTrue(self.config.reload(0))
+        self.assertEqual(self.config.values, DEFAULTS)
+        count = len(self.logs)
+        self.assertFalse(self.config.reload(2))
+        self.assertEqual(len(self.logs), count)
+
+    def test_comments_missing_key_and_invalid_values(self):
+        for text in ('garbage\nSCREEN_OFF_AFTER=-1\nSLEEP_AFTER=no',
+                     'SCREEN_OFF_AFTER=1.5\nSLEEP_AFTER=0',
+                     '# empty config\n'):
+            with self.subTest(text=text):
+                self.write(text)
+                config = PowerConfig(self.path, self.logs.append)
+                config.reload(0)
+                self.assertEqual(config.values, DEFAULTS)
+                self.assertTrue(self.logs)
+
+    def test_reload_throttled_and_mtime_detected(self):
+        self.write('SCREEN_OFF_AFTER=15 # seconds\nSLEEP_AFTER = 25\n')
+        self.config.reload(0)
+        self.assertEqual(self.config.values, {'SCREEN_OFF_AFTER': 15, 'SLEEP_AFTER': 25, 'LID_WAKE': 0})
+        self.write('SCREEN_OFF_AFTER=0\nSLEEP_AFTER=50\n')
+        with patch('sklo_power_state.os.stat', side_effect=AssertionError('checked too early')):
+            self.assertFalse(self.config.reload(1.99))
+        self.assertTrue(self.config.reload(2))
+        self.assertEqual(self.config.values, {'SCREEN_OFF_AFTER': 0, 'SLEEP_AFTER': 50, 'LID_WAKE': 0})
+        self.assertFalse(self.config.reload(4))
+        os.remove(self.path)
+        self.assertTrue(self.config.reload(6))
+        self.assertEqual(self.config.values, DEFAULTS)
+
+    def test_environment_path(self):
+        with patch.dict(os.environ, {'SKLO_POWER_CONF': self.path}):
+            self.assertEqual(PowerConfig().path, self.path)
+
+    def test_lid_wake_values_and_live_application(self):
+        lid = powerkey.LidWake()
+        with patch.object(powerkey.os.path, 'exists', return_value=True), \
+             patch.object(powerkey, 'wr') as write:
+            for now, raw, expected in ((0, '0', 0), (2, '1', 1), (4, '1', 1),
+                                       (6, '2', 0), (8, '-1', 0), (10, 'yes', 0),
+                                       (12, '1.0', 0), (14, '', 0), (16, '1', 1)):
+                with self.subTest(raw=raw):
+                    self.write('LID_WAKE=' + raw + '\n')
+                    self.assertTrue(self.config.reload(now))
+                    self.assertEqual(self.config.values['LID_WAKE'], expected)
+                    lid.apply(self.config.values['LID_WAKE'])
+            self.assertEqual(write.call_args_list, [
+                unittest.mock.call(powerkey.LID_WAKEUP, value)
+                for value in ('disabled', 'enabled', 'disabled', 'enabled')])
+        self.assertTrue(any('config LID_WAKE: missing/invalid; using 0' in msg for msg in self.logs))
+
+    def test_lid_wake_missing_sysfs_logs_once(self):
+        with patch.object(powerkey.os.path, 'exists', return_value=False), \
+             patch.object(powerkey, 'wr') as write, patch.object(powerkey, 'log') as log:
+            lid = powerkey.LidWake()
+            for value in (0, 0, 1, 0): lid.apply(value)
+            write.assert_not_called()
+            log.assert_called_once_with(f'lid wakeup unavailable: {powerkey.LID_WAKEUP}')
+
+    def test_bad_encoding_does_not_crash(self):
+        with open(self.path, 'wb') as stream:
+            stream.write(b'\xff')
+        self.config.reload(0)
+        self.assertEqual(self.config.values, DEFAULTS)
+
+
+class TouchTests(unittest.TestCase):
+    def setUp(self):
+        self.touch = powerkey.Touch(123)
+        self.touch.grabbed = True
+        self.touch.button = False
+        self.ioctl = patch.object(powerkey.fcntl, 'ioctl').start()
+        self.ready = patch.object(powerkey.select, 'select', return_value=([], [], [])).start()
+        self.addCleanup(patch.stopall)
+
+    def event(self, typ, code, value):
+        return self.touch.event(typ, code, value)
+
+    def test_key_state_keeps_grab_through_release_frame(self):
+        self.assertTrue(self.event(1, 158, 1))
+        self.event(0, 0, 0)
+        self.touch.release_if_idle()
+        self.assertTrue(self.touch.grabbed)
+        self.assertFalse(self.event(1, 158, 2))
+        self.assertFalse(self.event(1, 158, 0))
+        self.touch.release_if_idle()
+        self.assertTrue(self.touch.grabbed)
+        self.event(0, 0, 0)
+        self.ready.return_value = ([123], [], [])
+        self.touch.release_if_idle()
+        self.assertTrue(self.touch.grabbed)
+        self.ready.return_value = ([], [], [])
+        self.touch.release_if_idle()
+        self.assertFalse(self.touch.grabbed)
+        self.ioctl.assert_called_once_with(123, powerkey.EVIOCGRAB, 0)
+
+    def test_awake_key_activity_without_grab(self):
+        self.touch.grabbed = False
+        self.assertTrue(self.event(1, 139, 1))
+        self.event(1, 139, 0)
+        self.event(0, 0, 0)
+        self.touch.release_if_idle()
+        self.assertFalse(self.touch.grabbed)
+        self.ioctl.assert_not_called()
+
+    def test_tool_keys_alone_do_not_wake(self):
+        for code in powerkey.CONTACT_KEYS - {powerkey.BTN_TOUCH}:
+            self.assertFalse(self.event(1, code, 1))
+            self.assertFalse(self.event(1, code, 0))
+        self.assertFalse(self.touch.keys_down)
+
+    def test_all_keys_and_contacts_must_release(self):
+        for code in (139, 158): self.event(1, code, 1)
+        self.event(1, powerkey.BTN_TOUCH, 1)
+        for code in (139, 158):
+            self.event(1, code, 0)
+            self.event(0, 0, 0)
+            self.touch.release_if_idle()
+            self.assertTrue(self.touch.grabbed)
+        self.event(1, powerkey.BTN_TOUCH, 0)
+        self.event(0, 0, 0)
+        self.touch.release_if_idle()
+        self.assertFalse(self.touch.grabbed)
+
+    def test_keyboard_snapshot_and_dropped_events_keep_held_key_grabbed(self):
+        def ioctl(fd, request, buf, *args):
+            if request == powerkey.evread_ioctl(0x18, 96):
+                buf[158 // 8] |= 1 << (158 % 8)
+            elif request != powerkey.EVIOCGRAB:
+                raise OSError('keyboard has no ABS slots')
+        self.ioctl.side_effect = ioctl
+        self.touch.grab()
+        self.assertEqual(self.touch.keys_down, {158})
+        self.event(0, 3, 0)
+        self.assertTrue(self.event(0, 0, 0))
+        self.touch.release_if_idle()
+        self.assertTrue(self.touch.grabbed)
+        self.event(1, 158, 0)
+        self.event(0, 0, 0)
+        self.touch.release_if_idle()
+        self.assertFalse(self.touch.grabbed)
+
+    def test_snapshot_multitouch_mutable_ioctl_buffers(self):
+        def ioctl(fd, request, buf, mutate):
+            self.assertEqual((fd, mutate), (123, True))
+            if request == powerkey.evread_ioctl(0x18, 96):
+                buf[powerkey.BTN_TOUCH // 8] = 1 << (powerkey.BTN_TOUCH % 8)
+            elif request == powerkey.evread_ioctl(0x40 + powerkey.ABS_MT_SLOT, 24):
+                buf[:] = struct.pack('6i', 3, 2, 4, 0, 0, 0)
+            elif request == powerkey.evread_ioctl(0x0a, 16):
+                self.assertEqual(struct.unpack('i', buf[:4]), (powerkey.ABS_MT_TRACKING_ID,))
+                buf[:] = struct.pack('4i', powerkey.ABS_MT_TRACKING_ID, -1, 81, 82)
+            else: self.fail(f'unexpected ioctl {request}')
+        self.ioctl.side_effect = ioctl
+        self.touch.snapshot()
+        self.assertTrue(self.touch.button)
+        self.assertTrue(self.touch.has_slots)
+        self.assertEqual(self.touch.slot, 3)
+        self.assertEqual(self.touch.slots, {2: -1, 3: 81, 4: 82})
+        self.event(3, powerkey.ABS_MT_TRACKING_ID, -1)
+        self.assertEqual(self.touch.slots, {2: -1, 3: -1, 4: 82})
+
+    def test_regrab_held_finger_refreshes_snapshot_without_second_grab(self):
+        self.touch.snapshot = lambda: setattr(self.touch, 'slots', {0: 7})
+        self.touch.has_slots = True
+        self.touch.grab()
+        self.ioctl.assert_not_called()
+        self.assertTrue(self.touch.touching())
+        self.event(3, 53, 100)
+        self.touch.release_if_idle()
+        self.assertTrue(self.touch.grabbed)
+        self.event(3, powerkey.ABS_MT_TRACKING_ID, -1)
+        self.event(0, 0, 0)
+        self.touch.release_if_idle()
+        self.assertFalse(self.touch.grabbed)
+
+    def test_snapshot_single_touch_fallback_mutable_ioctl_buffer(self):
+        for active in (True, False):
+            with self.subTest(active=active):
+                def ioctl(fd, request, buf, mutate):
+                    if request == powerkey.evread_ioctl(0x18, 96):
+                        buf[powerkey.BTN_TOUCH // 8] = (1 << (powerkey.BTN_TOUCH % 8)) if active else 0
+                    else:
+                        self.assertEqual(request, powerkey.evread_ioctl(0x40 + powerkey.ABS_MT_SLOT, 24))
+                        raise OSError('single touch: no slots')
+                self.ioctl.side_effect = ioctl
+                self.touch.snapshot()
+                self.assertEqual(self.touch.button, active)
+                self.assertFalse(self.touch.has_slots)
+                self.assertEqual(self.touch.slots, {})
+
+    def test_held_contact_consumed_through_release_frame(self):
+        self.assertTrue(self.event(1, powerkey.BTN_TOUCH, 1))
+        self.event(0, 0, 0)
+        self.touch.release_if_idle()
+        self.assertTrue(self.touch.grabbed)
+        self.event(1, powerkey.BTN_TOUCH, 0)
+        self.touch.release_if_idle()
+        self.assertTrue(self.touch.grabbed)  # wait for final SYN_REPORT
+        self.event(0, 0, 0)
+        self.touch.release_if_idle()
+        self.assertFalse(self.touch.grabbed)
+        self.ioctl.assert_called_once_with(123, powerkey.EVIOCGRAB, 0)
+
+    def test_multitouch_all_fingers_must_lift(self):
+        for slot in (0, 1):
+            self.event(3, powerkey.ABS_MT_SLOT, slot)
+            self.event(3, powerkey.ABS_MT_TRACKING_ID, slot + 10)
+        self.event(3, powerkey.ABS_MT_TRACKING_ID, -1)
+        self.event(0, 0, 0)
+        self.touch.release_if_idle()
+        self.assertTrue(self.touch.grabbed)
+        self.event(3, powerkey.ABS_MT_SLOT, 0)
+        self.event(3, powerkey.ABS_MT_TRACKING_ID, -1)
+        self.event(0, 0, 0)
+        self.touch.release_if_idle()
+        self.assertFalse(self.touch.grabbed)
+
+    def test_pending_batch_prevents_early_release(self):
+        self.event(0, 0, 0)
+        self.ready.return_value = ([123], [], [])
+        self.touch.release_if_idle()
+        self.assertTrue(self.touch.grabbed)
+        self.event(1, powerkey.BTN_TOUCH, 1)
+        self.event(0, 0, 0)
+        self.ready.return_value = ([], [], [])
+        self.touch.release_if_idle()
+        self.assertTrue(self.touch.grabbed)
+
+    def test_button_wake_with_no_contacts_releases(self):
+        self.touch.release_if_idle()
+        self.assertFalse(self.touch.grabbed)
+
+    def test_dropped_events_resync_without_grabbing_awake_device(self):
+        self.touch.grabbed = False
+        with patch.object(self.touch, 'snapshot') as snapshot:
+            self.event(0, 3, 0)  # SYN_DROPPED
+            self.assertFalse(self.event(1, powerkey.BTN_TOUCH, 1))
+            self.event(0, 0, 0)
+            snapshot.assert_called_once_with()
+            self.assertTrue(self.touch.frame_complete)
+            self.assertFalse(self.touch.grabbed)
+            self.ioctl.assert_not_called()
+
+    def test_grab_snapshot_failure_releases(self):
+        self.touch.grabbed = False
+        with patch.object(self.touch, 'snapshot', side_effect=OSError('gone')):
+            with self.assertRaises(OSError):
+                self.touch.grab()
+        self.assertFalse(self.touch.grabbed)
+        self.assertEqual(self.ioctl.call_args_list, [
+            unittest.mock.call(123, powerkey.EVIOCGRAB, 1),
+            unittest.mock.call(123, powerkey.EVIOCGRAB, 0),
+        ])
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_all_ftsc_interfaces_are_touch_trackers_and_grabbed(self):
+        names = ('FTSC1000:00 Touchscreen', 'FTSC1000:00 UNKNOWN', 'FTSC1000:00 Keyboard')
+        roots = [f'/fake/input{i}' for i in range(len(names))]
+        paths = {f'/dev/input/event{i}': root for i, root in enumerate(roots)}
+
+        def globbing(pattern):
+            if pattern == '/sys/class/input/input*': return roots
+            return [f'{root}/event{i}' for i, root in enumerate(roots)
+                    if pattern == root + '/event*']
+
+        def read(path, default=''):
+            if path.endswith('/name'): return names[roots.index(path[:-5])]
+            return '0'
+
+        with patch.object(powerkey.glob, 'glob', side_effect=globbing), \
+             patch.object(powerkey, 'rd', side_effect=read), \
+             patch.object(powerkey.os, 'open', side_effect=(123, 124, 125)), \
+             patch.object(powerkey.Touch, 'snapshot'), \
+             patch.object(powerkey.fcntl, 'ioctl') as ioctl, patch.object(powerkey, 'log'):
+            self.assertEqual(powerkey.find_inputs(), ([], paths))
+            inputs = powerkey.Inputs(0)
+            inputs.refresh(0, True)
+            self.assertEqual(len(inputs.devices), 3)
+            self.assertTrue(all(d['touch'] and not d['touch'].grabbed for d in inputs.devices.values()))
+            inputs.grab_touch()
+            self.assertTrue(all(d['touch'].grabbed for d in inputs.devices.values()))
+            self.assertEqual(ioctl.call_args_list, [
+                unittest.mock.call(fd, powerkey.EVIOCGRAB, 1) for fd in (123, 124, 125)])
+
+    def test_late_devices_removed_and_reopened(self):
+        inputs = powerkey.Inputs(0)
+        with patch.object(powerkey, 'find_inputs', return_value=([], {})) as find, \
+             patch.object(powerkey.os, 'open', return_value=123) as opening, \
+             patch.object(powerkey.os, 'close') as closing, \
+             patch.object(powerkey, 'log'):
+            inputs.refresh(0, True)
+            find.return_value = (['fake-power'], {})
+            inputs.refresh(1, True)
+            opening.assert_not_called()
+            inputs.refresh(2, True)
+            self.assertEqual(inputs.devices[123]['path'], 'fake-power')
+            find.return_value = ([], {})
+            inputs.refresh(4, True)
+            closing.assert_called_once_with(123)
+            self.assertFalse(inputs.devices)
+            find.return_value = (['fake-power'], {})
+            inputs.refresh(60, True)
+            self.assertEqual(inputs.next_scan, 90)
+            self.assertEqual(opening.call_count, 2)
+
+    def test_grab_second_sensor_failure_rolls_back_first(self):
+        inputs = powerkey.Inputs(0)
+        first, second = powerkey.Touch(123), powerkey.Touch(124)
+        inputs.devices = {123: {'path': 'first', 'touch': first},
+                          124: {'path': 'second', 'touch': second}}
+        def ioctl(fd, request, value):
+            if fd == 124 and value == 1: raise OSError('busy')
+        with patch.object(powerkey.fcntl, 'ioctl', side_effect=ioctl) as calls, \
+             patch.object(first, 'snapshot'), patch.object(powerkey, 'log'):
+            with self.assertRaises(OSError): inputs.grab_touch()
+        self.assertFalse(first.grabbed)
+        self.assertFalse(second.grabbed)
+        self.assertEqual(calls.call_args_list[-1], unittest.mock.call(123, powerkey.EVIOCGRAB, 0))
+
+    def test_snapshot_immediately_on_open_without_grab(self):
+        inputs = powerkey.Inputs(0)
+        with patch.object(powerkey, 'find_inputs', return_value=([], {'touch': '/fake'})), \
+             patch.object(powerkey.os, 'open', return_value=123), \
+             patch.object(powerkey.Touch, 'snapshot') as snapshot, \
+             patch.object(powerkey.Touch, 'grab') as grab, \
+             patch.object(powerkey, 'rd', return_value='0'), patch.object(powerkey, 'log'):
+            inputs.refresh(0, True)
+        snapshot.assert_called_once_with()
+        grab.assert_not_called()
+
+    def test_late_led_logs_missing_once_and_initializes(self):
+        with patch.object(powerkey.os.path, 'exists', return_value=False) as exists, \
+             patch.object(powerkey, 'wr') as write, \
+             patch.object(powerkey, 'log') as log, \
+             patch.object(powerkey, 'keys_level', return_value=45), \
+             patch.object(powerkey.time, 'monotonic', return_value=0) as clock:
+            screen = powerkey.Screen(None)
+            screen.update_led()
+            write.assert_not_called()
+            self.assertEqual(log.call_count, 1)
+            exists.return_value = True
+            screen.update_led()
+            write.assert_not_called()
+            clock.return_value = 1
+            screen.update_led()
+            write.assert_any_call(powerkey.KEYS_LED + '/brightness', 45)
+            self.assertEqual(log.call_count, 2)
+
+
+class MainLoopTests(unittest.TestCase):
+    def run_loop(self, frames, real_inputs=False, discovery=None, open_failure=None, grab_failure=None,
+                 config_override=None, wake_at=None, snapshot_failure=None):
+        """Frames: (time, events, charger, slept[, snapshot contact]).
+
+        Events are (key, value) or (fd, type, code, value). Real Inputs and
+        Touch use fake evdev descriptors and mutable ioctl snapshot buffers.
+        """
+        from types import SimpleNamespace
+        from contextlib import ExitStack
+        clock = SimpleNamespace(now=0, charger='0', slept=0, data={}, contact=False)
+        self.loop_logs, self.charger_reads, self.ask_checks = [], [], []
+        self.refresh_states, self.wake_checks, self.wake_removed, self.suspend_times = [], [], [], []
+        self.grab_calls, self.sysfs_writes = [], []
+        screen = SimpleNamespace(on=True)
+        menu = SimpleNamespace(active=False, t0=0)
+        history = []
+
+        def off():
+            if real_inputs:
+                try: inputs.grab_touch()
+                except OSError: return False
+            screen.on = False
+            history.append(('off', clock.now))
+            return True
+
+        def wake():
+            screen.on = True
+            history.append(('wake', clock.now))
+
+        def menu_open(*args):
+            menu.active, menu.t0 = True, clock.now
+            history.append(('menu', clock.now))
+
+        screen.off, screen.wake, screen.update_led = off, wake, lambda: None
+        menu.open = menu_open
+        menu.close = lambda: setattr(menu, 'active', False)
+        menu.confirm = lambda: history.append(('confirm', clock.now))
+        menu.move = lambda direction: history.append(('move', direction))
+        frames = iter(frames)
+
+        def select_frame(*args):
+            if args[-1] == 0: return ([], [], [])
+            frame = next(frames)
+            clock.now, events, clock.charger, clock.slept = frame[:4]
+            if len(frame) > 4: clock.contact = frame[4]
+            clock.data = {}
+            for event in events:
+                fd, typ, code, value = event if len(event) == 4 else (123, 1, *event)
+                clock.data[fd] = clock.data.get(fd, b'') + powerkey.EV.pack(0, 0, typ, code, value)
+            return (list(clock.data), [], [])
+
+        if real_inputs:
+            inputs = powerkey.Inputs(0)
+        else:
+            inputs = SimpleNamespace(devices={123: {'path': 'fake-key', 'touch': None}}, refresh=lambda *args: None)
+        self.loop_inputs = inputs
+        original_refresh = inputs.refresh
+        def refresh(now, on):
+            self.refresh_states.append((now, on))
+            return original_refresh(now, on)
+        inputs.refresh = refresh
+
+        def find():
+            present = discovery(clock.now) if discovery else True
+            return ['fake-key'], {'fake-touch': '/fake/input'} if present else {}
+
+        def opening(path, flags):
+            if path == 'fake-touch' and open_failure and open_failure(clock.now):
+                raise OSError('open failed')
+            return 124 if path == 'fake-touch' else 123
+
+        def ioctl(fd, request, buf, *args):
+            if request == powerkey.EVIOCGRAB:
+                self.grab_calls.append((clock.now, fd, buf))
+                if buf == 1 and grab_failure and grab_failure(clock.now):
+                    raise OSError('grab failed')
+                return 0
+            if snapshot_failure and snapshot_failure(clock.now):
+                raise OSError('snapshot failed')
+            if request == powerkey.evread_ioctl(0x18, 96):
+                buf[:] = bytes(96)
+                if clock.contact: buf[powerkey.BTN_TOUCH // 8] |= 1 << (powerkey.BTN_TOUCH % 8)
+            elif request == powerkey.evread_ioctl(0x40 + powerkey.ABS_MT_SLOT, 24):
+                buf[:] = struct.pack('6i', 1, 0, 1, 0, 0, 0)
+            elif request == powerkey.evread_ioctl(0x0a, 12):
+                buf[:] = struct.pack('3i', powerkey.ABS_MT_TRACKING_ID, -1, 42 if clock.contact else -1)
+            else: raise AssertionError(request)
+            return 0
+
+        def read_status(path, *args):
+            if path == powerkey.CHG_ONLINE:
+                self.charger_reads.append(clock.now)
+                return clock.charger
+            return ''
+
+        def remove_request(path):
+            self.assertEqual(path, '/run/sklo-powerkey/wake')
+            if wake_at is not None and clock.now >= wake_at and not self.wake_removed:
+                self.wake_removed.append(path)
+                return
+            raise FileNotFoundError(path)
+
+        def lstat(path):
+            if path == '/run/sklo-powerkey':
+                return os.stat_result((stat.S_IFDIR | 0o755,) + (0,) * 9)
+            self.assertEqual(path, '/run/sklo-powerkey/wake')
+            self.wake_checks.append(clock.now)
+            if wake_at is None or clock.now < wake_at or self.wake_removed:
+                raise FileNotFoundError(path)
+            return os.stat_result((stat.S_IFREG | 0o644,) + (0,) * 9)
+
+        def exists(path):
+            if path == powerkey.LID_WAKEUP: return True
+            self.ask_checks.append((path, clock.now))
+            return False
+        config = config_override or SimpleNamespace(values=dict(DEFAULTS), reload=lambda now: None)
+        with ExitStack() as stack:
+            for name, value in (
+                ('Inputs', lambda now: inputs), ('Screen', lambda inputs: screen),
+                ('Menu', lambda: menu), ('PowerConfig', lambda **kwargs: config),
+                ('rd', read_status), ('log', self.loop_logs.append),
+                ('wr', lambda path, value: self.sysfs_writes.append((path, value))),
+                ('vol_get', lambda: 11),
+                ('vol_set', lambda level: history.append(('volume', level))),
+            ):
+                stack.enter_context(patch.object(powerkey, name, value))
+            if real_inputs:
+                stack.enter_context(patch.object(powerkey, 'find_inputs', side_effect=find))
+                stack.enter_context(patch.object(powerkey.os, 'open', side_effect=opening))
+                stack.enter_context(patch.object(powerkey.os, 'close'))
+                stack.enter_context(patch.object(powerkey.fcntl, 'ioctl', side_effect=ioctl))
+            stack.enter_context(patch.object(powerkey.time, 'monotonic', side_effect=lambda: clock.now))
+            stack.enter_context(patch.object(powerkey.time, 'time', side_effect=lambda: clock.now))
+            stack.enter_context(patch.object(powerkey.time, 'clock_gettime', side_effect=lambda kind:
+                clock.now + (clock.slept if kind == powerkey.time.CLOCK_BOOTTIME else 0)))
+            stack.enter_context(patch.object(powerkey.select, 'select', side_effect=select_frame))
+            stack.enter_context(patch.object(powerkey.os, 'read', side_effect=lambda fd, size: clock.data[fd]))
+            stack.enter_context(patch.object(powerkey.os.path, 'exists', side_effect=exists))
+            stack.enter_context(patch.object(powerkey.os, 'mkdir', side_effect=FileExistsError))
+            stack.enter_context(patch.object(powerkey.os, 'lstat', side_effect=lstat))
+            stack.enter_context(patch.object(powerkey.os, 'remove', side_effect=remove_request))
+            run = stack.enter_context(patch.object(powerkey.subprocess, 'run',
+                side_effect=lambda *args: self.suspend_times.append(clock.now)))
+            with self.assertRaises(StopIteration):
+                powerkey.main()
+            return history, run.call_args_list
+
+    def test_dark_sensor_key_is_consumed_without_wake_or_sleep_delay(self):
+        for key in (139, 158, 172, 30):
+            with self.subTest(key=key):
+                history, _ = self.run_loop([
+                    (120, [], '0', 0),
+                    (121, [(124, 1, key, 1), (124, 0, 0, 0)], '0', 0),
+                    (122, [(124, 1, key, 2), (124, 0, 0, 0)], '0', 0),
+                    (123, [(124, 1, key, 0)], '0', 0),
+                    (124, [(124, 0, 0, 0)], '0', 0),
+                    (419.99, [(124, 1, key, 1), (124, 0, 0, 0)], '0', 0),
+                    (420, [(124, 1, key, 2)], '0', 0),
+                ], real_inputs=True)
+                self.assertEqual(history, [('off', 120)])
+                self.assertEqual(self.grab_calls, [(120, 124, 1)])
+                self.assertEqual(self.suspend_times, [420])
+                self.assertTrue(self.loop_inputs.devices[124]['touch'].grabbed)
+
+    def test_awake_sensor_key_resets_idle_without_grabbing(self):
+        history, _ = self.run_loop([
+            (100, [(124, 1, 158, 1), (124, 0, 0, 0)], '0', 0),
+            (101, [(124, 1, 158, 0), (124, 0, 0, 0)], '0', 0),
+            (120, [], '0', 0), (219, [], '0', 0),
+        ], real_inputs=True)
+        self.assertEqual(history, [])
+        self.assertEqual(self.grab_calls, [])
+        self.assertFalse(self.loop_inputs.devices[124]['touch'].grabbed)
+
+    def test_dark_touch_does_not_delay_sleep_even_while_held(self):
+        history, calls = self.run_loop([
+            (120, [], '0', 0),
+            (121, [(124, 3, 57, 42), (124, 1, 330, 1), (124, 0, 0, 0)], '0', 0),
+            (200, [(124, 3, 53, 100), (124, 0, 0, 0)], '0', 0),
+            (419.99, [(124, 3, 53, 200), (124, 0, 0, 0)], '0', 0),
+            (420, [(124, 3, 53, 300), (124, 0, 0, 0)], '0', 0),
+        ], real_inputs=True)
+        self.assertEqual(history, [('off', 120)])
+        self.assertEqual(self.suspend_times, [420])
+        self.assertEqual(calls[0].args, (['systemctl', 'suspend'],))
+        self.assertEqual(self.grab_calls, [(120, 124, 1)])
+        self.assertTrue(self.loop_inputs.devices[124]['touch'].touching())
+
+    def test_button_wake_releases_grab_only_after_all_contacts_and_keys(self):
+        for key in (116, 114, 115):
+            with self.subTest(key=key):
+                history, _ = self.run_loop([
+                    (120, [], '0', 0),
+                    (121, [(124, 3, 57, 42), (124, 1, 330, 1),
+                           (124, 1, 158, 1), (124, 0, 0, 0)], '0', 0),
+                    (122, [(key, 1)], '0', 0),
+                    (122.1, [(key, 0)], '0', 0),
+                    (123, [(124, 3, 57, -1), (124, 1, 330, 0), (124, 0, 0, 0)], '0', 0),
+                    (124, [(124, 1, 158, 0)], '0', 0),
+                    (125, [(124, 0, 0, 0)], '0', 0),
+                ], real_inputs=True)
+                self.assertEqual(history, [('off', 120), ('wake', 122)])
+                self.assertEqual(self.grab_calls, [(120, 124, 1), (125, 124, 0)])
+
+    def test_awake_touch_resets_idle_without_grabbing(self):
+        history, _ = self.run_loop([
+            (100, [(124, 3, 57, 42), (124, 1, 330, 1), (124, 0, 0, 0)], '0', 0),
+            (101, [(124, 3, 57, -1), (124, 1, 330, 0), (124, 0, 0, 0)], '0', 0),
+            (120, [], '0', 0), (219, [], '0', 0),
+        ], real_inputs=True)
+        self.assertEqual(history, [])
+        self.assertEqual(self.grab_calls, [])
+
+    def test_wake_request_wakes_and_is_removed(self):
+        history, _ = self.run_loop([
+            (120, [], '0', 0), (120.5, [], '0', 0),
+            (121, [], '0', 0), (122, [], '0', 0),
+        ], real_inputs=True, wake_at=120.5)
+        self.assertEqual(history, [('off', 120), ('wake', 121)])
+        self.assertEqual(self.wake_removed, ['/run/sklo-powerkey/wake'])
+        self.assertEqual(self.grab_calls, [(120, 124, 1), (121, 124, 0)])
+
+    def test_main_applies_lid_wake_on_start_and_config_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'power.conf')
+            def write(value):
+                with open(path, 'w') as stream:
+                    stream.write(f'SCREEN_OFF_AFTER=120\nSLEEP_AFTER=300\nLID_WAKE={value}\n')
+                stamp = os.stat(path).st_mtime_ns + 1000000000
+                os.utime(path, ns=(stamp, stamp))
+            write(0)
+            def frames():
+                yield (1, [], '0', 0)
+                write(1)
+                yield (2, [], '0', 0)
+                yield (3, [], '0', 0)
+                write(0)
+                yield (4, [], '0', 0)
+                yield (5, [], '0', 0)
+            self.run_loop(frames(), config_override=PowerConfig(path))
+        self.assertEqual(self.sysfs_writes, [
+            (powerkey.LID_WAKEUP, value) for value in ('disabled', 'enabled', 'disabled')])
+
+    def test_absent_touch_allows_off_and_logs_once(self):
+        history, _ = self.run_loop([
+            (120, [], '0', 0), (121, [(116, 1)], '0', 0),
+            (121.1, [(116, 0)], '0', 0), (241.1, [], '0', 0),
+        ], real_inputs=True, discovery=lambda now: False)
+        self.assertEqual(history, [('off', 120), ('wake', 121), ('off', 241.1)])
+        self.assertEqual(self.loop_logs.count('touch absent: screen off without touch grab'), 1)
+
+    def test_late_and_reopened_touch_failure_wakes(self):
+        for reopened in (False, True):
+            for failure in ('open', 'grab'):
+                with self.subTest(reopened=reopened, failure=failure):
+                    options = {failure + '_failure': lambda now: now >= 150}
+                    history, _ = self.run_loop([
+                        (120, [], '0', 0), (150, [], '0', 0),
+                        (151, [], '0', 0),
+                    ], real_inputs=True,
+                        discovery=lambda now: now >= 150 or (reopened and now < 120), **options)
+                    self.assertEqual(history, [('off', 120), ('wake', 150)])
+                    self.assertTrue(any('waking screen' in line for line in self.loop_logs))
+                    self.assertFalse(any(d['touch'] for d in self.loop_inputs.devices.values()))
+
+    def test_live_grab_failure_prevents_blank(self):
+        history, _ = self.run_loop([(120, [], '0', 0)], real_inputs=True,
+                                   grab_failure=lambda now: True)
+        self.assertEqual(history, [])
+        self.assertTrue(any('touch grab' in line for line in self.loop_logs))
+
+    def test_manual_off_held_and_new_touches_never_wake(self):
+        history, _ = self.run_loop([
+            (1, [(124, 3, 57, 42), (124, 1, 330, 1), (124, 0, 0, 0)], '0', 0, True),
+            (2, [(116, 1)], '0', 0), (2.1, [(116, 0)], '0', 0),
+            (3, [(124, 3, 53, 200), (124, 0, 0, 0)], '0', 0),
+            (4, [(124, 3, 57, -1), (124, 1, 330, 0), (124, 0, 0, 0)], '0', 0, False),
+            (5, [(124, 3, 57, 43), (124, 1, 330, 1), (124, 0, 0, 0)], '0', 0, True),
+        ], real_inputs=True)
+        self.assertEqual(history, [('off', 2.1)])
+        self.assertTrue(self.loop_inputs.devices[124]['touch'].grabbed)
+
+    def test_syn_dropped_resyncs_dark_contact_without_waking(self):
+        history, _ = self.run_loop([
+            (120, [], '0', 0),
+            (121, [(124, 0, 3, 0), (124, 3, 57, 999), (124, 0, 0, 0)], '0', 0, True),
+        ], real_inputs=True)
+        self.assertEqual(history, [('off', 120)])
+        self.assertTrue(self.loop_inputs.devices[124]['touch'].grabbed)
+        self.assertEqual(self.loop_inputs.devices[124]['touch'].slots, {0: -1, 1: 42})
+
+    def test_disappeared_touch_allows_later_manual_blank(self):
+        history, _ = self.run_loop([
+            (2, [], '0', 0), (3, [(116, 1)], '0', 0),
+            (3.1, [(116, 0)], '0', 0),
+        ], real_inputs=True, discovery=lambda now: now < 2)
+        self.assertEqual(history, [('off', 3.1)])
+        self.assertIn('input disappeared: fake-touch', self.loop_logs)
+        self.assertEqual(self.loop_logs.count('touch absent: screen off without touch grab'), 1)
+
+    def test_poll_charger_and_asks_at_most_once_per_second(self):
+        self.run_loop([(i / 5, [], '0', 0) for i in range(1, 16)])
+        for values in (self.charger_reads, self.wake_checks,
+                       [now for path, now in self.ask_checks if path.endswith('/ask')],
+                       [now for path, now in self.ask_checks if path.endswith('/ask_perm')]):
+            self.assertGreaterEqual(len(values), 2)
+            self.assertTrue(all(b - a >= 1 for a, b in zip(values, values[1:])), values)
+
+    def test_volume_on_screen_keeps_changing_volume(self):
+        history, _ = self.run_loop([(1, [(115, 1)], '0', 0), (2, [(114, 1)], '0', 0)])
+        self.assertEqual(history, [('volume', 12), ('volume', 10)])
+
+    def test_short_power_off_and_battery_suspend(self):
+        history, calls = self.run_loop([
+            (1, [(116, 1)], '0', 0), (1.1, [(116, 0)], '0', 0),
+            (301, [], '0', 0), (301.1, [], '0', 0),
+        ])
+        self.assertIn(('off', 1.1), history)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].args, (['systemctl', 'suspend'],))
+
+    def test_short_power_wakes_without_reblanking(self):
+        history, calls = self.run_loop([
+            (120, [], '0', 0), (121, [(116, 1)], '0', 0),
+            (121.1, [(116, 0)], '0', 0),
+        ])
+        self.assertEqual(history, [('off', 120), ('wake', 121)])
+        self.assertFalse(calls)
+
+    def test_volume_wakes_without_changing_volume(self):
+        for key in (114, 115):
+            with self.subTest(key=key):
+                history, _ = self.run_loop([
+                    (120, [], '0', 0), (121, [(key, 1)], '0', 0),
+                    (121.2, [(key, 2)], '0', 0), (121.3, [(key, 0)], '0', 0),
+                ])
+                self.assertEqual(history, [('off', 120), ('wake', 121)])
+
+    def test_long_release_at_threshold_opens_menu(self):
+        history, _ = self.run_loop([
+            (1, [(116, 1)], '0', 0), (2.49, [], '0', 0),
+            (2.5, [(116, 0)], '0', 0), (10, [], '0', 0),
+        ])
+        self.assertEqual(history, [('menu', 2.5)])
+
+    def test_only_plug_wakes_and_unplug_delays_sleep(self):
+        history, calls = self.run_loop([
+            (120, [], '0', 0), (121, [], '1', 0), (241, [], '1', 0),
+            (1000, [], '1', 0), (1001, [], '0', 0),
+            (1300.99, [], '0', 0), (1301, [], '0', 0),
+        ])
+        self.assertEqual(history, [('off', 120), ('wake', 121), ('off', 241)])
+        self.assertEqual(self.suspend_times, [1301])
+        self.assertEqual(calls[0].args, (['systemctl', 'suspend'],))
+
+    def test_resume_resyncs_stale_contacts_and_releases_grab(self):
+        for partial_frame in (False, True):
+            with self.subTest(partial_frame=partial_frame):
+                events = [(124, 3, 57, 42), (124, 1, 330, 1), (124, 1, 158, 1)]
+                if not partial_frame: events.append((124, 0, 0, 0))
+                history, _ = self.run_loop([
+                    (120, [], '0', 0), (121, events, '0', 0, True),
+                    (420, [], '0', 0, True), (421, [], '0', 20, False),
+                    (540.99, [], '0', 20), (541, [], '0', 20),
+                ], real_inputs=True)
+                self.assertEqual(history, [('off', 120), ('wake', 421), ('off', 541)])
+                self.assertEqual(self.grab_calls, [(120, 124, 1), (421, 124, 0), (541, 124, 1)])
+                self.assertFalse(self.loop_inputs.devices[124]['touch'].touching())
+                self.assertEqual(self.suspend_times, [420])
+
+    def test_resume_snapshot_failure_removes_ready_device_without_extra_wake(self):
+        history, _ = self.run_loop([
+            (120, [], '0', 0),
+            (121, [(124, 1, 330, 1)], '0', 20),
+        ], real_inputs=True, snapshot_failure=lambda now: now >= 121)
+        self.assertEqual(history, [('off', 120), ('wake', 121)])
+        self.assertNotIn(124, self.loop_inputs.devices)
+        self.assertTrue(any('touch resume fake-touch' in line for line in self.loop_logs))
+
+    def test_resume_wakes_and_ignores_power_for_two_seconds(self):
+        history, _ = self.run_loop([
+            (120, [], '0', 0), (121, [(116, 1)], '0', 20),
+            (121.1, [(116, 0)], '0', 20), (240, [], '0', 20),
+            (241, [], '0', 20),
+        ])
+        self.assertEqual(history, [('off', 120), ('wake', 121), ('off', 241)])
+        self.assertIn((121, True), self.refresh_states)
+
+
+if __name__ == '__main__':
+    unittest.main()

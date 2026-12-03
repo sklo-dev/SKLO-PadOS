@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS: автоповорот за акселерометром
+After=systemd-udevd.service
+
+[Service]
+ExecStart=/usr/local/sbin/sklo-autorotate
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
