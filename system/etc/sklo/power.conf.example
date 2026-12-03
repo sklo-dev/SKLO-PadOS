@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Seconds without touch/button activity; 0 disables idle screen blanking.
+SCREEN_OFF_AFTER=120
+# Positive seconds after screen off; suspend is allowed only on battery.
+SLEEP_AFTER=300
+# 1 — прокидатися, коли планшет знімають з магніту/відкривають чохол
+LID_WAKE=0

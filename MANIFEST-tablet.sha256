@@ -1,0 +1,47 @@
+# SHA-256 original on tablet<TAB>tablet path<TAB>repository path<TAB>status; not sha256sum --check input.
+ff52c3dd0c01c29a9b07e0cd0da6ae3bcc8efd2d632dc3714dee9694371234a7	/etc/grub.d/01_sklo	system/etc/grub.d/01_sklo	SPDX added
+fd632b97ef6320d6bcf11a8fb3ecb9850047f785b4165b363cfa3efebe575ec0	/etc/initramfs-tools/hooks/zz-sklo-strip-i915-fw	boot/files/etc/initramfs-tools/hooks/zz-sklo-strip-i915-fw	SPDX added
+34482c8631d508c5183e50d890be786f1e5246673010521f1a9d6f164bbd1eda	/etc/modprobe.d/sklo-atomisp.conf	system/etc/modprobe.d/sklo-atomisp.conf	SPDX added
+0f8bdbcc5d3e5899c00a51e74e892fd071c4f1273ed6c22984b8639c14ad4193	/etc/modprobe.d/sklo-no-efi-pstore.conf	system/etc/modprobe.d/sklo-no-efi-pstore.conf	SPDX added
+2f8e1195b5a45d09cc3150e7b95adf76ef84a5276b3409ee28986072e8c92ff0	/etc/modules-load.d/sklo-backlight.conf	system/etc/modules-load.d/sklo-backlight.conf	SPDX added
+f4a1e25b1c42adbbc4b4861c3137f9e47f6fb511cef0e2fea10230e3b55bd9d5	/etc/sklo/autobright.conf	system/etc/sklo/autobright.conf.example	SPDX added
+2fc2018d9b9c47a8f11b6067f7b3760ddddcfad87de8b1534585d13481e3f9dd	/etc/sklo/power.conf	system/etc/sklo/power.conf.example	SPDX added
+a98d96b3bfe4d98f7bdac6ffbbd0418e3aec922cce6f6ec9f2b8303ae5436a86	/etc/sysctl.d/50-sklo-console.conf	system/etc/sysctl.d/50-sklo-console.conf	SPDX added
+64a74892946d7085c2e2561f24aff269028123c153751ac480b7b6f33754268d	/etc/systemd/logind.conf.d/50-sklo-lid.conf	system/etc/systemd/logind.conf.d/50-sklo-lid.conf	SPDX added
+7f08f82b47f1b1fb76c3ca65510d030993ba033935e1800cf73c989b835438d1	/etc/systemd/logind.conf.d/50-sklo-powerkey.conf	system/etc/systemd/logind.conf.d/50-sklo-powerkey.conf	SPDX added
+f9c7dd9340ef79e7c7c9c84d6d176d939dc0946bd36d1c7a4375d585e144b003	/etc/systemd/system.conf.d/50-sklo-watchdog.conf	system/etc/systemd/system.conf.d/50-sklo-watchdog.conf	SPDX added
+6f42caa8eb9e373f69759732d984a588cc210347d102c0b6ebd282f758f209b8	/etc/systemd/system/sklo-autobright.service	system/etc/systemd/system/sklo-autobright.service	SPDX added
+4f8acfc95419b71521a5edcf210d32093369e3d5027f66a3785192b3db8f02e5	/etc/systemd/system/sklo-autorotate.service	system/etc/systemd/system/sklo-autorotate.service	SPDX added
+28e600a4cd5db0cebdd066d08a9accb008123dcd8b57dc99d9ed00a2a4989d5b	/etc/systemd/system/sklo-battery-guard.service	system/etc/systemd/system/sklo-battery-guard.service	SPDX added
+ed8055aa3f4a4397233c43e3f3ad739470cdcd9adb2bdaa4c1f3ba8e7f74fea8	/etc/systemd/system/sklo-battery-guard.timer	system/etc/systemd/system/sklo-battery-guard.timer	SPDX added
+d7fbc05bb60724166a9049210e474d3113cc95f024e1963b086137cca50e886a	/etc/systemd/system/sklo-charge.service	system/etc/systemd/system/sklo-charge.service	SPDX added
+ad7d44035ba14be937ac336bcbfe9c721b1eb1dfe2d23baf443f58fc5ae347f6	/etc/systemd/system/sklo-gpu-release.service	system/etc/systemd/system/sklo-gpu-release.service	SPDX added
+ee38d1d569efb99c9319518c6f149296cb026a989877a80ecd2b9bf0f05aa760	/etc/systemd/system/sklo-led.service	system/etc/systemd/system/sklo-led.service	SPDX added
+12131bb3eade8d93a41d082084855e27c7b37edbbc093a5f2a0363d9c18b51a0	/etc/systemd/system/sklo-powerkey.service	system/etc/systemd/system/sklo-powerkey.service	SPDX added
+fd7bbbd02827ec5595e7a6321380201c2bdecda52a4425599339646320c33e0d	/usr/local/bin/sklo-battery	system/usr/local/bin/sklo-battery	SPDX added
+c28de29cae79b6eb4128e2915fc4577da946e9a30e5f34d0a4451378bcde9dcb	/usr/local/sbin/sklo-autobright	system/usr/local/sbin/sklo-autobright	SPDX added
+4ade7f50587c0dffc463c97c214e634c5a47ad6931e9542d4692e189f0b6788e	/usr/local/sbin/sklo-autorotate	system/usr/local/sbin/sklo-autorotate	SPDX added
+59dc39095599e9a7b5ee7a7768f0b6efd9220b0ebaeac4dfaa9c81b643d2189d	/usr/local/sbin/sklo-battery-guard	system/usr/local/sbin/sklo-battery-guard	SPDX added
+8911fff34366e38a3fe4c396f94c1857305bfb2b0ecf1fe9689ceb43ded4e124	/usr/local/sbin/sklo-charge	system/usr/local/sbin/sklo-charge	SPDX added; personal comment generalized
+5c1a329ab3b39f0a6fa9130619f2b49bc3bfbeead372bf3c931adb0fbbeaf688	/usr/local/sbin/sklo-gpu-release	system/usr/local/sbin/sklo-gpu-release	SPDX added
+d1feb331e38c23ff4ce608f6a23dd86ef16d670e3afe09abf6b9e7b0d3dae0fb	/usr/local/sbin/sklo-led	system/usr/local/sbin/sklo-led	SPDX added; personal comment generalized
+0adf8bba2551088c01be71b327cf8d9ab2a106d0103686b836a56d65caf2c371	/usr/local/sbin/sklo-powerkey	system/usr/local/sbin/sklo-powerkey	SPDX added
+ed455a556b8f2bba89f8da3697d0380bbc3eff0b10257734629bb7096da91bd5	/usr/local/sbin/sklo_power_state.py	system/usr/local/sbin/sklo_power_state.py	SPDX added
+3527431ba04c66ce958ff648d10e91ceed07c69ec63993441f294b614c6a6849	/usr/share/plymouth/themes/sklo-pad/dot.png	plymouth/sklo-pad/dot.png	identical
+549294edf4be61eee7698394d9cab74c360361fb2c2b357e8d9e4c4c33873a8e	/usr/share/plymouth/themes/sklo-pad/plate.png	plymouth/sklo-pad/plate.png	identical
+ecbed45c8482ad7db89ba9136fc50e3e3db5621f782320560d7f3889d36e806a	/usr/share/plymouth/themes/sklo-pad/sklo-pad.plymouth	plymouth/sklo-pad/sklo-pad.plymouth	identical
+dfe8ce465859cb909ad29a47009c743b1e55eb021adaafd72a40039cd0fb647d	/usr/share/plymouth/themes/sklo-pad/sklo-pad.script	plymouth/sklo-pad/sklo-pad.script	SPDX added
+9d7c7f4d5c2d4c0ae3cdbf864c83b238eac556efc47ed22d57509c815e81ec9d	/usr/share/plymouth/themes/sklo-pad/text.png	plymouth/sklo-pad/text.png	identical
+54667803f986b4d9c9b9966062cc411dccf76fe6b0ae2e5a954ad3d30e556d78	/usr/src/sklo-i915-1.0/dkms.conf	dkms/sklo-i915/files/dkms.conf	SPDX added; prepare reproduces original
+7fcc66844f6d5591e8af3e0f14a78ecd05e6e05c34e550ddae6ff8052a7e59a4	/usr/src/sklo-pad-audio-1.0/Kbuild	dkms/sklo-pad-audio/files/Kbuild	SPDX added; prepare reproduces original
+70ef6f5911031b8157b430135a5988538987b4fe6ec1430865a92e80289e4487	/usr/src/sklo-pad-audio-1.0/boards/cht_bsw_rt5659.c	dkms/sklo-pad-audio/files/boards/cht_bsw_rt5659.c	identical
+a319cdffe57bcab732ed46d833f151919dfa44a99d4fc6cc494ea1beee0f443d	/usr/src/sklo-pad-audio-1.0/dkms.conf	dkms/sklo-pad-audio/files/dkms.conf	SPDX added; prepare reproduces original
+002870627616e24fd8c4bca4580d974c53300413e8288500b2cadd272ca691b8	/usr/src/sklo-pad-bl-1.0/Kbuild	dkms/sklo-pad-bl/files/Kbuild	SPDX added; prepare reproduces original
+fb23d757007a1fc103b4bb74c353ff5131d4772c8354964e6189eed0aa1baa50	/usr/src/sklo-pad-bl-1.0/dkms.conf	dkms/sklo-pad-bl/files/dkms.conf	SPDX added; prepare reproduces original
+e694eb8553b923c07849c0f67faf8b8121932229ac8ef0c6027ded6d84bc9096	/usr/src/sklo-pad-cam-1.0/dkms.conf	dkms/sklo-pad-cam/files/dkms.conf	SPDX added; prepare reproduces original
+2466f56138ce1372727dc15a5a7e11bfca464f4f3d419739ead539af8de62552	/usr/src/sklo-pad-leds-1.0/Kbuild	dkms/sklo-pad-leds/files/Kbuild	SPDX added; prepare reproduces original
+35d7d93383a80a30f70ec53efb828a1bcd4783ed3f1df7687224f82b52d3cfb5	/usr/src/sklo-pad-leds-1.0/dkms.conf	dkms/sklo-pad-leds/files/dkms.conf	SPDX added; prepare reproduces original
+d78020a36bcc2bd3ee792dd282bed6d9ae22a850b4bcab167010a9c0f0de6c9e	/usr/src/sklo-pad-leds-1.0/leds-ktd202x.c	dkms/sklo-pad-leds/files/leds-ktd202x.c	identical
+4698664932c3d5cf39e3a79dc0e7124aebb282b810bb75b37aa1688e181159ae	/usr/src/sklo-pad-leds-1.0/xat/Kbuild	dkms/sklo-pad-leds/files/xat/Kbuild	SPDX added; prepare reproduces original
+16fbff932109f69e026a64716cc17a0655c3a9b7ea20de1e0611795cdb19fbfc	/usr/src/sklo-pad-power-1.0/Kbuild	dkms/sklo-pad-power/files/Kbuild	SPDX added; prepare reproduces original
+da901ae78ceca6e1c074493de1f25402a906acd910943adaa92de9b223b7d89b	/usr/src/sklo-pad-power-1.0/dkms.conf	dkms/sklo-pad-power/files/dkms.conf	SPDX added; prepare reproduces original

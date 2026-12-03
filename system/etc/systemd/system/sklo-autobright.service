@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS: автояскравість за датчиком освітленості
+After=systemd-udevd.service sklo-powerkey.service
+
+[Service]
+ExecStart=/usr/local/sbin/sklo-autobright
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

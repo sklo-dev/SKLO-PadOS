@@ -1,0 +1,69 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SKLO Pad OS: автоповорот за акселерометром.
+# Визначає, де низ планшета, і повертає консоль (fbcon). Поточну орієнтацію пише в
+# /run/sklo-rotate/orientation (для майбутнього інтерфейсу). Коли екран згашено — не опитує.
+# Вимкнути (зафіксувати поточну): файл /etc/sklo/autorotate.off
+import glob, math, os, time, syslog
+
+BL = '/sys/class/backlight/lcd-backlight'
+FBCON = '/sys/class/graphics/fbcon/rotate_all'
+STATE = '/run/sklo-rotate/orientation'
+OFF_FLAG = '/etc/sklo/autorotate.off'
+POLL = 0.4       # с
+STABLE = 0.8     # с: нове положення має триматися стільки, щоб повернути
+MIN_PLANE = 0.45 # g: менше — планшет лежить пласко, нічого не змінюємо
+MARGIN = 15      # градусів понад межу 45°, щоб не перемикалось на похилих положеннях
+# назва, кут низу (градуси, atan2(x, -y)), значення fbcon
+ORIENT = [('normal', 0, 0),      # кнопки внизу
+          ('right-up', 90, 3),   # кнопки праворуч (перевірено людиною 29.11)
+          ('bottom-up', 180, 2), # кнопки вгорі
+          ('left-up', -90, 1)]   # кнопки ліворуч (перевірено людиною 29.11)
+syslog.openlog('sklo-autorotate')
+
+def rd(p, d=''):
+    try: return open(p).read().strip()
+    except Exception: return d
+
+def wr(p, v):
+    try: open(p, 'w').write(str(v)); return True
+    except Exception as e: syslog.syslog(f'write {p}: {e}'); return False
+
+def find_accel():
+    for d in glob.glob('/sys/bus/iio/devices/iio:device*'):
+        if rd(d + '/name') == 'accel_3d': return d
+    return None
+
+def angdiff(a, b):
+    return abs((a - b + 180) % 360 - 180)
+
+def main():
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    acc = find_accel()
+    while not acc:
+        time.sleep(10); acc = find_accel()
+    scale = float(rd(acc + '/in_accel_scale', '0.000009806') or 9.806e-6) / 9.80665
+    cur = next((o for o in ORIENT if str(o[2]) == rd('/sys/class/graphics/fbcon/rotate', '0')), ORIENT[0])
+    wr(STATE, cur[0])
+    cand, since = None, 0
+    syslog.syslog(f'start, {cur[0]}')
+    while True:
+        time.sleep(POLL)
+        if os.path.exists(OFF_FLAG) or rd(BL + '/bl_power', '0') != '0':
+            cand = None; continue
+        try:
+            x = int(rd(acc + '/in_accel_x_raw', '0')) * scale
+            y = int(rd(acc + '/in_accel_y_raw', '0')) * scale
+        except ValueError: continue
+        if math.hypot(x, y) < MIN_PLANE: cand = None; continue
+        ang = math.degrees(math.atan2(x, -y))
+        best = min(ORIENT, key=lambda o: angdiff(ang, o[1]))
+        if best == cur or angdiff(ang, best[1]) > 45 - MARGIN: cand = None; continue
+        now = time.monotonic()
+        if cand != best: cand, since = best, now; continue
+        if now - since >= STABLE:
+            wr(FBCON, best[2]); wr(STATE, best[0])
+            syslog.syslog(f'{cur[0]} -> {best[0]} (angle {ang:.0f})')
+            cur, cand = best, None
+
+main()

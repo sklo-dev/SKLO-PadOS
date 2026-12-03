@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SKLO Pad OS — тема Plymouth (модуль script).
+// 30.11: чорний фон, лише напис «SKLO | Pad OS» без плашки (як у «Розумного дому»), три м'ятні крапки під ним.
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
+
+W = Window.GetWidth();
+H = Window.GetHeight();
+short = W;
+if (H < W) short = H;
+sc = short / 1536;
+if (sc > 1) sc = 1;
+
+text_img = Image("text.png");
+text_img = text_img.Scale(Math.Int(text_img.GetWidth() * sc), Math.Int(text_img.GetHeight() * sc));
+mark = Sprite(text_img);
+px = Math.Int(W / 2 - text_img.GetWidth() / 2);
+py = Math.Int(H * 0.26 - text_img.GetHeight() / 2);
+mark.SetPosition(px, py, 10);
+
+dot_img = Image("dot.png");
+d = Math.Int(12 * sc);
+if (d < 6) d = 6;
+dot_img = dot_img.Scale(d, d);
+gap = Math.Int(16 * sc);
+total = 3 * d + 2 * gap;
+dx = Math.Int(W / 2 - total / 2);
+dy = py + text_img.GetHeight() + Math.Int(18 * sc);
+dots[0] = Sprite(dot_img);
+dots[1] = Sprite(dot_img);
+dots[2] = Sprite(dot_img);
+dots[0].SetPosition(dx, dy, 10);
+dots[1].SetPosition(dx + d + gap, dy, 10);
+dots[2].SetPosition(dx + 2 * (d + gap), dy, 10);
+
+// Анімація: цикл 1,8 с (90 кадрів при 50 Гц), затримка між крапками 0,6 с (30 кадрів).
+tick = 0;
+fun refresh_callback () {
+  global.tick = global.tick + 1;
+  for (i = 0; i < 3; i++) {
+    k = global.tick - i * 30 + 9000;
+    p = (k - Math.Int(k / 90) * 90) / 90;
+    v = 0;
+    if (p < 0.2) v = p / 0.2;
+    else if (p < 0.4) v = (0.4 - p) / 0.2;
+    global.dots[i].SetOpacity((0.52 + 0.48 * v) * 0.65);
+  }
+}
+Plymouth.SetRefreshFunction(refresh_callback);

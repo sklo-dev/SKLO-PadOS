@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS battery guard
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sklo-battery-guard

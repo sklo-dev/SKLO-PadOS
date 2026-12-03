@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: GPL-2.0-only
+--- a/sound/soc/codecs/rt5659.c
++++ b/sound/soc/codecs/rt5659.c
+@@ -1135,7 +1135,7 @@
+ 
+ static const DECLARE_TLV_DB_SCALE(hp_vol_tlv, -2325, 75, 0);
+ static const DECLARE_TLV_DB_SCALE(out_vol_tlv, -4650, 150, 0);
+-static const DECLARE_TLV_DB_SCALE(dac_vol_tlv, -65625, 375, 0);
++static const DECLARE_TLV_DB_SCALE(dac_vol_tlv, -13125, 75, 0); /* SKLO: linux_latte */
+ static const DECLARE_TLV_DB_SCALE(in_vol_tlv, -3450, 150, 0);
+ static const DECLARE_TLV_DB_SCALE(adc_vol_tlv, -17625, 375, 0);
+ static const DECLARE_TLV_DB_SCALE(adc_bst_tlv, 0, 1200, 0);
+@@ -1330,8 +1330,10 @@
+ {
+ 	struct rt5659_priv *rt5659 = data;
+ 
+-	queue_delayed_work(system_power_efficient_wq,
+-			   &rt5659->jack_detect_work, msecs_to_jiffies(250));
++	/* SKLO: linux_latte — без jd-src робота детектора не ініціалізована */
++	if (rt5659->pdata.jd_src != RT5659_JD_NULL)
++		queue_delayed_work(system_power_efficient_wq,
++				   &rt5659->jack_detect_work, msecs_to_jiffies(250));
+ 
+ 	return IRQ_HANDLED;
+ }
+--- a/sound/soc/codecs/tfa989x.c
++++ b/sound/soc/codecs/tfa989x.c
+@@ -92,7 +92,7 @@
+ 
+ 	SND_SOC_DAPM_MUX("Amp Input", SND_SOC_NOPM, 0, 0, &chsa_mux),
+ 	SND_SOC_DAPM_AIF_IN("AIFINL", "HiFi Playback", 0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_IN("AIFINR", "HiFi Playback", 1, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_AIF_IN("AIFINR", "HiFi Playback", 0, SND_SOC_NOPM, 0, 0), /* SKLO: rt5659 не розділяє канали */
+ };
+ 
+ static const struct snd_soc_dapm_route tfa989x_dapm_routes[] = {
+@@ -171,8 +171,46 @@
+ 					     sr << TFA989X_I2SREG_I2SSR);
+ }
+ 
++/* SKLO: з linux_latte — без set_fmt TFA9890 не розбирає потік від rt5659 */
++#define TFA98XX_FORMAT_MASK	(0x7)
++#define TFA98XX_FORMAT_LSB	(0x4)
++#define TFA98XX_FORMAT_MSB	(0x2)
++
++static int tfa989x_set_dai_fmt(struct snd_soc_dai *codec_dai, unsigned int fmt)
++{
++	struct snd_soc_component *component = codec_dai->component;
++	u16 val;
++
++	switch (fmt & SND_SOC_DAIFMT_MASTER_MASK) {
++	case SND_SOC_DAIFMT_CBC_CFC:
++		break;
++	default:
++		dev_err(component->dev, "only clock consumer mode is supported\n");
++		return -EINVAL;
++	}
++	val = snd_soc_component_read(component, TFA989X_I2SREG);
++	switch (fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
++	case SND_SOC_DAIFMT_I2S:
++		break;
++	case SND_SOC_DAIFMT_RIGHT_J:
++		val &= ~(TFA98XX_FORMAT_MASK);
++		val |= TFA98XX_FORMAT_LSB;
++		break;
++	case SND_SOC_DAIFMT_LEFT_J:
++		val &= ~(TFA98XX_FORMAT_MASK);
++		val |= TFA98XX_FORMAT_MSB;
++		break;
++	default:
++		dev_err(component->dev, "invalid DAI interface format\n");
++		return -EINVAL;
++	}
++	snd_soc_component_write(component, TFA989X_I2SREG, val);
++	return 0;
++}
++
+ static const struct snd_soc_dai_ops tfa989x_dai_ops = {
+ 	.hw_params = tfa989x_hw_params,
++	.set_fmt   = tfa989x_set_dai_fmt,
+ };
+ 
+ static struct snd_soc_dai_driver tfa989x_dai = {
+@@ -323,7 +361,7 @@
+ 	unsigned int val;
+ 	int ret;
+ 
+-	rev = device_get_match_data(dev);
++	rev = i2c_get_match_data(i2c); /* SKLO: для клієнтів, створених вручну */
+ 	if (!rev) {
+ 		dev_err(dev, "unknown device revision\n");
+ 		return -ENODEV;
+@@ -403,6 +441,18 @@
+ 					       &tfa989x_dai, 1);
+ }
+ 
++static const struct i2c_device_id tfa989x_i2c_id[] = {
++	{ "tfa9890", (kernel_ulong_t)&tfa9890_rev },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, tfa989x_i2c_id);
++
++static const struct acpi_device_id tfa989x_acpi_match[] = {
++	{ "NXP9890", (kernel_ulong_t)&tfa9890_rev },
++	{ }
++};
++MODULE_DEVICE_TABLE(acpi, tfa989x_acpi_match);
++
+ static const struct of_device_id tfa989x_of_match[] = {
+ 	{ .compatible = "nxp,tfa9890", .data = &tfa9890_rev },
+ 	{ .compatible = "nxp,tfa9895", .data = &tfa9895_rev },
+@@ -415,8 +465,10 @@
+ 	.driver = {
+ 		.name = "tfa989x",
+ 		.of_match_table = tfa989x_of_match,
++		.acpi_match_table = tfa989x_acpi_match,
+ 	},
+ 	.probe = tfa989x_i2c_probe,
++	.id_table = tfa989x_i2c_id,
+ };
+ module_i2c_driver(tfa989x_i2c_driver);
+ 
+--- a/sound/soc/intel/common/soc-acpi-intel-cht-match.c
++++ b/sound/soc/intel/common/soc-acpi-intel-cht-match.c
+@@ -130,6 +130,13 @@
+ 
+ /* Cherryview-based platforms: CherryTrail and Braswell */
+ struct snd_soc_acpi_mach  snd_soc_acpi_intel_cherrytrail_machines[] = {
++	{	/* SKLO: Xiaomi Mi Pad 2 — RT5659 + 2x TFA9890 */
++		.id = "10EC5659",
++		.drv_name = "cht-bsw-rt5659",
++		.fw_filename = "intel/fw_sst_22a8.bin",
++		.board = "cht-bsw",
++		.sof_tplg_filename = "sof-cht-rt5659.tplg",
++	},
+ 	{
+ 		.comp_ids = &rt5670_comp_ids,
+ 		.drv_name = "cht-bsw-rt5672",

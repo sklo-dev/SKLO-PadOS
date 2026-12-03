@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS status LED (battery, charging, notifications)
+After=systemd-modules-load.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/sbin/sklo-led
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

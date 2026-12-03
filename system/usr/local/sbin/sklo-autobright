@@ -1,0 +1,104 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SKLO Pad OS: автояскравість за датчиком освітленості.
+# Що світліше в кімнаті, то яскравіший екран. Крива — /etc/sklo/autobright.conf
+# (рядки "люкси рівень", рівень 1..255). Коли екран згашено кнопкою — нічого не робить.
+import glob, math, os, time, syslog
+
+BL = '/sys/class/backlight/lcd-backlight'
+CONF = '/etc/sklo/autobright.conf'
+STATE = '/run/sklo-autobright/state'
+OFF_FLAG = '/etc/sklo/autobright.off'      # якщо файл є — автояскравість вимкнена
+POLL = 0.5          # с між зчитуваннями датчика
+ALPHA = 0.35        # згладжування (у логарифмі люксів)
+UP_DELAY = 1.0      # с: світлішає — підлаштовуємось швидко
+DOWN_DELAY = 4.0    # с: темнішає — чекаємо, щоб не реагувати на тінь руки
+DEADBAND = 0.12     # 12 % різниці в рівні — нижче не чіпаємо
+DEFAULT = [(0.5, 2), (2, 6), (5, 16), (15, 40), (40, 80), (100, 140), (300, 210), (800, 255)]
+syslog.openlog('sklo-autobright')
+
+def rd(p, d=''):
+    try: return open(p).read().strip()
+    except Exception: return d
+
+def wr(p, v):
+    try: open(p, 'w').write(str(v)); return True
+    except Exception as e: syslog.syslog(f'write {p}: {e}'); return False
+
+def find_als():
+    for d in glob.glob('/sys/bus/iio/devices/iio:device*'):
+        if rd(d + '/name') == 'als': return d
+    return None
+
+def load_curve():
+    pts = []
+    try:
+        for line in open(CONF):
+            line = line.split('#')[0].split()
+            if len(line) == 2: pts.append((float(line[0]), int(line[1])))
+    except Exception: pass
+    pts = sorted(p for p in pts if p[0] > 0 and 1 <= p[1] <= 255)
+    return pts if len(pts) >= 2 else DEFAULT
+
+def target(lux, pts):
+    if lux <= pts[0][0]: return max(1, pts[0][1]) if lux > 0.05 else 1
+    if lux >= pts[-1][0]: return pts[-1][1]
+    for (l0, b0), (l1, b1) in zip(pts, pts[1:]):
+        if l0 <= lux <= l1:
+            t = (math.log(lux) - math.log(l0)) / (math.log(l1) - math.log(l0))
+            return round(math.exp(math.log(b0) + t * (math.log(b1) - math.log(b0))))
+
+KEYS_LED = '/sys/class/leds/mipad2:white:touch-buttons-backlight'
+KEYS_STATE = '/run/sklo-autobright/keys'
+KEYS_FACTOR = 1.0   # підсвітка кнопок відносно екрана: 1.0 = така сама частка
+
+def keys_for(bl):
+    # кнопки йдуть за екраном: та сама частка від максимуму, але не менше 1
+    return max(1, min(255, round(bl * KEYS_FACTOR)))
+
+def ramp(cur, new):
+    # плавно, ~1 с, рівними кроками в логарифмі
+    steps = 12
+    a, b = math.log(max(cur, 1)), math.log(max(new, 1))
+    for i in range(1, steps + 1):
+        if rd(BL + '/bl_power', '0') != '0': return
+        wr(BL + '/brightness', max(1, round(math.exp(a + (b - a) * i / steps))))
+        time.sleep(0.08)
+
+def main():
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    als = find_als()
+    while not als:
+        time.sleep(10); als = find_als()
+    raw_p, scale = als + '/in_illuminance_raw', float(rd(als + '/in_illuminance_scale', '0.001') or 0.001)
+    pts, conf_m = load_curve(), 0
+    smooth, pending, since = None, None, 0
+    syslog.syslog(f'start, curve {pts}')
+    while True:
+        time.sleep(POLL)
+        try: m = os.path.getmtime(CONF)
+        except Exception: m = 0
+        if m != conf_m: pts, conf_m = load_curve(), m; syslog.syslog(f'curve {pts}')
+        try: lux = max(0.0, int(rd(raw_p, '0')) * scale)
+        except ValueError: continue
+        lg = math.log(lux + 0.1)
+        smooth = lg if smooth is None else smooth + ALPHA * (lg - smooth)
+        slux = max(0.0, math.exp(smooth) - 0.1)
+        if os.path.exists(OFF_FLAG) or rd(BL + '/bl_power', '0') != '0': pending = None; continue
+        try: cur = int(rd(BL + '/brightness', '0'))
+        except ValueError: continue
+        if cur <= 0: pending = None; continue
+        keys = keys_for(cur)
+        if rd(KEYS_LED + '/brightness') != str(keys):
+            wr(KEYS_LED + '/brightness', keys); wr(KEYS_STATE, keys)
+        want = target(slux, pts)
+        wr(STATE, f'lux={slux:.1f} want={want} cur={cur}\n')
+        if abs(want - cur) <= max(1, cur * DEADBAND): pending = None; continue
+        d = 'up' if want > cur else 'down'
+        now = time.monotonic()
+        if pending != d: pending, since = d, now; continue
+        if now - since >= (UP_DELAY if d == 'up' else DOWN_DELAY):
+            ramp(cur, want); pending = None
+            syslog.syslog(f'lux {slux:.1f} -> {want} (was {cur})')
+
+main()

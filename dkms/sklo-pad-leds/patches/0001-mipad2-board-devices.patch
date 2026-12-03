@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: GPL-2.0-only
+--- a/drivers/platform/x86/x86-android-tablets/other.c
++++ b/drivers/platform/x86/x86-android-tablets/other.c
+@@ -670,7 +670,7 @@
+  * is controlled by the "pwm_soc_lpss_2" PWM output.
+  */
+ #define XIAOMI_MIPAD2_LED_PERIOD_NS		19200
+-#define XIAOMI_MIPAD2_LED_MAX_DUTY_NS		 6000 /* From Android kernel */
++#define XIAOMI_MIPAD2_LED_MAX_DUTY_NS		19200 /* SKLO: full range (Android used 6000) */
+ 
+ static struct pwm_device *xiaomi_mipad2_led_pwm;
+ 
+@@ -687,6 +687,53 @@
+ 	return pwm_apply_might_sleep(xiaomi_mipad2_led_pwm, &state);
+ }
+ 
++/* SKLO: RT5659 — ACPI не дає ні GPIO живлення/скидання, ні jd-src (з linux_latte) */
++static const struct software_node rt5659_swnode = {
++	.name = "rt5659",
++	.properties = (const struct property_entry[]) {
++		PROPERTY_ENTRY_U32("realtek,jd-src", 1),
++		{ }
++	},
++};
++
++static struct gpiod_lookup_table xiaomi_mipad2_codec_rt5659_gpios = {
++	.dev_id = "i2c-10EC5659:01",
++	.table = {
++		GPIO_LOOKUP("INT33FF:00", 81, "ldo1-en", GPIO_ACTIVE_HIGH),	/* глоб. 593 */
++		GPIO_LOOKUP("INT33FF:01", 46, "reset", GPIO_ACTIVE_HIGH),	/* глоб. 656 */
++		{ }
++	},
++};
++
++static int match_rt5659_client(struct device *dev, const void *data)
++{
++	return strstr(dev_name(dev), "10EC5659:01") != NULL;
++}
++
++static void xiaomi_mipad2_setup_rt5659(void)
++{
++	struct device *client_dev;
++
++	gpiod_add_lookup_table(&xiaomi_mipad2_codec_rt5659_gpios);
++	if (software_node_register(&rt5659_swnode))
++		return;
++	client_dev = bus_find_device(&i2c_bus_type, NULL, NULL, match_rt5659_client);
++	if (!client_dev) {
++		pr_warn("x86-android-tablets: RT5659 I2C client not found\n");
++		return;
++	}
++	set_secondary_fwnode(client_dev, software_node_fwnode(&rt5659_swnode));
++	/* якщо rt5659 уже пробувався без GPIO — пробуємо ще раз */
++	if (!client_dev->driver) {
++		if (device_attach(client_dev) < 0)
++			pr_warn("x86-android-tablets: RT5659 attach failed\n");
++	} else {
++		device_reprobe(client_dev);
++	}
++	put_device(client_dev);
++	pr_info("x86-android-tablets: RT5659 gpio/jd-src configured\n");
++}
++
+ static int __init xiaomi_mipad2_init(struct device *dev)
+ {
+ 	struct led_classdev *led_cdev;
+@@ -711,11 +758,18 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "registering LED\n");
+ 
+-	return software_node_register_node_group(ktd2026_node_group);
++	ret = software_node_register_node_group(ktd2026_node_group);
++	if (ret)
++		return ret;
++
++	xiaomi_mipad2_setup_rt5659();
++	return 0;
+ }
+ 
+ static void xiaomi_mipad2_exit(void)
+ {
++	gpiod_remove_lookup_table(&xiaomi_mipad2_codec_rt5659_gpios);
++	software_node_unregister(&rt5659_swnode);
+ 	software_node_unregister_node_group(ktd2026_node_group);
+ }
+ 
+@@ -737,6 +791,22 @@
+ 		},
+ 		.adapter_path = "\\_SB_.PCI0.I2C1",
+ 	}, {
++		/* SKLO: TFA9890A audio amplifier (лівий) */
++		.board_info = {
++			.type = "tfa9890",
++			.addr = 0x34,
++			.dev_name = "tfa9890:00",
++		},
++		.adapter_path = "\\_SB_.PCI0.I2C2",
++	}, {
++		/* SKLO: TFA9890A audio amplifier (правий) */
++		.board_info = {
++			.type = "tfa9890",
++			.addr = 0x37,
++			.dev_name = "tfa9890:01",
++		},
++		.adapter_path = "\\_SB_.PCI0.I2C2",
++	}, {
+ 		/* KTD2026 RGB notification LED controller */
+ 		.board_info = {
+ 			.type = "ktd2026",

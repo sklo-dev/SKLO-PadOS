@@ -1,0 +1,3 @@
+# DMI UUID is private. Keep captured identities and generated images out of git.
+identity/
+*.img

@@ -14,7 +14,7 @@
 
 A personal home tablet based on Linux: a clear overview of the home, projects and useful tools in one touch interface.
 
-> **Early development · Public repository.** The product name is provisional. This repository's initial design and interface reference do not constitute a published OS implementation or an installable image. The mockups are not screenshots of a working shell.
+> **Early development · Public repository.** The product name is provisional. This repository contains design and interface references and code in `kernel/`, `dkms/`, `system/`, `plymouth/` and `boot/`; an installable image has not yet been published. The mockups are not screenshots of a working shell.
 
 ## Purpose
 
@@ -45,6 +45,8 @@ The repository banner shows the two agreed core screens plus a separate terminal
 
 [Design reference (Ukrainian)](docs/design/README.md) · [Original HTML prototype](docs/design/concept-04.html) (open locally in a browser)
 
+> **Warning: Xiaomi Mi Pad 2 only.** Charging control code is intended exclusively for the Xiaomi Mi Pad 2. Use at your own risk; do not use on other devices. Kernel and modules for Secure Boot must be signed with your own MOK key. Never reuse or distribute another person’s private key. Kernel and module code: GPL-2.0-only (existing third-party licences remain applicable); our scripts and services: GPL-2.0-or-later. See [LICENSES/](LICENSES/).
+
 ## Platform
 
 | Parameter | Current scope |
@@ -70,4 +72,4 @@ Local technical experiments on boot and system components are in progress. Conce
 
 **Privacy and safety.** The tablet is intended for home use, without external access to its services. Administrator passwords are not stored on the tablet; secrets and private data do not belong in this repository. System installation, flashing, partitioning and erasure require separate authorisation, a backup and a recovery path.
 
-**Licence:** documentation and design are licensed under [CC BY-SA 4.0](LICENSE). A licence for code will be chosen when code is added to this repository. The SKLO name and logo are not covered by the licence. Existing licences of Debian, Linux and other third-party components remain applicable.
+**Licence:** documentation and design are licensed under [CC BY-SA 4.0](LICENSE). Kernel and module code: GPL-2.0-only (existing third-party licences remain applicable); our scripts and services: GPL-2.0-or-later. Licence texts are in [LICENSES/](LICENSES/). The SKLO name and logo are not covered by the licence. Existing licences of Debian, Linux and other third-party components remain applicable.

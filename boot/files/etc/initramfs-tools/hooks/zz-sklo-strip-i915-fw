@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -u
+case "${1:-}" in
+    prereqs)
+        # All vendor hooks run in a separate, earlier run_scripts invocation.
+        # Order after EVERY other local executable hook, not just alphabetically.
+        for hook in "${CONFDIR:?}/hooks/"*; do
+            [ -f "$hook" ] && [ -x "$hook" ] || continue
+            name=${hook##*/}
+            [ "$name" != zz-sklo-strip-i915-fw ] || continue
+            case "$name" in *[!a-zA-Z0-9._-]*) continue ;; esac
+            sh -n "$hook" 2>/dev/null || continue
+            printf '%s\n' "$name"
+        done
+        exit 0
+        ;;
+esac
+: "${DESTDIR:?}" "${CONFDIR:?}"
+case "$DESTDIR" in /*) ;; *) echo 'E: sklo: DESTDIR must be absolute' >&2; exit 1 ;; esac
+destroot=$(readlink -f "$DESTDIR") || exit 1
+[ -n "$destroot" ] && [ "$destroot" != / ] || exit 1
+# Exact enrollment of this individual tablet, no guessed marketing/DMI strings.
+for field in sys_vendor product_name product_uuid; do
+    expected="$CONFDIR/sklo-boot/identity/$field"
+    if [ ! -s "$expected" ] || ! cat "/sys/class/dmi/id/$field" 2>/dev/null | cmp -s "$expected" -; then
+        echo "W: sklo: DMI $field missing/mismatched; i915 firmware NOT removed" >&2
+        exit 0
+    fi
+done
+(
+    set +u
+    . /usr/share/initramfs-tools/hook-functions
+    # Vendor/local hooks may queue modules via manual_add_modules; flush even
+    # an empty queue BEFORE stripping. Otherwise a later pass can restore firmware.
+    apply_add_modules || exit 1
+    hidden_dep_add_modules || exit 1
+) || exit 1
+removed=0
+for base in "$DESTDIR/usr/lib/firmware/i915" "$DESTDIR/lib/firmware/i915"; do
+    for fw in "$base/"*.bin "$base/"*.bin.xz "$base/"*.bin.zst; do
+        [ -e "$fw" ] || [ -L "$fw" ] || continue
+        # Refuse an escaped symlink directory; deleting a symlink file is safe.
+        resolved=$(readlink -f "${fw%/*}") || exit 1
+        case "$resolved/" in "$destroot/"*) ;; *) echo 'E: sklo: firmware directory escapes DESTDIR' >&2; exit 1 ;; esac
+        rm -f -- "$fw" || exit 1
+        removed=$((removed + 1))
+    done
+done
+echo "I: zz-sklo-strip-i915-fw: exact DMI match; removed $removed i915 firmware entries (incl. compressed)"

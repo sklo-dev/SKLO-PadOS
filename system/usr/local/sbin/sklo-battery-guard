@@ -1,0 +1,60 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SKLO Pad OS: захист від глибокого розряду (v2, задача 002, 2026-12-01).
+# Без зарядки: попередження на 10% і 5% (шкала SKLO); акуратне вимкнення на 1% SKLO (= 3% справжніх)
+#   або при напрузі < 3.45 В, лише якщо умова трималась у двох перевірках поспіль.
+# Зарядка підключена і струм у батарею > 0 — ніколи не вимикати.
+# Зарядка підключена, струму немає — тривога в журнал (не частіше раз на 10 хв); вимикати лише при
+#   напрузі < 3.45 В двічі поспіль. Свідома зупинка заряду (charge_behaviour=inhibit-charge) і «Full» — не тривога.
+# SKLO_GUARD_DRYRUN=1 — замість вимкнення лише запис (для перевірки).
+S=${SKLO_GUARD_RUN:-/run/sklo-battery-guard}; mkdir -p $S
+C=${SKLO_CHG:-/sys/class/power_supply/bq25890-charger-0}
+B=${SKLO_BAT:-/sys/class/power_supply/bq27520-0}
+raw=$(${SKLO_BATTERY_CMD:-/usr/local/bin/sklo-battery} --raw) || exit 0
+set -- $raw  # беремо лише 1-ше й 2-ге поле (відсотки); решту — прямо з sysfs
+sklo=$1; real=$2
+uv=$(cat $B/voltage_now 2>/dev/null); case "$uv" in *[!0-9]*|'') uv=0 ;; esac  # 0 = правило напруги не діє
+for v in "$sklo" "$real"; do case "$v" in *[!0-9]*|'') exit 0 ;; esac; done
+online=$(cat $C/online 2>/dev/null || echo 0)
+st=$(cat $B/status 2>/dev/null)
+ua=$(cat $B/current_now 2>/dev/null || echo 0)
+beh=$(cat $C/charge_behaviour 2>/dev/null)
+log() { logger -t sklo-battery-guard "$*"; }
+off() {
+  log "SHUTDOWN: $* sklo=${sklo}% real=${real}% uv=${uv} online=${online} ua=${ua}"
+  [ -n "$SKLO_GUARD_DRYRUN" ] && { echo "DRYRUN poweroff"; exit 0; }
+  wall "SKLO: батарея ${sklo}%. Вимикаюся, щоб зберегти батарею. Підключіть зарядку." 2>/dev/null
+  sleep 5; systemctl poweroff; exit 0
+}
+if [ "$online" = 1 ]; then
+  rm -f $S/warn5 $S/warn10
+  if [ "$ua" -gt 0 ] 2>/dev/null; then rm -f $S/low $S/alarm; exit 0; fi
+  case "$beh" in *'[inhibit-charge]'*) rm -f $S/low $S/alarm; exit 0 ;; esac
+  [ "$st" = Full ] && { rm -f $S/low $S/alarm; exit 0; }
+  # зарядка є, струму немає
+  if [ -z "$(find $S/alarm -mmin -10 2>/dev/null)" ]; then
+    touch $S/alarm; log "ALARM: charger online, no charge current: sklo=${sklo}% real=${real}% uv=${uv} ua=${ua} status=${st} behaviour=${beh}"
+  fi
+  if [ "$uv" -gt 0 ] && [ "$uv" -lt 3450000 ]; then
+    [ -e $S/low ] && off "on charger without current, low voltage"
+    touch $S/low; log "low voltage on charger 1/2: uv=${uv}"; exit 0
+  fi
+  rm -f $S/low; exit 0
+fi
+rm -f $S/alarm
+low=0
+[ "$real" -le 3 ] && low=1
+[ "$uv" -gt 0 ] && [ "$uv" -lt 3450000 ] && low=1
+if [ $low = 1 ]; then
+  [ -e $S/low ] && off "on battery"
+  touch $S/low; log "low reading 1/2: sklo=${sklo}% real=${real}% uv=${uv}"; exit 0
+fi
+rm -f $S/low
+for t in 5 10; do
+  if [ "$sklo" -le $t ] && [ ! -e $S/warn$t ]; then
+    touch $S/warn$t
+    log "WARN ${t}%: sklo=${sklo}% real=${real}%"
+    wall "SKLO: батарея ${sklo}%. Підключіть зарядку." 2>/dev/null
+    break
+  fi
+done

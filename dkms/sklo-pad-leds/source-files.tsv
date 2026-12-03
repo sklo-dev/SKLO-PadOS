@@ -1,0 +1,9 @@
+57ebe33f4cdd46e4778a7fc6dd15397aaf34136d57c73843c53c732919e08452	drivers/platform/x86/serdev_helpers.h	serdev_helpers.h
+e5e76a94d6f152aa08f7fb44054c70f513490cc0e0ddbac521ff04f20156ed44	drivers/platform/x86/x86-android-tablets/asus.c	xat/asus.c
+de435eb48ea9dd19a1d5bd6ef472707ff35afdac13ae54323b22b3dd95659f2c	drivers/platform/x86/x86-android-tablets/core.c	xat/core.c
+222b0c9d16db9645e0da9486bac678acddb8be0189cba73c4cf7d2c5532e91a1	drivers/platform/x86/x86-android-tablets/dmi.c	xat/dmi.c
+91d4285f7c09113c2798e4d1f9d109d56ff24a13acc3ef63d52f6294b96dda4d	drivers/platform/x86/x86-android-tablets/lenovo.c	xat/lenovo.c
+c8698c0e91eaf1922deca47d74b82b95e2d3af0b72d656f4983c428e0a236491	drivers/platform/x86/x86-android-tablets/other.c	xat/other.c
+6566cbf2c8671fa8cc6669fbe3fbc9689d5829861ed1faa54ade3f991035f18d	drivers/platform/x86/x86-android-tablets/shared-psy-info.c	xat/shared-psy-info.c
+77ab46443220212cc82e2d5b571dd370806676bef201a629a232156d59a91141	drivers/platform/x86/x86-android-tablets/shared-psy-info.h	xat/shared-psy-info.h
+46e8eefbd89ac228b809fd145e223a9a0533fad65dd95c683f4d24922b0eefbf	drivers/platform/x86/x86-android-tablets/x86-android-tablets.h	xat/x86-android-tablets.h

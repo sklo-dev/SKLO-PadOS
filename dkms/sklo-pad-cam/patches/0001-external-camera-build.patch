@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+--- a/drivers/staging/media/atomisp/Makefile
++++ b/drivers/staging/media/atomisp/Makefile
+@@ -2,14 +2,13 @@
+ #
+ # Makefile for camera drivers.
+ #
+-obj-$(CONFIG_INTEL_ATOMISP) += i2c/
+-obj-$(CONFIG_VIDEO_ATOMISP) += atomisp.o
+-obj-$(CONFIG_VIDEO_ATOMISP) += pci/atomisp_gmin_platform.o
++obj-m += atomisp.o
++obj-m += pci/atomisp_gmin_platform.o
+ 
+ # While on staging, keep debug enabled
+ DEFINES += -DDEBUG
+ 
+-atomisp = $(srctree)/drivers/staging/media/atomisp/
++atomisp = $(src)/
+ 
+ # SPDX-License-Identifier: GPL-2.0
+ atomisp-objs += \

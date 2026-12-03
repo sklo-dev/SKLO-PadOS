@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: GPL-2.0-only
+--- a/drivers/power/supply/bq25890_charger.c
++++ b/drivers/power/supply/bq25890_charger.c
+@@ -377,6 +377,21 @@
+ 	return regmap_field_write(bq->rmap_fields[field_id], val);
+ }
+ 
++/*
++ * SKLO (Mi Pad 2): with "linux,read-back-settings" the ICHG/VREG values found in
++ * the chip at probe become the ceilings for constant_charge_current/_voltage.
++ * Userspace (sklo-charge) changes these registers, and the chip keeps them across
++ * reboots (skip-reset, battery-powered), so a stale low value (e.g. ICHG=0) became
++ * a permanent ceiling. Floors below only raise the ceiling; nothing is written to
++ * the chip at probe.
++ */
++static uint readback_min_ichg_ua = 3008000;
++module_param(readback_min_ichg_ua, uint, 0444);
++MODULE_PARM_DESC(readback_min_ichg_ua, "SKLO: lowest ICHG ceiling used with read-back settings (uA)");
++static uint readback_min_vreg_uv = 4400000;
++module_param(readback_min_vreg_uv, uint, 0444);
++MODULE_PARM_DESC(readback_min_vreg_uv, "SKLO: lowest VREG ceiling used with read-back settings (uV)");
++
+ static u8 bq25890_find_idx(u32 value, enum bq25890_table_ids id)
+ {
+ 	u8 idx;
+@@ -511,6 +526,14 @@
+ 
+ 		break;
+ 
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		ret = bq25890_field_read(bq, F_CHG_CFG);
++		if (ret < 0)
++			return ret;
++		val->intval = ret ? POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
++				    POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
++		break;
++
+ 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+ 		if (!state.online || state.hiz ||
+ 		    state.chrg_status == STATUS_NOT_CHARGING ||
+@@ -694,15 +717,25 @@
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+ 		maxval = bq25890_find_val(bq->init_data.ichg, TBL_ICHG);
+-		lval = bq25890_find_idx(min(val->intval, maxval), TBL_ICHG);
++		lval = bq25890_find_idx(clamp(val->intval, 0, maxval), TBL_ICHG);
+ 		return bq25890_field_write(bq, F_ICHG, lval);
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+ 		maxval = bq25890_find_val(bq->init_data.vreg, TBL_VREG);
+-		lval = bq25890_find_idx(min(val->intval, maxval), TBL_VREG);
++		lval = bq25890_find_idx(clamp(val->intval, 0, maxval), TBL_VREG);
+ 		return bq25890_field_write(bq, F_VREG, lval);
+ 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+ 		lval = bq25890_find_idx(val->intval, TBL_IINLIM);
+ 		return bq25890_field_write(bq, F_IINLIM, lval);
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		/* SKLO: stop/resume charging without HiZ (system stays on input power) */
++		switch (val->intval) {
++		case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
++			return bq25890_field_write(bq, F_CHG_CFG, 1);
++		case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
++			return bq25890_field_write(bq, F_CHG_CFG, 0);
++		default:
++			return -EINVAL;
++		}
+ 	case POWER_SUPPLY_PROP_ONLINE:
+ 		ret = bq25890_field_write(bq, F_EN_HIZ, !val->intval);
+ 		if (!ret)
+@@ -722,6 +755,7 @@
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+ 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+ 	case POWER_SUPPLY_PROP_ONLINE:
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		return true;
+ 	default:
+ 		return false;
+@@ -932,6 +966,24 @@
+ 		}
+ 	}
+ 
++	if (!write) {
++		u8 ichg_min = bq25890_find_idx(readback_min_ichg_ua, TBL_ICHG);
++		u8 vreg_min = bq25890_find_idx(readback_min_vreg_uv, TBL_VREG);
++
++		if (bq->init_data.ichg < ichg_min) {
++			dev_warn(bq->dev, "read-back ICHG %u uA, using %u uA as ceiling\n",
++				 bq25890_find_val(bq->init_data.ichg, TBL_ICHG),
++				 bq25890_find_val(ichg_min, TBL_ICHG));
++			bq->init_data.ichg = ichg_min;
++		}
++		if (bq->init_data.vreg < vreg_min) {
++			dev_warn(bq->dev, "read-back VREG %u uV, using %u uV as ceiling\n",
++				 bq25890_find_val(bq->init_data.vreg, TBL_VREG),
++				 bq25890_find_val(vreg_min, TBL_VREG));
++			bq->init_data.vreg = vreg_min;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+@@ -991,6 +1043,7 @@
+ 	POWER_SUPPLY_PROP_MODEL_NAME,
+ 	POWER_SUPPLY_PROP_STATUS,
+ 	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+ 	POWER_SUPPLY_PROP_ONLINE,
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
+@@ -1016,6 +1069,8 @@
+ 	.get_property = bq25890_power_supply_get_property,
+ 	.set_property = bq25890_power_supply_set_property,
+ 	.property_is_writeable = bq25890_power_supply_property_is_writeable,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
+ 	.external_power_changed	= bq25890_charger_external_power_changed,
+ };
+ 
