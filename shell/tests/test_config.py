@@ -27,7 +27,33 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(validate_config(self.example), self.example)
 
     def test_missing_field(self):
-        self.invalid(lambda c: c.pop("clock"), "відсутнє поле clock")
+        self.invalid(lambda c: c.pop("font"), "відсутнє поле font")
+
+    def test_legacy_config_defaults(self):
+        value = copy.deepcopy(self.example)
+        for key in ("tone", "day_lux", "night_lux", "hold_s", "status"):
+            value.pop(key)
+        value.update(clock="15:57", date="Вівторок, 1 грудня", batteryPercent=84)
+        result = validate_config(value)
+        for key in ("tone", "day_lux", "night_lux", "hold_s", "status"):
+            self.assertEqual(result[key], self.example[key])
+
+    def test_tone_validation(self):
+        for v in ("light", None, [], True):
+            with self.subTest(v=v):
+                self.invalid(lambda c: c.update(tone=v), "tone:")
+
+    def test_threshold_validation(self):
+        for k, v in (("day_lux", True), ("night_lux", -1), ("hold_s", 0),
+                     ("hold_s", float("inf")), ("day_lux", float("nan")),
+                     ("night_lux", 40), ("day_lux", 9)):
+            with self.subTest(key=k, value=v):
+                self.invalid(lambda c: c.update({k:v}), k if k != "day_lux" or v != 9 else "night_lux")
+
+    def test_status_validation(self):
+        self.invalid(lambda c: c["status"].update(mail=1), "status:")
+        self.invalid(lambda c: c["status"].update(other=True), "невідоме поле")
+        self.invalid(lambda c: c["status"].pop("muted"), "відсутнє поле muted")
 
     def test_unknown_field(self):
         self.invalid(lambda c: c.update(extra=1), "невідоме поле extra")

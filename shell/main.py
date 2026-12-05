@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Native QML shell, step 1: configuration and two static screens."""
+"""Native QML shell, step 2: read-only live system data."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import time
 import os
 from pathlib import Path
 import re
 import sys
+
+# Avoid writing interpreter/QML caches in the running session.
+sys.dont_write_bytecode = True
+os.environ["QML_DISABLE_DISK_CACHE"] = "1"
+
+from sources import Sources, Tone, clock_data
 
 HERE = Path(__file__).resolve().parent
 APP_ICONS = frozenset({"house", "sunburst", "prompt", "shield", "server",
@@ -21,11 +29,11 @@ class ConfigError(ValueError):
     """Invalid or missing configuration."""
 
 
-def _object(value, path, keys):
+def _object(value, path, keys, optional=()):
     if not isinstance(value, dict):
         raise ConfigError(f"{path}: очікується об'єкт JSON")
     missing = set(keys) - value.keys()
-    extra = value.keys() - set(keys)
+    extra = value.keys() - set(keys) - set(optional)
     if missing:
         raise ConfigError(f"{path}: відсутнє поле {', '.join(sorted(missing))}")
     if extra:
@@ -69,18 +77,37 @@ def _tile(value, path, allowed):
 
 
 def validate_config(value):
-    """Validate all paths used by QML; no defaulting or execution of input."""
-    config = _object(value, "config", (
-        "font", "clock", "date", "batteryPercent", "weather", "today",
-        "home", "projects", "search", "apps", "dock",
-    ))
-    for key in ("font", "clock", "date", "search"):
+    """Validate settings, accepting the legacy static fields for migration."""
+    config = dict(_object(value, "config", (
+        "font", "weather", "today", "home", "projects", "search", "apps", "dock",
+    ), ("clock", "date", "batteryPercent", "tone", "day_lux", "night_lux", "hold_s", "status")))
+    for key in ("font", "search"):
         _text(config[key], key)
-    if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", config["clock"]):
+    # Accept old configurations, but never use their time or charge data.
+    for key in ("clock", "date"):
+        if key in config:
+            _text(config[key], key)
+    if "clock" in config and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", config["clock"]):
         raise ConfigError("clock: очікується час ГГ:ХХ у 24-годинному форматі")
-    battery = config["batteryPercent"]
-    if type(battery) is not int or not 0 <= battery <= 100:
-        raise ConfigError("batteryPercent: ціле число від 0 до 100")
+    if "batteryPercent" in config:
+        battery = config["batteryPercent"]
+        if type(battery) is not int or not 0 <= battery <= 100:
+            raise ConfigError("batteryPercent: ціле число від 0 до 100")
+    defaults = {"tone": "auto", "day_lux": 40, "night_lux": 10, "hold_s": 20,
+                "status": {"muted": True, "notification": True, "mail": True}}
+    for key, default in defaults.items():
+        config.setdefault(key, default)
+    if config["tone"] not in ("auto", "day", "night"):
+        raise ConfigError("tone: очікується auto, day або night")
+    for key, minimum, maximum in (("day_lux", 0, 1000000), ("night_lux", 0, 1000000), ("hold_s", 1, 3600)):
+        v = config[key]
+        if type(v) not in (int, float) or not minimum <= v <= maximum or not math.isfinite(v):
+            raise ConfigError(f"{key}: неприпустимий поріг")
+    if config["night_lux"] >= config["day_lux"]:
+        raise ConfigError("night_lux має бути меншим за day_lux")
+    _object(config["status"], "status", ("muted", "notification", "mail"))
+    if any(type(v) is not bool for v in config["status"].values()):
+        raise ConfigError("status: потрібні логічні значення true/false")
     _texts(config["weather"], "weather", ("city", "temperature", "description"))
     _texts(config["today"], "today", ("heading", "day", "month", "weekday", "description"))
     home = _object(config["home"], "home", ("heading", "indicators"))
@@ -128,9 +155,11 @@ def load_config(path):
 
 
 def parser():
-    cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 1")
+    cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 2")
     cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
     cli.add_argument("--screen", choices=("home", "apps"), default="home")
+    cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
+    cli.add_argument("--fake-root", type=Path, help="корінь підроблених sys/proc для проб")
     group = cli.add_mutually_exclusive_group()
     group.add_argument("--screenshot", type=Path, metavar="PNG",
                        help="рендер 1536×2048 без композитора; завершити")
@@ -139,7 +168,7 @@ def parser():
     return cli
 
 
-def run_qt(config, screen, screenshot):
+def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
     # The standalone screenshot uses an actual native-sized Qt render target,
     # independent of compositor scaling. No image enlargement after capture.
     if screenshot is not None:
@@ -161,11 +190,15 @@ def run_qt(config, screen, screenshot):
     if config["font"].casefold() not in {f.casefold() for f in QFontDatabase.families()}:
         print(f"Помилка: шрифт {config['font']} не знайдено", file=sys.stderr)
         return 1
+    sources = Sources(fake_root if fake_root is not None else Path("/"))
+    tone = Tone(tone_override or config["tone"], config["day_lux"], config["night_lux"], config["hold_s"])
+    live = {**clock_data(), "battery": sources.battery(), "wifi": sources.wifi(),
+            "bluetooth": sources.bluetooth(), "tone": tone.update(sources.lux() if tone.mode == "auto" else None)}
     view = QQuickView()
     view.setFlags(Qt.WindowType.FramelessWindowHint)
     view.setTitle("SKLO Pad OS")
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
-    view.setInitialProperties({"settings": config, "screenName": screen})
+    view.setInitialProperties({"settings": config, "screenName": screen, "live": live, "animate": screenshot is None})
     warnings = []
 
     def on_warnings(errors):
@@ -187,6 +220,37 @@ def run_qt(config, screen, screenshot):
         return 1
 
     if screenshot is None:
+        root = view.rootObject()
+        timers = []
+
+        def update(values):
+            if any(live.get(k) != v for k, v in values.items()):
+                live.update(values)
+                root.setProperty("live", dict(live))
+
+        # Single-shot aligned to the next wall-clock second; a minute
+        # rollover and system clock change are reflected without accumulation.
+        clock_timer = QTimer(view)
+        clock_timer.setSingleShot(True)
+        clock_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        def tick_clock():
+            update(clock_data())
+            clock_timer.start(max(1, 1000 - (time.time_ns() // 1_000_000) % 1000))
+        clock_timer.timeout.connect(tick_clock)
+        tick_clock()
+        timers.append(clock_timer)
+
+        def poll(interval, fn):
+            timer = QTimer(view)
+            timer.setInterval(interval)
+            timer.timeout.connect(fn)
+            timer.start()
+            timers.append(timer)
+
+        poll(12000, lambda: update({"battery": sources.battery(), "wifi": sources.wifi()}))
+        poll(30000, lambda: update({"bluetooth": sources.bluetooth()}))
+        if tone.mode == "auto":
+            poll(2000, lambda: update({"tone": tone.update(sources.lux())}))
         view.showFullScreen()
         return app.exec()
 
@@ -250,7 +314,10 @@ def main(argv=None):
         if not args.screenshot.parent.is_dir():
             print(f"Помилка: тека не існує: {args.screenshot.parent}", file=sys.stderr)
             return 2
-    return run_qt(config, args.screen, args.screenshot)
+    if args.fake_root is not None and not args.fake_root.is_dir():
+        print("Помилка: --fake-root має бути наявною текою", file=sys.stderr)
+        return 2
+    return run_qt(config, args.screen, args.screenshot, args.fake_root, args.tone)
 
 
 if __name__ == "__main__":

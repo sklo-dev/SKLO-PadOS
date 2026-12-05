@@ -1,0 +1,239 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Read-only hardware-source tests with temporary synthetic sysfs/procfs."""
+from datetime import datetime, timedelta
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+SHELL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SHELL))
+from sources import Sources, Tone, clock_data
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.sources = Sources(self.root)
+
+    def put(self, rel, val):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(str(val), encoding="utf-8")
+        return p
+
+    def battery(self, percent, status, online):
+        self.put("sys/class/power_supply/test-battery/type", "Battery")
+        self.put("sys/class/power_supply/test-battery/capacity", percent)
+        self.put("sys/class/power_supply/test-battery/status", status)
+        self.put("sys/class/power_supply/test-usb/type", "USB")
+        self.put("sys/class/power_supply/test-usb/online", online)
+        return self.sources.battery()
+
+    def wifi(self, state, link):
+        (self.root / "sys/class/net/example0/wireless").mkdir(parents=True, exist_ok=True)
+        self.put("sys/class/net/example0/operstate", state)
+        self.put("proc/net/wireless", "Inter-| sta\n face | link\nother0: 0000 70. -30. -95.\n"
+                 f" example0: 0000 {link} -50. -90. 0 0 0 0 0 0\n")
+        return self.sources.wifi()
+
+    def radio(self, soft, hard):
+        self.put("sys/class/rfkill/rfkill9/type", "bluetooth")
+        self.put("sys/class/rfkill/rfkill9/soft", soft)
+        self.put("sys/class/rfkill/rfkill9/hard", hard)
+        return self.sources.bluetooth()
+
+    def test_battery_all_states_and_boundaries(self):
+        for percent, status, online, state, severity in [
+            (84,"Discharging",0,"battery","normal"),
+            (21,"Discharging",0,"battery","normal"),
+            (20,"Discharging",0,"battery","low"),
+            (11,"Discharging",0,"battery","low"),
+            (10,"Discharging",0,"battery","critical"),
+            (0,"Discharging",0,"battery","critical"),
+            (64,"Charging",1,"charging","normal"),
+            (64,"Charging",0,"charging","normal"),
+            (10,"Charging",1,"charging","critical"),
+            (80,"Not charging",1,"plug","normal"),
+            (100,"Full",1,"plug","normal"),
+            (100,"Full",0,"battery","normal"),
+            (80,"Not charging",0,"battery","normal"),
+        ]:
+            with self.subTest(percent=percent,status=status,online=online):
+                self.assertEqual(self.battery(percent,status,online),
+                                 dict(state=state,percent=percent,severity=severity))
+
+    def test_battery_unknown(self):
+        self.assertEqual(self.sources.battery()["state"],"unknown")
+        for percent,status,online in [
+            ("garbage","Discharging",0),(-1,"Discharging",0),
+            (101,"Discharging",0),(90,"Unknown",0),(90,"nonsense",0),
+            (80,"Full","garbage"),
+        ]:
+            with self.subTest(percent=percent,status=status,online=online):
+                self.assertEqual(self.battery(percent,status,online)["state"],"unknown")
+
+    def test_battery_missing_and_reappearing(self):
+        self.battery(84,"Discharging",0)
+        p = self.root / "sys/class/power_supply/test-battery/capacity"
+        p.unlink()
+        self.assertEqual(self.sources.battery()["state"],"unknown")
+        self.put("sys/class/power_supply/test-battery/capacity",75)
+        self.assertEqual(self.sources.battery()["percent"],75)
+        # Type, not a hardcoded device name.
+        p.parent.rename(p.parent.with_name("another-name"))
+        self.assertEqual(self.sources.battery()["percent"],75)
+
+    def test_battery_mains_and_multiple_devices(self):
+        self.battery(80,"Not charging",0)
+        self.put("sys/class/power_supply/ac/type","Mains")
+        self.put("sys/class/power_supply/ac/online",1)
+        self.assertEqual(self.sources.battery()["state"],"plug")
+        self.put("sys/class/power_supply/another/type","Battery")
+        self.assertEqual(self.sources.battery()["state"],"unknown")
+
+    def test_full_without_charger_device(self):
+        import shutil
+        self.battery(100,"Full",0)
+        shutil.rmtree(self.root/"sys/class/power_supply/test-usb")
+        self.assertEqual(self.sources.battery(),dict(state="battery",percent=100,severity="normal"))
+        (self.root/"sys/class/power_supply/unreadable-type").mkdir()
+        self.assertEqual(self.sources.battery()["state"],"unknown")
+
+    def test_full_no_readable_online_is_unknown(self):
+        self.battery(100,"Full",1)
+        (self.root/"sys/class/power_supply/test-usb/online").unlink()
+        self.assertEqual(self.sources.battery()["state"],"unknown")
+
+    def test_wifi_quality(self):
+        for quality,arcs in [(0,0),(1,1),(23,1),(24,2),(35,2),(46,2),(47,3),(70,3),("35.",2)]:
+            with self.subTest(quality=quality):
+                self.assertEqual(self.wifi("up",quality),dict(state="up",arcs=arcs))
+
+    def test_wifi_down_and_missing(self):
+        self.assertEqual(self.sources.wifi(),dict(state="unknown",arcs=0))
+        self.assertEqual(self.wifi("down","bad"),dict(state="down",arcs=0))
+        (self.root/"sys/class/net/example0/operstate").unlink()
+        self.assertEqual(self.sources.wifi()["state"],"unknown")
+
+    def test_wifi_invalid_quality(self):
+        for quality in (-1,71,"bad","NaN","inf"):
+            with self.subTest(quality=quality):
+                self.assertEqual(self.wifi("up",quality)["state"],"unknown")
+        (self.root/"proc/net/wireless").unlink()
+        self.assertEqual(self.sources.wifi()["state"],"unknown")
+
+    def test_bluetooth_states(self):
+        self.assertEqual(self.sources.bluetooth(),"absent")
+        for soft,hard,result in [(1,0,"off"),(0,1,"off"),(1,1,"off"),(0,0,"on"),(0,"bad","unknown")]:
+            with self.subTest(soft=soft,hard=hard):
+                self.assertEqual(self.radio(soft,hard),result)
+        (self.root/"sys/class/rfkill/rfkill9/type").unlink()
+        self.assertEqual(self.sources.bluetooth(),"unknown")
+
+    def test_bluetooth_non_bluetooth_ignored(self):
+        self.put("sys/class/rfkill/rfkill1/type","wlan")
+        self.put("sys/class/rfkill/rfkill1/soft",0)
+        self.put("sys/class/rfkill/rfkill1/hard",0)
+        self.assertEqual(self.sources.bluetooth(),"absent")
+
+    def test_lux_scaled_and_missing(self):
+        self.assertIsNone(self.sources.lux())
+        raw = self.put("sys/bus/iio/devices/iio:device17/in_illuminance_raw",40000)
+        self.assertIsNone(self.sources.lux())
+        scale = self.put("sys/bus/iio/devices/iio:device17/in_illuminance_scale",0.001)
+        self.assertEqual(self.sources.lux(),40)
+        raw.write_text("0")
+        self.assertEqual(self.sources.lux(),0)
+        raw.write_text("NaN")
+        self.assertIsNone(self.sources.lux())
+        raw.write_text("40000")
+        scale.write_text("-1")
+        self.assertIsNone(self.sources.lux())
+        scale.unlink()
+        self.assertIsNone(self.sources.lux())
+
+
+class ToneTests(unittest.TestCase):
+    def test_first_sample(self):
+        for lux,expected in [(40,"day"),(100,"day"),(39,"night"),(10,"night"),(None,"night")]:
+            self.assertEqual(Tone().update(lux,0),expected)
+
+    def test_exact_hold_both_directions(self):
+        t = Tone()
+        self.assertEqual(t.update(0,0),"night")
+        self.assertEqual(t.update(40,2),"night")
+        self.assertEqual(t.update(50,21.999),"night")
+        self.assertEqual(t.update(40,22),"day")
+        self.assertEqual(t.update(10,24),"day")
+        self.assertEqual(t.update(9,43.999),"day")
+        self.assertEqual(t.update(10,44),"night")
+
+    def test_oscillation_resets_hold(self):
+        t = Tone()
+        t.update(9,0)
+        for i in range(2,100,2):
+            self.assertEqual(t.update(40 if i%4==0 else 39,i),"night")
+        t = Tone()
+        t.update(80,0)
+        for i in range(2,100,2):
+            self.assertEqual(t.update(10 if i%4==0 else 11,i),"day")
+
+    def test_middle_band_preserves_tone(self):
+        t=Tone()
+        t.update(80,0)
+        self.assertEqual(t.update(20,100),"day")
+        t=Tone()
+        t.update(0,0)
+        self.assertEqual(t.update(20,100),"night")
+
+    def test_loss_resets_pending_but_not_tone(self):
+        t=Tone()
+        t.update(50,0)
+        t.update(0,2)
+        self.assertEqual(t.update(None,21),"day")
+        self.assertEqual(t.update(0,22),"day")
+        self.assertEqual(t.update(0,41),"day")
+        self.assertEqual(t.update(0,42),"night")
+        self.assertEqual(t.update(None,100),"night")
+
+    def test_manual_ignores_sensor(self):
+        for mode in ("day","night"):
+            t=Tone(mode)
+            for i,lux in enumerate((0,100,None,0,100)):
+                self.assertEqual(t.update(lux,i*100),mode)
+
+    def test_custom_thresholds(self):
+        t=Tone(day_lux=60,night_lux=5,hold_s=4)
+        self.assertEqual(t.update(40,0),"night")
+        self.assertEqual(t.update(60,1),"night")
+        self.assertEqual(t.update(60,5),"day")
+        self.assertEqual(t.update(5,6),"day")
+        self.assertEqual(t.update(5,10),"night")
+
+
+class ClockTests(unittest.TestCase):
+    def test_seven_days(self):
+        expected = ("Понеділок","Вівторок","Середа","Четвер","П’ятниця","Субота","Неділя")
+        monday=datetime(2026,1,5,7,3)
+        for i,day in enumerate(expected):
+            result=clock_data(monday+timedelta(days=i))
+            self.assertEqual(result["clock"],"07:03")
+            self.assertEqual(result["date"],f"{day}, {5+i} січня")
+
+    def test_twelve_months_genitive(self):
+        names=("січня","лютого","березня","квітня","травня","червня","липня",
+               "серпня","вересня","жовтня","листопада","грудня")
+        for i,name in enumerate(names,1):
+            self.assertTrue(clock_data(datetime(2026,i,1))["date"].endswith("1 "+name))
+
+    def test_midnight_and_minute(self):
+        self.assertEqual(clock_data(datetime(2026,12,1,23,59,59))["clock"],"23:59")
+        self.assertEqual(clock_data(datetime(2026,12,2,0,0))["date"],"Середа, 2 грудня")
+        self.assertEqual(clock_data(datetime(2026,12,2,0,0))["clock"],"00:00")
+
+
+if __name__ == "__main__":
+    unittest.main()
