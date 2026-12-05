@@ -1,0 +1,252 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Mi Pad 2: workaround for restart hanging after s2idle (task 004, part 3).
+# Called by systemd-sleep; failures are diagnostic, never a veto on sleep.
+umask 077
+LC_ALL=C
+export LC_ALL
+
+log() { printf 'sklo-sleep-xhci: %s\n' "$*" >&2; }
+
+case ${1:-} in
+    pre|post) phase=$1 ;;
+    *) log 'unknown phase; skipped'; exit 0 ;;
+esac
+case ${2:-} in
+    suspend|hibernate|hybrid-sleep|suspend-then-hibernate) ;;
+    *) log 'unknown sleep action; skipped'; exit 0 ;;
+esac
+
+root=${SKLO_SLEEP_ROOT:-/}
+case "$root" in
+    /*) ;;
+    *) log 'invalid root; skipped'; exit 0 ;;
+esac
+root=${root%/}
+pci="$root/sys/bus/pci"
+driver="$pci/drivers/xhci_hcd"
+state_dir="$root/run/sklo-sleep-xhci"
+state="$state_dir/unbound"
+tmp=
+
+cleanup() {
+    if [ -n "$tmp" ]; then
+        rm -f -- "$tmp" || log 'cannot remove temporary state'
+    fi
+}
+trap cleanup EXIT
+trap 'exit 0' HUP INT TERM
+
+valid_bdf() {
+    case "$1" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_xhci() {
+    [ "$(cat "$pci/devices/$1/class" 2>/dev/null)" = 0x0c0330 ]
+}
+
+bound_xhci() {
+    # The canonical link target must be the actual xhci_hcd driver.
+    [ -L "$pci/devices/$1/driver" ] &&
+        [ "$(readlink -f -- "$pci/devices/$1/driver" 2>/dev/null)" = "$driver_real" ]
+}
+
+has_driver() {
+    [ -L "$pci/devices/$1/driver" ] || [ -e "$pci/devices/$1/driver" ]
+}
+
+write_device() {
+    # Open and write the sysfs file inside the bounded subprocess, not
+    # with a redirection performed by this parent before timeout starts.
+    # GNU coreutils timeout is available on Debian; kill after one extra second.
+    if [ ! -e "$2" ]; then
+        log 'sysfs bind/unbind attribute unavailable'
+        return 1
+    fi
+    timeout -k 1s 5s sh -c 'printf "%s\n" "$1" > "$2"' sh "$1" "$2"
+}
+
+new_temp() {
+    cleanup
+    tmp=$(mktemp "$state_dir/.unbound.XXXXXX") || {
+        tmp=
+        log 'cannot create temporary state'
+        return 1
+    }
+}
+
+save_temp() {
+    if mv -fT -- "$tmp" "$state"; then
+        tmp=
+        return 0
+    fi
+    log 'cannot atomically replace state'
+    return 1
+}
+
+check_state() {
+    if [ -L "$state" ] || { [ -e "$state" ] && [ ! -f "$state" ]; }; then
+        log 'unsafe state file; skipped'
+        return 1
+    fi
+    [ -f "$state" ] || return 0
+    # Validate every line before touching any PCI device. Reject malformed
+    # state rather than treating an arbitrary string as a sysfs path.
+    if ! cat -- "$state" >/dev/null; then
+        log 'cannot read state; skipped'
+        return 1
+    fi
+    while IFS= read -r bdf || [ -n "$bdf" ]; do
+        if ! valid_bdf "$bdf"; then
+            log 'invalid device address in state; skipped'
+            return 1
+        fi
+    done < "$state"
+}
+
+remember() {
+    # Prepare the complete atomic replacement BEFORE attempting unbind.
+    # A previous pre without post must never lose its saved addresses.
+    new_temp || return 1
+    if [ -f "$state" ]; then
+        cat -- "$state" > "$tmp" || return 1
+        if grep -Fxq -- "$1" "$state"; then
+            return 0
+        fi
+        # A non-newline-terminated valid state is accepted; normalize it
+        # before appending. The normal writer always supplies a newline.
+        if [ -s "$tmp" ]; then
+            previous=$(cat -- "$tmp") || return 1
+            printf '%s\n' "$previous" > "$tmp" || return 1
+        fi
+    fi
+    printf '%s\n' "$1" >> "$tmp"
+}
+
+restore_one() {
+    bdf=$1
+    if ! is_xhci "$bdf"; then
+        log "$bdf: xHCI missing or class changed; keeping state"
+        return 1
+    fi
+    if bound_xhci "$bdf"; then
+        return 0
+    fi
+    if has_driver "$bdf"; then
+        log "$bdf: other driver present; keeping state"
+        return 1
+    fi
+    if ! write_device "$bdf" "$driver/bind"; then
+        log "$bdf: bind failed or timed out"
+    fi
+    if bound_xhci "$bdf"; then
+        log "$bdf: bound"
+        return 0
+    fi
+    log "$bdf: not bound; keeping state"
+    return 1
+}
+
+pre() {
+    if [ ! -d "$pci/devices" ]; then
+        log 'PCI devices directory unavailable'
+        return
+    fi
+    for device in "$pci/devices/"*; do
+        bdf=${device##*/}
+        valid_bdf "$bdf" || continue
+        bound_xhci "$bdf" || continue
+        if ! class=$(cat "$device/class" 2>/dev/null); then
+            log "$bdf: cannot read class; skipped"
+            continue
+        fi
+        [ "$class" = 0x0c0330 ] || continue
+        if ! remember "$bdf"; then
+            log "$bdf: cannot prepare state; not unbinding"
+            continue
+        fi
+        # Use the known driver's own unbind file (same target as the
+        # device's driver/unbind link), never another driver's attribute.
+        if ! write_device "$bdf" "$driver/unbind"; then
+            log "$bdf: unbind failed or timed out"
+        fi
+        # A failed/expired write may nevertheless have detached the device.
+        # Save only observed detachments, not merely successful exit codes.
+        if ! is_xhci "$bdf" || has_driver "$bdf"; then
+            log "$bdf: detachment not confirmed"
+            cleanup
+            tmp=
+            continue
+        fi
+        if save_temp; then
+            log "$bdf: unbound"
+        else
+            # Best-effort immediate recovery if persistence unexpectedly
+            # fails after the kernel has already detached the controller.
+            log "$bdf: attempting rollback after state failure"
+            restore_one "$bdf" || log "$bdf: rollback failed; manual recovery needed"
+            cleanup
+            tmp=
+        fi
+    done
+}
+
+post() {
+    [ -f "$state" ] || return 0
+    new_temp || { log 'cannot prepare remaining state; skipped'; return; }
+    # Keep only failures. If interrupted before the final atomic update,
+    # the original list remains and already-bound devices are skipped.
+    while IFS= read -r address || [ -n "$address" ]; do
+        if ! restore_one "$address"; then
+            if ! grep -Fxq -- "$address" "$tmp"; then
+                if ! printf '%s\n' "$address" >> "$tmp"; then
+                    log 'cannot write remaining state; original retained'
+                    return
+                fi
+            fi
+        fi
+    done < "$state"
+    if [ -s "$tmp" ]; then
+        save_temp || :
+    else
+        rm -f -- "$state" || log 'cannot remove completed state'
+    fi
+}
+
+locked() {
+    if ! flock -n 9; then
+        log 'another hook is active; skipped'
+        return
+    fi
+    check_state || return
+    [ "$phase" != post ] || [ -f "$state" ] || return
+    driver_real=$(readlink -f -- "$driver" 2>/dev/null)
+    if [ -z "$driver_real" ] || [ ! -d "$driver" ]; then
+        log 'xhci_hcd driver unavailable; state retained'
+        return
+    fi
+    "$phase"
+}
+
+# post without state must not create even the runtime directory.
+if [ "$phase" = post ] && [ ! -e "$state" ] && [ ! -L "$state" ]; then
+    exit 0
+fi
+if [ -L "$state_dir" ]; then
+    log 'unsafe runtime directory; skipped'
+    exit 0
+fi
+if [ ! -d "$state_dir" ]; then
+    mkdir -m 700 -- "$state_dir" || { log 'cannot create runtime directory'; exit 0; }
+fi
+if [ "$(stat -c '%u:%a' -- "$state_dir" 2>/dev/null)" != "$(id -u):700" ]; then
+    log 'runtime directory must belong to caller and have mode 0700; skipped'
+    exit 0
+fi
+# Linux flock on the directory descriptor; no extra persistent lock file,
+# no wait for another invocation. systemd itself runs pre/post sequentially.
+locked 9< "$state_dir" || log 'hook could not finish; state retained'
+exit 0
