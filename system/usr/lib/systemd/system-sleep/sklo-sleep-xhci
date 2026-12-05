@@ -22,7 +22,9 @@ case "$root" in
     /*) ;;
     *) log 'invalid root; skipped'; exit 0 ;;
 esac
-root=${root%/}
+while [ "${root%/}" != "$root" ]; do
+    root=${root%/}
+done
 pci="$root/sys/bus/pci"
 driver="$pci/drivers/xhci_hcd"
 state_dir="$root/run/sklo-sleep-xhci"
@@ -66,7 +68,8 @@ write_device() {
         log 'sysfs bind/unbind attribute unavailable'
         return 1
     fi
-    timeout -k 1s 5s sh -c 'printf "%s\n" "$1" > "$2"' sh "$1" "$2"
+    # A stuck writer must not retain the directory lock after the hook exits.
+    timeout -k 1s 5s sh -c 'printf "%s\n" "$1" > "$2"' sh "$1" "$2" 9<&- </dev/null
 }
 
 new_temp() {
@@ -153,7 +156,7 @@ restore_one() {
 pre() {
     if [ ! -d "$pci/devices" ]; then
         log 'PCI devices directory unavailable'
-        return
+        return 0
     fi
     for device in "$pci/devices/"*; do
         bdf=${device##*/}
@@ -196,7 +199,7 @@ pre() {
 
 post() {
     [ -f "$state" ] || return 0
-    new_temp || { log 'cannot prepare remaining state; skipped'; return; }
+    new_temp || { log 'cannot prepare remaining state; skipped'; return 0; }
     # Keep only failures. If interrupted before the final atomic update,
     # the original list remains and already-bound devices are skipped.
     while IFS= read -r address || [ -n "$address" ]; do
@@ -204,7 +207,7 @@ post() {
             if ! grep -Fxq -- "$address" "$tmp"; then
                 if ! printf '%s\n' "$address" >> "$tmp"; then
                     log 'cannot write remaining state; original retained'
-                    return
+                    return 0
                 fi
             fi
         fi
@@ -217,36 +220,51 @@ post() {
 }
 
 locked() {
-    if ! flock -n 9; then
-        log 'another hook is active; skipped'
-        return
+    if ! command -v flock >/dev/null 2>&1; then
+        log 'flock unavailable; skipped'
+        return 0
     fi
-    check_state || return
-    [ "$phase" != post ] || [ -f "$state" ] || return
+    if ! flock -w 5 9; then
+        log 'another hook is active or lock failed after bounded wait; skipped'
+        return 0
+    fi
+    check_state || return 0
+    [ "$phase" != post ] || [ -f "$state" ] || return 0
     driver_real=$(readlink -f -- "$driver" 2>/dev/null)
     if [ -z "$driver_real" ] || [ ! -d "$driver" ]; then
         log 'xhci_hcd driver unavailable; state retained'
-        return
+        return 0
     fi
     "$phase"
 }
 
-# post without state must not create even the runtime directory.
-if [ "$phase" = post ] && [ ! -e "$state" ] && [ ! -L "$state" ]; then
+# If the directory exists, only inspect state under the lock: a concurrent
+# pre may still be preparing the first list. Do not create a directory for post.
+if [ "$phase" = post ] && [ ! -e "$state_dir" ] && [ ! -L "$state_dir" ]; then
     exit 0
 fi
-if [ -L "$state_dir" ]; then
+if [ -L "$state_dir" ] || { [ -e "$state_dir" ] && [ ! -d "$state_dir" ]; }; then
     log 'unsafe runtime directory; skipped'
     exit 0
 fi
 if [ ! -d "$state_dir" ]; then
-    mkdir -m 700 -- "$state_dir" || { log 'cannot create runtime directory'; exit 0; }
+    mkdir -m 700 -- "$state_dir" 2>/dev/null || [ -d "$state_dir" ] || {
+        log 'cannot create runtime directory'; exit 0;
+    }
 fi
-if [ "$(stat -c '%u:%a' -- "$state_dir" 2>/dev/null)" != "$(id -u):700" ]; then
-    log 'runtime directory must belong to caller and have mode 0700; skipped'
+# Recheck after mkdir, including EEXIST from another first pre. Production
+# requires root ownership; synthetic roots allow an unprivileged test caller.
+if [ -L "$state_dir" ] || [ ! -d "$state_dir" ]; then
+    log 'unsafe runtime directory; skipped'
     exit 0
 fi
+owner=0
+[ -z "$root" ] || owner=$(id -u)
+case $(stat -c '%u:%a' -- "$state_dir" 2>/dev/null) in
+    "$owner":700|"$owner":[0-7]700) ;;
+    *) log 'runtime directory must have correct owner and mode 0700 (special bits allowed); skipped'; exit 0 ;;
+esac
 # Linux flock on the directory descriptor; no extra persistent lock file,
-# no wait for another invocation. systemd itself runs pre/post sequentially.
+# wait at most five seconds for an overlapping invocation.
 locked 9< "$state_dir" || log 'hook could not finish; state retained'
 exit 0
