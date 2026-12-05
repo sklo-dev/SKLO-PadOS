@@ -17,7 +17,7 @@ Item {
             tile.activated(); event.accepted = true
         }
     }
-    Accessible.role: Accessible.Button
+    Accessible.role: tile.clickable ? Accessible.Button : Accessible.NoRole
     Accessible.name: tile.tileData.name
     width: tileSize
     height: tileSize

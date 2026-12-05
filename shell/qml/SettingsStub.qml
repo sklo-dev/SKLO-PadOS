@@ -7,6 +7,8 @@ Item {
     required property var settings
     required property var theme
     signal closeRequested()
+    onVisibleChanged: if (visible) closeButton.forceActiveFocus()
+    Component.onCompleted: if (visible) closeButton.forceActiveFocus()
     Rectangle {
         x: 54; y: 208; width: 372; height: 200; radius: 22
         color: panel.theme.colorFor("card")
@@ -20,6 +22,7 @@ Item {
         color: panel.theme.colorFor("primary")
     }
     Rectangle {
+        id: closeButton
         objectName: "settingsClose"
         x: 155; y: 321; width: 170; height: 48; radius: 14
         color: panel.theme.colorFor("accentSoft")

@@ -10,6 +10,7 @@ import unittest
 SHELL=Path(__file__).resolve().parents[1]
 SCRIPT=r'''
 import copy
+import time
 from PySide6.QtCore import QPointF,QPoint,QUrl,QObject,Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickView
@@ -131,6 +132,10 @@ tap(451,23)
 assert root.property("screenName")=="settings"
 tap(240,345)
 assert root.property("screenName")=="apps"
+tap(451,23)
+assert root.property("screenName")=="settings"
+QTest.keyClick(view,Qt.Key.Key_Escape)
+assert root.property("screenName")=="apps"
 tap(182,593)
 assert root.property("screenName")=="home"
 tap(451,23)
@@ -161,19 +166,24 @@ def check_rasters(tone):
 check_rasters("night")
 root.setProperty("animate",True)
 root.setProperty("live",{**live,"tone":"day"})
-QTest.qWait(150)
 theme=next(o for o in root.findChildren(QObject) if o.metaObject().indexOfProperty("nightPalette")>=0)
+def wait_blend(predicate):
+    deadline=time.monotonic()+5
+    while not predicate(theme.property("blend")) and time.monotonic()<deadline:
+        QTest.qWait(10)
+    assert predicate(theme.property("blend")),theme.property("blend")
+wait_blend(lambda b: 0<b<1)
 assert 0<theme.property("blend")<1,theme.property("blend")
 bg=next(i for i in named("svgAsset") if i.property("artwork")=="background")
 assert not bg.findChild(QObject,"nightRaster").property("source").isEmpty()
 assert not bg.findChild(QObject,"dayRaster").property("source").isEmpty()
-QTest.qWait(750)
+wait_blend(lambda b: b==1)
 assert theme.property("blend")==1
 check_rasters("day")
 screen("apps")
 check_rasters("day")
 root.setProperty("live",live)
-QTest.qWait(850)
+wait_blend(lambda b: b==0)
 assert theme.property("blend")==0
 check_rasters("night")
 screen("home")

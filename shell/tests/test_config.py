@@ -117,6 +117,30 @@ class ConfigTests(unittest.TestCase):
         c["dock"]["apps"][0]["command"]=c["apps"][0]["command"]
         self.assertEqual(validate_config(c),c)
 
+    def test_workspace_names_and_duplicates(self):
+        names=("next", "prev", "next_on_output", "prev_on_output",
+               "back_and_forth", "current", "number", "дім", "--foo", "A$var")
+        for name in names:
+            for variant in (name,name.upper()):
+                for section in ("apps","dock"):
+                    with self.subTest(name=variant,section=section):
+                        def change(c):
+                            apps=c["apps"] if section=="apps" else c["dock"]["apps"]
+                            apps[0]["name"]=variant
+                        self.invalid(change,"недопустима назва робочого простору")
+        self.invalid(lambda c: c["apps"][1].update(name=c["apps"][0]["name"]),
+                     "назви робочих просторів мають бути різними")
+        self.invalid(lambda c: c["dock"]["apps"].append(c["dock"]["apps"][0]),
+                     "повторний app_id")
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"reserved.json"
+            self.example["apps"][0]["name"]="NeXt"
+            path.write_text(json.dumps(self.example))
+            with patch("main.run_qt") as run, patch("sys.stderr") as stderr:
+                self.assertEqual(main(["--config",str(path)]),2)
+                run.assert_not_called()
+                self.assertIn("недопустима назва",str(stderr.write.call_args_list))
+
     def test_dock_menu(self):
         self.invalid(lambda c: c["dock"]["menu"].update(icon="house"), "dock.menu.icon:")
 

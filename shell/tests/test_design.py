@@ -246,19 +246,25 @@ class DesignTests(unittest.TestCase):
         self.assertNotIn("Rectangle {",qml("StatusBar"))
         self.assertNotIn("Увага",qml("Main")+qml("Home")+qml("StatusBar"))
 
+    def test_tile_accessibility_role_depends_on_clickable(self):
+        self.assertIn("Accessible.role: tile.clickable ? Accessible.Button : Accessible.NoRole",
+                      qml("AppTile"))
+
     def test_tile_geometry(self):
         # The real delegate coordinates/labels for all 5/11 original tiles
-        # are also checked in test_qml.py against the same reference SVGs.
+        # are also checked in test_layout.py against the same reference SVGs.
         dock = qml("Dock")
         self.assertIn("70 + 56 * appCount + (appCount > 0 ? 4 : 0)", dock)
         self.assertIn("(480 - dockWidth) / 2", dock)
         self.assertIn("dockX + 12 + 56 * index + (index > 0 && index === appCount ? 4 : 0)", dock)
+        self.assertEqual(dock.count("y: 570; tileSize: 46; corner: 12"), 2)
         width = 70 + 56*5 + 4
         x = (480-width)/2
         for i, r in enumerate([H[9+2*i] for i in range(6)]):
             self.assertEqual((x+12+56*i+(4 if i==5 else 0),570,46,12),
                              tuple(float(r.get(k)) for k in ("x","y","width","rx")))
         apps=qml("Apps")
+        self.assertIn("tileSize: 58; corner: 15", apps)
         self.assertIn("x: 26 + (index % 4) * 113",apps)
         self.assertIn("y: 144 + Math.floor(index / 4) * 112",apps)
         for i,r in enumerate([APPS[6+3*i] for i in range(11)]):

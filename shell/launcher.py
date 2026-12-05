@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import time
+import threading
 from copy import deepcopy
 
 
@@ -41,20 +42,22 @@ def windows(tree, app_id):
 
 def workspace_name(name):
     # Sway command language, not shell quoting. Quote separators and escape
-    # embedded quotes/backslashes. The configuration is trusted local data.
+    # embedded quotes/backslashes. Reserved names are rejected by validate_config.
     return json.dumps(name, ensure_ascii=False)
 
 
 class Launcher:
     def __init__(self, run=subprocess.run, spawn=subprocess.Popen,
-                 which=shutil.which, clock=time.monotonic, sleep=time.sleep,
+                 which=shutil.which, clock=time.monotonic, sleep=None,
                  log=lambda message: print(message, file=sys.stderr)):
         self.run, self.spawn, self.which = run, spawn, which
-        self.clock, self.sleep, self.log = clock, sleep, log
+        self.clock, self.log = clock, log
+        self.stopping = threading.Event()
+        self.sleep = sleep if sleep is not None else self.stopping.wait
         self.children = []
         # A slow-starting application must not be spawned again just because
-        # its window has not yet appeared. Retry after process exit or a
-        # bounded grace period for applications that delegate to a daemon.
+        # its window has not yet appeared. A crash permits immediate retry;
+        # successful delegation to a daemon has a bounded grace period.
         self.pending = {}
         self.opening_s = 8
         self.grace_s = 30
@@ -105,7 +108,18 @@ class Launcher:
                             f"{criteria} border none; "
                             f"{criteria} fullscreen enable; {criteria} focus")
 
+    def stop(self):
+        self.stopping.set()
+
     def launch(self, app):
+        if self.stopping.is_set():
+            return False
+        result = self._launch(app)
+        if not result and not self.stopping.is_set():
+            self.command('workspace "дім"')
+        return result
+
+    def _launch(self, app):
         self.reap()
         app_id = app["app_id"]
         ok, con_id = self.find(app_id)
@@ -126,7 +140,8 @@ class Launcher:
         previous = self.pending.get(app_id)
         if previous is not None:
             child, until = previous
-            if child.poll() is None or self.clock() < until:
+            code = child.poll()
+            if code is None or (code == 0 and self.clock() < until):
                 self.log("Запуск: очікуємо вікно програми")
                 return False
             self.pending.pop(app_id, None)
@@ -140,8 +155,6 @@ class Launcher:
                 self.log("Помилка запуску: програму не знайдено")
                 return False
             target = workspace_name(app["name"])
-            if not self.command("workspace " + target):
-                return False
             child = self.spawn([executable, *app["command"][1:]],
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, start_new_session=True,
@@ -152,7 +165,13 @@ class Launcher:
         self.children.append(child)
         self.pending[app_id] = (child, self.clock() + self.grace_s)
         deadline = self.clock() + self.opening_s
-        while True:
+        while not self.stopping.is_set():
+            code = child.poll()
+            if code is not None and code != 0:
+                self.pending.pop(app_id, None)
+                self.reap()
+                self.log(f"Помилка запуску: процес завершився з кодом {code}")
+                return False
             ok, con_id = self.find(app_id)
             if not ok:
                 return False
@@ -170,3 +189,4 @@ class Launcher:
                 self.log("Запуск: вікно програми ще не з’явилося")
                 return False
             self.sleep(min(.2, remaining))
+        return False

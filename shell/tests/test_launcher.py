@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, Future
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -73,7 +76,6 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(f.spawn.call_args.args[0],["/fixture/qterminal",*args])
         self.assertIs(f.spawn.call_args.kwargs["shell"],False)
         self.assertEqual(f.commands,[
-            'workspace "Термінал"',
             '[con_id=42] move container to workspace "Термінал"; [con_id=42] border none; [con_id=42] fullscreen enable; [con_id=42] focus'])
         self.assertEqual(f.calls[-1],["dbus-send","--session","--print-reply","--reply-timeout=2000",
                          "--dest=sm.puri.OSK0","/sm/puri/OSK0","sm.puri.OSK0.SetVisible","boolean:true"])
@@ -115,7 +117,7 @@ class LauncherTests(unittest.TestCase):
         f.spawn.assert_not_called()
 
     def test_command_error_no_spawn(self):
-        f=Fixture([tree()]);f.fail="command"
+        f=Fixture([tree((42,"qterminal"))]);f.fail="command"
         self.assertFalse(f.launcher.launch(TERM))
         f.spawn.assert_not_called()
         self.assertNotIn("private"," ".join(f.logs))
@@ -135,8 +137,117 @@ class LauncherTests(unittest.TestCase):
         f=Fixture([tree()])
         f.launcher.which=lambda name:None
         self.assertFalse(f.launcher.launch(TERM))
-        self.assertEqual(f.commands,[])
+        self.assertEqual(f.commands,['workspace "дім"'])
         f.spawn.assert_not_called()
+
+    def test_no_workspace_before_spawn_and_home_on_failure(self):
+        f=Fixture([tree()])
+        def fail(*args, **kwargs):
+            self.assertEqual(f.commands, [])
+            raise OSError("private")
+        f.spawn.side_effect=fail
+        self.assertFalse(f.launcher.launch(TERM))
+        self.assertEqual(f.commands, ['workspace "дім"'])
+        f=Fixture([tree()])
+        f.launcher.opening_s=.2
+        self.assertFalse(f.launcher.launch(TERM))
+        self.assertEqual(f.commands, ['workspace "дім"'])
+
+    def test_new_window_placement_failure_returns_home_without_keyboard(self):
+        f=Fixture([tree(),tree((42,"qterminal"))]);f.fail="command"
+        self.assertFalse(f.launcher.launch(TERM))
+        f.spawn.assert_called_once()
+        self.assertIn('[con_id=42] move container to workspace',f.commands[0])
+        self.assertEqual(f.commands[-1],'workspace "дім"')
+        self.assertFalse(any(c[0]=="dbus-send" for c in f.calls))
+
+    def test_crash_interrupts_wait_clears_pending_and_allows_retry(self):
+        f=Fixture([tree()])
+        f.child.poll.side_effect=lambda: 7 if f.now>=.2 else None
+        self.assertFalse(f.launcher.launch(TERM))
+        self.assertEqual(f.now,.2)
+        self.assertNotIn(TERM["app_id"], f.launcher.pending)
+        self.assertEqual(f.commands, ['workspace "дім"'])
+        self.assertTrue(any("кодом 7" in m for m in f.logs))
+        f.child.poll.side_effect=None
+        f.child.poll.return_value=None
+        f.trees=[tree(), tree((42,"qterminal"))]
+        self.assertTrue(f.launcher.launch(TERM))
+        self.assertEqual(f.spawn.call_count,2)
+
+    def test_pending_crash_after_timeout_allows_immediate_retry(self):
+        f=Fixture([tree()]);f.launcher.opening_s=0
+        self.assertFalse(f.launcher.launch(TERM))
+        f.child.poll.return_value=1
+        self.assertFalse(f.launcher.launch(TERM))
+        self.assertEqual(f.spawn.call_count,2)
+        self.assertNotIn(TERM["app_id"], f.launcher.pending)
+
+    def test_grace_only_for_successful_delegation(self):
+        f=Fixture([tree()]);f.launcher.opening_s=0
+        f.child.poll.return_value=0
+        self.assertFalse(f.launcher.launch(FILES))
+        f.now=f.launcher.grace_s-.1
+        self.assertFalse(f.launcher.launch(FILES))
+        f.spawn.assert_called_once()
+        f.now=f.launcher.grace_s+.1
+        self.assertFalse(f.launcher.launch(FILES))
+        self.assertEqual(f.spawn.call_count,2)
+        f.child.poll.return_value=None
+        f.now+=100
+        self.assertFalse(f.launcher.launch(FILES))
+        self.assertEqual(f.spawn.call_count,2)
+
+    def test_reap_collects_exited_children_only(self):
+        f=Fixture([tree()])
+        exited=[Mock(),Mock()]
+        for child,code in zip(exited,(0,3)):
+            child.poll.return_value=code
+        f.launcher.children=[exited[0], f.child, exited[1]]
+        f.launcher.reap()
+        self.assertEqual(f.launcher.children,[f.child])
+        for child in exited+[f.child]:
+            child.poll.assert_called_once()
+
+    def test_stop_interrupts_real_wait_and_executor_shutdown(self):
+        f=Fixture([tree()])
+        waiting=threading.Event()
+        launcher=Launcher(f.run,f.spawn,lambda cmd:"/fixture/"+cmd)
+        def wait(seconds):
+            waiting.set()
+            return launcher.stopping.wait(seconds)
+        launcher.sleep=wait
+        launcher.opening_s=30
+        executor=ThreadPoolExecutor(max_workers=1)
+        future=executor.submit(launcher.launch,TERM)
+        try:
+            self.assertTrue(waiting.wait(2))
+        finally:
+            start=time.monotonic()
+            launcher.stop()
+            executor.shutdown(wait=True,cancel_futures=True)
+        self.assertLess(time.monotonic()-start,1)
+        self.assertFalse(future.result())
+        self.assertFalse(launcher.launch(TERM))
+        f.spawn.assert_called_once()
+
+    def test_main_requests_queue_tap_during_reap(self):
+        from main import LaunchRequests
+        launcher=Mock(children=[Mock()])
+        executor=Mock()
+        reap,launch=Future(),Future()
+        executor.submit.side_effect=[reap,launch]
+        requests=LaunchRequests(launcher,executor,{TERM["app_id"]:TERM})
+        requests.reap_idle()
+        requests.reap_idle()
+        requests.launch_requested("unknown")
+        requests.launch_requested(TERM["app_id"])
+        self.assertEqual(executor.submit.call_count,2)
+        self.assertEqual(executor.submit.call_args.args,(launcher.launch,TERM))
+        self.assertIs(requests.reap_future,reap)
+        self.assertIs(requests.launch_future,launch)
+        requests.launch_requested(TERM["app_id"])
+        self.assertEqual(executor.submit.call_count,2)
 
     def test_workspace_quoted(self):
         self.assertEqual(workspace_name('A "B"; C\\D'),'"A \\"B\\"; C\\\\D"')

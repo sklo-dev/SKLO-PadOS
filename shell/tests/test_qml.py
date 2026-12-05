@@ -60,7 +60,7 @@ print(f"100% ink: {left}..{right}; gaps: {left-bolt_right:.2f}, {frame_left-righ
             for name, value in (("type", "Battery"), ("scope", "System"),
                                 ("capacity", "100"), ("status", "Charging")):
                 (battery / name).write_text(value)
-            for screen, tone in (("home", "day"), ("apps", "night")):
+            for screen, tone in (("home", "day"), ("apps", "night"), ("settings", "night")):
                 with self.subTest(screen=screen, tone=tone):
                     png = root / f"{screen}-{tone}.png"
                     result = subprocess.run(

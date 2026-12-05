@@ -151,6 +151,11 @@ def validate_config(value):
     _app_list(dock["apps"], "dock.apps", 5, APP_ICONS)
     by_id, names = {}, {}
     for app in config["apps"] + dock["apps"]:
+        name = app["name"]
+        if (name.casefold() in {"next", "prev", "next_on_output", "prev_on_output",
+                                "back_and_forth", "current", "number", "дім"}
+                or name.startswith("--") or "$" in name):
+            raise ConfigError("apps/dock.apps.name: недопустима назва робочого простору sway")
         app_id = app["app_id"]
         identity = (app["name"], app["command"], app.get("keyboard", False))
         if app_id in by_id and by_id[app_id] != identity:
@@ -196,6 +201,34 @@ def parser():
     group.add_argument("--validate-only", action="store_true",
                        help="перевірити JSON без імпорту Qt")
     return cli
+
+
+class LaunchRequests:
+    """GUI-thread requests; serialize child access without losing taps to reap."""
+    def __init__(self, launcher, executor, programs):
+        self.launcher, self.executor, self.programs = launcher, executor, programs
+        self.launch_future = None
+        self.reap_future = None
+
+    def launch_requested(self, app_id):
+        if app_id not in self.programs:
+            return
+        if self.launch_future is not None and not self.launch_future.done():
+            print("Запуск: попередній запит ще виконується", file=sys.stderr)
+            return
+        self.launch_future = self.executor.submit(self.launcher.launch, self.programs[app_id])
+        self.launch_future.add_done_callback(self.finished)
+
+    @staticmethod
+    def finished(future):
+        if not future.cancelled() and future.exception() is not None:
+            print("Помилка запуску: внутрішня помилка", file=sys.stderr)
+
+    def reap_idle(self):
+        if (self.launch_future is None or self.launch_future.done()) and (
+                self.reap_future is None or self.reap_future.done()) and self.launcher.children:
+            self.reap_future = self.executor.submit(self.launcher.reap)
+            self.reap_future.add_done_callback(self.finished)
 
 
 def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
@@ -286,29 +319,11 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
             launcher = Launcher()
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sklo-launch")
             programs = {entry["app_id"]: entry for entry in config["apps"] + config["dock"]["apps"]}
-            pending = None
-
-            def launch_requested(app_id):
-                nonlocal pending
-                if app_id not in programs:
-                    return
-                if pending is not None and not pending.done():
-                    print("Запуск: попередній запит ще виконується", file=sys.stderr)
-                    return
-                pending = executor.submit(launcher.launch, programs[app_id])
-                def finished(future):
-                    if not future.cancelled() and future.exception() is not None:
-                        print("Помилка запуску: внутрішня помилка", file=sys.stderr)
-                pending.add_done_callback(finished)
-
-            root.launchRequested.connect(launch_requested)
-            def reap_idle():
-                nonlocal pending
-                if (pending is None or pending.done()) and launcher.children:
-                    pending = executor.submit(launcher.reap)
+            requests = LaunchRequests(launcher, executor, programs)
+            root.launchRequested.connect(requests.launch_requested)
             reap_timer = QTimer(view)
             reap_timer.setInterval(5000)
-            reap_timer.timeout.connect(reap_idle)
+            reap_timer.timeout.connect(requests.reap_idle)
             reap_timer.start()
             timers.append(reap_timer)
 
@@ -341,6 +356,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
         finally:
             poller.stop()
             if executor is not None:
+                launcher.stop()
                 executor.shutdown(wait=True, cancel_futures=True)
 
     # QML Image loads synchronously. Still wait for exposure/rendering, and
