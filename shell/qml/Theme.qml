@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+import QtQuick
+
+QtObject {
+    id: theme
+    property bool day: false
+    property bool animate: true
+    property real blend: day ? 1.0 : 0.0
+    Behavior on blend {
+        enabled: theme.animate
+        NumberAnimation { duration: 600; easing.type: Easing.InOutQuad }
+    }
+    readonly property var nightPalette: ({
+    "primary": "#F2F6F5",
+    "date": "#C5D5DA",
+    "city": "#D1DFE3",
+    "muted": "#B9CED5",
+    "amber": "#EAC17A",
+    "body": "#EDF4F4",
+    "search": "#A3BBC3",
+    "overlay": "#0B1722",
+    "backdrop": "#060A10",
+    "status": "#E4EEEE",
+    "batteryEmptyInk": "#E4EEEE",
+    "batteryFilledInk": "#10222F",
+    "batteryFill": "#BDE4D9",
+    "lowFill": "#EAC17A",
+    "criticalFill": "#FFAAA2",
+    "plug": "#87E2A8",
+    "accent": "#7FE2CC",
+    "accentSoft": "#0E202D",
+    "card": "#304A56",
+    "line": "#66858B"
+})
+    readonly property var dayPalette: ({
+    "primary": "#14213A",
+    "date": "#49596B",
+    "city": "#49596B",
+    "muted": "#49596B",
+    "amber": "#895300",
+    "body": "#14213A",
+    "search": "#49596B",
+    "overlay": "#FAFCFC",
+    "backdrop": "#E6F1F1",
+    "status": "#14213A",
+    "batteryEmptyInk": "#14213A",
+    "batteryFilledInk": "#FAFCFC",
+    "batteryFill": "#176353",
+    "lowFill": "#895300",
+    "criticalFill": "#B3261E",
+    "plug": "#176539",
+    "accent": "#176353",
+    "accentSoft": "#DCEFE9",
+    "card": "#FAFCFC",
+    "line": "#CBD6DB"
+})
+    readonly property var dayAssets: ["background", "weather-card", "calendar-card", "home-card", "projects-card", "weather-symbol", "calendar-details", "home-chevron", "projects-chevron", "dock-panel", "dock-divider", "search-field", "page-indicator", "indicator-1", "indicator-2", "indicator-3", "indicator-4", "project-tile-1", "project-tile-2", "project-tile-3", "project-tile-4", "status-bell", "status-notification", "status-mail", "status-muted", "status-sound", "status-bt", "status-bt-off", "status-wifi-1", "status-wifi-2", "status-wifi-3", "status-wifi-dot", "status-wifi-off", "status-gear", "status-battery-outline", "status-battery-low", "status-battery-critical", "status-plug", "status-bolt"]
+    function hasDay(artwork) { return dayAssets.indexOf(artwork) >= 0 }
+    function channel(hex, i) { return parseInt(hex.slice(i, i + 2), 16) / 255 }
+    function colorFor(role) {
+        const a = nightPalette[role], b = dayPalette[role], t = blend
+        return Qt.rgba(channel(a, 1) * (1-t) + channel(b, 1) * t,
+                       channel(a, 3) * (1-t) + channel(b, 3) * t,
+                       channel(a, 5) * (1-t) + channel(b, 5) * t, 1)
+    }
+    function projectColor(value) {
+        // Preserve configured night colors; map the two original status
+        // colors to their corresponding day roles, leaving custom ones alone.
+        const v = value.toUpperCase()
+        if (v === nightPalette.accent) return colorFor("accent")
+        if (v === nightPalette.amber) return colorFor("amber")
+        return value
+    }
+    readonly property real overlayOpacity: .78 * (1-blend) + .68 * blend
+}

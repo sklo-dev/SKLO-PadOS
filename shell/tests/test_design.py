@@ -14,6 +14,28 @@ H = A = HOME = APPS = None
 EXAMPLE = json.loads((SHELL / "config/shell.example.json").read_text())
 
 
+def palette(tone):
+    raw = re.search(r"readonly property var " + tone + r"Palette: \((\{.*?\})\)",
+                    qml("Theme"), re.S).group(1)
+    return json.loads(raw)
+
+
+def label_color(p):
+    value = p["color"]
+    m = re.fullmatch(r'panel\.theme\.colorFor\("(\w+)"\)', value)
+    return palette("night")[m.group(1)] if m else value.strip('"')
+
+
+def geometry(e):
+    # Compare SVG tree shape and all geometric attributes, ignoring
+    # only paint attributes permitted by the day-palette change.
+    paint = {"fill", "stroke", "stop-color", "stop-opacity",
+             "fill-opacity", "stroke-opacity"}
+    return (e.tag, {k: v for k,v in e.attrib.items() if k not in paint},
+            (e.text or "").strip(), [geometry(c) for c in e])
+
+
+
 def tree(e):
     return (e.tag.split("}")[-1], dict(e.attrib), (e.text or "").strip(),
             [tree(x) for x in e])
@@ -96,7 +118,7 @@ class DesignTests(unittest.TestCase):
             self.assert_art(name, [rect])
 
     def test_artwork_placement(self):
-        for component in ("Background", "StatusBar", "Home", "Apps", "Dock"):
+        for component in ("Background", "StatusBar", "Home", "Apps", "Dock", "Battery"):
             for line in qml(component).splitlines():
                 if "SvgArt {" not in line:
                     continue
@@ -109,10 +131,11 @@ class DesignTests(unittest.TestCase):
     def test_text_geometry(self):
         for component, reference in (
             ("Home", [x for x in HOME if x.tag.endswith("text")]),
-            ("Apps", [x for x in APPS if x.tag.endswith("text")]),
-            ("StatusBar", [H[6]]),
+            ("Apps", [x for x in APPS if x.tag.endswith("text") and x.get("y") != "29"]),
+            ("StatusBar", [x for x in APPS if x.tag.endswith("text") and x.get("y") == "29"]),
         ):
-            lines = [props(l) for l in qml(component).splitlines() if "SvgLabel {" in l]
+            lines = [props(l) for l in qml(component).splitlines()
+                     if "SvgLabel {" in l and 'text: "?"' not in l]
             self.assertEqual(len(lines), len(reference), component)
             for p, e in zip(lines, reference):
                 for key, attr, default in (
@@ -121,8 +144,98 @@ class DesignTests(unittest.TestCase):
                     ("tracking", "letter-spacing", "0"),
                 ):
                     self.assertEqual(float(p[key]), float(e.get(attr, default)))
-                self.assertEqual(p["color"].strip('"'), e.get("fill"))
+                self.assertEqual(label_color(p), e.get("fill"))
                 self.assertEqual(p["centered"], str(e.get("text-anchor") == "middle").lower())
+        # The old battery percentage is now a two-pass vector text label.
+        b = qml("Battery")
+        e = H[6]
+        self.assertIn(f'charging ? 415 : {e.get("x")}', b)
+        self.assertIn(f'charging ? 9 : {e.get("font-size")}', b)
+        self.assertIn(f'anchorX: battery.labelX; baselineY: {e.get("y")}; logicalSize: battery.labelSize; weight: {e.get("font-weight")}; tracking: 0; centered: true', b)
+        self.assertEqual(palette("night")["batteryFilledInk"], e.get("fill"))
+        self.assertIn('anchorX: battery.labelX - 396; baselineY: 10; logicalSize: battery.labelSize; weight: 750', b)
+        self.assertIn('text: panel.live.clock', qml("Home"))
+        self.assertIn('text: panel.live.date', qml("Home"))
+        self.assertIn('text: panel.live.clock; shown: panel.isApps', qml("StatusBar"))
+
+    def test_day_variants_geometry(self):
+        names = json.loads(re.search(r"readonly property var dayAssets: (\[.*?\])", qml("Theme")).group(1))
+        self.assertEqual(len(names), len(set(names)))
+        self.assertGreater(len(names), 30)
+        for name in names:
+            self.assertEqual(geometry(artwork(name)), geometry(artwork(name+"-day")), name)
+        for name in ("background", "weather-card", "calendar-card", "home-card", "projects-card",
+                     "dock-panel", "search-field", "status-battery-outline", "status-bolt"):
+            self.assertIn(name, names)
+        self.assertFalse(any(n.startswith(("app-", "dock-grid", "dock-house", "dock-sunburst",
+                                           "dock-prompt", "dock-folder", "dock-compass")) for n in names))
+
+    def test_day_battery_contrast_and_bolt_theme(self):
+        def luminance(color):
+            rgb = [int(color[i:i+2], 16)/255 for i in (1, 3, 5)]
+            linear = [c/12.92 if c <= .04045 else ((c+.055)/1.055)**2.4 for c in rgb]
+            return sum(c*w for c, w in zip(linear, (.2126, .7152, .0722)))
+        def contrast(a, b):
+            lo, hi = sorted((luminance(a), luminance(b)))
+            return (hi+.05)/(lo+.05)
+        d = palette("day")
+        background = "#C3DDD9"  # Darker than the top of the day sky.
+        # Icon strokes: 3:1. Small percentage text: 4.5:1.
+        for role in ("batteryFill", "lowFill", "criticalFill", "plug"):
+            self.assertGreaterEqual(contrast(d[role], background), 3, role)
+        for role in ("batteryFill", "lowFill", "criticalFill"):
+            self.assertGreaterEqual(contrast(d["batteryFilledInk"], d[role]), 4.5, role)
+        for name, role in (("status-battery-low-day", "lowFill"),
+                           ("status-battery-critical-day", "criticalFill"),
+                           ("status-plug-day", "plug")):
+            self.assertIn(d[role], {e.get("stroke") for e in artwork(name).iter()})
+        bolt = artwork("status-bolt-day")[0]
+        self.assertGreaterEqual(contrast(bolt.get("fill"), background), 4.5)
+        for role in ("batteryFill", "lowFill", "criticalFill"):
+            self.assertGreaterEqual(contrast(bolt.get("stroke"), d[role]), 4.5)
+        bolt_line = next(line for line in qml("Battery").splitlines() if 'artwork: "status-bolt"' in line)
+        self.assertIn("theme: battery.theme", bolt_line)
+
+    def test_clock_visibility(self):
+        self.assertIn("visible: opacity > 0", qml("SvgLabel"))
+        clock_line = next(line for line in qml("Home").splitlines() if "text: panel.live.clock" in line)
+        self.assertNotIn("shown:", clock_line)
+        self.assertIn('visible: root.screenName === "home"', qml("Main"))
+
+    def test_dynamic_status_original_geometry(self):
+        original = artwork("status-symbols")
+        group = original[0]
+        for name, indices in (
+            ("status-bell",[0]),("status-notification",[1]),("status-mail",[2,3]),
+            ("status-muted",[4]),("status-bt",[5]),("status-wifi-dot",[7]),
+            ("status-battery-outline",[8,9]),("status-gear",[10,11]),
+        ):
+            actual=artwork(name)[0]
+            self.assertEqual(actual.attrib, group.attrib, name)
+            self.assertEqual([tree(c) for c in actual], [tree(group[i]) for i in indices], name)
+            self.assertIn(f'artwork: "{name}"', qml("Battery") if "battery" in name else qml("StatusBar"))
+        expected = group[6].get("d").split(" M")
+        expected = [expected[0], *("M"+p for p in expected[1:])]
+        for i in range(1,4):
+            actual=artwork("status-wifi-"+str(i))[0]
+            self.assertEqual(actual.attrib,group.attrib)
+            self.assertEqual(actual[0].get("d"),expected[3-i])
+        self.assertIn("x: 396; y: 17; width: battery.fillWidth; height: 13", qml("Battery"))
+        self.assertIn("30 * Math.max(0, Math.min(100, dataState.percent)) / 100", qml("Battery"))
+
+    def test_day_palette_values(self):
+        d = palette("day")
+        for key, value in {"primary":"#14213A","muted":"#49596B","card":"#FAFCFC",
+                           "line":"#CBD6DB","accent":"#176353","accentSoft":"#DCEFE9"}.items():
+            self.assertEqual(d[key],value)
+        b = artwork("background-day")
+        colors = {e.get("stop-color") for e in b.iter() if e.get("stop-color")}
+        self.assertTrue({"#E6F1F1","#C3DDD9","#B3CCD3","#FFFFFF"} <= colors)
+        self.assertEqual(b[-1].get("fill"),"#86ADB3")
+        # No private bitmap, no font change, no extra status strip background.
+        self.assertEqual(EXAMPLE["font"],"Liberation Sans")
+        self.assertNotIn("Rectangle {",qml("StatusBar"))
+        self.assertNotIn("Увага",qml("Main")+qml("Home")+qml("StatusBar"))
 
     def test_tile_geometry(self):
         for component, rects in (
@@ -136,8 +249,10 @@ class DesignTests(unittest.TestCase):
                                  (r.get("x"), r.get("y"), r.get("width"), r.get("rx")))
 
     def test_overlay_and_toggle(self):
-        self.assertIn('x: 0; y: 44; width: 480; height: 512; color: "#0B1722"; opacity: .78',
+        self.assertIn('x: 0; y: 44; width: 480; height: 512; color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity',
                       qml("Apps"))
+        self.assertEqual(palette("night")["overlay"],"#0B1722")
+        self.assertIn("overlayOpacity: .78 * (1-blend) + .68 * blend",qml("Theme"))
         self.assertIn("x: 72; y: 565; width: 52; height: 58", qml("Dock"))
         self.assertIn('root.screenName === "home" ? "apps" : "home"', qml("Main"))
 

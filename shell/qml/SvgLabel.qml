@@ -9,6 +9,14 @@ Text {
     required property real tracking
     required property bool centered
     required property string typeface
+    property bool shown: true
+    property bool animateVisibility: true
+    opacity: shown ? 1 : 0
+    visible: opacity > 0
+    Behavior on opacity {
+        enabled: animateVisibility
+        NumberAnimation { duration: 180 }
+    }
     // SVG positions text by baseline. Double the nominal font size so that
     // the half-pixel size (11.5) is expressible by Qt's integer pixelSize.
     x: anchorX - (centered ? implicitWidth / 4 : 0)

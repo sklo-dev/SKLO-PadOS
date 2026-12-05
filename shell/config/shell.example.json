@@ -1,8 +1,14 @@
 {
   "font": "Liberation Sans",
-  "clock": "15:57",
-  "date": "Вівторок, 1 грудня",
-  "batteryPercent": 84,
+  "tone": "auto",
+  "day_lux": 40,
+  "night_lux": 10,
+  "hold_s": 20,
+  "status": {
+    "muted": true,
+    "notification": true,
+    "mail": true
+  },
   "weather": {
     "city": "Місто",
     "temperature": "+4°",
