@@ -182,6 +182,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
         from PySide6.QtCore import QObject, QTimer, QUrl, Qt
         from PySide6.QtGui import QGuiApplication, QFontDatabase
         from PySide6.QtQuick import QQuickView
+        from polling import SourcePoller
     except ImportError as error:
         print(f"Помилка: потрібні PySide6 та Qt Quick: {error}", file=sys.stderr)
         return 1
@@ -192,8 +193,9 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
         return 1
     sources = Sources(fake_root if fake_root is not None else Path("/"))
     tone = Tone(tone_override or config["tone"], config["day_lux"], config["night_lux"], config["hold_s"])
-    live = {**clock_data(), "battery": sources.battery(), "wifi": sources.wifi(),
-            "bluetooth": sources.bluetooth(), "tone": tone.update(sources.lux() if tone.mode == "auto" else None)}
+    live = {**clock_data(), "battery": {"state": "unknown", "percent": -1, "severity": "normal"},
+            "wifi": {"state": "unknown", "arcs": 0}, "bluetooth": "unknown",
+            "tone": tone.mode if tone.mode != "auto" else "night"}
     view = QQuickView()
     view.setFlags(Qt.WindowType.FramelessWindowHint)
     view.setTitle("SKLO Pad OS")
@@ -219,14 +221,30 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
         print("Помилка: QML не завантажено", file=sys.stderr)
         return 1
 
-    if screenshot is None:
-        root = view.rootObject()
-        timers = []
+    root = view.rootObject()
+    poller = SourcePoller(sources, view)
+    app.aboutToQuit.connect(poller.stop)
+    initial_ready = False
 
-        def update(values):
-            if any(live.get(k) != v for k, v in values.items()):
-                live.update(values)
-                root.setProperty("live", dict(live))
+    def update(values):
+        if any(live.get(k) != v for k, v in values.items()):
+            live.update(values)
+            root.setProperty("live", dict(live))
+
+    def received(values):
+        nonlocal initial_ready
+        if "lux" in values:
+            values["tone"] = tone.update(values.pop("lux"))
+        update(values)
+        initial_ready = True
+
+    poller.result.connect(received)
+    poller.failed.connect(lambda message: print(f"Помилка джерела: {message}", file=sys.stderr))
+    initial_sources = ("battery", "wifi", "bluetooth") + (("lux",) if tone.mode == "auto" else ())
+    poller.request(initial_sources)
+
+    if screenshot is None:
+        timers = []
 
         # Single-shot aligned to the next wall-clock second; a minute
         # rollover and system clock change are reflected without accumulation.
@@ -247,12 +265,15 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
             timer.start()
             timers.append(timer)
 
-        poll(12000, lambda: update({"battery": sources.battery(), "wifi": sources.wifi()}))
-        poll(30000, lambda: update({"bluetooth": sources.bluetooth()}))
+        poll(12000, lambda: poller.request(("battery", "wifi")))
+        poll(30000, lambda: poller.request(("bluetooth",)))
         if tone.mode == "auto":
-            poll(2000, lambda: update({"tone": tone.update(sources.lux())}))
+            poll(2000, lambda: poller.request(("lux",)))
         view.showFullScreen()
-        return app.exec()
+        try:
+            return app.exec()
+        finally:
+            poller.stop()
 
     # QML Image loads synchronously. Still wait for exposure/rendering, and
     # require all SVGs ready (including the hidden screen) before saving.
@@ -265,11 +286,11 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
         attempts += 1
         root = view.rootObject()
         assets = [obj for obj in root.findChildren(QObject) if obj.objectName() == "svgAsset"]
-        if not view.isExposed() or not assets or not all(obj.property("ready") for obj in assets):
+        if not initial_ready or not view.isExposed() or not assets or not all(obj.property("ready") for obj in assets):
             if attempts < 50:
                 QTimer.singleShot(100, capture)
                 return
-            print("Помилка: SVG-ресурси або вікно не готові", file=sys.stderr)
+            print("Помилка: джерела, SVG-ресурси або вікно не готові", file=sys.stderr)
             app.exit(1)
             return
         if warnings:
@@ -294,7 +315,10 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
         app.exit(0)
 
     QTimer.singleShot(200, capture)
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        poller.stop()
 
 
 def main(argv=None):

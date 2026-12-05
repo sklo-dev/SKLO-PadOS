@@ -9,9 +9,7 @@ Item {
     required property var theme
     required property real renderScale
     required property var live
-    property bool active: true
-    property bool animate: true
-    SvgLabel { anchorX: 240; baselineY: 105; logicalSize: 86; weight: 800; tracking: -5; centered: true; color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: panel.live.clock; shown: panel.active; animateVisibility: panel.animate }
+    SvgLabel { anchorX: 240; baselineY: 105; logicalSize: 86; weight: 800; tracking: -5; centered: true; color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: panel.live.clock }
     SvgLabel { anchorX: 240; baselineY: 131; logicalSize: 17; weight: 400; tracking: 0; centered: true; color: panel.theme.colorFor("date"); typeface: panel.settings.font; text: panel.live.date }
     SvgArt { x: 15; y: 152; width: 220; height: 130; artwork: "weather-card"; renderScale: panel.renderScale; theme: panel.theme }
     SvgLabel { anchorX: 32; baselineY: 179; logicalSize: 13; weight: 400; tracking: 0; centered: false; color: panel.theme.colorFor("city"); typeface: panel.settings.font; text: panel.settings.weather.city }

@@ -46,7 +46,7 @@ Item {
             color: battery.theme.colorFor("batteryFilledInk"); typeface: battery.typeface; text: battery.labelText
         }
     }
-    SvgArt { x: 395; y: 16; width: 10; height: 15; artwork: "status-bolt"; renderScale: battery.renderScale; visible: battery.charging }
+    SvgArt { x: 395; y: 16; width: 10; height: 15; artwork: "status-bolt"; renderScale: battery.renderScale; theme: battery.theme; visible: battery.charging }
     Accessible.role: Accessible.StaticText
     Accessible.name: battery.plugged ? "Живлення від мережі" : battery.charging ? "Заряджається, " + battery.labelText : "Батарея, " + battery.labelText
 }

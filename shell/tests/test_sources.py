@@ -5,10 +5,11 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SHELL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SHELL))
-from sources import Sources, Tone, clock_data
+from sources import Sources, Tone, clock_data, entries
 
 
 class Fixture(unittest.TestCase):
@@ -94,6 +95,43 @@ class Fixture(unittest.TestCase):
         self.put("sys/class/power_supply/another/type","Battery")
         self.assertEqual(self.sources.battery()["state"],"unknown")
 
+    def test_tablet_battery_with_hid_device_battery(self):
+        expected = self.battery(84, "Discharging", 0)
+        for key, value in {"type": "Battery", "scope": "Device", "capacity": 10,
+                           "status": "Discharging"}.items():
+            self.put("sys/class/power_supply/hid-keyboard-battery/" + key, value)
+        # Both older batteries (no scope) and explicit System are supported.
+        self.assertEqual(self.sources.battery(), expected)
+        scope = self.put("sys/class/power_supply/test-battery/scope", "System")
+        self.assertEqual(self.sources.battery(), expected)
+        scope.write_text("unexpected")
+        self.assertEqual(self.sources.battery()["state"], "unknown")
+
+    def test_unreadable_scope_is_unknown(self):
+        self.battery(84, "Discharging", 0)
+        original = Path.read_text
+        def read(path, *args, **kwargs):
+            if path.name == "scope":
+                raise PermissionError("scope")
+            return original(path, *args, **kwargs)
+        with patch.object(Path, "read_text", read):
+            self.assertEqual(self.sources.battery()["state"], "unknown")
+
+    def test_directory_errors_are_not_absence(self):
+        for error in (PermissionError("denied"), OSError("I/O error"), NotADirectoryError("not a directory")):
+            with self.subTest(error=type(error).__name__), patch.object(Path, "iterdir", side_effect=error):
+                with self.assertRaises(type(error)):
+                    entries(self.root)
+                self.assertEqual(self.sources.battery()["state"], "unknown")
+                self.assertEqual(self.sources.wifi()["state"], "unknown")
+                self.assertEqual(self.sources.bluetooth(), "unknown")
+                self.assertIsNone(self.sources.lux())
+        with patch.object(Path, "iterdir", side_effect=FileNotFoundError("missing")):
+            self.assertEqual(entries(self.root), [])
+            self.assertEqual(self.sources.bluetooth(), "absent")
+        (self.root / "sys/class/rfkill").mkdir(parents=True)
+        self.assertEqual(self.sources.bluetooth(), "absent")
+
     def test_full_without_charger_device(self):
         import shutil
         self.battery(100,"Full",0)
@@ -125,6 +163,11 @@ class Fixture(unittest.TestCase):
         (self.root/"proc/net/wireless").unlink()
         self.assertEqual(self.sources.wifi()["state"],"unknown")
 
+    def test_wifi_up_without_matching_wireless_line(self):
+        self.wifi("up", 70)
+        self.put("proc/net/wireless", "Inter-| sta\nother0: 0000 70. -30. -95.\n")
+        self.assertEqual(self.sources.wifi(), dict(state="unknown", arcs=0))
+
     def test_bluetooth_states(self):
         self.assertEqual(self.sources.bluetooth(),"absent")
         for soft,hard,result in [(1,0,"off"),(0,1,"off"),(1,1,"off"),(0,0,"on"),(0,"bad","unknown")]:
@@ -138,6 +181,40 @@ class Fixture(unittest.TestCase):
         self.put("sys/class/rfkill/rfkill1/soft",0)
         self.put("sys/class/rfkill/rfkill1/hard",0)
         self.assertEqual(self.sources.bluetooth(),"absent")
+
+    def test_multiple_bluetooth_radios(self):
+        self.radio(1, 0)
+        self.put("sys/class/rfkill/rfkill2/type", "bluetooth")
+        for soft, hard, expected in ((1, 0, "off"), (0, 0, "on"), (0, "bad", "unknown")):
+            with self.subTest(soft=soft, hard=hard):
+                self.put("sys/class/rfkill/rfkill2/soft", soft)
+                self.put("sys/class/rfkill/rfkill2/hard", hard)
+                self.assertEqual(self.sources.bluetooth(), expected)
+        self.radio(0, 0)
+        self.assertEqual(self.sources.bluetooth(), "on")
+        self.radio(1, 0)
+        self.put("sys/class/rfkill/rfkill2/hard", 1)
+        self.put("sys/class/rfkill/rfkill-unclassified/type", "")
+        (self.root / "sys/class/rfkill/rfkill-unclassified/type").unlink()
+        self.assertEqual(self.sources.bluetooth(), "unknown")
+
+    def test_multiple_iio_sensors_and_invalid_ranges(self):
+        prefix = "sys/bus/iio/devices/iio:device17/"
+        self.put(prefix + "in_illuminance_raw", 40000)
+        self.put(prefix + "in_illuminance_scale", .001)
+        # Other IIO sensor types do not make the ALS ambiguous.
+        self.put("sys/bus/iio/devices/iio:device2/in_accel_x_raw", 1)
+        self.assertEqual(self.sources.lux(), 40)
+        for raw, scale in ((-1, .001), (1, 0), (1e308, 1e308)):
+            with self.subTest(raw=raw, scale=scale):
+                self.put(prefix + "in_illuminance_raw", raw)
+                self.put(prefix + "in_illuminance_scale", scale)
+                self.assertIsNone(self.sources.lux())
+        self.put(prefix + "in_illuminance_raw", 40000)
+        self.put(prefix + "in_illuminance_scale", .001)
+        self.put("sys/bus/iio/devices/iio:device8/in_illuminance_raw", 100)
+        self.put("sys/bus/iio/devices/iio:device8/in_illuminance_scale", 1)
+        self.assertIsNone(self.sources.lux())
 
     def test_lux_scaled_and_missing(self):
         self.assertIsNone(self.sources.lux())

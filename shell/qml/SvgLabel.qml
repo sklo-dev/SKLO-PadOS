@@ -12,6 +12,7 @@ Text {
     property bool shown: true
     property bool animateVisibility: true
     opacity: shown ? 1 : 0
+    visible: opacity > 0
     Behavior on opacity {
         enabled: animateVisibility
         NumberAnimation { duration: 180 }

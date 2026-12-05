@@ -7,10 +7,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SHELL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SHELL))
-from main import ConfigError, load_config, validate_config
+from main import ConfigError, load_config, validate_config, main, parser
 
 
 class ConfigTests(unittest.TestCase):
@@ -126,6 +127,26 @@ class ConfigTests(unittest.TestCase):
             result = subprocess.run(command + [str(path)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 2)
             self.assertIn("Помилка налаштувань:", result.stderr)
+
+    def test_cli_tone_and_fake_root_forwarded(self):
+        config = SHELL / "config/shell.example.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            for tone in ("day", "night"):
+                with self.subTest(tone=tone), patch("main.run_qt", return_value=0) as run:
+                    self.assertEqual(main(["--config", str(config), "--tone", tone,
+                                           "--fake-root", tmp, "--screen", "apps"]), 0)
+                    args = run.call_args.args
+                    self.assertEqual(args[1:], ("apps", None, Path(tmp), tone))
+            with patch("main.run_qt") as run, patch("sys.stderr"):
+                self.assertEqual(main(["--config", str(config), "--fake-root", str(Path(tmp)/"missing")]), 2)
+                run.assert_not_called()
+                invalid = Path(tmp)/"file"
+                invalid.write_text("file")
+                self.assertEqual(main(["--config", str(config), "--fake-root", str(invalid)]), 2)
+                run.assert_not_called()
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as result:
+            parser().parse_args(["--config", str(config), "--tone", "auto"])
+        self.assertEqual(result.exception.code, 2)
 
 
 if __name__ == "__main__":

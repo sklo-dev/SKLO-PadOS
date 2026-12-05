@@ -29,9 +29,7 @@ Item {
             theme: palette
             renderScale: root.rasterScale
             live: root.live
-            active: root.screenName === "home"
-            animate: root.animate
-            visible: active
+            visible: root.screenName === "home"
         }
         Apps {
             settings: root.settings

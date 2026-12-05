@@ -54,7 +54,7 @@ QtObject {
     "card": "#FAFCFC",
     "line": "#CBD6DB"
 })
-    readonly property var dayAssets: ["background", "weather-card", "calendar-card", "home-card", "projects-card", "weather-symbol", "calendar-details", "home-chevron", "projects-chevron", "dock-panel", "dock-divider", "search-field", "page-indicator", "indicator-1", "indicator-2", "indicator-3", "indicator-4", "project-tile-1", "project-tile-2", "project-tile-3", "project-tile-4", "status-bell", "status-notification", "status-mail", "status-muted", "status-sound", "status-bt", "status-bt-off", "status-wifi-1", "status-wifi-2", "status-wifi-3", "status-wifi-dot", "status-wifi-off", "status-gear", "status-battery-outline", "status-battery-low", "status-battery-critical", "status-plug"]
+    readonly property var dayAssets: ["background", "weather-card", "calendar-card", "home-card", "projects-card", "weather-symbol", "calendar-details", "home-chevron", "projects-chevron", "dock-panel", "dock-divider", "search-field", "page-indicator", "indicator-1", "indicator-2", "indicator-3", "indicator-4", "project-tile-1", "project-tile-2", "project-tile-3", "project-tile-4", "status-bell", "status-notification", "status-mail", "status-muted", "status-sound", "status-bt", "status-bt-off", "status-wifi-1", "status-wifi-2", "status-wifi-3", "status-wifi-dot", "status-wifi-off", "status-gear", "status-battery-outline", "status-battery-low", "status-battery-critical", "status-plug", "status-bolt"]
     function hasDay(artwork) { return dayAssets.indexOf(artwork) >= 0 }
     function channel(hex, i) { return parseInt(hex.slice(i, i + 2), 16) / 255 }
     function colorFor(role) {

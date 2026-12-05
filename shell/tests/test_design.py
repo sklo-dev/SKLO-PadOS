@@ -165,10 +165,42 @@ class DesignTests(unittest.TestCase):
         for name in names:
             self.assertEqual(geometry(artwork(name)), geometry(artwork(name+"-day")), name)
         for name in ("background", "weather-card", "calendar-card", "home-card", "projects-card",
-                     "dock-panel", "search-field", "status-battery-outline"):
+                     "dock-panel", "search-field", "status-battery-outline", "status-bolt"):
             self.assertIn(name, names)
         self.assertFalse(any(n.startswith(("app-", "dock-grid", "dock-house", "dock-sunburst",
                                            "dock-prompt", "dock-folder", "dock-compass")) for n in names))
+
+    def test_day_battery_contrast_and_bolt_theme(self):
+        def luminance(color):
+            rgb = [int(color[i:i+2], 16)/255 for i in (1, 3, 5)]
+            linear = [c/12.92 if c <= .04045 else ((c+.055)/1.055)**2.4 for c in rgb]
+            return sum(c*w for c, w in zip(linear, (.2126, .7152, .0722)))
+        def contrast(a, b):
+            lo, hi = sorted((luminance(a), luminance(b)))
+            return (hi+.05)/(lo+.05)
+        d = palette("day")
+        background = "#C3DDD9"  # Darker than the top of the day sky.
+        # Icon strokes: 3:1. Small percentage text: 4.5:1.
+        for role in ("batteryFill", "lowFill", "criticalFill", "plug"):
+            self.assertGreaterEqual(contrast(d[role], background), 3, role)
+        for role in ("batteryFill", "lowFill", "criticalFill"):
+            self.assertGreaterEqual(contrast(d["batteryFilledInk"], d[role]), 4.5, role)
+        for name, role in (("status-battery-low-day", "lowFill"),
+                           ("status-battery-critical-day", "criticalFill"),
+                           ("status-plug-day", "plug")):
+            self.assertIn(d[role], {e.get("stroke") for e in artwork(name).iter()})
+        bolt = artwork("status-bolt-day")[0]
+        self.assertGreaterEqual(contrast(bolt.get("fill"), background), 4.5)
+        for role in ("batteryFill", "lowFill", "criticalFill"):
+            self.assertGreaterEqual(contrast(bolt.get("stroke"), d[role]), 4.5)
+        bolt_line = next(line for line in qml("Battery").splitlines() if 'artwork: "status-bolt"' in line)
+        self.assertIn("theme: battery.theme", bolt_line)
+
+    def test_clock_visibility(self):
+        self.assertIn("visible: opacity > 0", qml("SvgLabel"))
+        clock_line = next(line for line in qml("Home").splitlines() if "text: panel.live.clock" in line)
+        self.assertNotIn("shown:", clock_line)
+        self.assertIn('visible: root.screenName === "home"', qml("Main"))
 
     def test_dynamic_status_original_geometry(self):
         original = artwork("status-symbols")

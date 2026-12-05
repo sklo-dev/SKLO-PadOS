@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Read-only, injectable Linux data sources and light hysteresis (no Qt)."""
 from datetime import datetime
+from fnmatch import fnmatchcase
 import math
 from pathlib import Path
 import time
@@ -43,8 +44,10 @@ def floating(path):
 
 def entries(path, pattern="*"):
     try:
-        return sorted(path.glob(pattern))
-    except OSError:
+        # glob may suppress directory errors. Only a missing directory means
+        # absent; callers map all other OSError to an unknown sample.
+        return sorted(p for p in path.iterdir() if fnmatchcase(p.name, pattern))
+    except FileNotFoundError:
         return []
 
 
@@ -63,9 +66,23 @@ class Sources:
         unknown = {"state": "unknown", "percent": -1, "severity": "normal"}
         batteries, chargers = [], []
         unreadable_type = False
-        for p in entries(self.root / "sys/class/power_supply"):
+        try:
+            devices = entries(self.root / "sys/class/power_supply")
+        except OSError:
+            return unknown
+        for p in devices:
             kind = text(p / "type")
             if kind == "Battery":
+                try:
+                    scope = (p / "scope").read_text(encoding="utf-8").strip()
+                except FileNotFoundError:
+                    scope = None  # Older system batteries have no scope.
+                except (OSError, UnicodeError):
+                    return unknown
+                if scope == "Device":
+                    continue  # Bluetooth/HID accessory, not the tablet.
+                if scope not in (None, "System"):
+                    return unknown
                 batteries.append(p)
             elif kind in ("USB", "Mains"):
                 chargers.append(p)
@@ -95,8 +112,11 @@ class Sources:
 
     def wifi(self):
         unknown = {"state": "unknown", "arcs": 0}
-        devices = [p for p in entries(self.root / "sys/class/net")
-                   if exists(p / "wireless")]
+        try:
+            devices = [p for p in entries(self.root / "sys/class/net")
+                       if exists(p / "wireless")]
+        except OSError:
+            return unknown
         if not devices:
             return unknown
         device = devices[0]
@@ -124,8 +144,11 @@ class Sources:
         return unknown
 
     def bluetooth(self):
-        kinds = [(p, text(p / "type"))
-                 for p in entries(self.root / "sys/class/rfkill", "rfkill*")]
+        try:
+            kinds = [(p, text(p / "type"))
+                     for p in entries(self.root / "sys/class/rfkill", "rfkill*")]
+        except OSError:
+            return "unknown"
         radios = [p for p, kind in kinds if kind == "bluetooth"]
         if not radios:
             return "unknown" if any(kind is None for _, kind in kinds) else "absent"
@@ -138,8 +161,11 @@ class Sources:
         return "unknown"
 
     def lux(self):
-        devices = [p for p in entries(self.root / "sys/bus/iio/devices", "iio:device*")
-                   if exists(p / "in_illuminance_raw") and exists(p / "in_illuminance_scale")]
+        try:
+            devices = [p for p in entries(self.root / "sys/bus/iio/devices", "iio:device*")
+                       if exists(p / "in_illuminance_raw") and exists(p / "in_illuminance_scale")]
+        except OSError:
+            return None
         if len(devices) != 1:
             return None
         raw = floating(devices[0] / "in_illuminance_raw")
