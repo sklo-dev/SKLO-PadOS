@@ -1,0 +1,759 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Read-only multitouch protocol B recognizer for the Mi Pad 2."""
+import argparse
+from dataclasses import dataclass
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import select
+import struct
+import subprocess
+import sys
+import time
+
+SENSOR = "FTSC1000:00 2808:509C"
+EVENT = struct.Struct("llHHi")
+EV_SYN, EV_ABS = 0, 3
+SYN_REPORT, SYN_DROPPED = 0, 3
+ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 47, 53, 54, 57
+DIRECTIONS = ("left", "right", "up", "down")
+ACTION_KEYS = {"tap2", *(f"swipe{n}_{d}" for n in (3, 4) for d in DIRECTIONS)}
+DEFAULTS = {
+    "tap_start_ms": 100, "tap_duration_ms": 200, "tap_move_mm": 3,
+    "swipe_start_ms": 150, "swipe_duration_ms": 1000,
+    "swipe_distance_px": 80, "swipe_angle_deg": 30,
+    "swipe_direction_mm": 8, "swipe_turn_angle_deg": 35,
+    "swipe_reverse_mm": 3, "swipe_release_ms": 80, "swipe_release_mm": 8,
+    "swipe_each_fraction": 0.5,
+    "width_mm": 120, "height_mm": 160,
+}
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ConfigError("повторний ключ JSON")
+        result[key] = value
+    return result
+
+
+def invalid_constant(_):
+    raise ConfigError("неприпустима числова константа JSON")
+
+
+def keys(value, allowed, required=()):
+    if not isinstance(value, dict):
+        raise ConfigError("очікується об'єкт JSON")
+    if set(value) - set(allowed):
+        raise ConfigError("невідомий ключ налаштувань")
+    if set(required) - set(value):
+        raise ConfigError("відсутнє обов'язкове поле")
+    return value
+
+
+def number(value, lower, upper):
+    if (type(value) not in (int, float) or not lower <= value <= upper
+            or not math.isfinite(value)):
+        raise ConfigError("числовий поріг поза допустимими межами")
+    return value
+
+
+def load_config(path):
+    try:
+        with open(path, encoding="utf-8") as file:
+            cfg = json.load(file, object_pairs_hook=unique_pairs,
+                            parse_constant=invalid_constant)
+    except ConfigError:
+        raise
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        raise ConfigError("не вдалося прочитати коректний JSON") from None
+    keys(cfg, {"thresholds", "actions", "output", "seat"}, {"actions"})
+    limits = {
+        "tap_start_ms": (1, 1000), "tap_duration_ms": (1, 2000),
+        "tap_move_mm": (0.1, 20), "swipe_start_ms": (1, 1000),
+        "swipe_duration_ms": (1, 5000), "swipe_distance_px": (1, 2000),
+        "swipe_angle_deg": (1, 44), "swipe_each_fraction": (0.1, 1),
+        "swipe_direction_mm": (1, 40), "swipe_turn_angle_deg": (1, 60),
+        "swipe_reverse_mm": (0.1, 20), "swipe_release_ms": (1, 200),
+        "swipe_release_mm": (0.1, 40),
+        "width_mm": (1, 1000), "height_mm": (1, 1000),
+    }
+    thresholds = DEFAULTS | keys(cfg.get("thresholds", {}), DEFAULTS)
+    for k, v in thresholds.items():
+        number(v, *limits[k])
+    if (thresholds["tap_start_ms"] > thresholds["tap_duration_ms"]
+            or thresholds["swipe_start_ms"] > thresholds["swipe_duration_ms"]):
+        raise ConfigError("інтервал початку більший за тривалість жесту")
+    actions = keys(cfg["actions"], ACTION_KEYS)
+    for name, action in actions.items():
+        if (not isinstance(action, str) or not action.strip()
+                or any(ord(c) < 32 or ord(c) == 127 for c in action)):
+            raise ConfigError("дія має бути непорожнім однорядковим рядком")
+        if action == "rightclick" and name != "tap2":
+            raise ConfigError("rightclick допустимий лише для tap2")
+    output, seat = cfg.get("output", "DSI-1"), cfg.get("seat", "seat0")
+    for value in (output, seat):
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
+            raise ConfigError("неприпустиме ім'я виходу або seat")
+    return {"thresholds": thresholds, "actions": actions,
+            "output": output, "seat": seat}
+
+
+@dataclass(frozen=True)
+class Axes:
+    xmin: int
+    xmax: int
+    ymin: int
+    ymax: int
+
+    def normalized(self, p):
+        x, y = p
+        if not (self.xmin <= x <= self.xmax and self.ymin <= y <= self.ymax):
+            raise ValueError("outside axis")
+        return ((x - self.xmin) / (self.xmax - self.xmin),
+                (y - self.ymin) / (self.ymax - self.ymin))
+
+
+@dataclass(frozen=True)
+class Geometry:
+    x: int
+    y: int
+    width: int
+    height: int
+    scale: float
+    transform: str
+
+    def point(self, p):
+        """Map physical normalized sensor point to output-local logical point.
+        Inverse of the physical display rotation, in screen coordinates.
+        Sway's rect is already transformed and divided by scale.
+        """
+        x, y = p
+        if self.transform == "90":
+            x, y = 1 - y, x
+        elif self.transform == "180":
+            x, y = 1 - x, 1 - y
+        elif self.transform == "270":
+            x, y = y, 1 - x
+        elif self.transform != "normal":
+            raise ValueError("unsupported transform")
+        return x * self.width, y * self.height
+
+    def cursor(self, p):
+        x, y = self.point(p)
+        return (self.x + min(self.width - 1, max(0, round(x))),
+                self.y + min(self.height - 1, max(0, round(y))))
+
+
+def parse_geometry(data, output):
+    if not isinstance(data, list):
+        raise ValueError("outputs")
+    matches = [o for o in data if isinstance(o, dict)
+               and o.get("name") == output and o.get("active") is True]
+    if len(matches) != 1:
+        raise ValueError("output absent or ambiguous")
+    o = matches[0]
+    rect = o.get("rect")
+    if not isinstance(rect, dict):
+        raise ValueError("rect")
+    values = [rect.get(k) for k in ("x", "y", "width", "height")]
+    if (any(type(v) is not int for v in values)
+            or not 0 < values[2] <= 32768 or not 0 < values[3] <= 32768):
+        raise ValueError("rect")
+    scale, transform = o.get("scale"), o.get("transform")
+    if (type(scale) not in (int, float) or not 0 < scale <= 16
+            or not math.isfinite(scale)
+            or transform not in ("normal", "90", "180", "270")):
+        raise ValueError("scale or transform")
+    return Geometry(*values, scale, transform)
+
+
+def delta(a, b):
+    return b[0] - a[0], b[1] - a[1]
+
+
+def mean(points):
+    return tuple(sum(p[i] for p in points) / len(points) for i in (0, 1))
+
+
+def length(v):
+    return math.hypot(*v)
+
+
+def direction(v):
+    return ("right" if v[0] > 0 else "left") if abs(v[0]) >= abs(v[1]) else (
+        "down" if v[1] > 0 else "up")
+
+
+def aligned(v, axis, cos_min):
+    n, m = length(v), length(axis)
+    return n > 0 and m > 0 and (v[0]*axis[0] + v[1]*axis[1]) >= n*m*cos_min
+
+
+@dataclass
+class Contact:
+    started: int
+    start: tuple
+    current: tuple
+    max_mm: float = 0
+    first_direction: tuple | None = None
+    projection_max: float = 0
+    reversed_or_turned: bool = False
+
+
+@dataclass(frozen=True)
+class Candidate:
+    count: int
+    starts: tuple
+    ends: tuple
+    tap: bool = False
+
+
+class Recognizer:
+    """One cycle, from first contact until all contacts are lifted.
+
+    Reject replacements, additional contacts after a lift, lack of simultaneity,
+    and ambiguous directions; no decision before all contacts are up.
+    """
+    def __init__(self, cfg, verbose=False, logger=log):
+        self.t = cfg["thresholds"]
+        self.verbose, self.log = verbose, logger
+        self.reset()
+
+    def reset(self, blocked=False):
+        self.blocked = blocked
+        self.contacts = {}
+        self.previous = set()
+        self.first = None
+        self.first_lift = None
+        self.lift_points = {}
+        self.peak = 0
+        self.invalid = False
+        self.last = None
+
+    def reject(self, reason):
+        if self.verbose:
+            self.log("відкинуто: " + reason)
+
+    def mm(self, a, b):
+        dx, dy = delta(a, b)
+        return math.hypot(dx*self.t["width_mm"], dy*self.t["height_mm"])
+
+    def frame(self, now, active, ended, bad=False):
+        """active/ended: (slot, tracking id) -> normalized (x,y)."""
+        if self.last is not None and now < self.last:
+            self.reset(blocked=bool(active))
+            self.reject("час подій змінився")
+            return None
+        self.last = now
+        if self.blocked:
+            if not active:
+                self.reset()
+            return None
+        if self.first is None:
+            if not active:
+                return None
+            self.first = now
+        if bad or len({key[1] for key in active}) != len(active):
+            self.invalid = True
+        current = set(active)
+        new, lifted = current - self.previous, self.previous - current
+        if (new and lifted) or (new and self.first_lift is not None):
+            self.invalid = True
+        # Only the initial touchdown of a contact may create its identity.
+        for key in new:
+            if key in self.contacts:
+                self.invalid = True
+            else:
+                self.contacts[key] = Contact(now, active[key], active[key])
+        # Include final positions from the frame that lifts a finger.
+        for key, p in (active | ended).items():
+            c = self.contacts.get(key)
+            if c is None:
+                self.invalid = True
+                continue
+            c.current = p
+            c.max_mm = max(c.max_mm, self.mm(c.start, p))
+            # Retain only a few aggregate motion values, not the trajectory.
+            # A large change of direction or a substantial reversal is
+            # ambiguous even if the final displacement looks like a swipe.
+            dx, dy = delta(c.start, p)
+            v = (dx*self.t["width_mm"], dy*self.t["height_mm"])
+            if c.first_direction is None and length(v) >= self.t["swipe_direction_mm"]:
+                c.first_direction = v
+            if c.first_direction is not None:
+                axis = c.first_direction
+                projection = (v[0]*axis[0] + v[1]*axis[1])/length(axis)
+                if (length(v) >= self.t["swipe_direction_mm"] and
+                        not aligned(v, axis, math.cos(math.radians(self.t["swipe_turn_angle_deg"])))):
+                    c.reversed_or_turned = True
+                if c.projection_max - projection > self.t["swipe_reverse_mm"]:
+                    c.reversed_or_turned = True
+                c.projection_max = max(c.projection_max, projection)
+        self.peak = max(self.peak, len(current))
+        if len(self.contacts) > 4:
+            self.invalid = True
+        # Starting after existing fingers already moved is not a shared swipe.
+        if new and any(self.contacts[k].max_mm >= self.t["swipe_direction_mm"]
+                       for k in self.previous if k in self.contacts):
+            self.invalid = True
+        if lifted and self.first_lift is None:
+            self.first_lift = now
+            self.lift_points = {k: c.current for k, c in self.contacts.items()}
+        if self.first_lift is not None and len(self.contacts) > 2:
+            # The swipe distance must already be reached at the first lift.
+            # Allow brief coasting in that direction as the others lift.
+            if now - self.first_lift > self.t["swipe_release_ms"]*1000:
+                self.invalid = True
+            for k, c in self.contacts.items():
+                p = self.lift_points[k]
+                dx, dy = delta(p, c.current)
+                coast = (dx*self.t["width_mm"], dy*self.t["height_mm"])
+                dx, dy = delta(c.start, p)
+                axis = (dx*self.t["width_mm"], dy*self.t["height_mm"])
+                if (length(coast) > self.t["swipe_release_mm"]
+                        or (length(coast) > self.t["swipe_reverse_mm"]
+                            and not aligned(coast, axis, math.cos(math.radians(
+                                self.t["swipe_turn_angle_deg"]))))):
+                    self.invalid = True
+        if self.invalid:
+            # Drop the entire ambiguous cycle, including its accumulated
+            # contact identities. Do not retain an unbounded invalid history.
+            self.reset(blocked=bool(current))
+            self.reject("неоднозначна кількість або послідовність контактів")
+            return None
+        self.previous = current
+        if current:
+            return None
+        result = self.finish(now)
+        self.reset()
+        return result
+
+    def finish(self, now):
+        count = len(self.contacts)
+        if self.invalid or count not in (2, 3, 4) or self.peak != count or self.first_lift is None:
+            self.reject("неоднозначна кількість або послідовність контактів")
+            return None
+        duration = now - self.first
+        start_span = max(c.started for c in self.contacts.values()) - self.first
+        starts = tuple(c.start for c in self.contacts.values())
+        ends = tuple(self.lift_points[k] for k in self.contacts)
+        if count == 2:
+            if (start_span <= self.t["tap_start_ms"]*1000
+                    and duration <= self.t["tap_duration_ms"]*1000
+                    and all(c.max_mm <= self.t["tap_move_mm"] + 1e-9 for c in self.contacts.values())):
+                return Candidate(count, starts, ends, True)
+            self.reject("двопальцевий дотик задовгий, несинхронний або з рухом")
+            return None
+        if (start_span > self.t["swipe_start_ms"]*1000
+                or duration > self.t["swipe_duration_ms"]*1000):
+            self.reject("свайп задовгий або несинхронний")
+            return None
+        # Reject opposing/mixed directions before querying the compositor.
+        # Positive scale and rotation preserve opposite directions.
+        vectors = [((b[0]-a[0])*self.t["width_mm"],
+                    (b[1]-a[1])*self.t["height_mm"]) for a, b in zip(starts, ends)]
+        avg = mean(vectors)
+        cos_min = math.cos(math.radians(self.t["swipe_angle_deg"]))
+        if (any(c.reversed_or_turned for c in self.contacts.values())
+                or not all(aligned(v, avg, cos_min) for v in vectors)):
+            self.reject("різні напрямки руху")
+            return None
+        return Candidate(count, starts, ends)
+
+
+@dataclass
+class Slot:
+    tracking: int = -1
+    x: int | None = None
+    y: int | None = None
+
+
+class EventStream:
+    """Decode native struct input_event; dispatch only complete SYN_REPORTs.
+
+    After a dropped frame, the caller drains and snapshots the device before
+    resuming. No partial data or already-held contacts can become a gesture.
+    """
+    def __init__(self, axes, low, high, recognizer, callback):
+        self.axes, self.low, self.high = axes, low, high
+        self.recognizer, self.callback = recognizer, callback
+        self.resync(low, {i: Slot() for i in range(low, high+1)})
+
+    def resync(self, slot, slots):
+        self.slot, self.slots = slot, slots
+        self.previous = {}
+        self.recognizer.reset(blocked=any(v.tracking >= 0 for v in slots.values()))
+        self.buffer = b""
+        self.dropped = False
+        self.needs_snapshot = False
+        self.changed = set()
+        self.bad = False
+
+    def feed(self, data):
+        self.buffer += data
+        offset = 0
+        while len(self.buffer) - offset >= EVENT.size:
+            sec, usec, typ, code, val = EVENT.unpack_from(self.buffer, offset)
+            offset += EVENT.size
+            if typ == EV_SYN and code == SYN_DROPPED:
+                self.dropped = True
+                self.recognizer.reset(blocked=True)
+            if self.dropped:
+                if typ == EV_SYN and code == SYN_REPORT:
+                    self.needs_snapshot = True
+                    self.buffer = b""
+                    return
+                continue
+            if typ == EV_ABS:
+                if code == ABS_MT_SLOT:
+                    if val not in self.slots:
+                        self.dropped = True
+                        self.recognizer.reset(blocked=True)
+                    else:
+                        self.slot = val
+                elif code in (ABS_MT_TRACKING_ID, ABS_MT_POSITION_X, ABS_MT_POSITION_Y):
+                    s = self.slots[self.slot]
+                    if code == ABS_MT_TRACKING_ID:
+                        if val < -1:
+                            self.dropped = True
+                            self.recognizer.reset(blocked=True)
+                            continue
+                        if self.slot in self.changed or (s.tracking >= 0 and val >= 0 and s.tracking != val):
+                            self.bad = True
+                        self.changed.add(self.slot)
+                        s.tracking = val
+                    elif code == ABS_MT_POSITION_X:
+                        s.x = val
+                    else:
+                        s.y = val
+            if typ == EV_SYN and code == SYN_REPORT:
+                self.report(sec * 1_000_000 + usec, 0 <= usec < 1_000_000)
+        self.buffer = self.buffer[offset:]
+
+    def report(self, now, valid_time):
+        active, ended = {}, {}
+        try:
+            for i, s in self.slots.items():
+                if s.tracking >= 0:
+                    active[(i, s.tracking)] = self.axes.normalized((s.x, s.y))
+            for key, prev in self.previous.items():
+                if key not in active:
+                    s = self.slots[key[0]]
+                    ended[key] = (self.axes.normalized((s.x, s.y))
+                                  if s.tracking < 0 else prev)
+        except (ValueError, TypeError):
+            # Missing/invalid coordinates: do not infer them.
+            self.recognizer.reset(blocked=any(s.tracking >= 0 for s in self.slots.values()))
+            self.previous = {}
+            self.changed.clear()
+            self.bad = False
+            return
+        if not valid_time:
+            self.recognizer.reset(blocked=bool(active))
+        else:
+            candidate = self.recognizer.frame(now, active, ended, self.bad)
+            if candidate is not None:
+                self.callback(candidate)
+        self.previous = active
+        self.changed.clear()
+        self.bad = False
+
+
+class Sway:
+    def __init__(self, cfg, dry_run=False, verbose=False, runner=subprocess.run, logger=log):
+        self.cfg, self.dry_run, self.verbose = cfg, dry_run, verbose
+        self.runner, self.log = runner, logger
+
+    def request(self, args):
+        try:
+            result = self.runner(["swaymsg", "-r", *args], capture_output=True,
+                                 text=True, timeout=1.5, check=False)
+            if result.returncode != 0:
+                raise ValueError("IPC failure")
+            return json.loads(result.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError, UnicodeError, RecursionError):
+            # Never log subprocess output/errors or a command with coordinates.
+            self.log("помилка swaymsg; служба продовжує роботу")
+            return None
+
+    def geometry(self):
+        data = self.request(["-t", "get_outputs"])
+        if data is None:
+            return None
+        try:
+            return parse_geometry(data, self.cfg["output"])
+        except (ValueError, TypeError):
+            self.log("вихід sway недоступний або непідтримуваний")
+            return None
+
+    def command(self, value):
+        data = self.request(["--", value])
+        if (isinstance(data, list) and data
+                and all(isinstance(item, dict) and item.get("success") is True for item in data)):
+            return True
+        if data is not None:
+            self.log("sway відхилив команду; служба продовжує роботу")
+        return False
+
+    def handle(self, candidate):
+        t = self.cfg["thresholds"]
+        if candidate.tap and "tap2" not in self.cfg["actions"]:
+            return
+        if not candidate.tap and not any(k.startswith(f"swipe{candidate.count}_") for k in self.cfg["actions"]):
+            return
+        geometry = self.geometry()
+        if geometry is None:
+            return
+        if candidate.tap:
+            name = "tap2"
+        else:
+            vectors = [delta(geometry.point(a), geometry.point(b))
+                       for a, b in zip(candidate.starts, candidate.ends)]
+            avg = mean(vectors)
+            direct = direction(avg)
+            axis = {"left": (-1, 0), "right": (1, 0), "up": (0, -1), "down": (0, 1)}[direct]
+            cos_min = math.cos(math.radians(t["swipe_angle_deg"]))
+            if (length(avg) <= t["swipe_distance_px"] + 1e-9
+                    or not aligned(avg, axis, cos_min)
+                    or not all(length(v) >= t["swipe_distance_px"]*t["swipe_each_fraction"]
+                               and aligned(v, axis, cos_min) and aligned(v, avg, cos_min)
+                               for v in vectors)):
+                if self.verbose:
+                    self.log("відкинуто: недостатній або неоднозначний свайп")
+                return
+            name = f"swipe{candidate.count}_{direct}"
+        self.log(name)
+        action = self.cfg["actions"].get(name)
+        if action is None:
+            return
+        if action == "rightclick":
+            seat = self.cfg["seat"]
+            if self.dry_run:
+                # The read-only query above is allowed; do not execute actions
+                # or print the computed point, even in dry-run.
+                self.log(f"dry-run: seat {seat} cursor set <x> <y>; "
+                         f"seat {seat} cursor press button3; seat {seat} cursor release button3")
+                return
+            # A tap uses the midpoint of the initial contact positions.
+            x, y = geometry.cursor(mean(candidate.starts))
+            if self.command(f"seat {seat} cursor set {x} {y}"):
+                try:
+                    self.command(f"seat {seat} cursor press button3")
+                finally:
+                    self.command(f"seat {seat} cursor release button3")
+        elif self.dry_run:
+            self.log("dry-run: " + action)
+        else:
+            self.command(action)
+
+
+def ioctl_read(number, size):
+    # Linux x86 generic ioctl encoding, as used in sklo-powerkey.
+    return 0x80000000 | (size << 16) | (ord("E") << 8) | number
+
+
+def query(fd, number, size, initial=None):
+    data = bytearray(size) if initial is None else bytearray(initial)
+    fcntl.ioctl(fd, ioctl_read(number, size), data, True)
+    return bytes(data)
+
+
+def abs_info(fd, code):
+    return struct.unpack("6i", query(fd, 0x40 + code, 24))
+
+
+def snapshot(fd, low, high):
+    slot = abs_info(fd, ABS_MT_SLOT)[0]
+    count = high-low+1
+    if not low <= slot <= high:
+        raise OSError("slot invalid")
+    arrays = []
+    for code in (ABS_MT_TRACKING_ID, ABS_MT_POSITION_X, ABS_MT_POSITION_Y):
+        data = struct.pack("i", code) + bytes(4*count)
+        values = query(fd, 0x0a, len(data), data)
+        arrays.append(struct.unpack(f"{count}i", values[4:]))
+    return slot, {i: Slot(*v) for i, v in zip(range(low, high+1), zip(*arrays))}
+
+
+def find_device(sys_root=Path("/sys/class/input"), dev_root=Path("/dev/input")):
+    found = []
+    for entry in sys_root.glob("event*"):
+        if not re.fullmatch(r"event[0-9]+", entry.name):
+            continue
+        try:
+            if (entry / "device/name").read_text().strip() == SENSOR:
+                found.append(dev_root / entry.name)
+        except (OSError, UnicodeError):
+            continue
+    return found[0] if len(found) == 1 else None
+
+
+class Device:
+    def __init__(self, path, cfg, sway, verbose=False):
+        self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            name = query(self.fd, 0x06, 256).split(b"\0", 1)[0].decode("utf-8")
+            bits = int.from_bytes(query(self.fd, 0x20 + EV_ABS, 8), "little")
+            required = (ABS_MT_SLOT, ABS_MT_TRACKING_ID, ABS_MT_POSITION_X, ABS_MT_POSITION_Y)
+            if name != SENSOR or not all(bits & (1 << k) for k in required):
+                raise OSError("not the intended protocol-B device")
+            try:
+                # EVIOCSCLOCKID changes only this fd's event timestamps.
+                request = 0x40000000 | (struct.calcsize("i") << 16) | (ord("E") << 8) | 0xa0
+                fcntl.ioctl(self.fd, request, struct.pack("i", time.CLOCK_MONOTONIC))
+            except OSError:
+                pass  # Older drivers/kernels may support only their default clock.
+            _, low, high, _, _, _ = abs_info(self.fd, ABS_MT_SLOT)
+            _, xmin, xmax, _, _, _ = abs_info(self.fd, ABS_MT_POSITION_X)
+            _, ymin, ymax, _, _, _ = abs_info(self.fd, ABS_MT_POSITION_Y)
+            # Protocol B slot indices start at zero (EVIOCGMTSLOTS ABI).
+            if low != 0 or not 1 <= high-low+1 <= 256 or xmin >= xmax or ymin >= ymax:
+                raise OSError("invalid axis/slot range")
+            self.stream = EventStream(Axes(xmin, xmax, ymin, ymax), low, high,
+                                      Recognizer(cfg, verbose), sway.handle)
+            self.resnapshot()
+        except (OSError, ValueError, UnicodeError, struct.error):
+            os.close(self.fd)
+            raise OSError("sensor initialization failed") from None
+        self.last_read = time.monotonic()
+
+    def resnapshot(self):
+        # Discard stale queued data before the read-only kernel snapshot.
+        # If a new frame appears during the multiple ioctl queries, retry
+        # rather than combine potentially inconsistent slot/axis values.
+        for _ in range(4):
+            for _ in range(64):
+                try:
+                    if not os.read(self.fd, EVENT.size*64):
+                        raise OSError("device gone")
+                except BlockingIOError:
+                    break
+            else:
+                raise OSError("queue did not settle")
+            state = snapshot(self.fd, self.stream.low, self.stream.high)
+            if not select.select([self.fd], [], [], 0)[0]:
+                self.stream.resync(*state)
+                self.last_read = time.monotonic()
+                return
+        raise OSError("sensor snapshot did not settle")
+
+    def read(self):
+        try:
+            data = os.read(self.fd, EVENT.size*64)
+        except BlockingIOError:
+            return
+        if not data:
+            raise OSError("device gone")
+        self.last_read = time.monotonic()
+        self.stream.feed(data)
+        if self.stream.needs_snapshot:
+            log("втрата подій сенсора; відновлення стану")
+            self.resnapshot()
+
+    def close(self):
+        os.close(self.fd)
+
+
+def serve(cfg, dry_run=False, verbose=False):
+    sway = Sway(cfg, dry_run, verbose)
+    device, absent_logged = None, None
+    log("sklo-gestures: запуск")
+    if verbose:
+        log("часові пороги: " + ", ".join(f"{k}={cfg['thresholds'][k]} мс"
+            for k in ("tap_start_ms", "tap_duration_ms", "swipe_start_ms", "swipe_duration_ms")))
+    # Observe suspend via the difference of monotonic and boot-time clocks.
+    def sleep_delta():
+        return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+    sleep_mark = sleep_delta()
+    # Read geometry at startup and again for every candidate. A missing
+    # compositor is nonfatal, including when started before the session.
+    sway.geometry()
+    try:
+        while True:
+            if device is None:
+                unavailable = "сенсор недоступний; повторний пошук"
+                path = find_device()
+                if path is not None:
+                    try:
+                        device = Device(path, cfg, sway, verbose)
+                    except PermissionError:
+                        unavailable = "бракує прав читання сенсора; повторний пошук"
+                    except OSError:
+                        pass
+                if device is None:
+                    if absent_logged != unavailable:
+                        log(unavailable)
+                        absent_logged = unavailable
+                    time.sleep(2)
+                    continue
+                absent_logged = None
+                log("сенсор знайдено")
+            try:
+                ready, _, _ = select.select([device.fd], [], [], 0.25)
+                slept = sleep_delta()
+                if slept - sleep_mark > 0.5:
+                    sleep_mark = slept
+                    device.resnapshot()
+                    log("відновлення після сну")
+                    continue
+                if ready:
+                    device.read()
+                elif ((device.stream.recognizer.first is not None
+                       or device.stream.recognizer.blocked
+                       or any(s.tracking >= 0 for s in device.stream.slots.values()))
+                      and time.monotonic() - device.last_read >
+                      cfg["thresholds"]["swipe_duration_ms"]/1000 + 0.25):
+                    # An exclusive reader may have hidden a release while
+                    # the screen was off. Never keep a stale cycle indefinitely.
+                    device.resnapshot()
+            except (OSError, ValueError, struct.error):
+                device.close()
+                device = None
+                log("сенсор зник або стан недоступний; повторний пошук")
+                time.sleep(2)
+    finally:
+        if device is not None:
+            device.close()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Служба жестів SKLO Pad OS")
+    parser.add_argument("--config", required=True, help="JSON налаштувань")
+    parser.add_argument("--check", action="store_true", help="перевірити JSON без пристрою")
+    parser.add_argument("--dry-run", action="store_true", help="не виконувати дії")
+    parser.add_argument("--verbose", action="store_true", help="часові пороги та причини відкидання")
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as error:
+        log("помилка налаштувань: " + str(error))
+        return 2
+    if args.check:
+        log("налаштування: OK")
+        return 0
+    if os.geteuid() == 0:
+        log("запускайте службу без root")
+        return 2
+    try:
+        serve(cfg, args.dry_run, args.verbose)
+    except KeyboardInterrupt:
+        log("sklo-gestures: зупинка")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

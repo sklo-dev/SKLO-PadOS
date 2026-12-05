@@ -1,0 +1,27 @@
+{
+  "output": "DSI-1",
+  "seat": "seat0",
+  "thresholds": {
+    "tap_start_ms": 100,
+    "tap_duration_ms": 200,
+    "tap_move_mm": 3,
+    "swipe_start_ms": 150,
+    "swipe_duration_ms": 1000,
+    "swipe_distance_px": 80,
+    "swipe_angle_deg": 30,
+    "swipe_direction_mm": 8,
+    "swipe_turn_angle_deg": 35,
+    "swipe_reverse_mm": 3,
+    "swipe_release_ms": 80,
+    "swipe_release_mm": 8,
+    "swipe_each_fraction": 0.5,
+    "width_mm": 120,
+    "height_mm": 160
+  },
+  "actions": {
+    "tap2": "rightclick",
+    "swipe3_left": "workspace next_on_output",
+    "swipe3_right": "workspace prev_on_output",
+    "swipe4_up": "workspace \"дім\""
+  }
+}
