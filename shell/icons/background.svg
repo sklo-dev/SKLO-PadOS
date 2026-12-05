@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 640" width="480" height="640"><defs>
+    <linearGradient id="home-sky4" x1="0" y1="0" x2=".85" y2="1">
+      <stop stop-color="#0A1723" />
+      <stop offset=".55" stop-color="#153541" />
+      <stop offset="1" stop-color="#09141F" />
+    </linearGradient>
+    <radialGradient id="home-glow4" cx=".2" cy=".2" r=".8">
+      <stop stop-color="#508D91" stop-opacity=".25" />
+      <stop offset="1" stop-color="#508D91" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="home-pane4" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#304A56" stop-opacity=".86" />
+      <stop offset="1" stop-color="#142832" stop-opacity=".96" />
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="480" height="640" rx="8" fill="url(#home-sky4)" />
+  <rect x="0" y="0" width="480" height="640" rx="0" fill="url(#home-glow4)" />
+  <path d="M0 400 Q140 340 270 420 T480 380 V640 H0Z" fill="#0B1C28" opacity=".35" />
+  </svg>

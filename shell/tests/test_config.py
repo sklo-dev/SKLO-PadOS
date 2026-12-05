@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Validation tests, no Qt required."""
+import copy
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SHELL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SHELL))
+from main import ConfigError, load_config, validate_config, main, parser
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.example = json.loads((SHELL / "config/shell.example.json").read_text())
+
+    def invalid(self, change, message):
+        value = copy.deepcopy(self.example)
+        change(value)
+        with self.assertRaisesRegex(ConfigError, message):
+            validate_config(value)
+
+    def test_example(self):
+        self.assertEqual(validate_config(self.example), self.example)
+
+    def test_missing_field(self):
+        self.invalid(lambda c: c.pop("font"), "відсутнє поле font")
+
+    def test_legacy_config_defaults(self):
+        value = copy.deepcopy(self.example)
+        for key in ("tone", "day_lux", "night_lux", "hold_s", "status"):
+            value.pop(key)
+        value.update(clock="15:57", date="Вівторок, 1 грудня", batteryPercent=84)
+        result = validate_config(value)
+        for key in ("tone", "day_lux", "night_lux", "hold_s", "status"):
+            self.assertEqual(result[key], self.example[key])
+
+    def test_tone_validation(self):
+        for v in ("light", None, [], True):
+            with self.subTest(v=v):
+                self.invalid(lambda c: c.update(tone=v), "tone:")
+
+    def test_threshold_validation(self):
+        for k, v in (("day_lux", True), ("night_lux", -1), ("hold_s", 0),
+                     ("hold_s", float("inf")), ("day_lux", float("nan")),
+                     ("night_lux", 40), ("day_lux", 9)):
+            with self.subTest(key=k, value=v):
+                self.invalid(lambda c: c.update({k:v}), k if k != "day_lux" or v != 9 else "night_lux")
+
+    def test_status_validation(self):
+        self.invalid(lambda c: c["status"].update(mail=1), "status:")
+        self.invalid(lambda c: c["status"].update(other=True), "невідоме поле")
+        self.invalid(lambda c: c["status"].pop("muted"), "відсутнє поле muted")
+
+    def test_unknown_field(self):
+        self.invalid(lambda c: c.update(extra=1), "невідоме поле extra")
+
+    def test_missing_nested(self):
+        self.invalid(lambda c: c["weather"].pop("city"), "weather: відсутнє поле city")
+
+    def test_invalid_clock(self):
+        self.invalid(lambda c: c.update(clock="24:00"), "clock:")
+
+    def test_invalid_battery(self):
+        for v in (True, -1, 101, 84.5, "84"):
+            with self.subTest(v=v):
+                self.invalid(lambda c: c.update(batteryPercent=v), "batteryPercent:")
+
+    def test_wrong_type(self):
+        self.invalid(lambda c: c.update(weather=[]), "weather: очікується")
+
+    def test_invalid_text(self):
+        self.invalid(lambda c: c.update(date="line\nbreak"), "date:")
+
+    def test_invalid_icon_path(self):
+        self.invalid(lambda c: c["apps"][0].update(icon="../bad"), "apps\\[0\\].icon:")
+
+    def test_invalid_color(self):
+        self.invalid(lambda c: c["apps"][0].update(color="red"), "apps\\[0\\].color:")
+
+    def test_app_count(self):
+        self.invalid(lambda c: c["apps"].pop(), "apps: потрібно рівно 11")
+
+    def test_dock_count(self):
+        self.invalid(lambda c: c["dock"]["apps"].append(c["dock"]["apps"][0]), "dock.apps:")
+
+    def test_dock_menu(self):
+        self.invalid(lambda c: c["dock"]["menu"].update(icon="house"), "dock.menu.icon:")
+
+    def test_project_count(self):
+        self.invalid(lambda c: c["projects"]["items"].pop(), "projects.items:")
+
+    def test_missing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ConfigError):
+                load_config(Path(tmp) / "missing.json")
+
+    def test_corrupt_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "broken.json"
+            path.write_text("{invalid")
+            with self.assertRaises(ConfigError):
+                load_config(path)
+
+    def test_duplicate_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "duplicate.json"
+            path.write_text('{"clock":"15:57","clock":"00:00"}')
+            with self.assertRaisesRegex(ConfigError, "повторний ключ"):
+                load_config(path)
+
+    def test_cli_before_qt(self):
+        command = [sys.executable, str(SHELL / "main.py"), "--config"]
+        good = subprocess.run(command + [str(SHELL / "config/shell.example.json"),
+                                         "--validate-only"], capture_output=True, text=True)
+        self.assertEqual(good.returncode, 0, good.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "missing.json"
+            result = subprocess.run(command + [str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Помилка налаштувань:", result.stderr)
+            path.write_text("{bad")
+            result = subprocess.run(command + [str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Помилка налаштувань:", result.stderr)
+
+    def test_cli_tone_and_fake_root_forwarded(self):
+        config = SHELL / "config/shell.example.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            for tone in ("day", "night"):
+                with self.subTest(tone=tone), patch("main.run_qt", return_value=0) as run:
+                    self.assertEqual(main(["--config", str(config), "--tone", tone,
+                                           "--fake-root", tmp, "--screen", "apps"]), 0)
+                    args = run.call_args.args
+                    self.assertEqual(args[1:], ("apps", None, Path(tmp), tone))
+            with patch("main.run_qt") as run, patch("sys.stderr"):
+                self.assertEqual(main(["--config", str(config), "--fake-root", str(Path(tmp)/"missing")]), 2)
+                run.assert_not_called()
+                invalid = Path(tmp)/"file"
+                invalid.write_text("file")
+                self.assertEqual(main(["--config", str(config), "--fake-root", str(invalid)]), 2)
+                run.assert_not_called()
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as result:
+            parser().parse_args(["--config", str(config), "--tone", "auto"])
+        self.assertEqual(result.exception.code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

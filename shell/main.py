@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Native QML shell, step 2: read-only live system data."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+import os
+from pathlib import Path
+import re
+import sys
+
+# Avoid writing interpreter/QML caches in the running session.
+sys.dont_write_bytecode = True
+os.environ["QML_DISABLE_DISK_CACHE"] = "1"
+
+from sources import Sources, Tone, clock_data
+
+HERE = Path(__file__).resolve().parent
+APP_ICONS = frozenset({"house", "sunburst", "prompt", "shield", "server",
+                       "remote", "layers", "folder", "compass", "gear"})
+DOCK_ICONS = frozenset({"house", "sunburst", "prompt", "folder", "compass"})
+
+
+class ConfigError(ValueError):
+    """Invalid or missing configuration."""
+
+
+def _object(value, path, keys, optional=()):
+    if not isinstance(value, dict):
+        raise ConfigError(f"{path}: очікується об'єкт JSON")
+    missing = set(keys) - value.keys()
+    extra = value.keys() - set(keys) - set(optional)
+    if missing:
+        raise ConfigError(f"{path}: відсутнє поле {', '.join(sorted(missing))}")
+    if extra:
+        raise ConfigError(f"{path}: невідоме поле {', '.join(sorted(extra))}")
+    return value
+
+
+def _text(value, path):
+    if not isinstance(value, str) or not value.strip() or any(
+        ord(ch) < 32 or ord(ch) == 127 for ch in value
+    ):
+        raise ConfigError(f"{path}: потрібний непорожній однорядковий текст")
+    return value
+
+
+def _array(value, path, count):
+    if not isinstance(value, list) or len(value) != count:
+        raise ConfigError(f"{path}: потрібно рівно {count} елементів")
+    return value
+
+
+def _color(value, path):
+    if not isinstance(value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+        raise ConfigError(f"{path}: колір має бути #RRGGBB")
+
+
+def _texts(value, path, keys):
+    obj = _object(value, path, keys)
+    for key in keys:
+        _text(obj[key], f"{path}.{key}")
+    return obj
+
+
+def _tile(value, path, allowed):
+    obj = _object(value, path, ("name", "color", "icon"))
+    _text(obj["name"], path + ".name")
+    _color(obj["color"], path + ".color")
+    if not isinstance(obj["icon"], str) or obj["icon"] not in allowed:
+        raise ConfigError(f"{path}.icon: невідома іконка")
+    return obj
+
+
+def validate_config(value):
+    """Validate settings, accepting the legacy static fields for migration."""
+    config = dict(_object(value, "config", (
+        "font", "weather", "today", "home", "projects", "search", "apps", "dock",
+    ), ("clock", "date", "batteryPercent", "tone", "day_lux", "night_lux", "hold_s", "status")))
+    for key in ("font", "search"):
+        _text(config[key], key)
+    # Accept old configurations, but never use their time or charge data.
+    for key in ("clock", "date"):
+        if key in config:
+            _text(config[key], key)
+    if "clock" in config and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", config["clock"]):
+        raise ConfigError("clock: очікується час ГГ:ХХ у 24-годинному форматі")
+    if "batteryPercent" in config:
+        battery = config["batteryPercent"]
+        if type(battery) is not int or not 0 <= battery <= 100:
+            raise ConfigError("batteryPercent: ціле число від 0 до 100")
+    defaults = {"tone": "auto", "day_lux": 40, "night_lux": 10, "hold_s": 20,
+                "status": {"muted": True, "notification": True, "mail": True}}
+    for key, default in defaults.items():
+        config.setdefault(key, default)
+    if config["tone"] not in ("auto", "day", "night"):
+        raise ConfigError("tone: очікується auto, day або night")
+    for key, minimum, maximum in (("day_lux", 0, 1000000), ("night_lux", 0, 1000000), ("hold_s", 1, 3600)):
+        v = config[key]
+        if type(v) not in (int, float) or not minimum <= v <= maximum or not math.isfinite(v):
+            raise ConfigError(f"{key}: неприпустимий поріг")
+    if config["night_lux"] >= config["day_lux"]:
+        raise ConfigError("night_lux має бути меншим за day_lux")
+    _object(config["status"], "status", ("muted", "notification", "mail"))
+    if any(type(v) is not bool for v in config["status"].values()):
+        raise ConfigError("status: потрібні логічні значення true/false")
+    _texts(config["weather"], "weather", ("city", "temperature", "description"))
+    _texts(config["today"], "today", ("heading", "day", "month", "weekday", "description"))
+    home = _object(config["home"], "home", ("heading", "indicators"))
+    _text(home["heading"], "home.heading")
+    for i, indicator in enumerate(_array(home["indicators"], "home.indicators", 4)):
+        _texts(indicator, f"home.indicators[{i}]", ("label", "value"))
+    projects = _object(config["projects"], "projects", ("heading", "items"))
+    _text(projects["heading"], "projects.heading")
+    for i, project in enumerate(_array(projects["items"], "projects.items", 4)):
+        path = f"projects.items[{i}]"
+        _object(project, path, ("name", "status", "color"))
+        _text(project["name"], path + ".name")
+        _text(project["status"], path + ".status")
+        _color(project["color"], path + ".color")
+    for i, app in enumerate(_array(config["apps"], "apps", 11)):
+        _tile(app, f"apps[{i}]", APP_ICONS)
+    dock = _object(config["dock"], "dock", ("menu", "apps"))
+    _tile(dock["menu"], "dock.menu", {"grid"})
+    for i, app in enumerate(_array(dock["apps"], "dock.apps", 5)):
+        _tile(app, f"dock.apps[{i}]", DOCK_ICONS)
+    return config
+
+
+def _unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ConfigError(f"повторний ключ JSON: {key}")
+        result[key] = value
+    return result
+
+
+def _invalid_constant(value):
+    raise ConfigError(f"неприпустима константа JSON: {value}")
+
+
+def load_config(path):
+    try:
+        with Path(path).open(encoding="utf-8") as handle:
+            value = json.load(handle, object_pairs_hook=_unique_pairs,
+                              parse_constant=_invalid_constant)
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ConfigError(f"{path}: {error}") from error
+    return validate_config(value)
+
+
+def parser():
+    cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 2")
+    cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
+    cli.add_argument("--screen", choices=("home", "apps"), default="home")
+    cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
+    cli.add_argument("--fake-root", type=Path, help="корінь підроблених sys/proc для проб")
+    group = cli.add_mutually_exclusive_group()
+    group.add_argument("--screenshot", type=Path, metavar="PNG",
+                       help="рендер 1536×2048 без композитора; завершити")
+    group.add_argument("--validate-only", action="store_true",
+                       help="перевірити JSON без імпорту Qt")
+    return cli
+
+
+def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
+    # The standalone screenshot uses an actual native-sized Qt render target,
+    # independent of compositor scaling. No image enlargement after capture.
+    if screenshot is not None:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        os.environ["QT_QUICK_BACKEND"] = "software"
+        os.environ["QT_SCALE_FACTOR"] = "1"
+        os.environ.pop("QT_SCREEN_SCALE_FACTORS", None)
+        os.environ.pop("QT_FONT_DPI", None)
+
+    try:
+        from PySide6.QtCore import QObject, QTimer, QUrl, Qt
+        from PySide6.QtGui import QGuiApplication, QFontDatabase
+        from PySide6.QtQuick import QQuickView
+        from polling import SourcePoller
+    except ImportError as error:
+        print(f"Помилка: потрібні PySide6 та Qt Quick: {error}", file=sys.stderr)
+        return 1
+
+    app = QGuiApplication([sys.argv[0]])
+    if config["font"].casefold() not in {f.casefold() for f in QFontDatabase.families()}:
+        print(f"Помилка: шрифт {config['font']} не знайдено", file=sys.stderr)
+        return 1
+    sources = Sources(fake_root if fake_root is not None else Path("/"))
+    tone = Tone(tone_override or config["tone"], config["day_lux"], config["night_lux"], config["hold_s"])
+    live = {**clock_data(), "battery": {"state": "unknown", "percent": -1, "severity": "normal"},
+            "wifi": {"state": "unknown", "arcs": 0}, "bluetooth": "unknown",
+            "tone": tone.mode if tone.mode != "auto" else "night"}
+    view = QQuickView()
+    view.setFlags(Qt.WindowType.FramelessWindowHint)
+    view.setTitle("SKLO Pad OS")
+    view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+    view.setInitialProperties({"settings": config, "screenName": screen, "live": live, "animate": screenshot is None})
+    warnings = []
+
+    def on_warnings(errors):
+        for error in errors:
+            message = error.toString()
+            warnings.append(message)
+            print(message, file=sys.stderr)
+
+    view.engine().warnings.connect(on_warnings)
+    if screenshot is not None:
+        view.resize(1536, 2048)
+    else:
+        view.resize(view.screen().size())
+    view.setSource(QUrl.fromLocalFile(str(HERE / "qml" / "Main.qml")))
+    if view.status() != QQuickView.Status.Ready or view.rootObject() is None:
+        for error in view.errors():
+            print(error.toString(), file=sys.stderr)
+        print("Помилка: QML не завантажено", file=sys.stderr)
+        return 1
+
+    root = view.rootObject()
+    poller = SourcePoller(sources, view)
+    app.aboutToQuit.connect(poller.stop)
+    initial_ready = False
+
+    def update(values):
+        if any(live.get(k) != v for k, v in values.items()):
+            live.update(values)
+            root.setProperty("live", dict(live))
+
+    def received(values):
+        nonlocal initial_ready
+        if "lux" in values:
+            values["tone"] = tone.update(values.pop("lux"))
+        update(values)
+        initial_ready = True
+
+    poller.result.connect(received)
+    poller.failed.connect(lambda message: print(f"Помилка джерела: {message}", file=sys.stderr))
+    initial_sources = ("battery", "wifi", "bluetooth") + (("lux",) if tone.mode == "auto" else ())
+    poller.request(initial_sources)
+
+    if screenshot is None:
+        timers = []
+
+        # Single-shot aligned to the next wall-clock second; a minute
+        # rollover and system clock change are reflected without accumulation.
+        clock_timer = QTimer(view)
+        clock_timer.setSingleShot(True)
+        clock_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        def tick_clock():
+            update(clock_data())
+            clock_timer.start(max(1, 1000 - (time.time_ns() // 1_000_000) % 1000))
+        clock_timer.timeout.connect(tick_clock)
+        tick_clock()
+        timers.append(clock_timer)
+
+        def poll(interval, fn):
+            timer = QTimer(view)
+            timer.setInterval(interval)
+            timer.timeout.connect(fn)
+            timer.start()
+            timers.append(timer)
+
+        poll(12000, lambda: poller.request(("battery", "wifi")))
+        poll(30000, lambda: poller.request(("bluetooth",)))
+        if tone.mode == "auto":
+            poll(2000, lambda: poller.request(("lux",)))
+        view.showFullScreen()
+        try:
+            return app.exec()
+        finally:
+            poller.stop()
+
+    # QML Image loads synchronously. Still wait for exposure/rendering, and
+    # require all SVGs ready (including the hidden screen) before saving.
+    view.resize(1536, 2048)
+    view.show()
+    attempts = 0
+
+    def capture():
+        nonlocal attempts
+        attempts += 1
+        root = view.rootObject()
+        assets = [obj for obj in root.findChildren(QObject) if obj.objectName() == "svgAsset"]
+        if not initial_ready or not view.isExposed() or not assets or not all(obj.property("ready") for obj in assets):
+            if attempts < 50:
+                QTimer.singleShot(100, capture)
+                return
+            print("Помилка: джерела, SVG-ресурси або вікно не готові", file=sys.stderr)
+            app.exit(1)
+            return
+        if warnings:
+            print("Помилка: рендер має попередження QML", file=sys.stderr)
+            app.exit(1)
+            return
+        image = view.grabWindow()
+        if warnings:
+            print("Помилка: рендер має попередження QML", file=sys.stderr)
+            app.exit(1)
+            return
+        if image.isNull() or (image.width(), image.height()) != (1536, 2048):
+            print(f"Помилка: отримано {image.width()}×{image.height()}, потрібно 1536×2048",
+                  file=sys.stderr)
+            app.exit(1)
+            return
+        if not image.save(str(screenshot), "PNG"):
+            print(f"Помилка запису PNG: {screenshot}", file=sys.stderr)
+            app.exit(1)
+            return
+        print(f"Знімок: {screenshot} (1536×2048, {screen})")
+        app.exit(0)
+
+    QTimer.singleShot(200, capture)
+    try:
+        return app.exec()
+    finally:
+        poller.stop()
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        config = load_config(args.config)
+    except ConfigError as error:
+        print(f"Помилка налаштувань: {error}", file=sys.stderr)
+        return 2
+    if args.validate_only:
+        print("Налаштування: OK")
+        return 0
+    if args.screenshot is not None:
+        if args.screenshot.exists() or args.screenshot.is_symlink():
+            print(f"Помилка: файл уже існує: {args.screenshot}", file=sys.stderr)
+            return 2
+        if not args.screenshot.parent.is_dir():
+            print(f"Помилка: тека не існує: {args.screenshot.parent}", file=sys.stderr)
+            return 2
+    if args.fake_root is not None and not args.fake_root.is_dir():
+        print("Помилка: --fake-root має бути наявною текою", file=sys.stderr)
+        return 2
+    return run_qt(config, args.screen, args.screenshot, args.fake_root, args.tone)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
