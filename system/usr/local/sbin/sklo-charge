@@ -37,6 +37,7 @@ NAMES = {'default': 'За замовчуванням', 'travel': 'Перед д�
 V_HOME, V_FULL = 4300000, 4400000
 ASK_STEPS = [24, 48, 96, 168, 336]  # години до наступної пропозиції (далі — останній крок)
 UNPLUG_RESET = 1800
+DEBOUNCE_S = 3  # same threshold as sklo-powerkey
 HIZ_MAX = 6 * 3600
 syslog.openlog('sklo-charge')
 
@@ -111,24 +112,61 @@ def log_row(row):
             f.write(','.join(map(str, row)) + '\n')
     except Exception as e: syslog.syslog(f'log: {e}')
 
+class ChargerDebounce:
+    """Confirm a change only after repeated observations over DEBOUNCE_S."""
+    def __init__(self, value=None):
+        self.value = value
+        self.last_sample = None
+        self.reset_pending()
+
+    def reset_pending(self):
+        self.pending, self.since = None, None
+
+    def sample(self, raw, now):
+        # A long polling gap is not proof of continuous stability.
+        if self.last_sample is not None and not 0 <= now - self.last_sample <= 2.5:
+            self.reset_pending()
+        self.last_sample = now
+        if raw not in ('0', '1'):
+            self.reset_pending()
+            return self.value
+        value = raw == '1'
+        if value == self.value:
+            self.reset_pending()
+        elif self.pending != value or now < self.since:
+            self.pending, self.since = value, now
+        elif now - self.since >= DEBOUNCE_S:
+            self.value = value
+            self.reset_pending()
+        return self.value
+
+
 def main():
     os.makedirs(RUN, exist_ok=True)
     db = load()
     now = time.time()
     wr(CHG + '/online', 1)  # запобіжник: після запуску вхід завжди ввімкнено (не HiZ)
     if os.path.exists(BEH): wr(BEH, 'auto')  # і заряд дозволено
-    online = rd(CHG + '/online') == '1'
+    raw = rd(CHG + '/online')
+    charger = ChargerDebounce(raw == '1' if raw in ('0', '1') else None)
+    online = charger.value is True
     mode = db.get('mode', 'default')
     if mode not in ('default', 'perm'): mode = 'default'  # разові режими не переживають перезапуску
     if online and not db.get('online_since'): db['online_since'] = now
     wr(MODE_F, mode)
-    was_online, stopped, last_key, last_apply, last_log = online, False, None, 0, 0
+    was_online, stopped, last_key, last_apply, last_log = charger.value, False, None, 0, 0
     hiz, hiz_since = False, None
     while True:
         now = time.time()
         if not hiz:
-            online = rd(CHG + '/online') == '1'
-            if online != was_online:
+            raw = rd(CHG + '/online')
+            confirmed = charger.sample(raw, time.monotonic())
+            online = confirmed is True
+            if was_online is None and confirmed is not None:
+                # First readable stable baseline after an unknown startup.
+                if online and not db.get('online_since'):
+                    db['online_since'] = now
+            elif confirmed is not None and confirmed != was_online:
                 if online:
                     away = now - db.get('unplug_since', now)
                     if mode == 'perm' and away < UNPLUG_RESET: pass
@@ -145,8 +183,8 @@ def main():
                         except FileNotFoundError: pass
                     syslog.syslog('unplugged')
                 save(db); last_apply = 0
-            was_online = online
-            if not online and mode == 'perm' and now - db.get('unplug_since', now) >= UNPLUG_RESET:
+            was_online = confirmed
+            if confirmed is False and raw == '0' and mode == 'perm' and now - db.get('unplug_since', now) >= UNPLUG_RESET:
                 mode = 'default'; wr(MODE_F, mode); db['mode'] = mode; save(db); syslog.syslog('unplugged 30 min: perm -> default')
         m = rd(MODE_F, mode)
         if m in MODES and m != mode:
@@ -178,6 +216,7 @@ def main():
                 want_hiz = False; step = 'зупинка'; inhibit = True
             if want_hiz != hiz:
                 wr(CHG + '/online', 0 if want_hiz else 1); hiz = want_hiz; hiz_since = now if hiz else None
+                charger.reset_pending()  # do not count our own HiZ change as elapsed evidence
                 syslog.syslog(f'hiz -> {int(hiz)}')
             ichg = max(derate(ichg, t), 64000)  # ніколи не 0
             alarm = ''
@@ -212,7 +251,7 @@ def main():
                 cur_ma = rdi(BAT + '/current_now'); v = rdi(BAT + '/voltage_now')
                 log_row([time.strftime('%Y-%m-%d %H:%M:%S'), s, real, v // 1000 if v else '', cur_ma // 1000 if cur_ma is not None else '',
                          t / 10 if t is not None else '', int(online), mode, step, (got[1] or 0) // 1000, int(hiz)])
-        time.sleep(2)
+        time.sleep(1)  # observe one-second flicker; charge writes remain on the 20 s interval
 
 if __name__ == '__main__':
     main()

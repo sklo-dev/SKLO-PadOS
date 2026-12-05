@@ -603,7 +603,7 @@ class MainLoopTests(unittest.TestCase):
         clock = SimpleNamespace(now=0, charger='0', slept=0, data={}, contact=False)
         self.loop_logs, self.charger_reads, self.ask_checks = [], [], []
         self.refresh_states, self.wake_checks, self.wake_removed, self.suspend_times = [], [], [], []
-        self.grab_calls, self.sysfs_writes = [], []
+        self.grab_calls, self.sysfs_writes, self.cleared_requests = [], [], []
         screen = SimpleNamespace(on=True)
         menu = SimpleNamespace(active=False, t0=0)
         history = []
@@ -713,6 +713,7 @@ class MainLoopTests(unittest.TestCase):
                 ('Menu', lambda: menu), ('PowerConfig', lambda **kwargs: config),
                 ('rd', read_status), ('log', self.loop_logs.append),
                 ('wr', lambda path, value: self.sysfs_writes.append((path, value))),
+                ('clear_shell_charge_requests', lambda: self.cleared_requests.append(clock.now)),
                 ('vol_get', lambda: 11),
                 ('vol_set', lambda level: history.append(('volume', level))),
             ):
@@ -938,13 +939,51 @@ class MainLoopTests(unittest.TestCase):
 
     def test_only_plug_wakes_and_unplug_delays_sleep(self):
         history, calls = self.run_loop([
-            (120, [], '0', 0), (121, [], '1', 0), (241, [], '1', 0),
-            (1000, [], '1', 0), (1001, [], '0', 0),
-            (1300.99, [], '0', 0), (1301, [], '0', 0),
+            (120, [], '0', 0), (121, [], '1', 0), (122, [], '1', 0),
+            (123, [], '1', 0), (124, [], '1', 0), (244, [], '1', 0),
+            (1000, [], '1', 0), (1001, [], '0', 0), (1002, [], '0', 0),
+            (1003, [], '0', 0), (1004, [], '0', 0),
+            (1303.99, [], '0', 0), (1304, [], '0', 0),
         ])
-        self.assertEqual(history, [('off', 120), ('wake', 121), ('off', 241)])
-        self.assertEqual(self.suspend_times, [1301])
+        self.assertEqual(history, [('off', 120), ('wake', 124), ('off', 244)])
+        self.assertEqual(self.suspend_times, [1304])
         self.assertEqual(calls[0].args, (['systemctl', 'suspend'],))
+
+    def test_charger_flicker_does_not_wake(self):
+        frames = [(120, [], '0', 0)]
+        frames += [(121+i, [], str(1-i%2), 0) for i in range(10)]
+        history, calls = self.run_loop(frames)
+        self.assertEqual(history, [('off',120)])
+        self.assertFalse(calls)
+        self.assertFalse(any('charger changed' in line for line in self.loop_logs))
+
+    def test_charger_confirmation_and_short_unplug(self):
+        frames = [(120, [], '0', 0)]
+        frames += [(t, [], '1', 0) for t in range(121,125)]
+        frames += [(125, [], '0', 0),(126, [], '0', 0),
+                   (127, [], '1', 0),(128, [], '1', 0)]
+        history, calls = self.run_loop(frames)
+        self.assertEqual(history, [('off',120),('wake',124)])
+        self.assertFalse(calls)
+        self.assertEqual([x for x in self.loop_logs if 'charger changed' in x],
+                         ['charger changed: online=True'])
+        self.assertEqual(self.cleared_requests, [])
+
+    def test_unconfirmed_plug_blocks_sleep_without_waking(self):
+        history, calls = self.run_loop([
+            (120, [], '0', 0), (419, [], '0', 0),
+            (420, [], '1', 0), (421, [], '1', 0),
+            (422, [], '1', 0), (423, [], '1', 0)])
+        self.assertEqual(history, [('off',120),('wake',423)])
+        self.assertFalse(calls)
+
+    def test_unknown_charger_blocks_sleep_without_waking(self):
+        history, calls = self.run_loop([
+            (120, [], '0', 0), (419, [], '0', 0),
+            (420, [], '', 0), (421, [], '', 0), (422, [], '0', 0)])
+        self.assertEqual(history, [('off',120)])
+        self.assertEqual(self.suspend_times, [422])
+        self.assertEqual(len(calls), 1)
 
     def test_resume_resyncs_stale_contacts_and_releases_grab(self):
         for partial_frame in (False, True):
