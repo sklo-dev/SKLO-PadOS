@@ -54,9 +54,11 @@ class VTTests(unittest.TestCase):
                  patch.object(pk.os, 'open', return_value=42), \
                  patch.object(pk.os, 'close') as close, \
                  patch.object(pk.fcntl, 'ioctl', side_effect=OSError('unavailable')), \
-                 patch.object(pk.subprocess, 'run', return_value=SimpleNamespace(returncode=rc,stdout=stdout)) as run:
+                 patch.object(pk.subprocess, 'run', return_value=SimpleNamespace(returncode=rc,stdout=stdout)) as run, \
+                 patch.object(pk, 'log') as log:
                 self.assertEqual(pk.graphical_session(), expected)
                 close.assert_called_once_with(42)
+                self.assertTrue(any('KD mode VT 1: unavailable' in c.args[0] for c in log.call_args_list))
                 self.assertEqual(run.call_args.args[0], ['systemctl','is-active','sklo-shell'])
 
     def test_invalid_active_vt_uses_fgconsole_for_menu(self):
@@ -71,7 +73,7 @@ class VTTests(unittest.TestCase):
                 return SimpleNamespace(returncode=1,stdout='')
             self.assertEqual(args,['systemctl','is-active','sklo-shell'])
             return SimpleNamespace(returncode=0,stdout='active')
-        with patch.object(pk,'rd',return_value=''), \
+        with patch.object(pk,'rd',return_value='') as rd, \
              patch.object(pk.subprocess,'run',side_effect=run), \
              patch.object(pk.os,'open') as op, \
              patch.object(pk,'shell_request',return_value=True) as request:
@@ -79,6 +81,7 @@ class VTTests(unittest.TestCase):
             op.assert_not_called()
             request.assert_called_once_with('charge-mode')
             self.assertFalse(menu.active)
+            rd.assert_called_once_with(pk.ACTIVE_VT)
 
     def test_nested_open_keeps_initial_graphical_vt(self):
         menu = pk.Menu()
@@ -145,16 +148,83 @@ class VTTests(unittest.TestCase):
             run.assert_called_once_with(['chvt','4'],timeout=3)
             log.assert_called_once()
 
-    def test_power_menu_charge_submenu_deferred_in_graphics(self):
+    def test_power_menu_charge_submenu_available_in_graphics(self):
         menu=pk.Menu()
-        menu.active,menu.prev_graphics=True,True
+        menu.active,menu.prev_graphics,menu.prev_vt=True,True,'4'
         menu.sel=next(i for i,(name,_) in enumerate(pk.ITEMS) if name=='charge')
-        with patch.object(pk,'shell_request',return_value=True) as request, \
+        with patch.object(pk,'shell_request') as request, \
+             patch.object(pk,'switch_vt') as switch, \
+             patch.object(pk.time,'time',return_value=123), \
              patch.object(menu,'close') as close, patch.object(menu,'draw') as draw:
             menu.confirm()
-            request.assert_called_once_with('charge-mode')
+            request.assert_not_called()
+            switch.assert_not_called()
+            close.assert_not_called()
+            draw.assert_called_once()
+        self.assertIs(menu.items,pk.CHARGE_ITEMS)
+        self.assertEqual((menu.sel,menu.t0,menu.prev_vt),(0,123,'4'))
+        self.assertTrue(menu.active)
+        menu.sel=next(i for i,(name,_) in enumerate(pk.CHARGE_ITEMS) if name=='chg_travel')
+        with patch.object(pk,'wr') as wr, patch.object(menu,'close') as close:
+            menu.confirm()
+            wr.assert_called_once_with(pk.CHARGE_RUN+'/mode','travel')
             close.assert_called_once()
-            draw.assert_not_called()
+
+    def test_service_check_errors_are_logged(self):
+        for error in (OSError('missing'), subprocess.TimeoutExpired('systemctl',2)):
+            with self.subTest(error=error), \
+                 patch.object(pk,'current_vt',return_value=None) as current, \
+                 patch.object(pk.os,'open') as op, \
+                 patch.object(pk.subprocess,'run',side_effect=error) as run, \
+                 patch.object(pk,'log') as log:
+                self.assertFalse(pk.graphical_session())
+                current.assert_called_once()
+                op.assert_not_called()
+                run.assert_called_once_with(['systemctl','is-active','sklo-shell'],
+                                            capture_output=True,text=True,timeout=2)
+                log.assert_called_once()
+                self.assertIn('graphical session check:',log.call_args.args[0])
+
+    def test_menu_vt_is_not_saved_as_return_target(self):
+        menu=pk.Menu()
+        with patch.object(pk,'current_vt',return_value='8'), \
+             patch.object(pk,'graphical_session',return_value=False), \
+             patch.object(pk,'open',mock_open(),create=True), \
+             patch.object(pk.subprocess,'run'), patch.object(menu,'draw'), \
+             patch.object(pk,'switch_vt',return_value=True) as switch, \
+             patch.object(pk.os.path,'exists',return_value=True), \
+             patch.object(pk,'log') as log:
+            menu.open()
+            self.assertEqual(menu.prev_vt,'1')
+            self.assertTrue(any('menu VT 8; fallback to VT 1' in c.args[0] for c in log.call_args_list))
+            menu.close()
+            self.assertEqual([c.args for c in switch.call_args_list],[('8',),('1',)])
+
+    def test_open_switch_failure_rolls_back(self):
+        menu=pk.Menu()
+        with patch.object(pk,'current_vt',return_value='4'), \
+             patch.object(pk,'graphical_session',return_value=True), \
+             patch.object(pk,'open',mock_open(),create=True), \
+             patch.object(pk.subprocess,'run'), patch.object(menu,'draw'), \
+             patch.object(pk,'switch_vt',side_effect=[False,True]) as switch, \
+             patch.object(pk.os.path,'exists',return_value=True), \
+             patch.object(pk,'wait_vt') as wait:
+            menu.open()
+            self.assertEqual([c.args for c in switch.call_args_list],[('8',),('4',)])
+            wait.assert_called_once_with('4')
+        self.assertEqual((menu.active,menu.prev_vt,menu.prev_graphics),(False,None,False))
+
+    def test_close_failed_switch_does_not_wait(self):
+        for error in (OSError('missing chvt'), subprocess.TimeoutExpired('chvt',3)):
+            menu=pk.Menu()
+            menu.active,menu.prev_vt,menu.prev_graphics=True,'4',True
+            with self.subTest(error=error), \
+                 patch.object(pk.os.path,'exists',return_value=True), \
+                 patch.object(pk.subprocess,'run',side_effect=error), \
+                 patch.object(pk,'wait_vt') as wait:
+                menu.close()
+                wait.assert_not_called()
+                self.assertFalse(menu.active)
 
 
 class RequestTests(unittest.TestCase):
@@ -172,6 +242,7 @@ class RequestTests(unittest.TestCase):
         self.sync=Mock()
         stack=ExitStack()
         self.addCleanup(stack.close)
+        stack.enter_context(patch.object(pk,'_shell_request_errors',{}))
         stack.enter_context(patch.object(pk,'REQUEST_DIR',str(self.run)))
         stack.enter_context(patch.object(pk,'CHARGE_RUN',str(self.charge)))
         self.mode=self.charge/'mode'
@@ -278,6 +349,54 @@ class RequestTests(unittest.TestCase):
         self.assertFalse(pk.shell_request('charge-mode'))
         self.assertFalse((self.charge/'charge-mode').exists())
 
+    def test_failed_automatic_request_refreshes_menu_and_reports_on_screen(self):
+        self.menu.active,self.menu.prev_graphics=True,True
+        with patch.object(pk,'shell_request',return_value=False), \
+             patch.object(pk.time,'time',return_value=123), \
+             patch.object(self.menu,'draw') as draw:
+            self.handle()
+            self.assertEqual(self.menu.t0,123)
+            self.assertIn('Не вдалося',self.menu.notice)
+            draw.assert_called_once()
+        self.assertTrue(self.ask.exists())
+        with patch.object(pk,'airplane_state',return_value=False), \
+             patch.object(pk.subprocess,'run',return_value=SimpleNamespace(stdout='battery')), \
+             patch.object(pk,'open',mock_open(),create=True) as op:
+            self.menu.draw()
+            self.assertIn(self.menu.notice,op().write.call_args.args[0])
+
+    def test_directory_errors_logged_once_until_changed_or_recovered(self):
+        self.run.rmdir()
+        with patch.object(pk,'graphical_session',return_value=True):
+            for _ in range(3): self.handle()
+            self.assertEqual(self.logs.call_count,1)
+            self.assertTrue(self.ask.exists())
+            self.run.symlink_to(self.charge,target_is_directory=True)
+            for _ in range(3): self.handle()
+            self.assertEqual(self.logs.call_count,2)
+            self.run.unlink()
+            self.run.mkdir()
+            self.handle()
+            self.assertFalse(self.ask.exists())
+            (self.run/'charge-mode').unlink()
+            self.run.rmdir()
+            self.ask.write_text('1')
+            self.logs.reset_mock()
+            for _ in range(3): self.handle()
+            self.assertEqual(self.logs.call_count,1)
+            pk.clear_shell_charge_requests()  # confirmed unplug starts a new state
+            self.handle()
+            self.assertEqual(self.logs.call_count,2)
+
+    def test_clear_requests_does_not_follow_directory_symlink(self):
+        for name in ('charge-mode','charge-perm','wake'):
+            (self.charge/name).write_text(name)
+        self.run.rmdir()
+        self.run.symlink_to(self.charge,target_is_directory=True)
+        pk.clear_shell_charge_requests()
+        for name in ('charge-mode','charge-perm','wake'):
+            self.assertEqual((self.charge/name).read_text(),name)
+
 
 class DebounceTests(unittest.TestCase):
     def test_same_filter_exact_threshold_and_unknown_reset(self):
@@ -309,8 +428,8 @@ class DebounceTests(unittest.TestCase):
 
 
 class ChargeLoopTests(unittest.TestCase):
-    def run_loop(self, frames, initial_db=None, start_mode=None):
-        """Actual charge.main, fake files and time. OFF prevents hardware plan writes."""
+    def run_loop(self, frames, initial_db=None, hardware=False):
+        """Actual charge.main with fake files, clock and optional hardware plan."""
         frames=iter(frames)
         first=next(frames)
         clock=SimpleNamespace(now=first[0],raw=first[1])
@@ -334,11 +453,13 @@ class ChargeLoopTests(unittest.TestCase):
             del files[path]
         with ExitStack() as stack:
             for name,value in [('rd',rd),('wr',wr),('load',lambda:db),
-                               ('save',lambda _db:None),('battery',Mock(side_effect=AssertionError('unexpected hardware read')))]:
+                               ('save',lambda _db:None),
+                               ('battery',(lambda:(70,70)) if hardware else Mock(side_effect=AssertionError('unexpected hardware read'))),
+                               ('log_row',Mock())]:
                 stack.enter_context(patch.object(ch,name,value))
             stack.enter_context(patch.object(ch.os,'makedirs'))
             stack.enter_context(patch.object(ch.os,'remove',side_effect=remove))
-            stack.enter_context(patch.object(ch.os.path,'exists',side_effect=lambda p:p==ch.OFF or p in files))
+            stack.enter_context(patch.object(ch.os.path,'exists',side_effect=lambda p:(p==ch.OFF and not hardware) or p in files))
             stack.enter_context(patch.object(ch.syslog,'syslog',side_effect=lambda *v:logs.append((clock.now,v[-1]))))
             stack.enter_context(patch.object(ch.time,'time',side_effect=lambda:100000+clock.now))
             stack.enter_context(patch.object(ch.time,'monotonic',side_effect=lambda:clock.now))
@@ -346,6 +467,34 @@ class ChargeLoopTests(unittest.TestCase):
             with self.assertRaises(StopIteration):
                 ch.main()
         return logs,writes,files,db
+
+    def test_unknown_start_first_confirmed_online_applies_input_limit_immediately(self):
+        frames=[(0,None),(1,'1'),(2,'1'),(3,'1'),(4,'1'),(5,'1')]
+        logs,writes,files,db=self.run_loop(frames,hardware=True)
+        self.assertEqual([t for t,p,v in writes if p==ch.CHG+'/input_current_limit'],[4])
+        self.assertEqual(db['online_since'],100004)
+        self.assertFalse(any('ask for charge mode' in m or m=='unplugged' for t,m in logs))
+        self.assertNotIn(ch.ASK_F,files)
+
+    def test_hiz_changes_reset_pending_and_do_not_create_false_unplug(self):
+        resets=[]
+        base=ch.ChargerDebounce
+        class RecordingDebounce(base):
+            def reset_pending(self):
+                resets.append((ch.time.monotonic(),getattr(self,'pending',None),getattr(self,'since',None)))
+                super().reset_pending()
+        frames=[(0,'1'),(1,'0','perm'),(2,'0'),(21,'0','default')]
+        frames += [(t,'0') for t in range(22,27)]
+        with patch.object(ch,'ChargerDebounce',RecordingDebounce):
+            logs,writes,files,db=self.run_loop(frames,hardware=True)
+        self.assertIn((1,False,1),resets)  # pending physical sample cleared on entry
+        self.assertIn((21,None,None),resets)  # exit also resets evidence before polling resumes
+        self.assertEqual([(t,m) for t,m in logs if m.startswith('hiz ->')],
+                         [(1,'hiz -> 1'),(21,'hiz -> 0')])
+        self.assertEqual([t for t,m in logs if m=='unplugged'],[25])
+        self.assertEqual([(t,v) for t,p,v in writes if p==ch.CHG+'/online'],
+                         [(0,'1'),(1,'0'),(21,'1')])
+        self.assertEqual(files[ch.MODE_F],'default')
 
     def test_alternating_then_stable_plug_exactly_one_ask(self):
         frames=[(0,'0')]+[(i,str(i%2)) for i in range(1,11)]+[(i,'1') for i in range(11,17)]

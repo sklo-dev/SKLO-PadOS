@@ -946,6 +946,7 @@ class MainLoopTests(unittest.TestCase):
             (1303.99, [], '0', 0), (1304, [], '0', 0),
         ])
         self.assertEqual(history, [('off', 120), ('wake', 124), ('off', 244)])
+        self.assertEqual(self.cleared_requests, [1004])
         self.assertEqual(self.suspend_times, [1304])
         self.assertEqual(calls[0].args, (['systemctl', 'suspend'],))
 

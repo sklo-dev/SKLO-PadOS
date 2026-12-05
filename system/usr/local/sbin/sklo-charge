@@ -164,8 +164,10 @@ def main():
             online = confirmed is True
             if was_online is None and confirmed is not None:
                 # First readable stable baseline after an unknown startup.
-                if online and not db.get('online_since'):
-                    db['online_since'] = now
+                if online:
+                    last_apply = 0
+                    if not db.get('online_since'):
+                        db['online_since'] = now
             elif confirmed is not None and confirmed != was_online:
                 if online:
                     away = now - db.get('unplug_since', now)

@@ -384,9 +384,12 @@ def current_vt():
     return None
 
 
-def graphical_session(vt=None):
+_VT_UNSET = object()
+
+
+def graphical_session(vt=_VT_UNSET):
     """KD mode of the active console is authoritative; service is fallback."""
-    vt = active_vt() if vt is None else vt
+    vt = current_vt() if vt is _VT_UNSET else vt
     if valid_vt(vt):
         try:
             fd = os.open(f'/dev/tty{vt}', os.O_RDONLY | os.O_NOCTTY | os.O_CLOEXEC)
@@ -398,8 +401,8 @@ def graphical_session(vt=None):
                     return mode == KD_GRAPHICS
             finally:
                 os.close(fd)
-        except OSError:
-            pass
+        except OSError as error:
+            log(f'KD mode VT {vt}: {error}; falling back to sklo-shell service')
     try:
         result = subprocess.run(['systemctl', 'is-active', 'sklo-shell'],
                                 capture_output=True, text=True, timeout=2)
@@ -432,6 +435,9 @@ def wait_vt(vt):
         time.sleep(min(.1, remaining))
 
 
+_shell_request_errors = {}
+
+
 def shell_request(kind):
     """Root-owned runtime directory already created by WakeRequest."""
     if kind not in ('charge-mode', 'charge-perm'):
@@ -448,10 +454,14 @@ def shell_request(kind):
             os.fchmod(stream.fileno(), 0o644)
         os.replace(temporary, os.path.join(REQUEST_DIR, kind))
         temporary = None
+        _shell_request_errors.pop(kind, None)
         log(f'shell request: {kind}')
         return True
     except OSError as error:
-        log(f'shell request {kind}: {error}')
+        failure = (type(error), error.errno, str(error))
+        if _shell_request_errors.get(kind) != failure:
+            log(f'shell request {kind}: {error}')
+            _shell_request_errors[kind] = failure
         return False
     finally:
         if temporary is not None:
@@ -460,6 +470,7 @@ def shell_request(kind):
 
 
 def clear_shell_charge_requests():
+    _shell_request_errors.clear()
     # A confirmed unplug invalidates automatic requests. Never remove wake
     # or other runtime files, and never follow a replaced directory symlink.
     try:
@@ -488,6 +499,10 @@ def handle_charge_request(menu, state, now, down_at, sync_screen, permanent=Fals
     graphical = menu.prev_graphics if menu.active else graphical_session()
     if graphical:
         if not shell_request('charge-perm' if permanent else 'charge-mode'):
+            menu.t0 = time.time()
+            if menu.active:
+                menu.notice = 'Не вдалося передати запит режиму зарядки оболонці.'
+                menu.draw()
             return  # retry delivery, never fall back to a text menu
     try:
         os.remove(path)
@@ -511,6 +526,7 @@ class Menu:
     def __init__(self):
         self.active, self.sel, self.t0, self.prev_vt, self.items = False, 0, 0, None, ITEMS
         self.prev_graphics, self.answered = False, False
+        self.notice = None
     def tty(self): return f'/dev/tty{MENU_TTY}'
     def draw(self):
         air = 'увімкнено' if airplane_state() else 'вимкнено'
@@ -525,6 +541,7 @@ class Menu:
             lines.append('   Планшет уже довго на зарядці.\n   Увімкнути режим «Постійно на зарядці»?\n\n')
         for i, (_, label) in enumerate(self.items):
             lines.append(('   \033[7m > ' + label + ' \033[0m\n') if i == self.sel else ('     ' + label + '\n'))
+        if self.notice: lines.append(f'\n   {self.notice}\n')
         lines.append('\n   Гучність +/- : вибір    Живлення : підтвердити\n')
         try:
             with open(self.tty(), 'w') as f: f.write(''.join(lines))
@@ -537,9 +554,14 @@ class Menu:
         previous = current_vt()
         graphics = graphical_session(previous)
         if graphics and (items is CHARGE_ITEMS or items is PERM_ITEMS):
-            shell_request('charge-mode' if items is CHARGE_ITEMS else 'charge-perm')
+            if not shell_request('charge-mode' if items is CHARGE_ITEMS else 'charge-perm'):
+                self.t0 = time.time()
             return
+        if previous == str(MENU_TTY):
+            log(f'previous VT is menu VT {MENU_TTY}; fallback to VT 1')
+            previous = '1'
         self.prev_vt, self.prev_graphics = previous or '1', graphics
+        self.notice = None
         self.active, self.sel, self.t0, self.items = True, 0, time.time(), (items or ITEMS)
         try:
             with open(self.tty(), 'w') as f: f.write('\033%G')
@@ -564,8 +586,8 @@ class Menu:
             log(f'previous VT {target} unavailable; fallback to VT 1')
             target = '1'
         self.active = False
-        switch_vt(target)
-        if self.prev_graphics:
+        switched = switch_vt(target)
+        if switched and self.prev_graphics:
             wait_vt(target)
         self.prev_vt, self.prev_graphics = None, False
         log('menu close')
@@ -576,10 +598,6 @@ class Menu:
         if act == 'more': self.items, self.sel, self.t0 = MORE_ITEMS, 0, time.time(); self.draw(); return
         if act == 'back': self.items, self.sel, self.t0 = ITEMS, 0, time.time(); self.draw(); return
         if act == 'charge':
-            if self.prev_graphics:
-                if shell_request('charge-mode'):
-                    self.close()
-                return
             self.items, self.sel, self.t0 = CHARGE_ITEMS, 0, time.time(); self.draw(); return
         if act.startswith('perm_'):
             self.answered = True; wr(CHARGE_RUN + '/perm_answer', act[5:]); log(f'perm answer {act[5:]}')
