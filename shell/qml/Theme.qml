@@ -71,5 +71,9 @@ QtObject {
         if (v === nightPalette.amber) return colorFor("amber")
         return value
     }
+    readonly property color dockFill: Qt.rgba((102*(1-blend)+250*blend)/255,
+        (131*(1-blend)+252*blend)/255, (143*(1-blend)+252*blend)/255, .23*(1-blend)+.90*blend)
+    readonly property color dockLine: Qt.rgba((142*(1-blend)+203*blend)/255,
+        (172*(1-blend)+214*blend)/255, (182*(1-blend)+219*blend)/255, .4*(1-blend)+blend)
     readonly property real overlayOpacity: .78 * (1-blend) + .68 * blend
 }

@@ -11,6 +11,7 @@ Item {
     required property real renderScale
     property bool isApps: false
     property bool animate: true
+    signal settingsRequested()
 
     // No filled background or separator. All original anchor positions are
     // unchanged; absent Bluetooth leaves its slot empty.
@@ -30,5 +31,18 @@ Item {
     SvgLabel { anchorX: 377; baselineY: 28; logicalSize: 14; weight: 650; tracking: 0; centered: true; color: panel.theme.colorFor("status"); typeface: panel.settings.font; text: "?"; visible: panel.live.wifi.state === "unknown" }
     Battery { dataState: panel.live.battery; theme: panel.theme; typeface: panel.settings.font; renderScale: panel.renderScale }
     SvgArt { x: 435; y: 5; width: 33; height: 37; artwork: "status-gear"; renderScale: panel.renderScale; theme: panel.theme }
+    Item {
+        objectName: "settingsGear"
+        x: 435; y: 5; width: 33; height: 37
+        activeFocusOnTab: true
+        TapHandler { onTapped: panel.settingsRequested() }
+        Keys.onPressed: function(event) {
+            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+                panel.settingsRequested(); event.accepted = true
+            }
+        }
+        Accessible.role: Accessible.Button
+        Accessible.name: "Налаштування"
+    }
     SvgLabel { anchorX: 240; baselineY: 29; logicalSize: 23; weight: 750; tracking: -.7; centered: true; color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: panel.live.clock; shown: panel.isApps; animateVisibility: panel.animate }
 }

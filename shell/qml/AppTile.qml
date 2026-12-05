@@ -8,6 +8,17 @@ Item {
     required property string tileKind
     required property var tileData
     required property real renderScale
+    property bool clickable: false
+    signal activated()
+    activeFocusOnTab: clickable
+    TapHandler { enabled: tile.clickable; onTapped: tile.activated() }
+    Keys.onPressed: function(event) {
+        if (tile.clickable && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space)) {
+            tile.activated(); event.accepted = true
+        }
+    }
+    Accessible.role: tile.clickable ? Accessible.Button : Accessible.NoRole
+    Accessible.name: tile.tileData.name
     width: tileSize
     height: tileSize
 
@@ -27,7 +38,9 @@ Item {
     }
     SvgArt {
         width: tile.width; height: tile.height
-        artwork: tile.tileKind + "-" + tile.tileData.icon
+        artwork: (tile.tileKind === "dock" &&
+                  ["grid", "house", "sunburst", "prompt", "folder", "compass"].indexOf(tile.tileData.icon) < 0
+                  ? "app" : tile.tileKind) + "-" + tile.tileData.icon
         renderScale: tile.renderScale
     }
 }

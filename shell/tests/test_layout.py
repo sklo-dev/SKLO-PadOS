@@ -1,0 +1,208 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Run the actual QML delegate layout, touch targets and texture lifecycle."""
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+SHELL=Path(__file__).resolve().parents[1]
+SCRIPT=r'''
+import copy
+import time
+from PySide6.QtCore import QPointF,QPoint,QUrl,QObject,Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQuick import QQuickView
+from PySide6.QtTest import QTest
+from main import HERE,load_config
+
+app=QGuiApplication([])
+view=QQuickView()
+view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+view.resize(480,640)
+full=load_config(HERE/"tests/full-tiles.json")
+example=load_config(HERE/"config/shell.example.json")
+live={"clock":"12:34","date":"Субота, 5 грудня","tone":"night",
+      "battery":{"state":"battery","percent":84,"severity":"normal"},
+      "wifi":{"state":"up","arcs":3},"bluetooth":"on"}
+view.setInitialProperties({"settings":full,"live":live,"screenName":"home","animate":False})
+warnings=[]
+view.engine().warnings.connect(lambda errors: warnings.extend(e.toString() for e in errors))
+view.setSource(QUrl.fromLocalFile(str(HERE/"qml/Main.qml")))
+assert view.status()==QQuickView.Status.Ready,view.errors()
+root=view.rootObject()
+view.show()
+QTest.qWait(100)
+
+def items(parent):
+    yield parent
+    for child in parent.childItems():
+        yield from items(child)
+
+def named(name):
+    return [i for i in items(root) if i.objectName()==name]
+
+def position(item):
+    pt=item.mapToItem(root,QPointF(0,0))
+    return pt.x(),pt.y()
+
+def geom(item):
+    return (*position(item),item.width(),item.property("corner"))
+
+def set_config(config):
+    assert root.setProperty("settings",config)
+    QTest.qWait(100)
+
+def screen(name):
+    assert root.setProperty("screenName",name)
+    QTest.qWait(100)
+
+# Full original set plus 0/1/2: verify the rendered delegate geometry,
+# centered panel, fixed tile sizes, original last-item divider gap.
+for n in (0,1,2,5):
+    config=copy.deepcopy(full)
+    config["dock"]["apps"]=config["dock"]["apps"][:n]
+    set_config(config)
+    menu=named("dockMenuTile")
+    tiles=named("dockAppTile")
+    assert len(menu)==1 and len(tiles)==n,(n,len(menu),len(tiles))
+    width=70+56*n+(4 if n else 0)
+    left=(480-width)/2
+    expected=[(left+12+56*i+(4 if i and i==n else 0),570,46,12)
+              for i in range(n+1)]
+    actual=[geom(menu[0]),*sorted((geom(t) for t in tiles))]
+    assert actual==expected,(n,actual,expected)
+    panel=named("compactDockPanel")[0]
+    assert panel.isVisible()==(n!=5)
+    if n!=5:
+        assert position(panel)==(left+.5,561.5)
+        assert panel.width()==width-1 and panel.height()==66 and panel.property("radius")==21.5
+    toggle=named("dockToggle")[0]
+    assert position(toggle)==(left+9,565)
+    assert toggle.width()==52 and toggle.height()==58
+    divider=next(o for o in named("svgAsset") if o.property("artwork")=="dock-divider")
+    assert divider.isVisible()==(n>0)
+    if n:
+        assert position(divider)==(expected[-1][0]-10,575)
+    if n==5:
+        assert expected==[(75,570,46,12),(131,570,46,12),(187,570,46,12),
+                          (243,570,46,12),(299,570,46,12),(359,570,46,12)]
+print("PASS Dock layout 0/1/2/5, full geometry and hit area")
+
+screen("apps")
+for config,n in ((example,2),(full,11)):
+    set_config(config)
+    tiles=sorted(named("appTile"),key=lambda t:(position(t)[1],position(t)[0]))
+    labels=sorted(named("appLabel"),key=lambda t:(position(t.parentItem())[1],position(t.parentItem())[0]))
+    assert len(tiles)==len(labels)==n,(len(tiles),len(labels),n)
+    for i,(tile,label) in enumerate(zip(tiles,labels)):
+        x=26+(i%4)*113
+        y=144+(i//4)*112
+        assert geom(tile)==(x,y,58,15),(i,geom(tile))
+        p=label.parentItem().mapToItem(root,QPointF(label.property("anchorX"),label.property("baselineY")))
+        assert (p.x(),p.y())==(x+29,y+77)
+        assert label.property("logicalSize")==11.5 and label.property("weight")==400
+        assert label.property("tracking")==0 and label.property("centered")
+        assert label.property("text")==config["apps"][i]["name"]
+        assert label.property("color").name().upper()=="#F2F6F5"
+        assert label.property("typeface")=="Liberation Sans"
+print("PASS Apps layout 2/11 and all original label positions, size, weight, tracking, color")
+
+# Mouse taps exercise the same TapHandlers as touch. No program launcher
+# or D-Bus service is connected: only the emitted app IDs are recorded.
+set_config(example)
+screen("home")
+requests=[]
+root.launchRequested.connect(requests.append)
+def tap(x,y):
+    QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(x,y),10)
+    QTest.qWait(80)
+
+# Dock: menu center=182, first app center=238, second app center=298.
+tap(238,593)
+tap(298,593)
+assert requests==["qterminal","pcmanfm-qt"],requests
+tap(182,593)
+assert root.property("screenName")=="apps"
+tap(55,173)
+tap(168,173)
+assert requests==["qterminal","pcmanfm-qt","qterminal","pcmanfm-qt"],requests
+tap(451,23)
+assert root.property("screenName")=="settings"
+tap(240,345)
+assert root.property("screenName")=="apps"
+tap(451,23)
+assert root.property("screenName")=="settings"
+QTest.keyClick(view,Qt.Key.Key_Escape)
+assert root.property("screenName")=="apps"
+tap(182,593)
+assert root.property("screenName")=="home"
+tap(451,23)
+assert root.property("screenName")=="settings"
+tap(240,345)
+assert root.property("screenName")=="home"
+assert len(requests)==4
+print("PASS Dock/menu launch signals, gear and close restore previous screen")
+
+def check_rasters(tone):
+    count=0
+    for asset in named("svgAsset"):
+        if not asset.property("themed"):
+            continue
+        night=asset.findChild(QObject,"nightRaster")
+        day=asset.findChild(QObject,"dayRaster")
+        assert not night.property("cache") and not day.property("cache")
+        if not asset.isVisible():
+            assert night.property("source").isEmpty() and day.property("source").isEmpty()
+            continue
+        active,inactive=(day,night) if tone=="day" else (night,day)
+        assert not active.property("source").isEmpty(),asset.property("artwork")
+        assert inactive.property("source").isEmpty(),asset.property("artwork")
+        assert asset.property("ready"),asset.property("artwork")
+        count+=1
+    assert count>10,count
+
+check_rasters("night")
+root.setProperty("animate",True)
+root.setProperty("live",{**live,"tone":"day"})
+theme=next(o for o in root.findChildren(QObject) if o.metaObject().indexOfProperty("nightPalette")>=0)
+def wait_blend(predicate):
+    deadline=time.monotonic()+5
+    while not predicate(theme.property("blend")) and time.monotonic()<deadline:
+        QTest.qWait(10)
+    assert predicate(theme.property("blend")),theme.property("blend")
+wait_blend(lambda b: 0<b<1)
+assert 0<theme.property("blend")<1,theme.property("blend")
+bg=next(i for i in named("svgAsset") if i.property("artwork")=="background")
+assert not bg.findChild(QObject,"nightRaster").property("source").isEmpty()
+assert not bg.findChild(QObject,"dayRaster").property("source").isEmpty()
+wait_blend(lambda b: b==1)
+assert theme.property("blend")==1
+check_rasters("day")
+screen("apps")
+check_rasters("day")
+root.setProperty("live",live)
+wait_blend(lambda b: b==0)
+assert theme.property("blend")==0
+check_rasters("night")
+screen("home")
+check_rasters("night")
+assert not warnings,warnings
+view.close()
+print("PASS only current-tone visible SVGs loaded at rest, both only during transition; no QML warnings")
+'''
+
+
+@unittest.skipUnless(importlib.util.find_spec("PySide6") is not None,"Потрібний PySide6")
+class LayoutTests(unittest.TestCase):
+    def test_actual_layout_interaction_and_memory_model(self):
+        result=subprocess.run([sys.executable,"-c",SCRIPT],cwd=SHELL,
+                              env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software",
+                                   "QT_SCALE_FACTOR":"1","QML_DISABLE_DISK_CACHE":"1","PYTHONDONTWRITEBYTECODE":"1"},
+                              capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+
+if __name__=="__main__":
+    unittest.main()

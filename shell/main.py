@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Native QML shell, step 2: read-only live system data."""
+"""Native QML shell, step 3a: live data and configured application launch."""
 
 from __future__ import annotations
 
@@ -18,11 +18,11 @@ sys.dont_write_bytecode = True
 os.environ["QML_DISABLE_DISK_CACHE"] = "1"
 
 from sources import Sources, Tone, clock_data
+from launcher import Launcher, installed_settings
 
 HERE = Path(__file__).resolve().parent
 APP_ICONS = frozenset({"house", "sunburst", "prompt", "shield", "server",
                        "remote", "layers", "folder", "compass", "gear"})
-DOCK_ICONS = frozenset({"house", "sunburst", "prompt", "folder", "compass"})
 
 
 class ConfigError(ValueError):
@@ -67,13 +67,36 @@ def _texts(value, path, keys):
     return obj
 
 
-def _tile(value, path, allowed):
-    obj = _object(value, path, ("name", "color", "icon"))
+def _tile(value, path, allowed, application=False):
+    keys = ("name", "color", "icon")
+    obj = _object(value, path, keys + ("command", "app_id") if application else keys,
+                  ("keyboard",) if application else ())
     _text(obj["name"], path + ".name")
     _color(obj["color"], path + ".color")
     if not isinstance(obj["icon"], str) or obj["icon"] not in allowed:
         raise ConfigError(f"{path}.icon: невідома іконка")
+    if application:
+        _text(obj["app_id"], path + ".app_id")
+        command = obj["command"]
+        if not isinstance(command, list) or not command or len(command) > 64:
+            raise ConfigError(f"{path}.command: потрібен непорожній масив рядків (до 64)")
+        for i, arg in enumerate(command):
+            _text(arg, f"{path}.command[{i}]")
+        if "keyboard" in obj and type(obj["keyboard"]) is not bool:
+            raise ConfigError(f"{path}.keyboard: потрібне true/false")
     return obj
+
+
+def _app_list(value, path, limit, icons):
+    if not isinstance(value, list) or len(value) > limit:
+        raise ConfigError(f"{path}: потрібний масив від 0 до {limit} елементів")
+    ids = set()
+    for i, app in enumerate(value):
+        _tile(app, f"{path}[{i}]", icons, application=True)
+        if app["app_id"] in ids:
+            raise ConfigError(f"{path}: повторний app_id")
+        ids.add(app["app_id"])
+    return value
 
 
 def validate_config(value):
@@ -122,12 +145,24 @@ def validate_config(value):
         _text(project["name"], path + ".name")
         _text(project["status"], path + ".status")
         _color(project["color"], path + ".color")
-    for i, app in enumerate(_array(config["apps"], "apps", 11)):
-        _tile(app, f"apps[{i}]", APP_ICONS)
+    _app_list(config["apps"], "apps", 12, APP_ICONS)
     dock = _object(config["dock"], "dock", ("menu", "apps"))
     _tile(dock["menu"], "dock.menu", {"grid"})
-    for i, app in enumerate(_array(dock["apps"], "dock.apps", 5)):
-        _tile(app, f"dock.apps[{i}]", DOCK_ICONS)
+    _app_list(dock["apps"], "dock.apps", 5, APP_ICONS)
+    by_id, names = {}, {}
+    for app in config["apps"] + dock["apps"]:
+        name = app["name"]
+        if (name.casefold() in {"next", "prev", "next_on_output", "prev_on_output",
+                                "back_and_forth", "current", "number", "дім"}
+                or name.startswith("--") or "$" in name):
+            raise ConfigError("apps/dock.apps.name: недопустима назва робочого простору sway")
+        app_id = app["app_id"]
+        identity = (app["name"], app["command"], app.get("keyboard", False))
+        if app_id in by_id and by_id[app_id] != identity:
+            raise ConfigError("apps/dock.apps: однаковий app_id має узгоджені name, command, keyboard")
+        if app["name"] in names and names[app["name"]] != app_id:
+            raise ConfigError("apps/dock.apps: назви робочих просторів мають бути різними")
+        by_id[app_id], names[app["name"]] = identity, app_id
     return config
 
 
@@ -155,9 +190,9 @@ def load_config(path):
 
 
 def parser():
-    cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 2")
+    cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3а")
     cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
-    cli.add_argument("--screen", choices=("home", "apps"), default="home")
+    cli.add_argument("--screen", choices=("home", "apps", "settings"), default="home")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
     cli.add_argument("--fake-root", type=Path, help="корінь підроблених sys/proc для проб")
     group = cli.add_mutually_exclusive_group()
@@ -166,6 +201,34 @@ def parser():
     group.add_argument("--validate-only", action="store_true",
                        help="перевірити JSON без імпорту Qt")
     return cli
+
+
+class LaunchRequests:
+    """GUI-thread requests; serialize child access without losing taps to reap."""
+    def __init__(self, launcher, executor, programs):
+        self.launcher, self.executor, self.programs = launcher, executor, programs
+        self.launch_future = None
+        self.reap_future = None
+
+    def launch_requested(self, app_id):
+        if app_id not in self.programs:
+            return
+        if self.launch_future is not None and not self.launch_future.done():
+            print("Запуск: попередній запит ще виконується", file=sys.stderr)
+            return
+        self.launch_future = self.executor.submit(self.launcher.launch, self.programs[app_id])
+        self.launch_future.add_done_callback(self.finished)
+
+    @staticmethod
+    def finished(future):
+        if not future.cancelled() and future.exception() is not None:
+            print("Помилка запуску: внутрішня помилка", file=sys.stderr)
+
+    def reap_idle(self):
+        if (self.launch_future is None or self.launch_future.done()) and (
+                self.reap_future is None or self.reap_future.done()) and self.launcher.children:
+            self.reap_future = self.executor.submit(self.launcher.reap)
+            self.reap_future.add_done_callback(self.finished)
 
 
 def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
@@ -187,6 +250,11 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
         print(f"Помилка: потрібні PySide6 та Qt Quick: {error}", file=sys.stderr)
         return 1
 
+    # Offscreen captures are explicit visual fixtures, not a way to launch
+    # programs on the development machine.
+    can_launch = screenshot is None and fake_root is None
+    if can_launch:
+        config = installed_settings(config)
     app = QGuiApplication([sys.argv[0]])
     if config["font"].casefold() not in {f.casefold() for f in QFontDatabase.families()}:
         print(f"Помилка: шрифт {config['font']} не знайдено", file=sys.stderr)
@@ -245,6 +313,19 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
 
     if screenshot is None:
         timers = []
+        executor = None
+        if can_launch:
+            from concurrent.futures import ThreadPoolExecutor
+            launcher = Launcher()
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sklo-launch")
+            programs = {entry["app_id"]: entry for entry in config["apps"] + config["dock"]["apps"]}
+            requests = LaunchRequests(launcher, executor, programs)
+            root.launchRequested.connect(requests.launch_requested)
+            reap_timer = QTimer(view)
+            reap_timer.setInterval(5000)
+            reap_timer.timeout.connect(requests.reap_idle)
+            reap_timer.start()
+            timers.append(reap_timer)
 
         # Single-shot aligned to the next wall-clock second; a minute
         # rollover and system clock change are reflected without accumulation.
@@ -274,9 +355,13 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
             return app.exec()
         finally:
             poller.stop()
+            if executor is not None:
+                launcher.stop()
+                executor.shutdown(wait=True, cancel_futures=True)
 
     # QML Image loads synchronously. Still wait for exposure/rendering, and
-    # require all SVGs ready (including the hidden screen) before saving.
+    # require all currently used SVGs ready before saving. Hidden resources
+    # are intentionally unloaded.
     view.resize(1536, 2048)
     view.show()
     attempts = 0
