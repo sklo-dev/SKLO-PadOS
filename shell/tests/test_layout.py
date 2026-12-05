@@ -23,7 +23,7 @@ view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
 view.resize(480,640)
 full=load_config(HERE/"tests/full-tiles.json")
 example=load_config(HERE/"config/shell.example.json")
-live={"clock":"12:34","date":"Субота, 5 грудня","tone":"night",
+live={"clock":"12:34","date":"Субота, 5 грудня","today":{"day":"5","month":"Грудень","weekday":"Субота"},"tone":"night",
       "battery":{"state":"battery","percent":84,"severity":"normal"},
       "wifi":{"state":"up","arcs":3},"bluetooth":"on"}
 view.setInitialProperties({"settings":full,"live":live,"screenName":"home","animate":False})
@@ -51,15 +51,27 @@ def geom(item):
     return (*position(item),item.width(),item.property("corner"))
 
 def set_config(config):
+    from dock_model import dock_entries
     assert root.setProperty("settings",config)
-    QTest.qWait(100)
+    assert root.setProperty("dockModel",dock_entries(config,[]))
+    wait_ready()
 
 def screen(name):
     assert root.setProperty("screenName",name)
-    QTest.qWait(100)
+    wait_ready()
+
+def wait_until(predicate):
+    deadline=time.monotonic()+8
+    while not predicate() and time.monotonic()<deadline:
+        QTest.qWait(10)
+    assert predicate(), "deadline expired"
+
+def wait_ready():
+    QTest.qWait(1)
+    wait_until(lambda: all(o.property("ready") for o in named("svgAsset")))
 
 # Full original set plus 0/1/2: verify the rendered delegate geometry,
-# centered panel, fixed tile sizes, original last-item divider gap.
+# centered panel, fixed tile sizes, no gap for all-pinned programs.
 for n in (0,1,2,5):
     config=copy.deepcopy(full)
     config["dock"]["apps"]=config["dock"]["apps"][:n]
@@ -67,28 +79,39 @@ for n in (0,1,2,5):
     menu=named("dockMenuTile")
     tiles=named("dockAppTile")
     assert len(menu)==1 and len(tiles)==n,(n,len(menu),len(tiles))
-    width=70+56*n+(4 if n else 0)
+    width=70+56*n
     left=(480-width)/2
-    expected=[(left+12+56*i+(4 if i and i==n else 0),570,46,12)
+    expected=[(left+12+56*i,570,46,12)
               for i in range(n+1)]
     actual=[geom(menu[0]),*sorted((geom(t) for t in tiles))]
     assert actual==expected,(n,actual,expected)
     panel=named("compactDockPanel")[0]
-    assert panel.isVisible()==(n!=5)
-    if n!=5:
-        assert position(panel)==(left+.5,561.5)
-        assert panel.width()==width-1 and panel.height()==66 and panel.property("radius")==21.5
+    assert panel.isVisible()
+    assert position(panel)==(left+.5,561.5)
+    assert panel.width()==width-1 and panel.height()==66 and panel.property("radius")==21.5
     toggle=named("dockToggle")[0]
     assert position(toggle)==(left+9,565)
     assert toggle.width()==52 and toggle.height()==58
     divider=next(o for o in named("svgAsset") if o.property("artwork")=="dock-divider")
-    assert divider.isVisible()==(n>0)
-    if n:
-        assert position(divider)==(expected[-1][0]-10,575)
-    if n==5:
-        assert expected==[(75,570,46,12),(131,570,46,12),(187,570,46,12),
-                          (243,570,46,12),(299,570,46,12),(359,570,46,12)]
-print("PASS Dock layout 0/1/2/5, full geometry and hit area")
+    assert not divider.isVisible()
+    assert not any(o.isVisible() for o in named("runningDot"))
+
+# Full original 5/11 geometry with the last app now running unpinned.
+set_config(full)
+original=full["dock"]["apps"]
+from dock_model import dock_entries
+config=copy.deepcopy(full)
+config["dock"]["apps"]=original[:4]
+assert root.setProperty("settings",config)
+assert root.setProperty("dockModel",dock_entries(config,[original[-1]["app_id"]]))
+wait_ready()
+assert [geom(named("dockMenuTile")[0]),*sorted(geom(t) for t in named("dockAppTile"))]==[
+    (75,570,46,12),(131,570,46,12),(187,570,46,12),(243,570,46,12),(299,570,46,12),(359,570,46,12)]
+divider=next(o for o in named("svgAsset") if o.property("artwork")=="dock-divider")
+assert divider.isVisible() and position(divider)==(349,575)
+assert not named("compactDockPanel")[0].isVisible()
+assert sum(o.isVisible() for o in named("runningDot"))==1
+print("PASS Dock layout 0/1/2/5, full original geometry with 4 pinned + 1 extra, hit area")
 
 screen("apps")
 for config,n in ((example,2),(full,11)):
@@ -119,7 +142,7 @@ def tap(x,y):
     QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(x,y),10)
     QTest.qWait(80)
 
-# Dock: menu center=182, first app center=238, second app center=298.
+# No artificial separator: centers are 184, 240 and 296.
 tap(238,593)
 tap(298,593)
 assert requests==["qterminal","pcmanfm-qt"],requests
@@ -145,6 +168,25 @@ assert root.property("screenName")=="home"
 assert len(requests)==4
 print("PASS Dock/menu launch signals, gear and close restore previous screen")
 
+# Three running apps: both pinned get dots, one extra gets focus-only.
+extra=dict(full["apps"][0],name="Тестова",app_id="test-app")
+config=copy.deepcopy(example)
+config["apps"].append(extra)
+assert root.setProperty("settings",config)
+assert root.setProperty("dockModel",dock_entries(config,["qterminal","test-app","pcmanfm-qt"]))
+wait_ready()
+dots=[o for o in named("runningDot") if o.isVisible()]
+assert len(dots)==3
+assert len(named("dockAppTile"))==3
+focus=[]
+root.focusRequested.connect(focus.append)
+tile=max(named("dockAppTile"),key=lambda t:position(t)[0])
+x,y=position(tile)
+tap(int(x+23),int(y+23))
+assert focus==["test-app"] and len(requests)==4
+set_config(example)
+print("PASS running dots, separator, extra focus-only")
+
 def check_rasters(tone):
     count=0
     for asset in named("svgAsset"):
@@ -164,26 +206,38 @@ def check_rasters(tone):
     assert count>10,count
 
 check_rasters("night")
+assert not any(o.property("artwork")=="background" for o in named("svgAsset"))
+assert len(named("nativeBackground"))==1
+assert all(o.property("source").isEmpty() for item in named("appTile")
+           for o in item.findChildren(QObject) if o.objectName() in ("nightRaster","dayRaster"))
+outlines=[o for o in named("svgAsset") if o.property("artwork") in ("app-outline","dock-outline")]
+assert outlines and all(o.findChild(QObject,"nightRaster").property("cache") for o in outlines)
 root.setProperty("animate",True)
 root.setProperty("live",{**live,"tone":"day"})
 theme=next(o for o in root.findChildren(QObject) if o.metaObject().indexOfProperty("nightPalette")>=0)
 def wait_blend(predicate):
-    deadline=time.monotonic()+5
+    deadline=time.monotonic()+12
     while not predicate(theme.property("blend")) and time.monotonic()<deadline:
         QTest.qWait(10)
     assert predicate(theme.property("blend")),theme.property("blend")
 wait_blend(lambda b: 0<b<1)
 assert 0<theme.property("blend")<1,theme.property("blend")
-bg=next(i for i in named("svgAsset") if i.property("artwork")=="background")
-assert not bg.findChild(QObject,"nightRaster").property("source").isEmpty()
-assert not bg.findChild(QObject,"dayRaster").property("source").isEmpty()
+# At first nonzero blend every visible themed source is ready.
+for asset in named("svgAsset"):
+    if asset.property("themed") and asset.isVisible():
+        assert asset.property("ready"),asset.property("artwork")
+        assert not asset.findChild(QObject,"nightRaster").property("source").isEmpty()
+        assert not asset.findChild(QObject,"dayRaster").property("source").isEmpty()
 wait_blend(lambda b: b==1)
+wait_ready()
+wait_until(lambda: not theme.property("preparing"))
 assert theme.property("blend")==1
 check_rasters("day")
 screen("apps")
 check_rasters("day")
 root.setProperty("live",live)
 wait_blend(lambda b: b==0)
+wait_ready()
 assert theme.property("blend")==0
 check_rasters("night")
 screen("home")
@@ -200,7 +254,7 @@ class LayoutTests(unittest.TestCase):
         result=subprocess.run([sys.executable,"-c",SCRIPT],cwd=SHELL,
                               env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software",
                                    "QT_SCALE_FACTOR":"1","QML_DISABLE_DISK_CACHE":"1","PYTHONDONTWRITEBYTECODE":"1"},
-                              capture_output=True,text=True,timeout=30)
+                              capture_output=True,text=True,timeout=45)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
 

@@ -26,18 +26,23 @@ def installed_settings(config, which=shutil.which):
     return result
 
 
-def windows(tree, app_id):
+def matching_windows(tree, app_id):
     """Walk both tiled and floating nodes; match exact Wayland app_id."""
     if not isinstance(tree, dict):
         return
     con_id = tree.get("id")
     if tree.get("app_id") == app_id and type(con_id) is int and con_id > 0:
-        yield con_id
+        yield tree
     for key in ("nodes", "floating_nodes"):
         children = tree.get(key, [])
         if isinstance(children, list):
             for child in children:
-                yield from windows(child, app_id)
+                yield from matching_windows(child, app_id)
+
+
+def windows(tree, app_id):
+    for node in matching_windows(tree, app_id):
+        yield node["id"]
 
 
 def workspace_name(name):
@@ -59,10 +64,12 @@ class Launcher:
         # its window has not yet appeared. A crash permits immediate retry;
         # successful delegation to a daemon has a bounded grace period.
         self.pending = {}
+        self.pending_apps = {}
+        self.last_observation_error = False
         self.opening_s = 8
         self.grace_s = 30
 
-    def ipc(self, args):
+    def ipc(self, args, quiet=False):
         try:
             result = self.run(["swaymsg", "-r", *args], capture_output=True,
                               text=True, timeout=2, check=False)
@@ -70,7 +77,8 @@ class Launcher:
                 raise ValueError
             return json.loads(result.stdout)
         except (OSError, ValueError, UnicodeError, subprocess.SubprocessError, RecursionError):
-            self.log("Помилка запуску: sway IPC недоступний або відхилив запит")
+            if not quiet:
+                self.log("Помилка запуску: sway IPC недоступний або відхилив запит")
             return None
 
     def command(self, value):
@@ -108,6 +116,65 @@ class Launcher:
                             f"{criteria} border none; "
                             f"{criteria} fullscreen enable; {criteria} focus")
 
+    def observe(self, order):
+        """One bounded snapshot on the launch worker; preserve state on IPC error."""
+        if self.stopping.is_set():
+            return None
+        self.reap()
+        tree = self.ipc(["-t", "get_tree"], quiet=True)
+        if not isinstance(tree, dict) or tree.get("type") != "root" or not isinstance(tree.get("nodes"), list):
+            if not self.last_observation_error:
+                self.log("Спостереження: дерево вікон sway недоступне")
+            self.last_observation_error = True
+            return None
+        self.last_observation_error = False
+        for app_id, (child, until) in list(self.pending.items()):
+            if self.stopping.is_set():
+                return None
+            app = self.pending_apps.get(app_id)
+            node = next(matching_windows(tree, app_id), None)
+            if node is not None and app is not None:
+                con_id = node["id"]
+                # The late window is our still-pending launch. Move it
+                # even without a new tap, but do not steal focus from
+                # another workspace minutes after the request.
+                criteria = f"[con_id={con_id}]"
+                target = workspace_name(app["name"])
+                focused = node.get("focused") is True
+                if focused:
+                    placed = self.place(con_id, target)
+                else:
+                    placed = self.command(f"{criteria} move container to workspace {target}; "
+                                          f"{criteria} border none; {criteria} fullscreen enable")
+                if placed:
+                    self.pending.pop(app_id, None)
+                    self.pending_apps.pop(app_id, None)
+                    if focused and app.get("keyboard", False) and not self.stopping.is_set():
+                        self.keyboard()
+            elif (code := child.poll()) not in (None, 0) or (code == 0 and self.clock() >= until):
+                self.pending.pop(app_id, None)
+                self.pending_apps.pop(app_id, None)
+        return order.update(tree)
+
+    def focus_existing(self, app):
+        """A running-only Dock tile must never launch after a stale snapshot."""
+        if self.stopping.is_set():
+            return False
+        ok, con_id = self.find(app["app_id"])
+        if not ok or con_id is None:
+            return False
+        app_id = app["app_id"]
+        if app_id in self.pending:
+            if not self.place(con_id, workspace_name(app["name"])):
+                return False
+            self.pending.pop(app_id, None)
+            self.pending_apps.pop(app_id, None)
+        elif not self.command(f"[con_id={con_id}] focus"):
+            return False
+        if app.get("keyboard", False) and not self.stopping.is_set():
+            self.keyboard()
+        return True
+
     def stop(self):
         self.stopping.set()
 
@@ -131,6 +198,7 @@ class Launcher:
                 if not self.place(con_id, workspace_name(app["name"])):
                     return False
                 self.pending.pop(app_id, None)
+                self.pending_apps.pop(app_id, None)
             elif not self.command(f"[con_id={con_id}] focus"):
                 return False
             if app.get("keyboard", False):
@@ -145,6 +213,7 @@ class Launcher:
                 self.log("Запуск: очікуємо вікно програми")
                 return False
             self.pending.pop(app_id, None)
+            self.pending_apps.pop(app_id, None)
 
         # The command and its arguments never pass through either Python's
         # shell=True or sway's shell-based exec command. Sway controls the
@@ -164,11 +233,13 @@ class Launcher:
             return False
         self.children.append(child)
         self.pending[app_id] = (child, self.clock() + self.grace_s)
+        self.pending_apps[app_id] = deepcopy(app)
         deadline = self.clock() + self.opening_s
         while not self.stopping.is_set():
             code = child.poll()
             if code is not None and code != 0:
                 self.pending.pop(app_id, None)
+                self.pending_apps.pop(app_id, None)
                 self.reap()
                 self.log(f"Помилка запуску: процес завершився з кодом {code}")
                 return False
@@ -181,6 +252,7 @@ class Launcher:
                 if not self.place(con_id, target):
                     return False
                 self.pending.pop(app_id, None)
+                self.pending_apps.pop(app_id, None)
                 if app.get("keyboard", False):
                     self.keyboard()
                 return True

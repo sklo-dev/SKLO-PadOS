@@ -19,6 +19,7 @@ os.environ["QML_DISABLE_DISK_CACHE"] = "1"
 
 from sources import Sources, Tone, clock_data
 from launcher import Launcher, installed_settings
+from dock_model import RunningOrder, dock_entries
 
 HERE = Path(__file__).resolve().parent
 APP_ICONS = frozenset({"house", "sunburst", "prompt", "shield", "server",
@@ -132,7 +133,12 @@ def validate_config(value):
     if any(type(v) is not bool for v in config["status"].values()):
         raise ConfigError("status: потрібні логічні значення true/false")
     _texts(config["weather"], "weather", ("city", "temperature", "description"))
-    _texts(config["today"], "today", ("heading", "day", "month", "weekday", "description"))
+    today = _object(config["today"], "today", ("heading", "description"), ("day", "month", "weekday"))
+    for key in ("heading", "description"):
+        _text(today[key], f"today.{key}")
+    if any(key in today for key in ("day", "month", "weekday")):
+        print("Налаштування: today.day/month/weekday ігноруються; використовується системна дата", file=sys.stderr)
+    config["today"] = {key: today[key] for key in ("heading", "description")}
     home = _object(config["home"], "home", ("heading", "indicators"))
     _text(home["heading"], "home.heading")
     for i, indicator in enumerate(_array(home["indicators"], "home.indicators", 4)):
@@ -190,7 +196,7 @@ def load_config(path):
 
 
 def parser():
-    cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3а")
+    cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3б-1")
     cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
     cli.add_argument("--screen", choices=("home", "apps", "settings"), default="home")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
@@ -211,12 +217,18 @@ class LaunchRequests:
         self.reap_future = None
 
     def launch_requested(self, app_id):
+        self.request(app_id, self.launcher.launch)
+
+    def focus_requested(self, app_id):
+        self.request(app_id, self.launcher.focus_existing)
+
+    def request(self, app_id, action):
         if app_id not in self.programs:
             return
         if self.launch_future is not None and not self.launch_future.done():
             print("Запуск: попередній запит ще виконується", file=sys.stderr)
             return
-        self.launch_future = self.executor.submit(self.launcher.launch, self.programs[app_id])
+        self.launch_future = self.executor.submit(action, self.programs[app_id])
         self.launch_future.add_done_callback(self.finished)
 
     @staticmethod
@@ -268,7 +280,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
     view.setFlags(Qt.WindowType.FramelessWindowHint)
     view.setTitle("SKLO Pad OS")
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
-    view.setInitialProperties({"settings": config, "screenName": screen, "live": live, "animate": screenshot is None})
+    view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
+                               "dockModel": dock_entries(config, []), "animate": screenshot is None})
     warnings = []
 
     def on_warnings(errors):
@@ -321,11 +334,36 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
             programs = {entry["app_id"]: entry for entry in config["apps"] + config["dock"]["apps"]}
             requests = LaunchRequests(launcher, executor, programs)
             root.launchRequested.connect(requests.launch_requested)
-            reap_timer = QTimer(view)
-            reap_timer.setInterval(5000)
-            reap_timer.timeout.connect(requests.reap_idle)
-            reap_timer.start()
-            timers.append(reap_timer)
+            root.focusRequested.connect(requests.focus_requested)
+            order = RunningOrder(programs)
+            snapshot = None
+            previous_ids = []
+
+            def observe():
+                return launcher.observe(order)
+
+            def collect_windows():
+                nonlocal snapshot, previous_ids
+                if snapshot is not None:
+                    if not snapshot.done():
+                        return
+                    try:
+                        ids = snapshot.result()
+                        if ids is not None and ids != previous_ids:
+                            previous_ids = ids
+                            root.setProperty("dockModel", dock_entries(config, ids))
+                    except Exception:
+                        print("Помилка спостереження: внутрішня помилка", file=sys.stderr)
+                    snapshot = None
+                if requests.launch_future is None or requests.launch_future.done():
+                    snapshot = executor.submit(observe)
+
+            windows_timer = QTimer(view)
+            windows_timer.setInterval(2000)
+            windows_timer.timeout.connect(collect_windows)
+            windows_timer.start()
+            collect_windows()
+            timers.append(windows_timer)
 
         # Single-shot aligned to the next wall-clock second; a minute
         # rollover and system clock change are reflected without accumulation.

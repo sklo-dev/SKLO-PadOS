@@ -18,9 +18,9 @@ Item {
     SvgLabel { anchorX: 32; baselineY: 260; logicalSize: 12; weight: 400; tracking: 0; centered: false; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.settings.weather.description }
     SvgArt { x: 245; y: 152; width: 220; height: 130; artwork: "calendar-card"; renderScale: panel.renderScale; theme: panel.theme }
     SvgLabel { anchorX: 262; baselineY: 179; logicalSize: 13; weight: 650; tracking: 0; centered: false; color: panel.theme.colorFor("amber"); typeface: panel.settings.font; text: panel.settings.today.heading }
-    SvgLabel { anchorX: 262; baselineY: 230; logicalSize: 45; weight: 650; tracking: 0; centered: false; color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: panel.settings.today.day }
-    SvgLabel { anchorX: 301; baselineY: 207; logicalSize: 14; weight: 550; tracking: 0; centered: false; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.settings.today.month }
-    SvgLabel { anchorX: 301; baselineY: 228; logicalSize: 12; weight: 400; tracking: 0; centered: false; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.settings.today.weekday }
+    SvgLabel { anchorX: 262; baselineY: 230; logicalSize: panel.live.today && panel.live.today.day.length > 1 ? 32 : 45; weight: 650; tracking: 0; centered: false; color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: panel.live.today ? panel.live.today.day : "" }
+    SvgLabel { anchorX: 301; baselineY: 207; logicalSize: 14; weight: 550; tracking: 0; centered: false; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.live.today ? panel.live.today.month : "" }
+    SvgLabel { anchorX: 301; baselineY: 228; logicalSize: 12; weight: 400; tracking: 0; centered: false; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.live.today ? panel.live.today.weekday : "" }
     SvgArt { x: 260; y: 239; width: 190; height: 25; artwork: "calendar-details"; renderScale: panel.renderScale; theme: panel.theme }
     SvgLabel { anchorX: 278; baselineY: 262; logicalSize: 12; weight: 400; tracking: 0; centered: false; color: panel.theme.colorFor("city"); typeface: panel.settings.font; text: panel.settings.today.description }
     SvgArt { x: 15; y: 292; width: 450; height: 112; artwork: "home-card"; renderScale: panel.renderScale; theme: panel.theme }
