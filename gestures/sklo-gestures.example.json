@@ -9,6 +9,11 @@
     "swipe_duration_ms": 1000,
     "swipe_distance_px": 80,
     "swipe_angle_deg": 30,
+    "swipe_direction_mm": 8,
+    "swipe_turn_angle_deg": 35,
+    "swipe_reverse_mm": 3,
+    "swipe_release_ms": 80,
+    "swipe_release_mm": 8,
     "swipe_each_fraction": 0.5,
     "width_mm": 120,
     "height_mm": 160

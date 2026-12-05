@@ -26,6 +26,8 @@ DEFAULTS = {
     "tap_start_ms": 100, "tap_duration_ms": 200, "tap_move_mm": 3,
     "swipe_start_ms": 150, "swipe_duration_ms": 1000,
     "swipe_distance_px": 80, "swipe_angle_deg": 30,
+    "swipe_direction_mm": 8, "swipe_turn_angle_deg": 35,
+    "swipe_reverse_mm": 3, "swipe_release_ms": 80, "swipe_release_mm": 8,
     "swipe_each_fraction": 0.5,
     "width_mm": 120, "height_mm": 160,
 }
@@ -84,6 +86,9 @@ def load_config(path):
         "tap_move_mm": (0.1, 20), "swipe_start_ms": (1, 1000),
         "swipe_duration_ms": (1, 5000), "swipe_distance_px": (1, 2000),
         "swipe_angle_deg": (1, 44), "swipe_each_fraction": (0.1, 1),
+        "swipe_direction_mm": (1, 40), "swipe_turn_angle_deg": (1, 60),
+        "swipe_reverse_mm": (0.1, 20), "swipe_release_ms": (1, 200),
+        "swipe_release_mm": (0.1, 40),
         "width_mm": (1, 1000), "height_mm": (1, 1000),
     }
     thresholds = DEFAULTS | keys(cfg.get("thresholds", {}), DEFAULTS)
@@ -287,32 +292,42 @@ class Recognizer:
             # ambiguous even if the final displacement looks like a swipe.
             dx, dy = delta(c.start, p)
             v = (dx*self.t["width_mm"], dy*self.t["height_mm"])
-            if c.first_direction is None and length(v) > self.t["tap_move_mm"]:
+            if c.first_direction is None and length(v) >= self.t["swipe_direction_mm"]:
                 c.first_direction = v
             if c.first_direction is not None:
                 axis = c.first_direction
                 projection = (v[0]*axis[0] + v[1]*axis[1])/length(axis)
-                if (length(v) > self.t["tap_move_mm"] and
-                        not aligned(v, axis, math.cos(math.radians(self.t["swipe_angle_deg"])))):
+                if (length(v) >= self.t["swipe_direction_mm"] and
+                        not aligned(v, axis, math.cos(math.radians(self.t["swipe_turn_angle_deg"])))):
                     c.reversed_or_turned = True
-                if c.projection_max - projection > self.t["tap_move_mm"]:
+                if c.projection_max - projection > self.t["swipe_reverse_mm"]:
                     c.reversed_or_turned = True
                 c.projection_max = max(c.projection_max, projection)
         self.peak = max(self.peak, len(current))
         if len(self.contacts) > 4:
             self.invalid = True
         # Starting after existing fingers already moved is not a shared swipe.
-        if new and any(self.contacts[k].max_mm > self.t["tap_move_mm"]
+        if new and any(self.contacts[k].max_mm >= self.t["swipe_direction_mm"]
                        for k in self.previous if k in self.contacts):
             self.invalid = True
         if lifted and self.first_lift is None:
             self.first_lift = now
             self.lift_points = {k: c.current for k, c in self.contacts.items()}
-        if self.first_lift is not None:
-            # Once the first finger lifts, all required motion must already
-            # have happened. Allow small release jitter, not continued motion.
+        if self.first_lift is not None and len(self.contacts) > 2:
+            # The swipe distance must already be reached at the first lift.
+            # Allow brief coasting in that direction as the others lift.
+            if now - self.first_lift > self.t["swipe_release_ms"]*1000:
+                self.invalid = True
             for k, c in self.contacts.items():
-                if k not in self.lift_points or self.mm(self.lift_points[k], c.current) > self.t["tap_move_mm"]:
+                p = self.lift_points[k]
+                dx, dy = delta(p, c.current)
+                coast = (dx*self.t["width_mm"], dy*self.t["height_mm"])
+                dx, dy = delta(c.start, p)
+                axis = (dx*self.t["width_mm"], dy*self.t["height_mm"])
+                if (length(coast) > self.t["swipe_release_mm"]
+                        or (length(coast) > self.t["swipe_reverse_mm"]
+                            and not aligned(coast, axis, math.cos(math.radians(
+                                self.t["swipe_turn_angle_deg"]))))):
                     self.invalid = True
         if self.invalid:
             # Drop the entire ambiguous cycle, including its accumulated
@@ -442,7 +457,7 @@ class EventStream:
                                   if s.tracking < 0 else prev)
         except (ValueError, TypeError):
             # Missing/invalid coordinates: do not infer them.
-            self.recognizer.reset(blocked=True)
+            self.recognizer.reset(blocked=any(s.tracking >= 0 for s in self.slots.values()))
             self.previous = {}
             self.changed.clear()
             self.bad = False
@@ -596,6 +611,12 @@ class Device:
             required = (ABS_MT_SLOT, ABS_MT_TRACKING_ID, ABS_MT_POSITION_X, ABS_MT_POSITION_Y)
             if name != SENSOR or not all(bits & (1 << k) for k in required):
                 raise OSError("not the intended protocol-B device")
+            try:
+                # EVIOCSCLOCKID changes only this fd's event timestamps.
+                request = 0x40000000 | (struct.calcsize("i") << 16) | (ord("E") << 8) | 0xa0
+                fcntl.ioctl(self.fd, request, struct.pack("i", time.CLOCK_MONOTONIC))
+            except OSError:
+                pass  # Older drivers/kernels may support only their default clock.
             _, low, high, _, _, _ = abs_info(self.fd, ABS_MT_SLOT)
             _, xmin, xmax, _, _, _ = abs_info(self.fd, ABS_MT_POSITION_X)
             _, ymin, ymax, _, _, _ = abs_info(self.fd, ABS_MT_POSITION_Y)
@@ -626,6 +647,7 @@ class Device:
             state = snapshot(self.fd, self.stream.low, self.stream.high)
             if not select.select([self.fd], [], [], 0)[0]:
                 self.stream.resync(*state)
+                self.last_read = time.monotonic()
                 return
         raise OSError("sensor snapshot did not settle")
 
@@ -648,7 +670,7 @@ class Device:
 
 def serve(cfg, dry_run=False, verbose=False):
     sway = Sway(cfg, dry_run, verbose)
-    device, absent_logged = None, False
+    device, absent_logged = None, None
     log("sklo-gestures: запуск")
     if verbose:
         log("часові пороги: " + ", ".join(f"{k}={cfg['thresholds'][k]} мс"
@@ -663,19 +685,22 @@ def serve(cfg, dry_run=False, verbose=False):
     try:
         while True:
             if device is None:
+                unavailable = "сенсор недоступний; повторний пошук"
                 path = find_device()
                 if path is not None:
                     try:
                         device = Device(path, cfg, sway, verbose)
+                    except PermissionError:
+                        unavailable = "бракує прав читання сенсора; повторний пошук"
                     except OSError:
                         pass
                 if device is None:
-                    if not absent_logged:
-                        log("сенсор недоступний; повторний пошук")
-                        absent_logged = True
+                    if absent_logged != unavailable:
+                        log(unavailable)
+                        absent_logged = unavailable
                     time.sleep(2)
                     continue
-                absent_logged = False
+                absent_logged = None
                 log("сенсор знайдено")
             try:
                 ready, _, _ = select.select([device.fd], [], [], 0.25)
@@ -687,7 +712,9 @@ def serve(cfg, dry_run=False, verbose=False):
                     continue
                 if ready:
                     device.read()
-                elif (device.stream.recognizer.first is not None
+                elif ((device.stream.recognizer.first is not None
+                       or device.stream.recognizer.blocked
+                       or any(s.tracking >= 0 for s in device.stream.slots.values()))
                       and time.monotonic() - device.last_read >
                       cfg["thresholds"]["swipe_duration_ms"]/1000 + 0.25):
                     # An exclusive reader may have hidden a release while
