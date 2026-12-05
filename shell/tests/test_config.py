@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Validation tests, no Qt required."""
+import copy
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SHELL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SHELL))
+from main import ConfigError, load_config, validate_config
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.example = json.loads((SHELL / "config/shell.example.json").read_text())
+
+    def invalid(self, change, message):
+        value = copy.deepcopy(self.example)
+        change(value)
+        with self.assertRaisesRegex(ConfigError, message):
+            validate_config(value)
+
+    def test_example(self):
+        self.assertEqual(validate_config(self.example), self.example)
+
+    def test_missing_field(self):
+        self.invalid(lambda c: c.pop("clock"), "відсутнє поле clock")
+
+    def test_unknown_field(self):
+        self.invalid(lambda c: c.update(extra=1), "невідоме поле extra")
+
+    def test_missing_nested(self):
+        self.invalid(lambda c: c["weather"].pop("city"), "weather: відсутнє поле city")
+
+    def test_invalid_clock(self):
+        self.invalid(lambda c: c.update(clock="24:00"), "clock:")
+
+    def test_invalid_battery(self):
+        for v in (True, -1, 101, 84.5, "84"):
+            with self.subTest(v=v):
+                self.invalid(lambda c: c.update(batteryPercent=v), "batteryPercent:")
+
+    def test_wrong_type(self):
+        self.invalid(lambda c: c.update(weather=[]), "weather: очікується")
+
+    def test_invalid_text(self):
+        self.invalid(lambda c: c.update(date="line\nbreak"), "date:")
+
+    def test_invalid_icon_path(self):
+        self.invalid(lambda c: c["apps"][0].update(icon="../bad"), "apps\\[0\\].icon:")
+
+    def test_invalid_color(self):
+        self.invalid(lambda c: c["apps"][0].update(color="red"), "apps\\[0\\].color:")
+
+    def test_app_count(self):
+        self.invalid(lambda c: c["apps"].pop(), "apps: потрібно рівно 11")
+
+    def test_dock_count(self):
+        self.invalid(lambda c: c["dock"]["apps"].append(c["dock"]["apps"][0]), "dock.apps:")
+
+    def test_dock_menu(self):
+        self.invalid(lambda c: c["dock"]["menu"].update(icon="house"), "dock.menu.icon:")
+
+    def test_project_count(self):
+        self.invalid(lambda c: c["projects"]["items"].pop(), "projects.items:")
+
+    def test_missing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ConfigError):
+                load_config(Path(tmp) / "missing.json")
+
+    def test_corrupt_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "broken.json"
+            path.write_text("{invalid")
+            with self.assertRaises(ConfigError):
+                load_config(path)
+
+    def test_duplicate_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "duplicate.json"
+            path.write_text('{"clock":"15:57","clock":"00:00"}')
+            with self.assertRaisesRegex(ConfigError, "повторний ключ"):
+                load_config(path)
+
+    def test_cli_before_qt(self):
+        command = [sys.executable, str(SHELL / "main.py"), "--config"]
+        good = subprocess.run(command + [str(SHELL / "config/shell.example.json"),
+                                         "--validate-only"], capture_output=True, text=True)
+        self.assertEqual(good.returncode, 0, good.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "missing.json"
+            result = subprocess.run(command + [str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Помилка налаштувань:", result.stderr)
+            path.write_text("{bad")
+            result = subprocess.run(command + [str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Помилка налаштувань:", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

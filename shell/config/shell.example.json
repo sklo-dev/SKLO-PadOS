@@ -1,0 +1,156 @@
+{
+  "font": "Liberation Sans",
+  "clock": "15:57",
+  "date": "Вівторок, 1 грудня",
+  "batteryPercent": 84,
+  "weather": {
+    "city": "Місто",
+    "temperature": "+4°",
+    "description": "Мінлива хмарність"
+  },
+  "today": {
+    "heading": "СЬОГОДНІ",
+    "day": "1",
+    "month": "Грудень",
+    "weekday": "Вівторок",
+    "description": "Найближчі справи"
+  },
+  "home": {
+    "heading": "Розумний дім",
+    "indicators": [
+      {
+        "label": "Мережа",
+        "value": "Онлайн"
+      },
+      {
+        "label": "Безпека",
+        "value": "У нормі"
+      },
+      {
+        "label": "Сервер",
+        "value": "Активний"
+      },
+      {
+        "label": "Температура",
+        "value": "22°"
+      }
+    ]
+  },
+  "projects": {
+    "heading": "Мої проєкти",
+    "items": [
+      {
+        "name": "Проєкт 1",
+        "status": "Розробка",
+        "color": "#7FE2CC"
+      },
+      {
+        "name": "Проєкт 2",
+        "status": "Активна",
+        "color": "#7FE2CC"
+      },
+      {
+        "name": "Проєкт 3",
+        "status": "Розробка",
+        "color": "#7FE2CC"
+      },
+      {
+        "name": "Проєкт 4",
+        "status": "У роботі",
+        "color": "#EAC17A"
+      }
+    ]
+  },
+  "search": "Пошук програм",
+  "apps": [
+    {
+      "name": "Розумний дім",
+      "color": "#145957",
+      "icon": "house"
+    },
+    {
+      "name": "Claude",
+      "color": "#C87955",
+      "icon": "sunburst"
+    },
+    {
+      "name": "Codex",
+      "color": "#344957",
+      "icon": "prompt"
+    },
+    {
+      "name": "Захист",
+      "color": "#14535D",
+      "icon": "shield"
+    },
+    {
+      "name": "Сервер",
+      "color": "#19578D",
+      "icon": "server"
+    },
+    {
+      "name": "Віддалений доступ",
+      "color": "#BE3D49",
+      "icon": "remote"
+    },
+    {
+      "name": "Проєкти",
+      "color": "#3B6676",
+      "icon": "layers"
+    },
+    {
+      "name": "Файли",
+      "color": "#327AA7",
+      "icon": "folder"
+    },
+    {
+      "name": "Браузер",
+      "color": "#46767C",
+      "icon": "compass"
+    },
+    {
+      "name": "Термінал",
+      "color": "#15212B",
+      "icon": "prompt"
+    },
+    {
+      "name": "Налаштування",
+      "color": "#56636D",
+      "icon": "gear"
+    }
+  ],
+  "dock": {
+    "menu": {
+      "name": "Перемкнути меню програм",
+      "color": "#526777",
+      "icon": "grid"
+    },
+    "apps": [
+      {
+        "name": "Розумний дім",
+        "color": "#165C60",
+        "icon": "house"
+      },
+      {
+        "name": "Claude",
+        "color": "#C87955",
+        "icon": "sunburst"
+      },
+      {
+        "name": "Codex",
+        "color": "#304C5A",
+        "icon": "prompt"
+      },
+      {
+        "name": "Файли",
+        "color": "#347DAA",
+        "icon": "folder"
+      },
+      {
+        "name": "Браузер",
+        "color": "#204F71",
+        "icon": "compass"
+      }
+    ]
+  }
+}
