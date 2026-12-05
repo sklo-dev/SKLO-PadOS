@@ -3,12 +3,13 @@
 # SKLO Pad OS: кнопка живлення.
 # Коротке натискання: гасить/вмикає екран (система працює далі).
 # Довге (>=1.5 с): меню на окремій консолі; гучність +/- — вибір, коротке живлення — підтвердити.
-import os, struct, select, time, glob, subprocess, syslog, fcntl
+import os, struct, select, time, glob, subprocess, syslog, fcntl, re, stat, tempfile
 
 from sklo_power_state import PowerConfig, PowerState, WakeRequest
 
 KEY_POWER, KEY_VOLDOWN, KEY_VOLUP = 116, 114, 115
 LONG = 1.5
+DEBOUNCE_S = 3  # same threshold as sklo-charge
 EV = struct.Struct('llHHi')
 BL = '/sys/class/backlight/lcd-backlight'
 CHG_ONLINE = '/sys/class/power_supply/bq25890-charger-0/online'
@@ -16,6 +17,11 @@ LID_WAKEUP = '/sys/bus/acpi/devices/PNP0C0D:00/power/wakeup'
 KEYS_LED = '/sys/class/leds/mipad2:white:touch-buttons-backlight'
 KEYS_LEVEL = 255  # підсвітка сенсорних кнопок, коли екран увімкнений (0-255)
 MENU_TTY = 8
+ACTIVE_VT = '/sys/class/tty/tty0/active'
+KDGETMODE, KD_TEXT, KD_GRAPHICS = 0x4B3B, 0, 1
+VT_WAIT_S = 2
+REQUEST_DIR = '/run/sklo-powerkey'
+
 ITEMS = [('cancel', 'Скасувати'), ('poweroff', 'Вимкнути'), ('reboot', 'Перезавантажити'),
          ('more', 'Перезавантаження: інші варіанти  >'), ('airplane', 'Авіарежим (Wi-Fi/Bluetooth)')]
 # Інші варіанти перезавантаження (як ховати цей пункт — вирішимо пізніше).
@@ -49,6 +55,35 @@ def keys_level():
     # рівень підсвітки кнопок задає sklo-autobright (за яскравістю екрана)
     try: return max(1, min(255, int(rd('/run/sklo-autobright/keys', str(KEYS_LEVEL)))))
     except ValueError: return KEYS_LEVEL
+
+
+class ChargerDebounce:
+    """Confirm a change only after repeated observations over DEBOUNCE_S."""
+    def __init__(self, value=None):
+        self.value = value
+        self.last_sample = None
+        self.reset_pending()
+
+    def reset_pending(self):
+        self.pending, self.since = None, None
+
+    def sample(self, raw, now):
+        # A long polling gap is not proof of continuous stability.
+        if self.last_sample is not None and not 0 <= now - self.last_sample <= 2.5:
+            self.reset_pending()
+        self.last_sample = now
+        if raw not in ('0', '1'):
+            self.reset_pending()
+            return self.value
+        value = raw == '1'
+        if value == self.value:
+            self.reset_pending()
+        elif self.pending != value or now < self.since:
+            self.pending, self.since = value, now
+        elif now - self.since >= DEBOUNCE_S:
+            self.value = value
+            self.reset_pending()
+        return self.value
 
 
 class LidWake:
@@ -325,8 +360,173 @@ def airplane_toggle():
     for p in glob.glob('/sys/class/rfkill/rfkill*/soft'): wr(p, v)
     log(f'airplane -> {v}')
 
+def valid_vt(value):
+    return isinstance(value, str) and re.fullmatch(r'[1-9][0-9]?', value) and 1 <= int(value) <= 63
+
+
+def active_vt():
+    value = rd(ACTIVE_VT)
+    return value[3:] if value.startswith('tty') and valid_vt(value[3:]) else None
+
+
+def current_vt():
+    vt = active_vt()
+    if vt is not None:
+        return vt
+    try:
+        result = subprocess.run(['fgconsole'], capture_output=True, text=True, timeout=2)
+        value = result.stdout.strip()
+        if result.returncode == 0 and valid_vt(value):
+            return value
+    except (OSError, subprocess.SubprocessError) as error:
+        log(f'fgconsole: {error}')
+    log('active VT unknown; return target will fall back to VT 1')
+    return None
+
+
+_VT_UNSET = object()
+
+
+def graphical_session(vt=_VT_UNSET):
+    """KD mode of the active console is authoritative; service is fallback."""
+    vt = current_vt() if vt is _VT_UNSET else vt
+    if valid_vt(vt):
+        try:
+            fd = os.open(f'/dev/tty{vt}', os.O_RDONLY | os.O_NOCTTY | os.O_CLOEXEC)
+            try:
+                mode = bytearray(struct.calcsize('i'))
+                fcntl.ioctl(fd, KDGETMODE, mode, True)
+                mode = struct.unpack('i', mode)[0]
+                if mode in (KD_TEXT, KD_GRAPHICS):
+                    return mode == KD_GRAPHICS
+            finally:
+                os.close(fd)
+        except OSError as error:
+            log(f'KD mode VT {vt}: {error}; falling back to sklo-shell service')
+    try:
+        result = subprocess.run(['systemctl', 'is-active', 'sklo-shell'],
+                                capture_output=True, text=True, timeout=2)
+        return result.returncode == 0 and result.stdout.strip() == 'active'
+    except (OSError, subprocess.SubprocessError) as error:
+        log(f'graphical session check: {error}')
+        return False
+
+
+def switch_vt(vt):
+    try:
+        result = subprocess.run(['chvt', vt], timeout=3)
+        if result.returncode == 0:
+            return True
+        log(f'chvt {vt}: exit {result.returncode}')
+    except (OSError, subprocess.SubprocessError) as error:
+        log(f'chvt {vt}: {error}')
+    return False
+
+
+def wait_vt(vt):
+    deadline = time.monotonic() + VT_WAIT_S
+    while True:
+        if active_vt() == vt:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            log(f'VT {vt} not active after return')
+            return False
+        time.sleep(min(.1, remaining))
+
+
+_shell_request_errors = {}
+
+
+def shell_request(kind):
+    """Root-owned runtime directory already created by WakeRequest."""
+    if kind not in ('charge-mode', 'charge-perm'):
+        raise ValueError('unknown shell request')
+    temporary = None
+    try:
+        if not stat.S_ISDIR(os.lstat(REQUEST_DIR).st_mode):
+            raise OSError('request directory is not a real directory')
+        # mkstemp avoids following a pre-existing temporary symlink;
+        # atomic replace makes the whole one-line request visible at once.
+        fd, temporary = tempfile.mkstemp(prefix='.' + kind + '.', dir=REQUEST_DIR)
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            stream.write(kind + '\n')
+            os.fchmod(stream.fileno(), 0o644)
+        os.replace(temporary, os.path.join(REQUEST_DIR, kind))
+        temporary = None
+        _shell_request_errors.pop(kind, None)
+        log(f'shell request: {kind}')
+        return True
+    except OSError as error:
+        failure = (type(error), error.errno, str(error))
+        if _shell_request_errors.get(kind) != failure:
+            log(f'shell request {kind}: {error}')
+            _shell_request_errors[kind] = failure
+        return False
+    finally:
+        if temporary is not None:
+            try: os.unlink(temporary)
+            except OSError as error: log(f'shell request cleanup: {error}')
+
+
+def clear_shell_charge_requests():
+    _shell_request_errors.clear()
+    # A confirmed unplug invalidates automatic requests. Never remove wake
+    # or other runtime files, and never follow a replaced directory symlink.
+    try:
+        if not stat.S_ISDIR(os.lstat(REQUEST_DIR).st_mode):
+            return
+    except OSError:
+        return
+    for kind in ('charge-mode', 'charge-perm'):
+        try: os.unlink(os.path.join(REQUEST_DIR, kind))
+        except FileNotFoundError: pass
+        except OSError as error: log(f'shell request cleanup {kind}: {error}')
+
+
+def handle_charge_request(menu, state, now, down_at, sync_screen, permanent=False):
+    """Route an existing charge-service request without stealing graphics VT."""
+    path = CHARGE_RUN + ('/ask_perm' if permanent else '/ask')
+    if not os.path.exists(path):
+        return
+    # Charge service and powerkey observe independently. Do not display or
+    # deliver an automatic ask until our own plug transition is confirmed.
+    if state.charging is not True:
+        return
+    if permanent and (not state.on or menu.active or down_at is not None
+                      or not 7 <= time.localtime().tm_hour < 23):
+        return
+    graphical = menu.prev_graphics if menu.active else graphical_session()
+    if graphical:
+        if not shell_request('charge-perm' if permanent else 'charge-mode'):
+            menu.t0 = time.time()
+            if menu.active:
+                menu.notice = 'Не вдалося передати запит режиму зарядки оболонці.'
+                menu.draw()
+            return  # retry delivery, never fall back to a text menu
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        log(f'charge request {path}: {error}')
+        return
+    if graphical:
+        return  # no VT switch, no mode/answer change
+    if not menu.active and down_at is None:
+        if not permanent:
+            state.wake(now)
+            sync_screen(now)
+        menu.open(PERM_ITEMS if permanent else CHARGE_ITEMS)
+        if menu.active:
+            log('perm offer shown' if permanent else 'charge menu shown (plugged)')
+
+
 class Menu:
-    def __init__(self): self.active, self.sel, self.t0, self.prev_vt, self.items = False, 0, 0, None, ITEMS
+    def __init__(self):
+        self.active, self.sel, self.t0, self.prev_vt, self.items = False, 0, 0, None, ITEMS
+        self.prev_graphics, self.answered = False, False
+        self.notice = None
     def tty(self): return f'/dev/tty{MENU_TTY}'
     def draw(self):
         air = 'увімкнено' if airplane_state() else 'вимкнено'
@@ -341,12 +541,27 @@ class Menu:
             lines.append('   Планшет уже довго на зарядці.\n   Увімкнути режим «Постійно на зарядці»?\n\n')
         for i, (_, label) in enumerate(self.items):
             lines.append(('   \033[7m > ' + label + ' \033[0m\n') if i == self.sel else ('     ' + label + '\n'))
+        if self.notice: lines.append(f'\n   {self.notice}\n')
         lines.append('\n   Гучність +/- : вибір    Живлення : підтвердити\n')
         try:
             with open(self.tty(), 'w') as f: f.write(''.join(lines))
         except Exception as e: log(f'draw: {e}')
     def open(self, items=None):
-        self.prev_vt = subprocess.run(['fgconsole'], capture_output=True, text=True).stdout.strip() or '1'
+        if self.active:
+            return  # never replace the original VT with the menu's VT
+        # Direct callers must obey the same restriction as the automatic
+        # request dispatcher. Explicit power menu remains available.
+        previous = current_vt()
+        graphics = graphical_session(previous)
+        if graphics and (items is CHARGE_ITEMS or items is PERM_ITEMS):
+            if not shell_request('charge-mode' if items is CHARGE_ITEMS else 'charge-perm'):
+                self.t0 = time.time()
+            return
+        if previous == str(MENU_TTY):
+            log(f'previous VT is menu VT {MENU_TTY}; fallback to VT 1')
+            previous = '1'
+        self.prev_vt, self.prev_graphics = previous or '1', graphics
+        self.notice = None
         self.active, self.sel, self.t0, self.items = True, 0, time.time(), (items or ITEMS)
         try:
             with open(self.tty(), 'w') as f: f.write('\033%G')
@@ -354,19 +569,36 @@ class Menu:
         subprocess.run(['setfont', '-C', self.tty(), 'CyrSlav-Terminus32x16'], capture_output=True)
         with open(self.tty(), 'w') as output:
             subprocess.run(['setterm', '--cursor', 'off'], stdout=output, capture_output=False)
-        self.draw(); subprocess.run(['chvt', str(MENU_TTY)]); log('menu open')
+        self.draw()
+        if switch_vt(str(MENU_TTY)):
+            log('menu open')
+        else:
+            log('menu VT switch failed; returning to previous VT')
+            self.close()
     def close(self):
+        if not self.active:
+            return
         if self.items is PERM_ITEMS and not getattr(self, 'answered', False):
             wr(CHARGE_RUN + '/perm_answer', 'none')  # не відповів — sklo-charge нагадає пізніше
         self.answered = False
-        self.active = False; subprocess.run(['chvt', self.prev_vt or '1']); log('menu close')
+        target = self.prev_vt
+        if not valid_vt(target) or not os.path.exists(f'/dev/tty{target}'):
+            log(f'previous VT {target} unavailable; fallback to VT 1')
+            target = '1'
+        self.active = False
+        switched = switch_vt(target)
+        if switched and self.prev_graphics:
+            wait_vt(target)
+        self.prev_vt, self.prev_graphics = None, False
+        log('menu close')
     def move(self, d): self.sel = (self.sel + d) % len(self.items); self.t0 = time.time(); self.draw()
     def confirm(self):
         act = self.items[self.sel][0]; log(f'menu action {act}')
         if act == 'airplane': airplane_toggle(); self.t0 = time.time(); self.draw(); return
         if act == 'more': self.items, self.sel, self.t0 = MORE_ITEMS, 0, time.time(); self.draw(); return
         if act == 'back': self.items, self.sel, self.t0 = ITEMS, 0, time.time(); self.draw(); return
-        if act == 'charge': self.items, self.sel, self.t0 = CHARGE_ITEMS, 0, time.time(); self.draw(); return
+        if act == 'charge':
+            self.items, self.sel, self.t0 = CHARGE_ITEMS, 0, time.time(); self.draw(); return
         if act.startswith('perm_'):
             self.answered = True; wr(CHARGE_RUN + '/perm_answer', act[5:]); log(f'perm answer {act[5:]}')
             self.close(); return
@@ -389,23 +621,28 @@ def main():
     lid_wake.apply(config.values['LID_WAKE'])
     # Unknown status blocks suspend, but is not a fabricated charger transition.
     charger_unavailable = False
-    next_charger_check, charger_value = float('-inf'), None
+    next_charger_check, charger_raw = float('-inf'), None
+    charger = ChargerDebounce()
+    first_sample = True
     def charging(force=False):
-        nonlocal charger_unavailable, next_charger_check, charger_value
+        nonlocal charger_unavailable, next_charger_check, charger_raw, first_sample
         now = time.monotonic()
-        if now < next_charger_check and not force: return charger_value
+        if now < next_charger_check and not force: return charger.value
         next_charger_check = now + 1
         value = rd(CHG_ONLINE)
         if value not in ('0', '1'):
             if not charger_unavailable:
                 log(f'charger status unavailable: {CHG_ONLINE}; suspend blocked')
             charger_unavailable = True
-            charger_value = None
-            return charger_value
-        if charger_unavailable: log('charger status available again')
-        charger_unavailable = False
-        charger_value = value == '1'
-        return charger_value
+            charger_raw = None
+        else:
+            if charger_unavailable: log('charger status available again')
+            charger_unavailable = False
+            charger_raw = value == '1'
+        if first_sample:
+            first_sample = False
+            charger.value = charger_raw  # initial baseline, not a transition
+        return charger.sample(value, now)
     state = PowerState(now, charging())
     wake_request = WakeRequest(log=log)
     inputs = Inputs(now)
@@ -425,10 +662,12 @@ def main():
         # Called at the top of each iteration and right after select(): systemctl
         # suspend returns before the freeze, so the first select() after resume may
         # already hold queued key events; they must fall into the 2 s ignore window.
-        nonlocal sleep_mark, ignore_until, down_at, long_fired
+        nonlocal sleep_mark, ignore_until, down_at, long_fired, next_charger_check
         s = slept()
         if s - sleep_mark > 1.0:  # щойно прокинулися зі сну
             sleep_mark = s; ignore_until = now + 2.0
+            charger.reset_pending()
+            next_charger_check = float('-inf')
             down_at, long_fired = None, False
             if menu.active: menu.close()
             state.wake(now)
@@ -459,6 +698,8 @@ def main():
         check_resume(now)
         if state.charger(charging(), now):
             log(f'charger changed: online={state.charging}')
+            if state.charging is False:
+                clear_shell_charge_requests()
             sync_screen(now)
         # Consume activity before evaluating deadlines, including a contact at
         # the timeout boundary. evdev reads always contain whole input_event's.
@@ -537,27 +778,22 @@ def main():
         if menu.active and time.time() - menu.t0 > 20: menu.close()
         if now >= next_ask_check:
             next_ask_check = now + 1
-            if os.path.exists(CHARGE_RUN + '/ask'):
-                try: os.remove(CHARGE_RUN + '/ask')
-                except FileNotFoundError: pass
-                if not menu.active and down_at is None:
-                    state.wake(now)
-                    sync_screen(now)
-                    menu.open(CHARGE_ITEMS); log('charge menu shown (plugged)')
-            if (os.path.exists(CHARGE_RUN + '/ask_perm') and state.on and not menu.active and down_at is None
-                    and 7 <= time.localtime().tm_hour < 23):
-                try: os.remove(CHARGE_RUN + '/ask_perm')
-                except FileNotFoundError: pass
-                menu.open(PERM_ITEMS); log('perm offer shown')
+            handle_charge_request(menu, state, now, down_at, sync_screen)
+            handle_charge_request(menu, state, now, down_at, sync_screen, permanent=True)
         contacts = any(d['touch'] and d['touch'].touching()
                        for d in inputs.devices.values())
-        action = state.tick(now, config.values, busy=menu.active or down_at is not None or (state.on and contacts))
+        # A pending plug/unknown reading must block suspend immediately,
+        # without turning it into an early wake or resetting off_since.
+        busy = menu.active or down_at is not None or (state.on and contacts)
+        action = None
+        if state.on or busy or charger_raw is False:
+            action = state.tick(now, config.values, busy=busy)
         sync_screen(now)
         if action == 'suspend':
             # Re-read power status (no cache) right before sleep.
             state.charger(charging(force=True), now)
             sync_screen(now)
-            if state.on or state.charging is not False:
+            if state.on or state.charging is not False or charger_raw is not False:
                 continue
             log('screen off on battery -> suspend')
             subprocess.run(['systemctl', 'suspend'])
