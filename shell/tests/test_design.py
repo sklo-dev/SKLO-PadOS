@@ -11,7 +11,9 @@ import xml.etree.ElementTree as ET
 SHELL = Path(__file__).resolve().parents[1]
 REF = Path(os.environ.get("SHELL_DESIGN_REF", SHELL.parent / "docs/assets"))
 H = A = HOME = APPS = None
-EXAMPLE = json.loads((SHELL / "config/shell.example.json").read_text())
+# The production example deliberately has only two apps. The preserved
+# full-set fixture retains every original tile/color for reference checks.
+EXAMPLE = json.loads((SHELL / "tests/full-tiles.json").read_text())
 
 
 def palette(tone):
@@ -125,17 +127,24 @@ class DesignTests(unittest.TestCase):
                 p = props(line)
                 name = p["artwork"].strip('"')
                 box = artwork(name).get("viewBox").split()
+                if component == "Dock" and name == "dock-divider":
+                    # Exact full-set position checked by the live QML test.
+                    self.assertEqual(p["x"], "panel.tileX(panel.appCount) - 10")
+                    self.assertEqual([float(p[x]) for x in ("y","width","height")],
+                                     [float(x) for x in box[1:]], name)
+                    continue
                 self.assertEqual([float(p[x]) for x in ("x", "y", "width", "height")],
                                  [float(x) for x in box], name)
 
     def test_text_geometry(self):
         for component, reference in (
             ("Home", [x for x in HOME if x.tag.endswith("text")]),
-            ("Apps", [x for x in APPS if x.tag.endswith("text") and x.get("y") != "29"]),
+            ("Apps", [x for x in APPS if x.tag.endswith("text") and x.get("y") == "94"]),
             ("StatusBar", [x for x in APPS if x.tag.endswith("text") and x.get("y") == "29"]),
         ):
             lines = [props(l) for l in qml(component).splitlines()
-                     if "SvgLabel {" in l and 'text: "?"' not in l]
+                     if "SvgLabel {" in l and 'text: "?"' not in l
+                     and (component != "Apps" or "baselineY: 94" in l)]
             self.assertEqual(len(lines), len(reference), component)
             for p, e in zip(lines, reference):
                 for key, attr, default in (
@@ -238,22 +247,37 @@ class DesignTests(unittest.TestCase):
         self.assertNotIn("Увага",qml("Main")+qml("Home")+qml("StatusBar"))
 
     def test_tile_geometry(self):
-        for component, rects in (
-            ("Apps", [APPS[6 + 3*i] for i in range(11)]),
-            ("Dock", [H[9 + 2*i] for i in range(6)]),
-        ):
-            lines = [props(l) for l in qml(component).splitlines() if "AppTile {" in l]
-            self.assertEqual(len(lines), len(rects))
-            for p, r in zip(lines, rects):
-                self.assertEqual((p["x"], p["y"], p["tileSize"], p["corner"]),
-                                 (r.get("x"), r.get("y"), r.get("width"), r.get("rx")))
+        # The real delegate coordinates/labels for all 5/11 original tiles
+        # are also checked in test_qml.py against the same reference SVGs.
+        dock = qml("Dock")
+        self.assertIn("70 + 56 * appCount + (appCount > 0 ? 4 : 0)", dock)
+        self.assertIn("(480 - dockWidth) / 2", dock)
+        self.assertIn("dockX + 12 + 56 * index + (index > 0 && index === appCount ? 4 : 0)", dock)
+        width = 70 + 56*5 + 4
+        x = (480-width)/2
+        for i, r in enumerate([H[9+2*i] for i in range(6)]):
+            self.assertEqual((x+12+56*i+(4 if i==5 else 0),570,46,12),
+                             tuple(float(r.get(k)) for k in ("x","y","width","rx")))
+        apps=qml("Apps")
+        self.assertIn("x: 26 + (index % 4) * 113",apps)
+        self.assertIn("y: 144 + Math.floor(index / 4) * 112",apps)
+        for i,r in enumerate([APPS[6+3*i] for i in range(11)]):
+            self.assertEqual((26+(i%4)*113,144+(i//4)*112,58,15),
+                             tuple(float(r.get(k)) for k in ("x","y","width","rx")))
+        self.assertIn("anchorX: 29; baselineY: 77; logicalSize: 11.5; weight: 400; tracking: 0; centered: true",apps)
+        for i,e in enumerate([APPS[8+3*i] for i in range(11)]):
+            self.assertEqual((26+(i%4)*113+29,144+(i//4)*112+77,11.5,400,0),
+                             tuple(float(e.get(k,default)) for k,default in
+                                   (("x","0"),("y","0"),("font-size","0"),("font-weight","400"),("letter-spacing","0"))))
+            self.assertEqual(e.get("fill"),palette("night")["primary"])
+            self.assertEqual(e.get("text-anchor"),"middle")
 
     def test_overlay_and_toggle(self):
         self.assertIn('x: 0; y: 44; width: 480; height: 512; color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity',
                       qml("Apps"))
         self.assertEqual(palette("night")["overlay"],"#0B1722")
         self.assertIn("overlayOpacity: .78 * (1-blend) + .68 * blend",qml("Theme"))
-        self.assertIn("x: 72; y: 565; width: 52; height: 58", qml("Dock"))
+        self.assertIn("x: panel.tileX(0) - 3; y: 565; width: 52; height: 58", qml("Dock"))
         self.assertIn('root.screenName === "home" ? "apps" : "home"', qml("Main"))
 
     def test_artwork_no_text_or_external_resources(self):

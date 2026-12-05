@@ -83,10 +83,39 @@ class ConfigTests(unittest.TestCase):
         self.invalid(lambda c: c["apps"][0].update(color="red"), "apps\\[0\\].color:")
 
     def test_app_count(self):
-        self.invalid(lambda c: c["apps"].pop(), "apps: потрібно рівно 11")
+        for value in (None, {}, [self.example["apps"][0]] * 13):
+            self.invalid(lambda c: c.update(apps=value), "apps: потрібний масив")
 
     def test_dock_count(self):
-        self.invalid(lambda c: c["dock"]["apps"].append(c["dock"]["apps"][0]), "dock.apps:")
+        self.invalid(lambda c: c["dock"].update(apps=[c["dock"]["apps"][0]] * 6), "dock.apps: потрібний масив")
+
+    def test_variable_counts_and_full_fixture(self):
+        full = json.loads((SHELL / "tests/full-tiles.json").read_text())
+        self.assertEqual(len(full["apps"]),11)
+        self.assertEqual(len(full["dock"]["apps"]),5)
+        self.assertEqual(validate_config(full),full)
+        for n in (0,1,2,5):
+            c=copy.deepcopy(full)
+            c["dock"]["apps"]=c["dock"]["apps"][:n]
+            c["apps"]=c["apps"][:n]
+            self.assertEqual(validate_config(c),c)
+        c=copy.deepcopy(full)
+        c["apps"].append(dict(c["apps"][0], name="Дванадцята",app_id="test12"))
+        self.assertEqual(validate_config(c),c)
+
+    def test_application_fields_strict(self):
+        for command in ("qterminal", [], [""], [1], ["qterminal",None], ["qterminal"," "], ["x"]*65):
+            self.invalid(lambda c: c["apps"][0].update(command=command), "command")
+        self.invalid(lambda c: c["apps"][0].pop("command"), "відсутнє поле command")
+        self.invalid(lambda c: c["apps"][0].update(app_id=""), "app_id")
+        self.invalid(lambda c: c["apps"][0].update(keyboard=1), "keyboard")
+        self.invalid(lambda c: c["apps"][0].update(extra=True), "невідоме поле")
+        self.invalid(lambda c: c["apps"].append(c["apps"][0]), "повторний app_id")
+        self.invalid(lambda c: c["dock"]["apps"][0].update(command=["other"]), "узгоджені")
+        c=copy.deepcopy(self.example)
+        c["apps"][0]["command"]=["qterminal","a b; $(literal) ' \" \\ | &"]
+        c["dock"]["apps"][0]["command"]=c["apps"][0]["command"]
+        self.assertEqual(validate_config(c),c)
 
     def test_dock_menu(self):
         self.invalid(lambda c: c["dock"]["menu"].update(icon="house"), "dock.menu.icon:")
