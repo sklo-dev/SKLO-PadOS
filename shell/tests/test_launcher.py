@@ -172,6 +172,20 @@ class LauncherTests(unittest.TestCase):
         self.assertFalse(launcher.foreground_until)
         f.spawn.assert_not_called()
 
+    def test_power_menu_close_allows_launch_and_focus_again(self):
+        f = Fixture([workspace_tree(HOME, TERMINAL)])
+        launcher = f.launcher
+        launcher.show_power_menu(True)
+        self.assertFalse(launcher.begin_launch(FILES))
+        self.assertFalse(launcher.focus_existing(TERM))
+        f.spawn.assert_not_called()
+
+        launcher.show_power_menu(False)
+        self.assertTrue(launcher.begin_launch(FILES))
+        f.spawn.assert_called_once()
+        self.assertTrue(launcher.focus_existing(TERM))
+        self.assertEqual(f.commands[-1], "[con_id=42] focus")
+
     def test_only_installed_configured_apps(self):
         actual=installed_settings(CONFIG,lambda name:"/bin/"+name if name=="qterminal" else None)
         self.assertEqual([a["app_id"] for a in actual["apps"]],["qterminal"])

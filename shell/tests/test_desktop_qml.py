@@ -280,9 +280,17 @@ with tempfile.TemporaryDirectory() as tmp:
         assert sway.commands==['workspace --no-auto-back-and-forth "дім"','workspace --no-auto-back-and-forth "Термінал"',
             '[con_id=42] focus']*2
 
+        root.setProperty("screenName","apps")
+        apps_tiles=named("appTile")
+        assert apps_tiles and all(tile.isEnabled() for tile in apps_tiles)
+        tap_point(700,20)
+        assert named("quickShade") and all(not tile.isEnabled() for tile in apps_tiles)
+        escape()
+        assert not named("quickShade") and all(tile.isEnabled() for tile in apps_tiles)
         sample(0,17,"open")
         wait(lambda:sway.workspace=="дім")
         assert not one("dockMenuTile").isEnabled()
+        assert all(not tile.isEnabled() for tile in apps_tiles)
         # Another workspace takes focus while the overlay is open.
         sway.workspace,sway.focus="Термінал",43
         sample(0,18,"open")
@@ -291,6 +299,7 @@ with tempfile.TemporaryDirectory() as tmp:
         controller._menu_timer.start(30)
         wait(lambda:not controller.menuOpen and sway.workspace=="Термінал" and sway.focus==42)
         assert one("dockMenuTile").isEnabled()
+        assert all(tile.isEnabled() for tile in apps_tiles)
         controller._menu_timer.setInterval(20000)
 
         sample(0,19,"open")
@@ -328,8 +337,11 @@ with tempfile.TemporaryDirectory() as tmp:
         sample(0,26,"confirm")
         expected=before+[["power","reboot"],["power",power_action]]
         wait(lambda:controller._menu_future is None and commands()==expected and sway.workspace=="дім")
-        assert controller.menuRunning and controller.busy
+        watchdog=controller._menu_watchdog
+        assert watchdog.isActive() and watchdog.isSingleShot() and watchdog.interval()==30000
+        assert not controller._menu_timer.isActive()
         assert one("powerMenu") is original and visibility and all(visibility)
+        assert any(item.property("text")=="Вимикаю…" for item in items(original))
         assert not one("powerMenu-"+power_action).isEnabled()
         sample(0,26,"confirm")
         sample(0,27,"confirm")
@@ -337,6 +349,34 @@ with tempfile.TemporaryDirectory() as tmp:
         sample(0,28,"open")
         wait(lambda:sway.workspace=="дім")
         assert one("powerMenu") is original and commands()==expected
+        assert observer.launcher.power_menu_active
+
+        # The fixture accepts the request and leaves the shell running.
+        watchdog.start(30)
+        wait(lambda:not controller.menuRunning)
+        error="Вимкнення не відбулося" if power_action=="poweroff" else "Перезапуск не відбувся"
+        assert controller.menuError==error
+        assert any(item.property("text")==error for item in items(original))
+        assert not watchdog.isActive()
+        assert controller._menu_timer.isActive() and controller._menu_timer.interval()==20000
+        assert one("powerMenu") is original and all(visibility)
+        assert not one("dockMenuTile").isEnabled() and observer.launcher.power_menu_active
+        assert one("powerMenu-cancel").isEnabled()
+        tap("powerMenu-cancel")
+        wait(lambda:not observer.launcher.power_menu_active and sway.focus==42)
+        assert not controller.menuOpen and one("dockMenuTile").isEnabled()
+        assert named("quickShade") and all(not tile.isEnabled() for tile in apps_tiles)
+        escape()
+        assert not named("quickShade")
+        assert all(tile.isEnabled() for tile in apps_tiles) and commands()==expected
+
+        watchdog.setInterval(30000)
+        sample(0,29,"open")
+        controller.menuAction(power_action)
+        wait(watchdog.isActive)
+        radio.release.set()
+        controller.stop()
+        assert not watchdog.isActive()
         assert not warnings,warnings
         print("PASS real QML: shade tap/swipe/outside/back, shared radios, volume CLI and failure rollback, status prefs, power event/touch gates")
     finally:

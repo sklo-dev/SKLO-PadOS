@@ -81,6 +81,7 @@ Item {
             theme: shellTheme
             renderScale: root.rasterScale
             visible: root.screenName === "apps"
+            enabled: !root.shadeOpen && !powerMenuLoader.active
             onLaunchRequested: function(appId) { root.launchRequested(appId) }
             onSettingsRequested: root.showSettings()
         }

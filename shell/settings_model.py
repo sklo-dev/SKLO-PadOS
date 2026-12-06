@@ -64,6 +64,7 @@ class SettingsModel(QObject):
         self._menu=PowerMenuState()
         self._menu_running=False
         self._menu_error=""
+        self._menu_timeout_error=""
         self._menu_executor=None
         self._menu_future=None
         self._menu_done.connect(self._menu_finished,Qt.ConnectionType.QueuedConnection)
@@ -77,6 +78,11 @@ class SettingsModel(QObject):
         self._menu_timer.setSingleShot(True)
         self._menu_timer.setInterval(20000)
         self._menu_timer.timeout.connect(self.closeMenu)
+        self._menu_watchdog=QTimer(self)
+        self._menu_watchdog.setSingleShot(True)
+        self._menu_watchdog.setTimerType(Qt.TimerType.PreciseTimer)
+        self._menu_watchdog.setInterval(30000)
+        self._menu_watchdog.timeout.connect(self._menu_timed_out)
         self.radio=radio or RfkillModel()
         self.power=power or PowerModel()
         self.bus=bus or GioAdapter()
@@ -230,6 +236,8 @@ class SettingsModel(QObject):
             return
         self._menu_running=True
         self._menu_error=""
+        self._menu_timeout_error=("Вимкнення не відбулося" if action=="poweroff"
+                                  else "Перезапуск не відбувся")
         self._menu_timer.stop()
         self.desktopChanged.emit()
         if self._menu_executor is None:
@@ -245,13 +253,22 @@ class SettingsModel(QObject):
         try:
             future.result()
         except PowerError as exc:
-            self._menu_error=str(exc)
+            self._menu_failed(str(exc))
         except Exception:
-            self._menu_error="Не вдалося виконати дію"
-        if self._menu_error:
-            self._menu_running=False
-            self._menu_timer.start()
-            self.desktopChanged.emit()
+            self._menu_failed("Не вдалося виконати дію")
+        else:
+            # OK acknowledges the request. Keep the overlay up during shutdown.
+            self._menu_watchdog.start()
+
+    @Slot()
+    def _menu_timed_out(self):
+        self._menu_failed(self._menu_timeout_error)
+
+    def _menu_failed(self,message):
+        self._menu_error=message
+        self._menu_running=False
+        self._menu_timer.start()
+        self.desktopChanged.emit()
 
     @Slot(bool)
     def quickOpen(self,opened):
@@ -566,6 +583,7 @@ class SettingsModel(QObject):
         self._timer.stop()
         self._popup_timer.stop()
         self._menu_timer.stop()
+        self._menu_watchdog.stop()
         self._pending_refresh=None
         self._queued_action=None
         self.bus.stop()
