@@ -391,7 +391,14 @@ assert root.property("dockMenuApp")=="qterminal"
 assert len(events)==1
 surface=named("dockMenuSurface")[0]
 assert 0<=surface.x() and surface.x()+surface.width()<=768.000001
-assert 0<=surface.y() and surface.y()+surface.height()<=884.800001
+assert 0<=surface.y() and surface.y()+surface.height()<=888.400001
+assert 250<=surface.width()<=320 and surface.property("radius")==26
+assert all(o.height()>=44 for o in named("dockMenuRow"))
+header=named("dockMenuHeading")[0]
+assert header.property("font").pixelSize()==17 and header.property("font").weight()==600
+assert header.property("lineHeight")==22
+assert all(o.property("font").pixelSize()==17 and abs(o.property("font").letterSpacing()+.43)<=1/64
+           and o.property("lineHeight")==22 for o in named("dockMenuRowText"))
 action("focus",1)
 assert events[-1]==("focus","qterminal","12"),events
 assert not visible_menu()
@@ -448,7 +455,7 @@ root.setProperty("dockModel",decorated_dock(wide,[],{}))
 for point in (legacy_point(156,593),legacy_point(380,593)):
     hold(point)
     surface=named("dockMenuSurface")[0]
-    assert 12.799999<=surface.x() and surface.x()+surface.width()<=755.200001
+    assert 23.999999<=surface.x() and surface.x()+surface.width()<=744.000001
     assert surface.property("color").alphaF()==1.0
     before=len(events)
     tap(legacy_point(212,593))

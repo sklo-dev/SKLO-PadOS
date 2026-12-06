@@ -10,29 +10,42 @@ Item {
     onVisibleChanged: if (visible) closeButton.forceActiveFocus()
     Component.onCompleted: if (visible) closeButton.forceActiveFocus()
     Rectangle {
-        x: 86.4; y: 332.8; width: 595.2; height: 320; radius: 35.2
+        objectName: "settingsCard"
+        x: 124; y: 416; width: 520; height: 200; radius: panel.theme.cardRadius
         color: panel.theme.colorFor("card")
-        border.color: panel.theme.colorFor("line"); border.width: 1.6
+        border.color: panel.theme.colorFor("line"); border.width: 1
     }
     Text {
-        x: 112; y: 392; width: 544 / scale
-        scale: 1.6; transformOrigin: Item.TopLeft
+        x: 140; y: 450; width: 488; height: 40
         horizontalAlignment: Text.AlignHCenter
+        verticalAlignment: Text.AlignVCenter
         text: "Налаштування — у розробці"
-        font.family: panel.settings.font; property real logicalSize: 33.6; font.pixelSize: Math.round(logicalSize / scale); font.bold: true
+        font.family: panel.settings.font
+        font.pixelSize: panel.theme.typeScale.title2.size
+        font.weight: panel.theme.typeScale.headline.weight
+        font.letterSpacing: panel.theme.typeScale.title2.tracking
+        lineHeightMode: Text.FixedHeight
+        lineHeight: panel.theme.typeScale.title2.line
+        textFormat: Text.PlainText
         color: panel.theme.colorFor("primary")
     }
     Rectangle {
         id: closeButton
         objectName: "settingsClose"
-        x: 248; y: 513.6; width: 272; height: 76.8; radius: 22.4
+        x: 304; y: 528; width: 160; height: 48; radius: 16
         color: panel.theme.colorFor("accentSoft")
-        border.color: panel.theme.colorFor("accent"); border.width: 1.6
+        border.color: panel.theme.colorFor("accent"); border.width: 1
         activeFocusOnTab: true
         Text {
             anchors.centerIn: parent
             text: "Закрити"
-            font.family: panel.settings.font; scale: 1.6; property real logicalSize: 27.2; font.pixelSize: Math.round(logicalSize / scale)
+            font.family: panel.settings.font
+            font.pixelSize: panel.theme.typeScale.body.size
+            font.weight: panel.theme.typeScale.body.weight
+            font.letterSpacing: panel.theme.typeScale.body.tracking
+            lineHeightMode: Text.FixedHeight
+            lineHeight: panel.theme.typeScale.body.line
+            textFormat: Text.PlainText
             color: panel.theme.colorFor("primary")
         }
         TapHandler { onTapped: panel.closeRequested() }
