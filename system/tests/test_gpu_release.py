@@ -2,6 +2,7 @@
 """Run the real hook on synthetic sysfs, /dev/dri and /proc only."""
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -55,12 +56,13 @@ printf '%s\\n' "$4" >> "$TEST_GPU_LOG"
         link.symlink_to(target)
         return link
 
-    def start(self, wait=5):
-        env = dict(self.env, SKLO_GPU_WAIT_S=str(wait))
-        self.assertEqual(Path(env["SKLO_GPU_ROOT"]), self.root)
+    def start(self, wait=5, relative_root=False):
+        root = self.root.name if relative_root else str(self.root)
+        env = dict(self.env, SKLO_GPU_WAIT_S=str(wait), SKLO_GPU_ROOT=root)
         self.assertNotEqual(self.root, Path("/"))
-        p = subprocess.Popen([str(HOOK)], env=env, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True)
+        p = subprocess.Popen([str(HOOK)], env=env, cwd=self.root.parent,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True)
         def finish():
             if p.poll() is None:
                 p.kill()
@@ -128,15 +130,18 @@ printf '%s\\n' "$4" >> "$TEST_GPU_LOG"
         time.sleep(.25)
         self.device.rmdir()
         log=self.complete(p)
-        self.assertNotIn("\nunbinding i915 before shutdown",log)
+        self.assertNotIn("unbinding i915 before shutdown",log)
+        self.assertNotIn("proceeding with i915 unbind",log)
         self.assertEqual(self.unbind.read_text(),"")
 
     def test_stalled_scan_is_bounded_and_not_claimed_free(self):
         self.holder(101,"sway","card0")
-        self.tool("find","#!/bin/sh\nsleep 10\n")
+        self.tool("find", "#!/bin/sh\ntrap '' TERM\nexec sleep 10\n")
         started=time.monotonic()
         log=self.call(1)
-        self.assertLess(time.monotonic()-started,3)
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 1.75)
+        self.assertLess(elapsed, 3)
         self.assertIn("no completed scan",log)
         self.assertIn("WARNING:",log)
         self.assertEqual(self.unbind.read_text(),BDF+"\n")
@@ -144,9 +149,72 @@ printf '%s\\n' "$4" >> "$TEST_GPU_LOG"
     def test_failed_scan_is_not_treated_as_free(self):
         self.holder(101,"sway","card0")
         self.tool("find","#!/bin/sh\nexit 1\n")
+        started = time.monotonic()
         log=self.call(1)
+        self.assertGreaterEqual(time.monotonic() - started, .85)
         self.assertIn("scan incomplete",log)
         self.assertEqual(self.unbind.read_text(),BDF+"\n")
+
+    def test_proc_without_pid_directories_is_incomplete(self):
+        for empty in (True, False):
+            with self.subTest(empty=empty):
+                if not empty:
+                    (self.proc / "sys").mkdir()
+                    (self.proc / "123").touch()
+                log = self.call(1)
+                self.assertIn("(scan incomplete)", log)
+                self.assertEqual(self.unbind.read_text(), BDF + "\n")
+                self.log.unlink()
+                self.unbind.write_text("")
+
+    def test_invalid_wait_uses_five_seconds(self):
+        args = self.root / "timeout.args"
+        self.tool("timeout", f'''#!/bin/sh
+printf '%s\\n' "$@" > {shlex.quote(str(args))}
+''')
+        for wait in ("0", "99", "abc"):
+            with self.subTest(wait=wait):
+                self.call(wait)
+                self.assertEqual(args.read_text().splitlines(),
+                                 ["-k", "1s", "5s", "/bin/sh", str(HOOK), "--wait"])
+                args.unlink()
+
+    def test_relative_root_exits_without_unbinding(self):
+        self.holder(123, "unrelated", "not-a-drm-node")
+        self.assertEqual(self.complete(self.start(relative_root=True)), "")
+        self.assertEqual(self.unbind.read_text(), "")
+
+    def test_disappearing_fd_directory_does_not_invalidate_scan(self):
+        link = self.holder(101, "exiting", "card0")
+        fd_dir = shlex.quote(str(link.parent))
+        real_find = shlex.quote(shutil.which("find"))
+        first_scan = shlex.quote(str(self.root / "first-scan"))
+        self.tool("find", f'''#!/bin/sh
+if [ ! -e {first_scan} ]; then
+    touch {first_scan}
+    exec {real_find} "$@"
+fi
+# Drop fd after the worker has chosen its find arguments.
+rm -r {fd_dir} || exit 1
+{real_find} "$@"
+status=$?
+mkdir {fd_dir} || exit 1
+exit "$status"
+''')
+        started = time.monotonic()
+        log = self.call(2)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(log, "unbinding i915 before shutdown\n")
+        self.assertEqual(self.unbind.read_text(), BDF + "\n")
+
+    def test_deleted_card1_target_counts_as_held(self):
+        link = self.holder(101, "sway", "card1")
+        link.unlink()
+        link.symlink_to(self.dri / "card1 (deleted)")
+        log = self.call(1)
+        self.assertIn("PID=101 comm=sway", log)
+        self.assertIn("proceeding with i915 unbind", log)
+        self.assertEqual(self.unbind.read_text(), BDF + "\n")
 
     def test_missing_comm_and_unbind_failure(self):
         self.holder(303,"gone","renderD128")
@@ -169,7 +237,9 @@ printf '%s\\n' "$4" >> "$TEST_GPU_LOG"
                 sections[section].setdefault(key,[]).append(value)
         unit=sections["Unit"]
         self.assertEqual(set(" ".join(unit["Before"]).split()),
-                         {"sklo-shell.service","seatd.service"})
+                         {"sklo-shell.service", "seatd.service",
+                          "plymouth-poweroff.service", "plymouth-reboot.service",
+                          "plymouth-halt.service", "plymouth-kexec.service"})
         self.assertEqual(unit["After"],["systemd-modules-load.service"])
         self.assertNotIn("Wants",unit)
         self.assertNotIn("Requires",unit)

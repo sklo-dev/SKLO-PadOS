@@ -26,62 +26,66 @@ log() { logger -t sklo-gpu-release -- "$*" || :; }
 # Process exits during enumeration are normal. A failed scan is not proof
 # that all descriptors are closed. Report only PID and sanitized comm.
 scan() {
-    set --
-    for dir in "$proc"/[0-9]*/fd; do
-        [ -d "$dir" ] || continue
-        set -- "$@" "$dir"
-    done
+    # Emit a marker for each PID directory so an empty /proc is incomplete.
     complete=yes
-    matches=
-    if [ ! -d "$proc" ] || [ ! -r "$proc" ] || [ ! -x "$proc" ]; then
-        complete=no
-    elif [ "$#" -gt 0 ]; then
-        matches=$(find "$@" -maxdepth 1 -ignore_readdir_race -type l \
+    entries=$(find "$proc" -mindepth 1 -maxdepth 3 -ignore_readdir_race \
+        -regextype posix-extended \
+        \( -regex '.*/proc/[0-9]+' -type d -printf 'pid\n' \) -o \
+        \( -regex '.*/proc/[0-9]+/fd' -type d \) -o \
+        \( -prune -regex '.*/proc/[0-9]+/fd/[^/]+' -type l \
             \( -lname "$dri/card[0-9]*" -o -lname "$dri/renderD[0-9]*" \) \
-            -print 2>/dev/null) || complete=no
+            -print \) 2>/dev/null) || complete=no
+    saw_pid=no
+    seen=
+    snapshot=
+    while IFS= read -r fd; do
+        case "$fd" in
+            '') continue ;;
+            pid) saw_pid=yes; continue ;;
+        esac
+        process=${fd%/fd/*}
+        pid=${process##*/}
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        case " $seen " in *" $pid "*) continue ;; esac
+        seen="$seen $pid"
+        comm=
+        if [ -r "$proc/$pid/comm" ]; then
+            { IFS= read -r comm || :; } 2>/dev/null < "$proc/$pid/comm"
+        fi
+        comm=$(printf '%s' "$comm" | tr -cd '[:print:]')
+        snapshot="$snapshot${snapshot:+; }PID=$pid comm=${comm:-?}"
+    done <<EOF
+$entries
+EOF
+    [ "$saw_pid" = yes ] || complete=no
+    if [ "$complete" = no ]; then
+        snapshot="$snapshot${snapshot:+; }(scan incomplete)"
     fi
-    if [ -z "$matches" ] && [ "$complete" = yes ]; then
-        return 0
-    fi
-    snapshot=$(printf '%s\n' "$matches" | (
-        seen=
-        while IFS= read -r fd; do
-            [ -n "$fd" ] || continue
-            process=${fd%/fd/*}
-            pid=${process##*/}
-            case "$pid" in ''|*[!0-9]*) continue ;; esac
-            case " $seen " in *" $pid "*) continue ;; esac
-            seen="$seen $pid"
-            comm=
-            if [ -r "$proc/$pid/comm" ]; then
-                { IFS= read -r comm || :; } 2>/dev/null < "$proc/$pid/comm"
-            fi
-            comm=$(printf '%s' "$comm" | tr -cd '[:print:]')
-            printf 'PID=%s comm=%s; ' "$pid" "${comm:-?}"
-        done
-    ))
-    [ "$complete" = yes ] || snapshot="$snapshot(scan incomplete)"
-    printf '%s\n' "${snapshot:-scan incomplete}"
+    [ -n "$snapshot" ] || return 0
+    printf '%s\n' "$snapshot"
     return 1
 }
 
 # Internal read-only worker. A single timeout bounds scanning AND sleeps,
 # including a scan that stalls or takes longer than the polling interval.
 if [ "${1:-}" = --wait ]; then
+    # Let the current child handle TERM before the worker exits.
+    trap 'exit 1' TERM
     until scan; do sleep 0.2; done
     exit 0
 fi
 
 [ -e "$driver/$D" ] || exit 0
-if history=$(timeout -s KILL "${WAIT_S}s" /bin/sh "$0" --wait 2>/dev/null); then
+if history=$(timeout -k 1s "${WAIT_S}s" /bin/sh "$0" --wait 2>/dev/null); then
     :
 else
+    [ -e "$driver/$D" ] || exit 0
     # Last completed snapshot, not an assertion that the process is still
     # alive. Do not start another unbounded scan after the deadline.
     newline='
 '
     last=${history##*"$newline"}
-    log "WARNING: DRM descriptors not confirmed free after bounded wait (${WAIT_S}s); last observed: ${last:-no completed scan}; proceeding with i915 unbind"
+    log "WARNING: DRM descriptors not confirmed free after bounded wait (${WAIT_S}s, up to 1s for termination); last observed: ${last:-no completed scan}; proceeding with i915 unbind"
 fi
 
 # Another actor may have detached the device while we were waiting.

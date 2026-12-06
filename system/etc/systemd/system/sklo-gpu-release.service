@@ -3,6 +3,8 @@
 Description=SKLO Pad OS: release i915 before reboot/poweroff (Mi Pad 2 hang workaround)
 After=systemd-modules-load.service
 Before=sklo-shell.service seatd.service
+# Finish ExecStop before shutdown Plymouth can open DRM.
+Before=plymouth-poweroff.service plymouth-reboot.service plymouth-halt.service plymouth-kexec.service
 
 [Service]
 Type=oneshot
