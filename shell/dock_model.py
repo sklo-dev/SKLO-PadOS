@@ -36,3 +36,53 @@ def dock_entries(config, running_ids):
         "pinnedCount": len(pinned),
         "hasExtra": bool(extra),
     }
+
+
+def menu_entries(app_id, *, pinned, running, windows=(), state="", can_pin=True, pin_count=0):
+    """Pure menu model; all IDs are opaque strings until validated by Launcher."""
+    if not app_id:  # the app-grid button has no application context menu
+        return []
+    rows = []
+    def add(action, label, enabled=True, con_id=""):
+        rows.append(dict(action=action, label=label, enabled=enabled, conId=con_id))
+    if len(windows) > 1:
+        for window in windows:
+            add("focus", window["title"], True, str(window["id"]))
+    if not running and state not in ("opening", "closing", "force", "forcing"):
+        add("open", "Відкрити")
+    if state == "opening":
+        add("wait", "Відкривається…", False)
+    if pinned:
+        add("pin", "Прибрати з Dock", can_pin)
+    elif not can_pin:
+        add("pin", "Закріпити в Dock — немає в apps", False)
+    else:
+        add("pin", "Закріпити в Dock" if pin_count < 5 else "Закріпити — межа 5", pin_count < 5)
+    if state in ("closing", "forcing"):
+        add("wait", "Завершується…", False)
+    elif state == "force":
+        add("force", "Завершити примусово")
+    elif running:
+        add("close", "Завершити")
+    return rows
+
+
+def decorated_dock(config, running_ids, snapshot=None, pin_count=None):
+    snapshot = snapshot or {}
+    states = snapshot.get("states", {})
+    windows_by_app = snapshot.get("windows", {})
+    # Keep an unpinned app visible during its pending open/close even if its
+    # last window has disappeared, subject to the existing five-tile limit.
+    ids = list(dict.fromkeys([*running_ids, *states]))
+    model = dock_entries(config, ids)
+    pinned = {a["app_id"] for a in config["dock"]["apps"]}
+    allowed = {a["app_id"] for a in config["apps"]}
+    count = len(pinned) if pin_count is None else pin_count
+    for item in model["items"]:
+        app_id = item["app_id"]
+        item["running"] = app_id in running_ids
+        item["state"] = states.get(app_id, "")
+        item["menu"] = menu_entries(app_id, pinned=app_id in pinned,
+                                    running=item["running"], windows=windows_by_app.get(app_id, []),
+                                    state=item["state"], can_pin=app_id in allowed, pin_count=count)
+    return model
