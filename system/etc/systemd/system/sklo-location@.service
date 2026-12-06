@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS location request
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -IB /usr/local/sbin/sklo-location-helper
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ReadWritePaths=/etc
+ReadOnlyPaths=/etc/sklo/location.conf
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_CHOWN
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @keyring @ipc @setuid
+MemoryMax=48M
+RuntimeMaxSec=10
+TimeoutStopSec=2

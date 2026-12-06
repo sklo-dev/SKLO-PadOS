@@ -3,37 +3,55 @@ import QtQuick
 
 Item {
     id: panel
-    width: 480
-    height: 640
+    width: 768; height: 1024
     required property var settings
     required property var theme
     required property real renderScale
     signal launchRequested(string appId)
-    Rectangle { x: 0; y: 44; width: 480; height: 512; color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity }
-    SvgArt { x: 118; y: 71; width: 244; height: 36; artwork: "search-field"; renderScale: panel.renderScale; theme: panel.theme }
-    SvgLabel { anchorX: 155; baselineY: 94; logicalSize: 13; weight: 400; tracking: 0; centered: false; color: panel.theme.colorFor("search"); typeface: panel.settings.font; text: panel.settings.search }
+    signal settingsRequested()
+    // Legacy fixture/config entry is replaced, not executed. The built-in
+    // tile exists even when no external commands are installed.
+    readonly property var appTiles: settings.apps.filter(a =>
+        a.name.trim().toLowerCase() !== "налаштування" && a.app_id !== "sklo-settings" &&
+        a.app_id !== "design-Налаштування").concat([
+            {name: "Налаштування", color: "#56636D", icon: "gear", app_id: "sklo-settings"}
+        ])
+    readonly property real cellWidth: (width-2*theme.screenMargin)/5
+    Rectangle { x: 0; y: panel.theme.statusHeight; width: 768; height: 864; color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity }
+    Rectangle {
+        id: searchField
+        objectName: "searchField"
+        x: panel.theme.screenMargin; y: 56; width: panel.width-2*x; height: 36
+        radius: 18; color: panel.theme.searchFill; border.width: 1; border.color: panel.theme.searchLine
+        SvgArt { x: 12; y: 9; width: 18; height: 18; artwork: "search-glyph"; renderScale: panel.renderScale; theme: panel.theme }
+        SvgLabel { anchorX: 40; baselineY: 24; maxWidth: searchField.width - anchorX - 16; metric: panel.theme.typeScale.body; centered: false; color: panel.theme.colorFor("search"); typeface: panel.settings.font; text: panel.settings.search }
+    }
     Repeater {
-        model: panel.settings.apps
+        model: panel.appTiles
         Item {
             id: entry
             required property int index
             required property var modelData
-            x: 26 + (index % 4) * 113
-            y: 144 + Math.floor(index / 4) * 112
-            width: 58; height: 83
+            x: panel.theme.screenMargin + (index%5)*panel.cellWidth
+            y: 120 + Math.floor(index/5)*130
+            width: panel.cellWidth; height: 112
             AppTile {
                 objectName: "appTile"
-                x: 0; y: 0; tileSize: 58; corner: 15
+                x: (entry.width-76)/2; y: 0; tileSize: 76; corner: tileSize*panel.theme.iconCornerFraction
                 tileKind: "app"; tileData: entry.modelData; renderScale: panel.renderScale
                 clickable: true
-                onActivated: panel.launchRequested(entry.modelData.app_id)
+                onActivated: {
+                    if (entry.modelData.app_id === "sklo-settings") panel.settingsRequested()
+                    else panel.launchRequested(entry.modelData.app_id)
+                }
             }
             SvgLabel {
                 objectName: "appLabel"
-                anchorX: 29; baselineY: 77; logicalSize: 11.5; weight: 400; tracking: 0; centered: true
+                anchorX: entry.width/2; baselineY: 100; metric: panel.theme.typeScale.caption1; centered: true
+                maxWidth: entry.width - 4
                 color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: entry.modelData.name
             }
         }
     }
-    SvgArt { x: 235; y: 525; width: 10; height: 10; artwork: "page-indicator"; renderScale: panel.renderScale; theme: panel.theme }
+    SvgArt { x: 379; y: 858; width: 10; height: 10; artwork: "page-indicator"; renderScale: panel.renderScale; theme: panel.theme }
 }

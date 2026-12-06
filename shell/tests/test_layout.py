@@ -11,16 +11,19 @@ SHELL=Path(__file__).resolve().parents[1]
 SCRIPT=r'''
 import copy
 import time
-from PySide6.QtCore import QPointF,QPoint,QUrl,QObject,Qt
-from PySide6.QtGui import QGuiApplication,QFontMetricsF
+import math
+import xml.etree.ElementTree as ET
+from PySide6.QtCore import QPointF,QPoint,QRectF,QUrl,QObject,Qt
+from PySide6.QtGui import QGuiApplication,QFontMetricsF,QImage,QPainter,QTextLayout
 from PySide6.QtQuick import QQuickView
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtTest import QTest
 from main import HERE,load_config
 
 app=QGuiApplication([])
 view=QQuickView()
 view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
-view.resize(480,640)
+view.resize(768,1024)
 full=load_config(HERE/"tests/full-tiles.json")
 example=load_config(HERE/"config/shell.example.json")
 live={"clock":"12:34","date":"Субота, 5 грудня","today":{"day":"5","month":"Грудень","weekday":"Субота"},"tone":"night",
@@ -43,12 +46,15 @@ def items(parent):
 def named(name):
     return [i for i in items(root) if i.objectName()==name]
 
+def points(*values):
+    return tuple(round(v*1.6,6) for v in values)
+
 def position(item):
     pt=item.mapToItem(root,QPointF(0,0))
-    return pt.x(),pt.y()
+    return round(pt.x(),6),round(pt.y(),6)
 
 def geom(item):
-    return (*position(item),item.width(),item.property("corner"))
+    return (*position(item),round(item.width(),6),round(item.property("corner"),6))
 
 def set_config(config):
     from dock_model import dock_entries
@@ -73,8 +79,136 @@ def wait_ready():
     QTest.qWait(1)
     wait_until(lambda: all(o.property("ready") for o in named("svgAsset")))
 
-# Full original set plus 0/1/2: verify the rendered delegate geometry,
-# centered panel, fixed tile sizes, no gap for all-pinned programs.
+# All new geometry is in points. Preserve the full-set, compact, and
+# unpinned ordering checks at the same actual QML layer.
+def rectangle(item):
+    return (*position(item),round(item.width(),6),round(item.height(),6))
+def near(a,b):
+    return math.isclose(a,b,abs_tol=1e-6)
+
+assert root.width()==768 and root.height()==1024
+for name,expected in {
+    "weatherCard":(66,152,306,141),
+    "calendarCard":(396,152,306,141),
+    "homeCard":(66,317,636,141),
+    "projectsCard":(66,482,636,306)
+}.items():
+    card=named(name)[0]
+    assert rectangle(card)==expected,(name,rectangle(card))
+    assert card.property("radius")==26
+assert sorted(rectangle(o) for o in named("projectCard"))==sorted([
+    (82,534,289.5,107),(395.5,534,289.5,107),(82,665,289.5,107),(395.5,665,289.5,107)])
+assert named("homeClock")[0].property("logicalSize")==96
+assert named("homeDate")[0].property("logicalSize")==22
+for name in ("statusBellTarget","statusMailTarget","statusSoundTarget","statusBluetoothTarget","statusWifiTarget","statusBatteryTarget"):
+    target=named(name)[0]
+    assert target.width()>=44 and target.height()>=44,(name,rectangle(target))
+assert not named("settingsGear")
+assert named("statusBatteryTarget")[0].parentItem().height()==24
+for name,x in (("statusSoundTarget",524),("statusBluetoothTarget",568),
+               ("statusWifiTarget",612),("statusBatteryTarget",656)):
+    assert position(named(name)[0])==(x,0)
+small,large=named("statusClock")[0],named("homeClock")[0]
+assert not small.isVisible() and large.isVisible()
+assert near(small.property("anchorX"),384) and near(large.property("anchorX"),384)
+clocks=(small,large)
+def baseline(item):
+    return item.mapToItem(root,QPointF(0,item.property("baselineOffset"))).y()
+
+reference_baselines=[baseline(item) for item in clocks]
+tops={}
+for value in ("11:11","00:00","12:34","20:08",""):
+    assert root.setProperty("live",{**live,"clock":value})
+    for item,expected_baseline in zip(clocks,reference_baselines):
+        assert item.property("text")==value
+        assert abs(baseline(item)-expected_baseline)<0.0001,(value,item.objectName(),baseline(item))
+    if not value:
+        continue
+    tops[value]=[]
+    for item in clocks:
+        assert near(position(item)[0]+item.width()/2,384)
+        assert not item.property("truncated")
+        ink=QFontMetricsF(item.property("font")).tightBoundingRect(item.property("text"))
+        ink.translate(0,item.property("baselineOffset"))
+        placed_ink=item.mapRectToItem(root,ink)
+        tops[value].append(placed_ink.top())
+        assert placed_ink.bottom()<named("homeDate")[0].y()
+# Reference time: small and large share the optical top.
+assert abs(tops["00:00"][0]-tops["00:00"][1])<=0.5,tops
+# Other times: baselines are fixed (checked above); only natural glyph
+# overshoot differs, never more than 1.5 pt, so the clock does not jump.
+all_tops=[top for pair in tops.values() for top in pair]
+assert max(all_tops)-min(all_tops)<=1.5,tops
+print("PASS fixed clock baselines",reference_baselines,"and shared ink tops",tops)
+
+# Shape every HH:MM with the label font. Glyph positions include tracking
+# and kerning, and individual bounds include ink past the final advance.
+font=large.property("font")
+clock_spans={}
+for hour in range(24):
+    for minute in range(60):
+        value=f"{hour:02d}:{minute:02d}"
+        assert root.setProperty("live",{**live,"clock":value})
+        layout=QTextLayout(large.property("text"),font)
+        layout.beginLayout()
+        line=layout.createLine()
+        layout.endLayout()
+        text_left=position(large)[0]+(large.width()-line.naturalTextWidth())/2
+        glyph_bounds=[]
+        for run in line.glyphRuns():
+            raw_font=run.rawFont()
+            for glyph,point in zip(run.glyphIndexes(),run.positions()):
+                glyph_bounds.append(raw_font.boundingRect(glyph).translated(text_left+point.x(),0))
+        left=min(rect.left() for rect in glyph_bounds)
+        right=max(rect.right() for rect in glyph_bounds)
+        assert 112<=left<=right<=516,(value,left,right)
+        clock_spans[value]=(left,right)
+widest=max(clock_spans,key=lambda value:clock_spans[value][1]-clock_spans[value][0])
+print("PASS clock ink clears status icons for all 1440 times; widest",widest,clock_spans[widest],
+      "extreme edges",min(left for left,right in clock_spans.values()),
+      max(right for left,right in clock_spans.values()))
+assert root.setProperty("live",live)
+screen("apps")
+assert small.isVisible() and not large.isVisible()
+screen("settings")
+assert small.isVisible() and not large.isVisible()
+screen("home")
+assert not small.isVisible() and large.isVisible()
+
+# Measure alpha against each SVG's actual placement, including transparent
+# viewBox padding and strokes. Allow the canvas to extend above the screen.
+def svg_ink_y(asset, suffix):
+    x,y,width,height=rectangle(asset)
+    samples=8
+    image=QImage(math.ceil(width*samples),40*samples,QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    renderer=QSvgRenderer(str(HERE/"icons"/(asset.property("artwork")+suffix+".svg")))
+    assert renderer.isValid(),asset.property("artwork")
+    painter=QPainter(image)
+    renderer.render(painter,QRectF(0,(y+8)*samples,width*samples,height*samples))
+    painter.end()
+    rows=[row for row in range(image.height())
+          if any(image.pixelColor(col,row).alpha() for col in range(image.width()))]
+    return rows[0]/samples-8,(rows[-1]+1)/samples-8
+
+status_assets={}
+for asset in items(root):
+    artwork=asset.property("artwork")
+    if isinstance(artwork,str) and artwork.startswith("status-"):
+        status_assets[artwork]=asset
+assert len(status_assets)==17 and "status-gear" not in status_assets
+for suffix in ("","-day"):
+    bounds={name:svg_ink_y(asset,suffix) for name,asset in status_assets.items()}
+    for name,(top,bottom) in bounds.items():
+        assert 1<=top<bottom<=23,(name,suffix,top,bottom)
+    bell_top,bell_bottom=bounds["status-bell"]
+    dot_top,dot_bottom=bounds["status-notification"]
+    top,bottom=min(bell_top,dot_top),max(bell_bottom,dot_bottom)
+    assert 16<=bell_bottom-bell_top<=17,(suffix,bell_top,bell_bottom)
+    assert 2<=top<bottom<=22 and abs((top+bottom)/2-12)<=.25,(suffix,top,bottom)
+    print(f"PASS status SVG ink {suffix or 'night'}: bell height {bell_bottom-bell_top:g} pt, "
+          f"bell with dot y={top:g}–{bottom:g} pt, all other icons within y=1–23 pt")
+
 for n in (0,1,2,5):
     config=copy.deepcopy(full)
     config["dock"]["apps"]=config["dock"]["apps"][:n]
@@ -82,24 +216,24 @@ for n in (0,1,2,5):
     menu=named("dockMenuTile")
     tiles=named("dockAppTile")
     assert len(menu)==1 and len(tiles)==n,(n,len(menu),len(tiles))
-    width=70+56*n
-    left=(480-width)/2
-    expected=[(left+12+56*i,570,46,12)
-              for i in range(n+1)]
+    width=105.6+89.6*n
+    left=(768-width)/2
+    expected=[(round(left+16+89.6*i,6),914.4,73.6,16.4864) for i in range(n+1)]
     actual=[geom(menu[0]),*sorted((geom(t) for t in tiles))]
     assert actual==expected,(n,actual,expected)
     panel=named("compactDockPanel")[0]
     assert panel.isVisible()
-    assert position(panel)==(left+.5,561.5)
-    assert panel.width()==width-1 and panel.height()==66 and panel.property("radius")==21.5
+    assert rectangle(panel)==(round(left,6),898.4,round(width,6),105.6)
+    assert near(panel.property("radius"),16.4864+16)
+    assert near(panel.y()+panel.height(),1004)
     toggle=named("dockToggle")[0]
-    assert position(toggle)==(left+9,565)
-    assert toggle.width()==52 and toggle.height()==58
+    assert toggle.width()>=44 and toggle.height()>=44
+    assert near(toggle.y()+toggle.height(),996)
     divider=next(o for o in named("svgAsset") if o.property("artwork")=="dock-divider")
     assert not divider.isVisible()
     assert not any(o.isVisible() for o in named("runningDot"))
 
-# Full original 5/11 geometry with the last app now running unpinned.
+# Four pinned and one unpinned: preserve divider and single running dot.
 set_config(full)
 original=full["dock"]["apps"]
 from dock_model import dock_entries
@@ -109,31 +243,100 @@ assert root.setProperty("settings",config)
 assert root.setProperty("dockModel",dock_entries(config,[original[-1]["app_id"]]))
 wait_ready()
 assert [geom(named("dockMenuTile")[0]),*sorted(geom(t) for t in named("dockAppTile"))]==[
-    (75,570,46,12),(131,570,46,12),(187,570,46,12),(243,570,46,12),(299,570,46,12),(359,570,46,12)]
+    (x,914.4,73.6,16.4864) for x in (120,209.6,299.2,388.8,478.4,574.4)]
 divider=next(o for o in named("svgAsset") if o.property("artwork")=="dock-divider")
-assert divider.isVisible() and position(divider)==(349,575)
-assert not named("compactDockPanel")[0].isVisible()
+assert divider.isVisible() and position(divider)==(558.4,922.4)
+assert named("compactDockPanel")[0].isVisible()
 assert sum(o.isVisible() for o in named("runningDot"))==1
-print("PASS Dock layout 0/1/2/5, full original geometry with 4 pinned + 1 extra, hit area")
+print("PASS Dock layout 0/1/2/5, full geometry with 4 pinned + 1 extra, concentric radius and lower 20pt inset")
 
 screen("apps")
-for config,n in ((example,2),(full,11)):
+empty_apps=copy.deepcopy(full)
+empty_apps["apps"]=[]
+twelve_apps=copy.deepcopy(full)
+twelve_apps["apps"]=twelve_apps["apps"][:-1]
+twelve_apps["apps"].extend(dict(full["apps"][0],name=f"Програма {i}",app_id=f"extra-{i}") for i in range(2))
+legacy_middle=copy.deepcopy(twelve_apps)
+legacy_middle["apps"].insert(5,dict(full["apps"][-1],name=" налаштування ",app_id="legacy-settings"))
+for config,external_apps in ((example,example["apps"]),(full,full["apps"][:-1]),
+                             (empty_apps,[]),(twelve_apps,twelve_apps["apps"]),
+                             (legacy_middle,twelve_apps["apps"])):
+    expected_names=[app["name"] for app in external_apps]+["Налаштування"]
+    n=len(expected_names)
     set_config(config)
     tiles=sorted(named("appTile"),key=lambda t:(position(t)[1],position(t)[0]))
     labels=sorted(named("appLabel"),key=lambda t:(position(t.parentItem())[1],position(t.parentItem())[0]))
     assert len(tiles)==len(labels)==n,(len(tiles),len(labels),n)
+    assert rectangle(named("searchField")[0])==(24,56,720,36)
     for i,(tile,label) in enumerate(zip(tiles,labels)):
-        x=26+(i%4)*113
-        y=144+(i//4)*112
-        assert geom(tile)==(x,y,58,15),(i,geom(tile))
+        x=58+(i%5)*144
+        y=120+(i//5)*130
+        assert geom(tile)==(x,y,76,17.024),(i,geom(tile))
         p=label.parentItem().mapToItem(root,QPointF(label.property("anchorX"),label.property("baselineY")))
-        assert (p.x(),p.y())==(x+29,y+77)
-        assert label.property("logicalSize")==11.5 and label.property("weight")==400
+        assert (round(p.x(),6),round(p.y(),6))==(x+38,y+100)
+        assert label.property("logicalSize")==12 and label.property("weight")==400
+        assert label.property("rowHeight")==16
         assert label.property("tracking")==0 and label.property("centered")
-        assert label.property("text")==config["apps"][i]["name"]
+        assert label.property("text")==expected_names[i],(i,label.property("text"))
+        assert not label.property("truncated")
         assert label.property("color").name().upper()=="#F2F6F5"
         assert label.property("typeface")=="Liberation Sans"
-print("PASS Apps layout 2/11 and all original label positions, size, weight, tracking, color")
+print("PASS five-column Apps grid 1/3/11/13, normalized legacy tile in the middle, settings last")
+
+long_config=copy.deepcopy(full)
+long_text="Перевірка довгого українського підпису для віджета й програми " * 2
+expected_labels={}
+
+def long_label(data,key,prefix,left,right):
+    text=prefix+" "+long_text.strip()
+    data[key]=text
+    expected_labels[text]=(left,right)
+
+long_label(long_config["apps"][0],"name","Програма",26,166)
+long_label(long_config,"search","Пошук",64,728)
+long_label(long_config["weather"],"description","Погода",82,356)
+long_label(long_config["today"],"description","Справи",430,686)
+long_label(long_config["home"]["indicators"][0],"label","Індикатор",84,230.75)
+long_label(long_config["home"]["indicators"][0],"value","Значення",84,230.75)
+long_label(long_config["projects"]["items"][0],"name","Проєкт",98,355.5)
+long_label(long_config["projects"]["items"][0],"status","Стан",98,355.5)
+set_config(long_config)
+checked=set()
+for page in ("apps","home"):
+    screen(page)
+    for label in items(root):
+        label_text=label.property("text")
+        if not label.isVisible() or label_text not in expected_labels:
+            continue
+        left,right=expected_labels[label_text]
+        x,_=position(label)
+        assert label.property("truncated"),(label_text,label.width(),label.property("implicitWidth"))
+        assert near(x,left) and near(x+label.width(),right),(label_text,x,label.width(),left,right)
+        assert 0<label.property("contentWidth")<=label.width(),label_text
+        if label_text==long_config["home"]["indicators"][0]["value"]:
+            baseline=position(label.parentItem())[1]+label.property("baselineY")
+            descender=QFontMetricsF(label.property("font")).tightBoundingRect("групі").bottom()
+            card=named("homeCard")[0]
+            assert baseline+descender<=card.y()+card.height()-16,(baseline,descender)
+        checked.add(label_text)
+assert checked==expected_labels.keys(),expected_labels.keys()-checked
+clock=named("homeClock")[0]
+assert not clock.property("truncated") and near(clock.width(),clock.property("implicitWidth"))
+print(f"PASS {len(checked)} long Ukrainian labels elide within grid/card bounds; "
+      "smart-home values clear the bottom inset; uncapped clock keeps natural width")
+
+# No stretched original artwork or sub-11pt labels anywhere in the
+# actual item tree. Check aspect ratio even for hidden delegates.
+for asset in named("svgAsset"):
+    box=ET.parse(HERE/"icons"/(asset.property("artwork")+".svg")).getroot().get("viewBox").split()
+    assert math.isclose(asset.width()/asset.height(),float(box[2])/float(box[3]),rel_tol=1e-6),asset.property("artwork")
+for item in items(root):
+    if item.metaObject().indexOfProperty("logicalSize")>=0:
+        assert item.property("logicalSize")>=11
+        assert item.property("font").family()=="Liberation Sans"
+        assert item.property("font").pixelSize()==round(item.property("logicalSize"))
+        assert abs(item.property("font").letterSpacing()-item.property("tracking"))<=1/64
+        assert near(item.property("lineHeight"),item.property("rowHeight"))
 
 # Mouse taps exercise the same TapHandlers as touch. No program launcher
 # or D-Bus service is connected: only the emitted app IDs are recorded.
@@ -141,8 +344,9 @@ set_config(example)
 screen("home")
 requests=[]
 root.launchRequested.connect(requests.append)
-def tap(x,y):
-    QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(x,y),10)
+def tap(x,y,*,native=False):
+    if not native: x,y=points(x,y)
+    QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(round(x),round(y)),10)
     QTest.qWait(80)
 
 # No artificial separator: centers are 184, 240 and 296.
@@ -151,25 +355,32 @@ tap(298,593)
 assert requests==["qterminal","pcmanfm-qt"],requests
 tap(182,593)
 assert root.property("screenName")=="apps"
-tap(55,173)
-tap(168,173)
+tap(96,158,native=True)
+tap(240,158,native=True)
 assert requests==["qterminal","pcmanfm-qt","qterminal","pcmanfm-qt"],requests
 tap(451,23)
+assert root.property("screenName")=="apps"
+tap(384,158,native=True)
 assert root.property("screenName")=="settings"
 tap(240,345)
 assert root.property("screenName")=="apps"
-tap(451,23)
+tap(384,158,native=True)
 assert root.property("screenName")=="settings"
 QTest.keyClick(view,Qt.Key.Key_Escape)
 assert root.property("screenName")=="apps"
+# The legacy settings entry is replaced and remains last, not an external launch.
+set_config(full)
+tap(96,418,native=True)
+assert root.property("screenName")=="settings"
+tap(240,345)
+assert root.property("screenName")=="apps"
+set_config(example)
 tap(182,593)
 assert root.property("screenName")=="home"
 tap(451,23)
-assert root.property("screenName")=="settings"
-tap(240,345)
 assert root.property("screenName")=="home"
 assert len(requests)==4
-print("PASS Dock/menu launch signals, gear and close restore previous screen")
+print("PASS Dock/menu launch signals, built-in settings, no old gear target, close restores apps")
 
 # Three running apps: both pinned get dots, one extra gets focus-only.
 extra=dict(full["apps"][0],name="Тестова",app_id="test-app")
@@ -185,7 +396,7 @@ focus=[]
 root.focusRequested.connect(focus.append)
 tile=max(named("dockAppTile"),key=lambda t:position(t)[0])
 x,y=position(tile)
-tap(int(x+23),int(y+23))
+tap(x+36.8,y+36.8,native=True)
 assert focus==["test-app"] and len(requests)==4
 set_config(example)
 print("PASS running dots, separator, extra focus-only")
@@ -217,7 +428,7 @@ assert all(not o.property("asynchronous") for asset in named("svgAsset")
 root.setProperty("live",{**live,"today":{"day":"31","month":"Грудень","weekday":"Четвер"}})
 wait_ready()
 labels=[o for o in items(root) if o.property("text")=="31"]
-assert len(labels)==1 and labels[0].property("logicalSize")==32
+assert len(labels)==1 and labels[0].property("logicalSize")==34
 label=labels[0]
 bounds=QFontMetricsF(label.property("font")).tightBoundingRect("31")
 right=label.property("x")+bounds.right()*label.property("scale")
@@ -226,7 +437,7 @@ assert right<month.property("x"),(right,month.property("x"))
 image=view.grabWindow()
 assert not image.isNull()
 # Calendar ink must actually be rendered in the two-digit day region.
-assert any(image.pixelColor(x,y).lightnessF()>.6 for x in range(263,300) for y in range(209,233))
+assert any(image.pixelColor(x,y).lightnessF()>.6 for x in range(412,478) for y in range(212,242))
 root.setProperty("live",live)
 assert not any(o.property("artwork")=="background" for o in named("svgAsset"))
 assert len(named("nativeBackground"))==1

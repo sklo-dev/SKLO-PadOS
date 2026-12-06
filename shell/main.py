@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Native QML shell, step 3б-1: live data, Dock observation and configured launch."""
+"""Native QML shell, step 3г: built-in settings and a shared clock."""
 
 from __future__ import annotations
 
@@ -19,7 +19,8 @@ os.environ["QML_DISABLE_DISK_CACHE"] = "1"
 
 from sources import Sources, Tone, clock_data
 from launcher import Launcher, installed_settings
-from dock_model import RunningOrder, dock_entries
+from dock_model import RunningOrder, dock_entries, decorated_dock
+from user_dock import UserDock
 
 HERE = Path(__file__).resolve().parent
 APP_ICONS = frozenset({"house", "sunburst", "prompt", "shield", "server",
@@ -198,7 +199,7 @@ def load_config(path):
 
 
 def parser():
-    cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3б-1")
+    cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3г")
     cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
     cli.add_argument("--screen", choices=("home", "apps", "settings"), default="home")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
@@ -212,30 +213,69 @@ def parser():
 
 
 class LaunchRequests:
-    """GUI-thread requests; serialize child access without losing taps to observation."""
-    def __init__(self, launcher, executor, programs):
+    """GUI-thread request gate; the worker owns all window/child state."""
+    def __init__(self, launcher, executor, programs, notify=lambda app_id, kind: None, completed=lambda future: None):
         self.launcher, self.executor, self.programs = launcher, executor, programs
+        self.notify = notify
+        self.completed = completed
         self.launch_future = None
+        self.active_id = None
+        self.active_kind = None
+        self.repeat_queued = False
 
     def launch_requested(self, app_id):
-        self.request(app_id, self.launcher.launch)
+        self.request(app_id, self.launcher.begin_launch, "open")
 
     def focus_requested(self, app_id):
-        self.request(app_id, self.launcher.focus_existing)
+        self.request(app_id, self.launcher.repeat_open, "open")
 
-    def request(self, app_id, action):
+    def focus_window_requested(self, app_id, con_id):
+        self.request(app_id, self.launcher.focus_window, "focus", con_id)
+
+    def quit_requested(self, app_id):
+        self.request(app_id, self.launcher.quit_app, "close")
+
+    def force_requested(self, app_id):
+        self.request(app_id, self.launcher.force_app, "close")
+
+    def request(self, app_id, action, kind, *args):
         if app_id not in self.programs:
             return
         if self.launch_future is not None and not self.launch_future.done():
-            print("Запуск: попередній запит ще виконується", file=sys.stderr)
+            if kind == self.active_kind == "open" and app_id == self.active_id:
+                # One follow-up focus-only operation on the serial executor.
+                # It can never launch another copy. Pending placement gets
+                # renewed if the window is still not there.
+                if not self.repeat_queued:
+                    self.repeat_queued = True
+                    self.launch_future = self.executor.submit(self.launcher.repeat_open,
+                                                              self.programs[app_id])
+                    self.launch_future.add_done_callback(self.finished)
+                self.notify(app_id, "open")
+            else:
+                print("Dock: інша операція ще виконується; повторіть дію", file=sys.stderr)
             return
-        self.launch_future = self.executor.submit(action, self.programs[app_id])
+        self.active_id, self.active_kind, self.repeat_queued = app_id, kind, False
+        self.notify(app_id, kind)
+        self.launch_future = self.executor.submit(action, self.programs[app_id], *args)
         self.launch_future.add_done_callback(self.finished)
 
-    @staticmethod
-    def finished(future):
+    def finished(self, future):
         if not future.cancelled() and future.exception() is not None:
             print("Помилка запуску: внутрішня помилка", file=sys.stderr)
+        self.completed(future)
+
+
+def external_settings(config):
+    """The built-in settings tile cannot become an external process or pin."""
+    from copy import deepcopy
+    result = deepcopy(config)
+    def external(item):
+        return (item["name"].strip().casefold() != "налаштування" and
+                item["app_id"] not in ("sklo-settings", "design-Налаштування"))
+    result["apps"] = [item for item in result["apps"] if external(item)]
+    result["dock"]["apps"] = [item for item in result["dock"]["apps"] if external(item)]
+    return result
 
 
 def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
@@ -268,9 +308,11 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
 
     # Offscreen captures are explicit visual fixtures, not a way to launch
     # programs on the development machine.
+    config = external_settings(config)
     can_launch = screenshot is None and fake_root is None
+    user_dock = UserDock(installed_settings(config)) if can_launch else None
     if can_launch:
-        config = installed_settings(config)
+        config = user_dock.effective()
     app = QGuiApplication([sys.argv[0]])
     if config["font"].casefold() not in {f.casefold() for f in QFontDatabase.families()}:
         print(f"Помилка: шрифт {config['font']} не знайдено", file=sys.stderr)
@@ -285,7 +327,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
     view.setTitle("SKLO Pad OS")
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
-                               "dockModel": dock_entries(config, []), "asyncAssets": screenshot is None})
+                               "dockModel": decorated_dock(config, [], pin_count=len(config["dock"]["apps"]) if user_dock else None), "asyncAssets": screenshot is None})
     warnings = []
 
     def on_warnings(errors):
@@ -336,20 +378,52 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
             launcher = Launcher()
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sklo-launch")
             programs = {entry["app_id"]: entry for entry in config["apps"] + config["dock"]["apps"]}
-            requests = LaunchRequests(launcher, executor, programs)
+            def notify_request(app_id, kind):
+                root.setProperty("requesting", app_id if kind in ("open", "close") else "")
+                root.setProperty("requestKind", kind)
+
+            requests = LaunchRequests(launcher, executor, programs, notify_request)
             root.launchRequested.connect(requests.launch_requested)
             root.focusRequested.connect(requests.focus_requested)
+            root.focusWindowRequested.connect(requests.focus_window_requested)
+            root.quitRequested.connect(requests.quit_requested)
+            root.forceRequested.connect(requests.force_requested)
             order = RunningOrder(programs)
             from window_observer import WindowObserver
             previous_ids = []
+            previous_snapshot = {}
+            previous_model = None
+
+            def refresh_dock():
+                nonlocal previous_model
+                model = decorated_dock(config, previous_ids, previous_snapshot, len(config["dock"]["apps"]))
+                if model != previous_model:
+                    root.setProperty("dockModel", model)
+                    previous_model = model
 
             def received_windows(ids):
-                nonlocal previous_ids
-                if ids is not None and ids != previous_ids:
+                nonlocal previous_ids, previous_snapshot
+                if ids is not None:
                     previous_ids = ids
-                    root.setProperty("dockModel", dock_entries(config, ids))
+                    previous_snapshot = launcher.snapshot
+                    refresh_dock()
+                # A failed observation is not evidence that windows vanished.
+                # Keep the last known state; release only the transient request.
+                if requests.launch_future is None or requests.launch_future.done():
+                    root.setProperty("requesting", "")
 
+            from window_observer import PinWriter
+            pin_writer = PinWriter(user_dock, executor, view)
+
+            def pins_saved(effective):
+                nonlocal config
+                config = effective
+                refresh_dock()
+
+            pin_writer.result.connect(pins_saved)
+            root.pinRequested.connect(pin_writer.toggle)
             observer = WindowObserver(launcher, executor, requests, order, view)
+            requests.completed = observer.operation_completed.emit
             observer.result.connect(received_windows)
             app.aboutToQuit.connect(observer.stop)
             observer.start()

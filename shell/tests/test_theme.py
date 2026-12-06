@@ -78,7 +78,7 @@ Item {
     id: scene
     property var theme: paletteTheme
     Theme { id: paletteTheme; sceneRoot: scene }
-    SvgArt { artwork: "calendar-card"; theme: paletteTheme; renderScale: 1; width: 220; height: 130 }
+    SvgArt { artwork: "calendar-card"; theme: paletteTheme; renderScale: 1; width: 352; height: 208 }
 }
 ''' + "'''" + ''').replace('QMLDIR',qml).encode(),QUrl())
 root2=component2.create()
@@ -107,8 +107,11 @@ class ThemeTests(unittest.TestCase):
 
     def test_no_qml_animations(self):
         for path in (SHELL/'qml').rglob('*.qml'):
-            self.assertIsNone(re.search(r'\b(?:Behavior|\w*Animation|\w*Animator|Transition)\b',
-                                        path.read_text()), str(path))
+            matches = re.findall(r'\b(?:Behavior|\w*Animation|\w*Animator|Transition)\b', path.read_text())
+            if path == SHELL / "qml" / "WaitIndicator.qml":
+                self.assertEqual(matches, ["RotationAnimation", "Animation"])
+            else:
+                self.assertEqual(matches, [], str(path))
 
     def test_background_gradients_are_static_curve_shapes_without_msaa(self):
         self.assertNotIn('Date.now', (SHELL/'qml/Theme.qml').read_text())

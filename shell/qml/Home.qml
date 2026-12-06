@@ -3,58 +3,65 @@ import QtQuick
 
 Item {
     id: panel
-    width: 480
-    height: 640
+    width: 768; height: 1024
     required property var settings
     required property var theme
     required property real renderScale
     required property var live
-    SvgLabel { anchorX: 240; baselineY: 105; logicalSize: 86; weight: 800; tracking: -5; centered: true; color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: panel.live.clock }
-    SvgLabel { anchorX: 240; baselineY: 131; logicalSize: 17; weight: 400; tracking: 0; centered: true; color: panel.theme.colorFor("date"); typeface: panel.settings.font; text: panel.live.date }
-    SvgArt { x: 15; y: 152; width: 220; height: 130; artwork: "weather-card"; renderScale: panel.renderScale; theme: panel.theme }
-    SvgLabel { anchorX: 32; baselineY: 179; logicalSize: 13; weight: 400; tracking: 0; centered: false; color: panel.theme.colorFor("city"); typeface: panel.settings.font; text: panel.settings.weather.city }
-    SvgLabel { anchorX: 30; baselineY: 232; logicalSize: 50; weight: 650; tracking: 0; centered: false; color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: panel.settings.weather.temperature }
-    SvgArt { x: 150; y: 168; width: 65; height: 62; artwork: "weather-symbol"; renderScale: panel.renderScale; theme: panel.theme }
-    SvgLabel { anchorX: 32; baselineY: 260; logicalSize: 12; weight: 400; tracking: 0; centered: false; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.settings.weather.description }
-    SvgArt { x: 245; y: 152; width: 220; height: 130; artwork: "calendar-card"; renderScale: panel.renderScale; theme: panel.theme }
-    SvgLabel { anchorX: 262; baselineY: 179; logicalSize: 13; weight: 650; tracking: 0; centered: false; color: panel.theme.colorFor("amber"); typeface: panel.settings.font; text: panel.settings.today.heading }
-    SvgLabel { anchorX: 262; baselineY: 230; logicalSize: panel.live.today && panel.live.today.day.length > 1 ? 32 : 45; weight: 650; tracking: 0; centered: false; color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: panel.live.today ? panel.live.today.day : "" }
-    SvgLabel { anchorX: 301; baselineY: 207; logicalSize: 14; weight: 550; tracking: 0; centered: false; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.live.today ? panel.live.today.month : "" }
-    SvgLabel { anchorX: 301; baselineY: 228; logicalSize: 12; weight: 400; tracking: 0; centered: false; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.live.today ? panel.live.today.weekday : "" }
-    SvgArt { x: 260; y: 239; width: 190; height: 25; artwork: "calendar-details"; renderScale: panel.renderScale; theme: panel.theme }
-    SvgLabel { anchorX: 278; baselineY: 262; logicalSize: 12; weight: 400; tracking: 0; centered: false; color: panel.theme.colorFor("city"); typeface: panel.settings.font; text: panel.settings.today.description }
-    SvgArt { x: 15; y: 292; width: 450; height: 112; artwork: "home-card"; renderScale: panel.renderScale; theme: panel.theme }
-    SvgLabel { anchorX: 32; baselineY: 320; logicalSize: 17; weight: 600; tracking: 0; centered: false; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.settings.home.heading }
-    SvgArt { x: 437; y: 309; width: 11; height: 16; artwork: "home-chevron"; renderScale: panel.renderScale; theme: panel.theme }
-    SvgArt { x: 51; y: 328; width: 36; height: 33; artwork: "indicator-1"; renderScale: panel.renderScale; theme: panel.theme }
-    SvgLabel { anchorX: 69; baselineY: 376; logicalSize: 11; weight: 400; tracking: 0; centered: true; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.settings.home.indicators[0].label }
-    SvgLabel { anchorX: 69; baselineY: 391; logicalSize: 12; weight: 600; tracking: 0; centered: true; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.settings.home.indicators[0].value }
-    SvgArt { x: 159; y: 328; width: 36; height: 33; artwork: "indicator-2"; renderScale: panel.renderScale; theme: panel.theme }
-    SvgLabel { anchorX: 177; baselineY: 376; logicalSize: 11; weight: 400; tracking: 0; centered: true; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.settings.home.indicators[1].label }
-    SvgLabel { anchorX: 177; baselineY: 391; logicalSize: 12; weight: 600; tracking: 0; centered: true; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.settings.home.indicators[1].value }
-    SvgArt { x: 268; y: 328; width: 36; height: 33; artwork: "indicator-3"; renderScale: panel.renderScale; theme: panel.theme }
-    SvgLabel { anchorX: 286; baselineY: 376; logicalSize: 11; weight: 400; tracking: 0; centered: true; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.settings.home.indicators[2].label }
-    SvgLabel { anchorX: 286; baselineY: 391; logicalSize: 12; weight: 600; tracking: 0; centered: true; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.settings.home.indicators[2].value }
-    SvgArt { x: 376; y: 328; width: 36; height: 33; artwork: "indicator-4"; renderScale: panel.renderScale; theme: panel.theme }
-    SvgLabel { anchorX: 394; baselineY: 376; logicalSize: 11; weight: 400; tracking: 0; centered: true; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.settings.home.indicators[3].label }
-    SvgLabel { anchorX: 394; baselineY: 391; logicalSize: 12; weight: 600; tracking: 0; centered: true; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.settings.home.indicators[3].value }
-    SvgArt { x: 15; y: 414; width: 450; height: 129; artwork: "projects-card"; renderScale: panel.renderScale; theme: panel.theme }
-    SvgLabel { anchorX: 32; baselineY: 442; logicalSize: 17; weight: 600; tracking: 0; centered: false; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.settings.projects.heading }
-    SvgArt { x: 437; y: 431; width: 11; height: 16; artwork: "projects-chevron"; renderScale: panel.renderScale; theme: panel.theme }
-    SvgArt { x: 32; y: 456; width: 96; height: 69; artwork: "project-tile-1"; renderScale: panel.renderScale; theme: panel.theme }
-    Rectangle { x: 41; y: 469; width: 6; height: 6; radius: 3; antialiasing: true; color: panel.theme.projectColor(panel.settings.projects.items[0].color) }
-    SvgLabel { anchorX: 42; baselineY: 493; logicalSize: 13; weight: 600; tracking: 0; centered: false; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.settings.projects.items[0].name }
-    SvgLabel { anchorX: 42; baselineY: 510; logicalSize: 10; weight: 400; tracking: 0; centered: false; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.settings.projects.items[0].status }
-    SvgArt { x: 142; y: 456; width: 96; height: 69; artwork: "project-tile-2"; renderScale: panel.renderScale; theme: panel.theme }
-    Rectangle { x: 151; y: 469; width: 6; height: 6; radius: 3; antialiasing: true; color: panel.theme.projectColor(panel.settings.projects.items[1].color) }
-    SvgLabel { anchorX: 152; baselineY: 493; logicalSize: 13; weight: 600; tracking: 0; centered: false; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.settings.projects.items[1].name }
-    SvgLabel { anchorX: 152; baselineY: 510; logicalSize: 10; weight: 400; tracking: 0; centered: false; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.settings.projects.items[1].status }
-    SvgArt { x: 252; y: 456; width: 96; height: 69; artwork: "project-tile-3"; renderScale: panel.renderScale; theme: panel.theme }
-    Rectangle { x: 261; y: 469; width: 6; height: 6; radius: 3; antialiasing: true; color: panel.theme.projectColor(panel.settings.projects.items[2].color) }
-    SvgLabel { anchorX: 262; baselineY: 493; logicalSize: 13; weight: 600; tracking: 0; centered: false; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.settings.projects.items[2].name }
-    SvgLabel { anchorX: 262; baselineY: 510; logicalSize: 10; weight: 400; tracking: 0; centered: false; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.settings.projects.items[2].status }
-    SvgArt { x: 362; y: 456; width: 96; height: 69; artwork: "project-tile-4"; renderScale: panel.renderScale; theme: panel.theme }
-    Rectangle { x: 371; y: 469; width: 6; height: 6; radius: 3; antialiasing: true; color: panel.theme.projectColor(panel.settings.projects.items[3].color) }
-    SvgLabel { anchorX: 372; baselineY: 493; logicalSize: 13; weight: 600; tracking: 0; centered: false; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.settings.projects.items[3].name }
-    SvgLabel { anchorX: 372; baselineY: 510; logicalSize: 10; weight: 400; tracking: 0; centered: false; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.settings.projects.items[3].status }
+    readonly property var type: theme.typeScale
+    readonly property real cardInset: 16
+    SvgLabel {
+        objectName: "homeDate"
+        anchorX: 384; baselineY: 112; metric: panel.type.title2; centered: true
+        color: panel.theme.colorFor("date"); typeface: panel.settings.font; text: panel.live.date
+    }
+    WidgetCard { objectName: "weatherCard"; id: weatherCard; x: 66; y: 152; width: 306; height: 141; theme: panel.theme }
+    SvgLabel { anchorX: 82; baselineY: 185; maxWidth: weatherCard.x + weatherCard.width - panel.cardInset - anchorX; metric: panel.type.headline; centered: false; color: panel.theme.colorFor("city"); typeface: panel.settings.font; text: panel.settings.weather.city }
+    SvgLabel { anchorX: 82; baselineY: 241; maxWidth: weatherSymbol.x - 4 - anchorX; metric: panel.type.largeTitle; weight: 600; centered: false; color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: panel.settings.weather.temperature }
+    SvgArt { id: weatherSymbol; x: 288; y: 188; width: 68; height: 64.861538; artwork: "weather-symbol"; renderScale: panel.renderScale; theme: panel.theme }
+    SvgLabel { anchorX: 82; baselineY: 273; maxWidth: weatherCard.x + weatherCard.width - panel.cardInset - anchorX; metric: panel.type.footnote; centered: false; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.settings.weather.description }
+
+    WidgetCard { objectName: "calendarCard"; id: calendarCard; x: 396; y: 152; width: 306; height: 141; theme: panel.theme }
+    SvgLabel { anchorX: 412; baselineY: 185; maxWidth: calendarCard.x + calendarCard.width - panel.cardInset - anchorX; metric: panel.type.headline; centered: false; color: panel.theme.colorFor("amber"); typeface: panel.settings.font; text: panel.settings.today.heading }
+    SvgLabel { objectName: "calendarDay"; anchorX: 412; baselineY: 241; maxWidth: calendarMonth.anchorX - 4 - anchorX; metric: panel.type.largeTitle; weight: 600; centered: false; color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: panel.live.today ? panel.live.today.day : "" }
+    SvgLabel { id: calendarMonth; objectName: "calendarMonth"; anchorX: 478; baselineY: 218; maxWidth: calendarCard.x + calendarCard.width - panel.cardInset - anchorX; metric: panel.type.headline; centered: false; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.live.today ? panel.live.today.month : "" }
+    SvgLabel { anchorX: 478; baselineY: 241; maxWidth: calendarCard.x + calendarCard.width - panel.cardInset - anchorX; metric: panel.type.footnote; centered: false; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: panel.live.today ? panel.live.today.weekday : "" }
+    Rectangle { x: 412; y: 250; width: 274; height: 1; color: panel.theme.widgetLine }
+    Rectangle { x: 412; y: 264; width: 6; height: 6; radius: 3; color: panel.theme.colorFor("amber"); antialiasing: true }
+    SvgLabel { anchorX: 430; baselineY: 273; maxWidth: calendarCard.x + calendarCard.width - panel.cardInset - anchorX; metric: panel.type.footnote; centered: false; color: panel.theme.colorFor("city"); typeface: panel.settings.font; text: panel.settings.today.description }
+
+    WidgetCard { objectName: "homeCard"; id: homeCard; x: 66; y: 317; width: 636; height: 141; theme: panel.theme }
+    SvgLabel { anchorX: 82; baselineY: 350; maxWidth: homeChevron.x - 4 - anchorX; metric: panel.type.headline; centered: false; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.settings.home.heading }
+    SvgArt { id: homeChevron; x: 674; y: 334; width: 11; height: 16; artwork: "home-chevron"; renderScale: panel.renderScale; theme: panel.theme }
+    Repeater {
+        model: panel.settings.home.indicators
+        Item {
+            id: indicator
+            required property int index
+            required property var modelData
+            x: 82 + index * 150.75; y: 358; width: 150.75; height: 80
+            SvgArt { x: (indicator.width-36)/2; y: 0; width: 36; height: 33; artwork: "indicator-" + (indicator.index+1); renderScale: panel.renderScale; theme: panel.theme }
+            SvgLabel { anchorX: indicator.width/2; baselineY: 57; maxWidth: indicator.width - 4; metric: panel.type.footnote; centered: true; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: indicator.modelData.label }
+            SvgLabel { anchorX: indicator.width/2; baselineY: 80; maxWidth: indicator.width - 4; metric: panel.type.headline; centered: true; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: indicator.modelData.value }
+        }
+    }
+
+    WidgetCard { objectName: "projectsCard"; id: projectsCard; x: 66; y: 482; width: 636; height: 306; theme: panel.theme }
+    SvgLabel { anchorX: 82; baselineY: 515; maxWidth: projectsChevron.x - 4 - anchorX; metric: panel.type.headline; centered: false; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: panel.settings.projects.heading }
+    SvgArt { id: projectsChevron; x: 674; y: 499; width: 11; height: 16; artwork: "projects-chevron"; renderScale: panel.renderScale; theme: panel.theme }
+    Repeater {
+        model: panel.settings.projects.items
+        Rectangle {
+            id: project
+            objectName: "projectCard"
+            required property int index
+            required property var modelData
+            x: 82 + (index%2)*313.5; y: 534 + Math.floor(index/2)*131
+            width: 289.5; height: 107; radius: 10
+            color: panel.theme.projectFill; antialiasing: true
+            Rectangle { x: 16; y: 16; width: 8; height: 8; radius: 4; color: panel.theme.projectColor(project.modelData.color); antialiasing: true }
+            SvgLabel { anchorX: 16; baselineY: 58; maxWidth: project.width - 2*panel.cardInset; metric: panel.type.headline; centered: false; color: panel.theme.colorFor("body"); typeface: panel.settings.font; text: project.modelData.name }
+            SvgLabel { anchorX: 16; baselineY: 81; maxWidth: project.width - 2*panel.cardInset; metric: panel.type.body; centered: false; color: panel.theme.colorFor("muted"); typeface: panel.settings.font; text: project.modelData.status }
+        }
+    }
 }
