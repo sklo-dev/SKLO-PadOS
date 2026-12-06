@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import importlib.machinery
 import importlib.util
+import fcntl
 import os
 from pathlib import Path
+import signal
 import tempfile
-from threading import Event
+from threading import Event, Thread
 from time import perf_counter
 import unittest
 from unittest.mock import patch
@@ -598,6 +600,101 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(log.call_count, 2)
 
 
+class VolumeWorkerTests(unittest.TestCase):
+    def test_worker_recovers_after_busy_and_unexpected_exception(self):
+        for error in ('busy', 'RuntimeError'):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / 'volume'
+                volume = sklo_volume.Volume(path, os.geteuid(), os.getegid())
+                lock = os.open(path.with_name('volume.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+                failed, stored = Event(), Event()
+                commands = []
+
+                def log(message):
+                    if message == f'volume step failed: {error}':
+                        failed.set()
+
+                def execute(argv, *, timeout):
+                    commands.append(argv)
+                    if error == 'RuntimeError' and len(commands) == 1:
+                        raise RuntimeError('unexpected mixer failure')
+                    if argv == sklo_volume.STORE_COMMAND:
+                        stored.set()
+
+                worker = powerkey.VolumeWorker()
+                with patch.object(powerkey, 'Volume', return_value=volume), \
+                     patch.object(powerkey, 'execute', side_effect=execute), \
+                     patch.object(powerkey, 'log', side_effect=log):
+                    try:
+                        if error == 'busy':
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        worker.queue(1)
+                        self.assertTrue(failed.wait(1), f'{error} was not logged')
+                        self.assertFalse(path.exists())
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                        worker.queue(-1)
+                        self.assertTrue(stored.wait(1), 'next step did not store')
+                    finally:
+                        worker.shutdown()
+                        os.close(lock)
+                self.assertEqual(path.read_bytes(), b'10')
+                self.assertEqual(commands[-2:], [sklo_volume.mixer_command(10), sklo_volume.STORE_COMMAND])
+
+    def test_sigterm_discards_pending_steps_and_waits_for_current_step(self):
+        started, release, shutdown_started, returned = Event(), Event(), Event(), Event()
+        commands, returned_while_blocked = [], []
+        executor = powerkey.ThreadPoolExecutor(max_workers=1)
+        shutdown = executor.shutdown
+
+        def watch_shutdown(**kwargs):
+            shutdown_started.set()
+            shutdown(**kwargs)
+
+        def release_mixer():
+            if shutdown_started.wait(3):
+                returned_while_blocked.append(returned.wait(0.05))
+            release.set()
+
+        def execute(argv, *, timeout):
+            commands.append(argv)
+            if len(commands) == 1:
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError('mixer was not released')
+
+        def loop(queue_volume_step, volume_busy):
+            queue_volume_step(1)
+            self.assertTrue(started.wait(1), 'mixer did not start')
+            self.assertTrue(volume_busy())
+            queue_volume_step(1)
+            queue_volume_step(1)
+            signal.raise_signal(signal.SIGTERM)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'volume'
+            volume = sklo_volume.Volume(path, os.geteuid(), os.getegid())
+            other = Thread(target=release_mixer)
+            previous = signal.signal(signal.SIGTERM, powerkey.terminate)
+            other.start()
+            try:
+                with patch.object(powerkey, 'ThreadPoolExecutor', return_value=executor), \
+                     patch.object(executor, 'shutdown', side_effect=watch_shutdown), \
+                     patch.object(powerkey, 'Volume', return_value=volume), \
+                     patch.object(powerkey, 'execute', side_effect=execute), \
+                     patch.object(powerkey, 'clear_power_menu'), patch.object(powerkey, 'log'), \
+                     patch.object(powerkey, 'run_loop', side_effect=loop):
+                    with self.assertRaises(SystemExit) as stopped:
+                        powerkey.main()
+                self.assertEqual(stopped.exception.code, 0)
+                self.assertEqual(path.read_bytes(), b'12')
+            finally:
+                returned.set()
+                other.join()
+                signal.signal(signal.SIGTERM, previous)
+        self.assertEqual(returned_while_blocked, [False])
+        self.assertEqual(commands, [sklo_volume.mixer_command(12), sklo_volume.STORE_COMMAND])
+
+
 class MainLoopTests(unittest.TestCase):
     def run_loop(self, frames, real_inputs=False, discovery=None, open_failure=None, grab_failure=None,
                  config_override=None, wake_at=None, snapshot_failure=None, graphical_menu=False,
@@ -728,10 +825,9 @@ class MainLoopTests(unittest.TestCase):
             ):
                 stack.enter_context(patch.object(powerkey, name, value))
             if not background_volume:
-                worker = SimpleNamespace(submit=lambda fn, delta: fn(delta), shutdown=lambda **kwargs: None)
-                stack.enter_context(patch.object(powerkey, 'ThreadPoolExecutor', return_value=worker))
-                stack.enter_context(patch.object(powerkey, 'vol_step',
-                                  side_effect=lambda delta: history.append(('volume', 11 + delta))))
+                worker = SimpleNamespace(queue=lambda delta: history.append(('volume', 11 + delta)),
+                                         busy=lambda: False, shutdown=lambda: None)
+                stack.enter_context(patch.object(powerkey, 'VolumeWorker', return_value=worker))
             if graphical_menu:
                 def publish(event):
                     history.append(('power-menu', event))
@@ -957,6 +1053,8 @@ class MainLoopTests(unittest.TestCase):
                     yield (1.2, [(116, 0)], '0', 0)
                     self.assertEqual(path.read_bytes(), b'12')
                     self.assertLess(perf_counter() - start, 1)
+                    yield (400, [], '0', 0)
+                    self.assertEqual(self.suspend_times, [])
                 finally:
                     release.set()
                 self.assertTrue(second_store.wait(1), 'second step did not store after the first')
@@ -971,6 +1069,39 @@ class MainLoopTests(unittest.TestCase):
             (sklo_volume.mixer_command(12), 1), (sklo_volume.STORE_COMMAND, 5),
             (sklo_volume.mixer_command(11), 1), (sklo_volume.STORE_COMMAND, 5),
         ])
+
+    def test_rapid_volume_presses_during_mixer_step_share_one_store(self):
+        started, release, stored = Event(), Event(), Event()
+        commands = []
+
+        def execute(argv, *, timeout):
+            commands.append(argv)
+            if len(commands) == 1:
+                started.set()
+                if not release.wait(3):
+                    raise TimeoutError('first mixer step was not released')
+            elif argv == sklo_volume.STORE_COMMAND:
+                stored.set()
+
+        def frames():
+            try:
+                yield (1, [(115, 1)], '0', 0)
+                self.assertTrue(started.wait(1), 'first mixer step did not start')
+                for now, key in enumerate((115, 115, 114, 115, 115), 2):
+                    yield (now, [(key, 1)], '0', 0)
+            finally:
+                release.set()
+            self.assertTrue(stored.wait(1), 'ALSA state was not saved')
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'volume'
+            volume = sklo_volume.Volume(path, os.geteuid(), os.getegid())
+            with patch.object(powerkey, 'Volume', return_value=volume), \
+                 patch.object(powerkey, 'execute', side_effect=execute):
+                self.run_loop(frames(), background_volume=True)
+            self.assertEqual(path.read_bytes(), b'15')
+        self.assertEqual(commands, [sklo_volume.mixer_command(12),
+                                    sklo_volume.mixer_command(15), sklo_volume.STORE_COMMAND])
 
     def test_graphical_menu_routes_actual_keys_without_volume_or_power_commands(self):
         history, calls = self.run_loop([

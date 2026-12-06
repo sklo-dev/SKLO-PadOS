@@ -5,6 +5,7 @@
 # Довге (>=1.5 с): меню оболонки або аварійне текстове меню; +/- — вибір, живлення — підтвердити.
 import os, struct, select, time, glob, subprocess, syslog, fcntl, re, stat, json, secrets, signal, sys
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 
 from sklo_power_state import PowerConfig, PowerState, WakeRequest
 
@@ -358,9 +359,9 @@ def vol_set(level):
     except (OSError, VolumeError, subprocess.SubprocessError) as error:
         log(f'volume set failed: {volume_error_code(error)}')
 
-def vol_step(delta):
+def vol_step(delta, *, next_delta=None):
     try:
-        level = Volume(VOL_FILE).step(delta, run_volume_command)
+        level = Volume(VOL_FILE).step(delta, run_volume_command, next_delta=next_delta)
         log(f'volume level {level} ({vol_db(level):.0f} dB)')
     except (OSError, VolumeError, subprocess.SubprocessError) as error:
         log(f'volume step failed: {volume_error_code(error)}')
@@ -693,19 +694,64 @@ class Menu:
             subprocess.run(['grub-editenv', '/boot/grub/grubenv', 'set', 'sklo_menu=1'])
             subprocess.run(['systemctl', 'reboot'])
 
+class VolumeWorker:
+    def __init__(self):
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.lock = Lock()
+        self.pending_delta = 0
+        self.scheduled = False
+
+    def queue(self, delta):
+        with self.lock:
+            self.pending_delta += delta
+            if not self.scheduled:
+                self.scheduled = True
+                self.executor.submit(self.run)
+
+    def busy(self):
+        with self.lock:
+            return self.scheduled
+
+    def _take_pending(self):
+        delta = self.pending_delta
+        self.pending_delta = 0
+        return delta
+
+    def next_delta(self):
+        with self.lock:
+            return self._take_pending()
+
+    def run(self):
+        while True:
+            with self.lock:
+                delta = self._take_pending()
+                if not delta:
+                    self.scheduled = False
+                    return
+            try:
+                vol_step(delta, next_delta=self.next_delta)
+            except Exception as error:
+                log(f'volume step failed: {type(error).__name__}')
+
+    def shutdown(self):
+        with self.lock:
+            self.pending_delta = 0
+        self.executor.shutdown(cancel_futures=True)
+
+
 def main():
     clear_power_menu()
-    # Serialize key presses while keeping mixer, fsync and ALSA store off the
-    # input loop. The running transaction keeps volume.lock until store ends.
-    volume_worker = ThreadPoolExecutor(max_workers=1)
+    volume_worker = VolumeWorker()
     try:
-        run_loop(lambda delta: volume_worker.submit(vol_step, delta))
+        run_loop(volume_worker.queue, volume_worker.busy)
     finally:
-        clear_power_menu()
-        volume_worker.shutdown(cancel_futures=True)
+        try:
+            volume_worker.shutdown()
+        finally:
+            clear_power_menu()
 
 
-def run_loop(queue_volume_step):
+def run_loop(queue_volume_step, volume_busy):
     now = time.monotonic()
     config = PowerConfig(log=log)
     config.reload(now)
@@ -875,11 +921,11 @@ def run_loop(queue_volume_step):
             handle_charge_request(menu, state, now, down_at, sync_screen, permanent=True)
         contacts = any(d['touch'] and d['touch'].touching()
                        for d in inputs.devices.values())
-        # A pending plug/unknown reading must block suspend immediately,
-        # without turning it into an early wake or resetting off_since.
+        # A pending plug, unknown charger status or active volume work blocks
+        # suspend without waking a dark screen or resetting off_since.
         busy = menu.active or down_at is not None or (state.on and contacts)
         action = None
-        if state.on or busy or charger_raw is False:
+        if state.on or busy or (charger_raw is False and not volume_busy()):
             action = state.tick(now, config.values, busy=busy)
         sync_screen(now)
         if action == 'suspend':

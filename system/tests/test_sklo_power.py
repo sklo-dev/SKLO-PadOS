@@ -73,13 +73,21 @@ class UnitTests(unittest.TestCase):
         unit = (SYSTEM / "etc/systemd/system/sklo-power@.service").read_text().splitlines()
         for value in ("PrivateDevices=no", "DevicePolicy=closed", "DeviceAllow=char-alsa rw",
                       "SystemCallFilter=~@raw-io", "StateDirectory=sklo", "StateDirectoryMode=0755",
-                      "User=root", "Group=root", "ReadWritePaths=/var/lib/alsa /run/lock",
+                      "User=root", "Group=root", "ReadOnlyPaths=/dev", "NoExecPaths=/dev",
+                      "InaccessiblePaths=-/dev/shm",
                       "ProtectSystem=strict", "CapabilityBoundingSet=", "UMask=0077"):
             self.assertIn(value, unit)
         self.assertNotIn("PrivateDevices=yes", unit)
         self.assertNotIn("ReadWritePaths=-/var/lib/sklo", unit)
         self.assertFalse(any(line.startswith("BindPaths=") for line in unit))
         self.assertEqual([x for x in unit if x.startswith("DeviceAllow=")], ["DeviceAllow=char-alsa rw"])
+
+    def test_alsa_write_paths_are_optional(self):
+        unit = (SYSTEM / "etc/systemd/system/sklo-power@.service").read_text().splitlines()
+        alsa_paths = [path for line in unit if line.startswith("ReadWritePaths=")
+                      for path in line.split("=", 1)[1].split()
+                      if path.lstrip("-") in ("/var/lib/alsa", "/run/lock")]
+        self.assertCountEqual(alsa_paths, ["-/var/lib/alsa", "-/run/lock"])
 
     def test_alsa_store_child_writes_readable_state_with_restrictive_parent_umask(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -94,9 +102,12 @@ class UnitTests(unittest.TestCase):
                 with patch.object(sklo_volume, "STORE_COMMAND", command):
                     helper.execute(command)
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
-                other = path.with_name("private")
-                other.touch(mode=0o666)
+                other = path.with_name("other-command")
+                helper.execute((*command[:-1], str(other)))
                 self.assertEqual(stat.S_IMODE(other.stat().st_mode), 0o600)
+                parent = path.with_name("parent")
+                parent.touch(mode=0o666)
+                self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o600)
             finally:
                 os.umask(previous)
 

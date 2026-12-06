@@ -319,7 +319,7 @@ class GuiEventTests(unittest.TestCase):
         self.path.write_text('stale')
         other=[self.directory/name for name in ('wake','charge-mode','charge-perm')]
         for path in other:path.touch()
-        def loop(queue_volume_step):
+        def loop(queue_volume_step, volume_busy):
             self.assertFalse(self.path.exists())
             self.assertTrue(pk.publish_power_menu('open'))
             pk.terminate(15,None)
@@ -356,7 +356,7 @@ class VolumeWrapperTests(unittest.TestCase):
         factory.assert_called_with(pk.VOL_FILE)
         volume.get.assert_called_once_with()
         volume.set.assert_called_once_with(16, pk.run_volume_command)
-        volume.step.assert_called_once_with(1, pk.run_volume_command)
+        volume.step.assert_called_once_with(1, pk.run_volume_command, next_delta=None)
         log.assert_any_call('volume level 16 (0 dB)')
         log.assert_any_call('volume level 10 (-18 dB)')
 

@@ -131,13 +131,24 @@ class Volume:
             raise VolumeError("range")
         with self._directory(create=True) as directory, self._lock(directory):
             self._apply(directory, level, runner)
+            runner(STORE_COMMAND)
 
-    def step(self, delta, runner=execute):
-        if type(delta) is not int or delta not in (-1, 1):
+    def step(self, delta, runner=execute, *, next_delta=None):
+        if type(delta) is not int or not delta:
             raise VolumeError("range")
         with self._directory(create=True) as directory, self._lock(directory):
-            level = max(0, min(VOL_MAX, self._read(directory) + delta))
-            self._apply(directory, level, runner)
+            level = self._read(directory)
+            applied = False
+            try:
+                while delta:
+                    level = max(0, min(VOL_MAX, level + delta))
+                    self._apply(directory, level, runner)
+                    applied = True
+                    delta = next_delta() if next_delta is not None else 0
+            finally:
+                # Save successful steps even if a later mixer command fails.
+                if applied:
+                    runner(STORE_COMMAND)
             return level
 
     def _apply(self, directory, level, runner):
@@ -157,8 +168,6 @@ class Volume:
             self._target(directory)
             os.replace(temporary, self.name, src_dir_fd=directory, dst_dir_fd=directory)
             os.fsync(directory)
-            # Failure here is partial success (mixer + level already updated).
-            runner(STORE_COMMAND)
         finally:
             try:
                 os.unlink(temporary, dir_fd=directory)
