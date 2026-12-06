@@ -1,10 +1,94 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# SKLO Pad OS: перед перезапуском/вимкненням від'єднати i915 від екрана.
-# Інакше на Mi Pad 2 планшет висне в момент, коли i915 гасить DSI-панель при перезапуску.
+# SKLO Pad OS: від'єднати i915 після виходу оболонки/seatd.
+# Інакше на Mi Pad 2 планшет висне, коли i915 гасить DSI-панель.
 D=0000:00:02.0
-if [ -e /sys/bus/pci/drivers/i915/$D ]; then
-  logger -t sklo-gpu-release "unbinding i915 before shutdown"
-  echo $D > /sys/bus/pci/drivers/i915/unbind
+WAIT_S=5
+# Test overrides only; production unit passes no environment overrides.
+case ${SKLO_GPU_WAIT_S:-5} in
+    1|2|3|4|5) WAIT_S=${SKLO_GPU_WAIT_S:-5} ;;
+esac
+root=${SKLO_GPU_ROOT:-/}
+case "$root" in
+    /*) ;;
+    *) exit 0 ;;
+esac
+while [ "${root%/}" != "$root" ]; do root=${root%/}; done
+driver="$root/sys/bus/pci/drivers/i915"
+dri="$root/dev/dri"
+proc="$root/proc"
+LC_ALL=C
+export LC_ALL
+
+log() { logger -t sklo-gpu-release -- "$*" || :; }
+
+# One find process per scan (not one readlink process per descriptor).
+# Process exits during enumeration are normal. A failed scan is not proof
+# that all descriptors are closed. Report only PID and sanitized comm.
+scan() {
+    set --
+    for dir in "$proc"/[0-9]*/fd; do
+        [ -d "$dir" ] || continue
+        set -- "$@" "$dir"
+    done
+    complete=yes
+    matches=
+    if [ ! -d "$proc" ] || [ ! -r "$proc" ] || [ ! -x "$proc" ]; then
+        complete=no
+    elif [ "$#" -gt 0 ]; then
+        matches=$(find "$@" -maxdepth 1 -ignore_readdir_race -type l \
+            \( -lname "$dri/card[0-9]*" -o -lname "$dri/renderD[0-9]*" \) \
+            -print 2>/dev/null) || complete=no
+    fi
+    if [ -z "$matches" ] && [ "$complete" = yes ]; then
+        return 0
+    fi
+    snapshot=$(printf '%s\n' "$matches" | (
+        seen=
+        while IFS= read -r fd; do
+            [ -n "$fd" ] || continue
+            process=${fd%/fd/*}
+            pid=${process##*/}
+            case "$pid" in ''|*[!0-9]*) continue ;; esac
+            case " $seen " in *" $pid "*) continue ;; esac
+            seen="$seen $pid"
+            comm=
+            if [ -r "$proc/$pid/comm" ]; then
+                { IFS= read -r comm || :; } 2>/dev/null < "$proc/$pid/comm"
+            fi
+            comm=$(printf '%s' "$comm" | tr -cd '[:print:]')
+            printf 'PID=%s comm=%s; ' "$pid" "${comm:-?}"
+        done
+    ))
+    [ "$complete" = yes ] || snapshot="$snapshot(scan incomplete)"
+    printf '%s\n' "${snapshot:-scan incomplete}"
+    return 1
+}
+
+# Internal read-only worker. A single timeout bounds scanning AND sleeps,
+# including a scan that stalls or takes longer than the polling interval.
+if [ "${1:-}" = --wait ]; then
+    until scan; do sleep 0.2; done
+    exit 0
+fi
+
+[ -e "$driver/$D" ] || exit 0
+if history=$(timeout -s KILL "${WAIT_S}s" /bin/sh "$0" --wait 2>/dev/null); then
+    :
+else
+    # Last completed snapshot, not an assertion that the process is still
+    # alive. Do not start another unbounded scan after the deadline.
+    newline='
+'
+    last=${history##*"$newline"}
+    log "WARNING: DRM descriptors not confirmed free after bounded wait (${WAIT_S}s); last observed: ${last:-no completed scan}; proceeding with i915 unbind"
+fi
+
+# Another actor may have detached the device while we were waiting.
+if [ -e "$driver/$D" ]; then
+    log "unbinding i915 before shutdown"
+    if ! printf '%s\n' "$D" > "$driver/unbind"; then
+        log "WARNING: i915 unbind write failed"
+    fi
 fi
 exit 0

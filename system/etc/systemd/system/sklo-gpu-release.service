@@ -2,6 +2,7 @@
 [Unit]
 Description=SKLO Pad OS: release i915 before reboot/poweroff (Mi Pad 2 hang workaround)
 After=systemd-modules-load.service
+Before=sklo-shell.service seatd.service
 
 [Service]
 Type=oneshot
