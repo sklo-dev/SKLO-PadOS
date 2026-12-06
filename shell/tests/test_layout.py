@@ -362,7 +362,10 @@ tap(451,23)
 assert root.property("screenName")=="apps"
 tap(384,158,native=True)
 assert root.property("screenName")=="settings"
-tap(240,345)
+close=named("settingsClose")[0]
+cx,cy=position(close)
+assert close.width()>=44 and close.height()>=44
+tap(cx+close.width()/2,cy+close.height()/2,native=True)
 assert root.property("screenName")=="apps"
 tap(384,158,native=True)
 assert root.property("screenName")=="settings"
@@ -372,7 +375,10 @@ assert root.property("screenName")=="apps"
 set_config(full)
 tap(96,418,native=True)
 assert root.property("screenName")=="settings"
-tap(240,345)
+close=named("settingsClose")[0]
+cx,cy=position(close)
+assert close.width()>=44 and close.height()>=44
+tap(cx+close.width()/2,cy+close.height()/2,native=True)
 assert root.property("screenName")=="apps"
 set_config(example)
 tap(182,593)
