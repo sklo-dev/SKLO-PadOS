@@ -4,24 +4,27 @@ import QtQuick
 Text {
     required property real anchorX
     required property real baselineY
-    required property real logicalSize
-    required property int weight
-    required property real tracking
+    required property var metric
+    property real logicalSize: metric.size
+    property int weight: metric.weight
+    property real tracking: metric.tracking
+    property real rowHeight: metric.line
     required property bool centered
     required property string typeface
     property bool shown: true
     opacity: shown ? 1 : 0
     visible: opacity > 0
-    // SVG positions text by baseline. Double the nominal font size so that
-    // the half-pixel size (11.5) is expressible by Qt's integer pixelSize.
-    x: anchorX - (centered ? implicitWidth / 4 : 0)
-    y: baselineY - baselineOffset / 2
-    scale: 0.5
+    // Native logical points; letter spacing and the fixed line metric are
+    // explicit rather than inherited from the installed font's defaults.
+    x: anchorX - (centered ? implicitWidth / 2 : 0)
+    y: baselineY - baselineOffset
     transformOrigin: Item.TopLeft
     font.family: typeface
-    font.pixelSize: Math.round(logicalSize * 2)
+    font.pixelSize: Math.round(logicalSize)
     font.weight: weight
-    font.letterSpacing: tracking * 2
+    font.letterSpacing: tracking
+    lineHeightMode: Text.FixedHeight
+    lineHeight: rowHeight
     textFormat: Text.PlainText
     wrapMode: Text.NoWrap
     renderType: Text.QtRendering

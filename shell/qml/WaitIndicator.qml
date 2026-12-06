@@ -10,6 +10,7 @@ Item {
         radius: width / 2
         color: indicator.theme.colorFor("accentSoft")
         border.color: indicator.theme.colorFor("line")
+        border.width: 1.6
     }
     Item {
         id: wheel
@@ -18,13 +19,13 @@ Item {
             model: 8
             Rectangle {
                 required property int index
-                x: wheel.width / 2 - 1
-                y: 2
-                width: 2; height: 4; radius: 1
+                x: wheel.width / 2 - 1.6
+                y: 3.2
+                width: 3.2; height: 6.4; radius: 1.6
                 transformOrigin: Item.Center
                 transform: Rotation {
-                    origin.x: 1
-                    origin.y: wheel.height / 2 - 2
+                    origin.x: 1.6
+                    origin.y: wheel.height / 2 - 3.2
                     angle: index * 45
                 }
                 color: indicator.theme.colorFor("accent")
