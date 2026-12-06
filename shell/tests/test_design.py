@@ -92,18 +92,19 @@ class DesignTests(unittest.TestCase):
             del revised_group[index]
         self.assertEqual(tree(revised_group), tree(original_group))
 
-    def test_home_art(self):
-        for name, indices, defs in (
-            ("weather-card", [2], H[0]), ("weather-symbol", [5], None),
-            ("calendar-card", [7], H[0]), ("calendar-details", [12, 13], None),
-            ("home-card", [15], H[0]), ("home-chevron", [17], None),
-            ("indicator-1", [18], None), ("indicator-2", [21], None),
-            ("indicator-3", [24], None), ("indicator-4", [27], None),
-            ("projects-card", [30], H[0]), ("projects-chevron", [32], None),
-            ("project-tile-1", [33], None), ("project-tile-2", [37], None),
-            ("project-tile-3", [41], None), ("project-tile-4", [45], None),
-        ):
-            self.assert_art(name, [HOME[i] for i in indices], defs)
+    def test_removed_widget_assets(self):
+        for pattern in ("weather-*","calendar-*","home-card*","home-chevron*","indicator-*","project-tile-*","projects-*","status-bell*","status-notification*","status-mail*"):
+            self.assertFalse(list((SHELL/"icons").glob(pattern)),pattern)
+        self.assertFalse((SHELL/"qml/WidgetCard.qml").exists())
+        for term in ("WidgetCard","SvgArt","Repeater","Rectangle"):
+            self.assertNotIn(term,qml("Home"))
+        self.assertEqual(qml("Home").count("SvgLabel"),1)
+        for term in ("widgetStart","widgetEnd","widgetLine","projectFill","projectColor"):
+            self.assertNotIn(term,qml("Theme"))
+        for tone in ("day","night"):
+            self.assertFalse({"city","amber","body"} & palette(tone).keys())
+        self.assertEqual(palette("day")["date"],"#49596B")
+        self.assertEqual(palette("night")["date"],"#C5D5DA")
 
     def test_apps_art(self):
         self.assert_art("search-field", APPS[2:5])
@@ -142,7 +143,7 @@ class DesignTests(unittest.TestCase):
             for name in re.findall(r'artwork: "([a-z0-9-]+)"\s*;', qml(component)):
                 self.assertTrue((SHELL/"icons"/(name+".svg")).is_file(), name)
         for name in ("weatherCard","calendarCard","homeCard","projectsCard"):
-            self.assertIn(f'WidgetCard {{ objectName: "{name}"',qml("Home"))
+            self.assertNotIn(name,qml("Home"))
         self.assertNotIn('artwork: "dock-panel"',qml("Dock"))
         self.assertIn('artwork: "search-glyph"',qml("Apps"))
 
@@ -163,27 +164,22 @@ class DesignTests(unittest.TestCase):
         self.assertIn('lineHeight: rowHeight',label)
         self.assertIn('font.pixelSize: Math.round(logicalSize)',label)
         self.assertNotIn('text: panel.live.clock',qml("Home"))
-        self.assertIn('text: panel.live.date',qml("Home"))
+        self.assertIn("panel.live.date",qml("Home"))
         self.assertIn('text: panel.live.clock; shown: panel.isApps',qml("StatusBar"))
         self.assertIn('text: panel.live.clock; shown: !panel.isApps',qml("StatusBar"))
         self.assertNotIn('objectName: "settingsGear"',qml("StatusBar"))
-        for key in ("weather.city","weather.temperature","weather.description","today.heading","today.description","home.heading","projects.heading"):
-            self.assertIn("panel.settings."+key,qml("Home"))
-        for key in ("day","month","weekday"):
-            self.assertIn("panel.live.today."+key,qml("Home"))
-        for key in ("label","value","name","status"):
-            self.assertIn("modelData."+key,qml("Home"))
+        for key in ("weather","today","projects","home.heading"):
+            self.assertNotIn("panel.settings."+key,qml("Home"))
         self.assertIn("battery.labelText",qml("Battery"))
         self.assertIn("font.letterSpacing: popup.theme.typeScale.body.tracking",qml("DockContextMenu"))
 
     def test_day_variants_geometry(self):
         names = json.loads(re.search(r"readonly property var dayAssets: (\[.*?\])", qml("Theme")).group(1))
         self.assertEqual(len(names), len(set(names)))
-        self.assertGreater(len(names), 30)
+        self.assertEqual(len(names),20)
         for name in names:
             self.assertEqual(geometry(artwork(name)), geometry(artwork(name+"-day")), name)
-        for name in ("background", "weather-card", "calendar-card", "home-card", "projects-card",
-                     "dock-panel", "search-field", "status-battery-outline", "status-bolt",
+        for name in ("background", "dock-panel", "search-field", "status-battery-outline", "status-bolt",
                      "status-battery-low", "status-battery-critical", "status-wifi-dot",
                      "status-wifi-1", "status-wifi-2", "status-wifi-3", "status-wifi-off"):
             self.assertIn(name, names)
@@ -237,7 +233,6 @@ class DesignTests(unittest.TestCase):
         original = artwork("status-symbols")
         group = original[0]
         for name, indices in (
-            ("status-bell",[0]),("status-notification",[1]),("status-mail",[2,3]),
             ("status-muted",[4]),("status-bt",[5]),("status-wifi-dot",[7]),
             ("status-battery-outline",[8,9]),("status-gear",[10,11]),
         ):
@@ -254,6 +249,8 @@ class DesignTests(unittest.TestCase):
                 self.assertIn('icon: "gear", app_id: "sklo-settings"', qml("Apps"))
             else:
                 self.assertIn(f'artwork: "{name}"', qml("Battery") if "battery" in name else qml("StatusBar"))
+        for name in ("status-bell","status-mail","status-notification"):
+            self.assertNotIn(name,qml("StatusBar"))
         expected = group[6].get("d")
         arcs = re.findall(r"M[^M]+", expected)
         for i in range(1,4):

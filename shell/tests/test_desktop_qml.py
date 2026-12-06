@@ -1,0 +1,443 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Actual QML pointer interactions and real subprocess to a harmless fixture CLI."""
+import os,subprocess,sys,unittest
+from pathlib import Path
+SHELL=Path(__file__).resolve().parents[1]
+SCRIPT=r'''
+import json,os,sys,tempfile,threading,time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from PySide6.QtCore import QPointF,QPoint,QUrl,Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQuick import QQuickView
+from PySide6.QtTest import QTest
+from main import HERE,load_config
+from desktop_state import DEFAULT_ICONS
+from settings_model import SettingsModel,fixture_state
+from power_model import PowerModel
+from launcher import Launcher
+from sway_ipc import GET_TREE,RUN_COMMAND
+from window_observer import WindowObserver
+power_action=sys.argv[1]
+app=QGuiApplication([])
+class Bus:
+    callback=None
+    unwatched=0
+    def watch(self,callback):self.callback=callback
+    def unwatch(self):self.callback=None;self.unwatched+=1
+    def stop(self):self.callback=None
+class Radio:
+    def __init__(self):
+        self.state=fixture_state()["radio"];self.calls=[]
+        self.entered=threading.Event()
+        self.release=None
+    def snapshot(self):return dict(self.state)
+    def airplane(self,value):self.state["airplane"]=value;self.calls.append(("airplane",value))
+    def set_radio(self,kind,value):
+        if self.release is not None:
+            self.entered.set()
+            assert self.release.wait(8),"settings job still blocked"
+        self.state["wifi" if kind=="wlan" else kind]=value
+        self.calls.append((kind,value))
+class Sway:
+    def __init__(self):
+        self.workspace="дім"
+        self.focus=1
+        self.terminal_windows=(42,43)
+        self.commands=[]
+    def request(self,kind,payload):
+        if kind==GET_TREE:
+            return {"type":"root","nodes":[
+                {"type":"workspace","name":"дім","nodes":[
+                    {"type":"con","id":1,"focused":self.focus==1}]},
+                {"type":"workspace","name":"Термінал","floating_nodes":[
+                    {"type":"con","id":i,"app_id":"qterminal","focused":self.focus==i}
+                    for i in self.terminal_windows]}]}
+        assert kind==RUN_COMMAND
+        if payload=='workspace --no-auto-back-and-forth "дім"':
+            self.workspace,self.focus="дім",1
+        elif payload=='workspace --no-auto-back-and-forth "Термінал"':
+            self.workspace,self.focus="Термінал",43
+        elif payload=="[con_id=42] focus":
+            assert self.workspace=="Термінал"
+            self.focus=42
+        else:
+            raise AssertionError(payload)
+        self.commands.append(payload)
+        return [{"success":True}]
+def wait(predicate,seconds=4):
+    end=time.monotonic()+seconds
+    while not predicate() and time.monotonic()<end:QTest.qWait(10)
+    assert predicate(),"deadline"
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)
+    volume=path/"volume";volume.write_text("11")
+    calls=path/"calls"
+    fail=path/"fail"
+    helper=path/"fixture-power"
+    helper.write_text("#!"+sys.executable+"\n"
+        "import json,sys\nfrom pathlib import Path\n"
+        "root=Path(__file__).parent\n"
+        "args=sys.argv[1:]\n"
+        "with (root/'calls').open('a') as f:f.write(json.dumps(args)+'\\n')\n"
+        "if (root/'fail').exists():sys.exit(1)\n"
+        "if args[0]=='volume':(root/'volume').write_text(args[1])\n"
+        "print('OK')\n")
+    helper.chmod(0o700)
+    def commands():
+        return [json.loads(v) for v in calls.read_text().splitlines()] if calls.exists() else []
+    view=QQuickView();view.resize(768,1024)
+    radio=Radio()
+    bus=Bus()
+    controller=SettingsModel(view,radio=radio,bus=bus,power=PowerModel(str(helper)),
+                             read_volume=lambda:int(volume.read_text()))
+    sway=Sway()
+    launch_worker=ThreadPoolExecutor(max_workers=1)
+    observer=WindowObserver(Launcher(ipc_request=sway.request),launch_worker,None,None,view)
+    controller.menuWorkspaceRequested.connect(observer.show_power_menu)
+    controller.iconsSaved(DEFAULT_ICONS,"")
+    def sample(level,seq=None,kind=None):
+        controller.desktopSample(dict(volume=level,event=None if seq is None else dict(seq=seq,event=kind)))
+    sample(11,5,"open")
+    assert not controller.menuOpen
+    saves=[]
+    def saved(icons):saves.append(dict(icons));controller.iconsSaved(icons,"")
+    controller.saveIconsRequested.connect(saved)
+    live={"clock":"12:34","date":"Понеділок, 7 грудня","tone":"night","battery":{"state":"battery","percent":84,"severity":"normal"},
+          "wifi":{"state":"up","arcs":3},"bluetooth":"on"}
+    view.setInitialProperties({"settings":load_config(HERE/"config/shell.example.json"),"live":live,
+        "screenName":"home","settingsModel":controller,"asyncAssets":False})
+    warnings=[]
+    view.engine().warnings.connect(lambda errors:warnings.extend(e.toString() for e in errors))
+    view.setSource(QUrl.fromLocalFile(str(HERE/"qml/Main.qml")))
+    assert view.status()==QQuickView.Status.Ready,view.errors()
+    root=view.rootObject()
+    view.show();QTest.qWait(80)
+    def items(parent):
+        yield parent
+        for child in parent.childItems():yield from items(child)
+    def named(name):
+        return [v for v in items(root) if v.objectName()==name and v.isVisible()]
+    def one(name):
+        found=named(name);assert len(found)==1,(name,len(found));return found[0]
+    def tap_point(x,y):
+        QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(round(x),round(y)))
+        QTest.qWait(60)
+    def tap(name,localx=None,localy=None):
+        target=one(name)
+        p=target.mapToItem(root,QPointF(target.width()/2 if localx is None else localx,
+                                      target.height()/2 if localy is None else localy))
+        tap_point(p.x(),p.y())
+    def swipe(x,y,x2,y2):
+        QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(x,y))
+        QTest.mouseMove(view,QPoint(x2,y2),40)
+        QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(x2,y2))
+        QTest.qWait(60)
+    def back():
+        QTest.keyClick(view,Qt.Key.Key_Back);QTest.qWait(60)
+    def escape():
+        QTest.keyClick(view,Qt.Key.Key_Escape);QTest.qWait(60)
+    def art(name):
+        return any(v.property("artwork")==name and v.isVisible() for v in items(root))
+    try:
+        assert not named("weatherCard") and one("homeDate").property("text")==live["date"]
+        assert not named("statusBellTarget") and not named("statusMailTarget")
+        assert art("status-sound") and not art("status-muted")
+        assert art("status-bt")
+        root.setProperty("live",{**live,"bluetooth":"absent"})
+        assert not named("statusBluetoothTarget")
+        root.setProperty("live",live)
+        sample(0)
+        assert art("status-muted") and not art("status-sound")
+        wait(lambda:bool(named("volumePopup")))
+        assert not one("volumePopup").isEnabled()
+        QTest.qWait(1000)
+        sample(11)
+        QTest.qWait(800)
+        assert named("volumePopup"),"last change did not extend popup"
+        wait(lambda:not named("volumePopup"),1.0)
+        # Both opening gestures and all three closing routes.
+        tap_point(700,20)
+        assert named("quickShade")
+        wait(lambda:controller.data["radio"]["wifi"])
+        shade_executor=controller._executor
+        for name in ("wifi","bluetooth","airplane"):
+            item=one("settingToggle-quick-"+name)
+            assert item.width()>=44 and item.height()>=44
+        tap("settingToggle-quick-wifi")
+        wait(lambda:("wlan",False) in radio.calls and not controller.busy)
+        assert not controller.data["radio"]["wifi"]
+        tap("settingToggle-quick-bluetooth")
+        wait(lambda:("bluetooth",False) in radio.calls and not controller.busy)
+        tap("settingToggle-quick-airplane")
+        wait(lambda:("airplane",True) in radio.calls and not controller.busy)
+        assert controller._executor is shade_executor
+        for page in ("root","volume","root"):
+            controller.openPage(page)
+            assert bus.callback is not None and controller._fallback.isActive()
+        controller.closePage()
+        wait(lambda:not controller.busy)
+        assert controller._executor is shade_executor and bus.unwatched==0
+        assert bus.callback is not None and controller._fallback.isActive()
+        slider=one("volumeSlider")
+        volume.write_text("8")
+        sample(8)
+        wait(lambda:slider.parentItem().property("level")==8)
+        assert commands()==[]
+        assert named("volumePopup")
+        touch=QTest.createTouchDevice()
+        QTest.touchEvent(view,touch).press(0,QPoint(380,830),view).commit()
+        QTest.qWait(20)
+        QTest.touchEvent(view,touch).release(0,QPoint(380,830),view).commit()
+        QTest.qWait(60)
+        assert not named("quickShade"),"volume popup intercepted the click outside the shade"
+        wait(lambda:controller._executor is None)
+        assert bus.callback is None and not controller._fallback.isActive()
+        wait(lambda:not named("volumePopup"))
+        tap_point(700,20)
+        wait(lambda:bool(named("quickShade")))
+        slider=one("volumeSlider")
+        assert slider.height()>=44
+        tap("volumeSlider",slider.width()-5)
+        wait(lambda:controller.volume==16 and not controller.busy)
+        assert commands()==[["volume","16"]]
+        fail.touch()
+        tap("volumeSlider",3)
+        wait(lambda:not controller.busy and bool(controller.desktopError))
+        assert controller.volume==16 and volume.read_text()=="16"
+        assert commands()[-1]==["volume","0"]
+        fail.unlink()
+        swipe(384,740,384,600)
+        assert not named("quickShade")
+        swipe(700,20,700,160)
+        assert named("quickShade")
+        tap_point(760,850)
+        assert not named("quickShade")
+        tap_point(700,20);assert named("quickShade")
+        back();assert not named("quickShade")
+        # Use the actual Settings navigation.
+        root.setProperty("screenName","settings")
+        wait(lambda:named("settingRow-volume") and not controller.busy)
+        tap("settingRow-volume",80)
+        wait(lambda:named("volumeSlider") and not controller.busy)
+        assert not controller.desktopError
+        gesture=one("statusGestureTarget")
+        for name in ("settingsBack","settingsClose"):
+            button=one(name)
+            assert button.width()>=44 and button.height()>=44
+            assert gesture.y()+gesture.height() <= button.y()
+        tap_point(700,20)
+        assert one("quickShade").hasActiveFocus()
+        assert not one("settingsPanel").isEnabled()
+        sample(16,6,"open")
+        assert one("powerMenu").hasActiveFocus()
+        escape()
+        assert not named("powerMenu") and one("quickShade").hasActiveFocus()
+        escape()
+        assert not named("quickShade") and one("settingsPanel").hasActiveFocus()
+        sample(16,7,"open")
+        tap("powerMenu-cancel")
+        assert one("settingsPanel").hasActiveFocus()
+        escape()
+        wait(lambda:named("settingRow-volume") and not controller.busy)
+        tap("settingRow-volume",80)
+        wait(lambda:named("volumeSlider") and not controller.busy)
+        tap("volumeSlider",5)
+        wait(lambda:controller.volume==0 and not controller.busy)
+        assert commands()[-1]==["volume","0"]
+        tap("settingsBack",localy=2)
+        wait(lambda:named("settingRow-status") and not controller.busy)
+        tap("settingRow-status",80)
+        wait(lambda:named("settingToggle-volume") and not controller.busy)
+        for key in ("volume","bluetooth","wifi","percent"):
+            tap("settingToggle-"+key)
+        assert len(saves)==4 and saves[-1]==dict.fromkeys(DEFAULT_ICONS,False)
+        for name in ("statusSoundTarget","statusBluetoothTarget","statusWifiTarget","batteryLabel"):
+            assert not named(name),name
+        assert named("batteryFrame") and named("statusClock")
+        back();wait(lambda:named("settingRow-status") and not controller.busy)
+        tap("settingsClose",localy=2)
+        wait(lambda:root.property("screenName")=="home")
+        # Power protocol: default cancel, wrap, duplicate, close, stale.
+        before=commands()
+        sample(0,7,"open");assert not named("powerMenu")
+        sample(0,11,"confirm");assert not named("powerMenu")
+        sway.workspace,sway.focus="Термінал",42
+        sample(0,12,"open");wait(lambda:bool(named("powerMenu")))
+        wait(lambda:sway.workspace=="дім")
+        assert controller.menuSelected==2
+        sample(0,13,"up");assert controller.menuSelected==1
+        sample(0,13,"up");assert controller.menuSelected==1
+        sample(0,14,"down");assert controller.menuSelected==2
+        sample(0,15,"close");assert not controller.menuOpen
+        wait(lambda:sway.workspace=="Термінал" and sway.focus==42)
+        assert commands()==before
+        sample(0,16,"open");wait(lambda:bool(named("powerMenu")))
+        wait(lambda:sway.workspace=="дім")
+        tap("powerMenu-cancel")
+        assert not controller.menuOpen and commands()==before
+        wait(lambda:sway.workspace=="Термінал" and sway.focus==42)
+        assert sway.commands==['workspace --no-auto-back-and-forth "дім"','workspace --no-auto-back-and-forth "Термінал"',
+            '[con_id=42] focus']*2
+
+        root.setProperty("screenName","apps")
+        apps_tiles=named("appTile")
+        assert apps_tiles and all(tile.isEnabled() for tile in apps_tiles)
+        tap_point(700,20)
+        assert named("quickShade") and all(not tile.isEnabled() for tile in apps_tiles)
+        escape()
+        assert not named("quickShade") and all(tile.isEnabled() for tile in apps_tiles)
+        sample(0,17,"open")
+        wait(lambda:sway.workspace=="дім")
+        assert not one("dockMenuTile").isEnabled()
+        assert all(not tile.isEnabled() for tile in apps_tiles)
+        # Another workspace takes focus while the overlay is open.
+        sway.workspace,sway.focus="Термінал",43
+        sample(0,18,"open")
+        wait(lambda:sway.workspace=="дім")
+        assert controller._menu_timer.isActive() and controller._menu_timer.interval()==20000
+        controller._menu_timer.start(30)
+        wait(lambda:not controller.menuOpen and sway.workspace=="Термінал" and sway.focus==42)
+        assert one("dockMenuTile").isEnabled()
+        assert all(tile.isEnabled() for tile in apps_tiles)
+        controller._menu_timer.setInterval(20000)
+
+        sample(0,19,"open")
+        wait(lambda:sway.workspace=="дім")
+        sway.terminal_windows=()
+        tap("powerMenu-cancel")
+        launch_worker.submit(lambda:None).result(2)
+        assert not controller.menuOpen and sway.workspace=="дім"
+        sway.terminal_windows=(42,43)
+
+        # A physical reboot confirm keeps the same overlay, including on failure.
+        sway.workspace,sway.focus="Термінал",42
+        sample(0,20,"open");fail.touch()
+        original=one("powerMenu")
+        sample(0,21,"up")
+        visibility=[]
+        controller.desktopChanged.connect(lambda:visibility.append(controller.menuOpen))
+        sample(0,22,"confirm")
+        wait(lambda:not controller.busy and bool(controller.menuError) and sway.workspace=="дім")
+        assert commands()==before+[["power","reboot"]]
+        assert controller.menuOpen and not controller.menuRunning
+        assert one("powerMenu") is original and visibility and all(visibility)
+        fail.unlink()
+        sample(0,23,"close")
+        wait(lambda:sway.focus==42)
+        tap_point(700,20)
+        radio.release=threading.Event()
+        tap("settingToggle-quick-wifi")
+        wait(lambda:radio.entered.is_set() and controller.busy)
+        sample(0,24,"open")
+        original=one("powerMenu")
+        visibility.clear()
+        sample(0,25,"down" if power_action=="poweroff" else "up")
+        assert controller.menuSelected==(0 if power_action=="poweroff" else 1)
+        sample(0,26,"confirm")
+        expected=before+[["power","reboot"],["power",power_action]]
+        wait(lambda:controller._menu_future is None and commands()==expected and sway.workspace=="дім")
+        watchdog=controller._menu_watchdog
+        assert watchdog.isActive() and watchdog.isSingleShot() and watchdog.interval()==30000
+        assert not controller._menu_timer.isActive()
+        assert one("powerMenu") is original and visibility and all(visibility)
+        assert any(item.property("text")=="Вимикаю…" for item in items(original))
+        assert not one("powerMenu-"+power_action).isEnabled()
+        sample(0,26,"confirm")
+        sample(0,27,"confirm")
+        sway.workspace,sway.focus="Термінал",43
+        sample(0,28,"open")
+        wait(lambda:sway.workspace=="дім")
+        assert one("powerMenu") is original and commands()==expected
+        assert observer.launcher.power_menu_active
+
+        # The fixture accepts the request and leaves the shell running.
+        watchdog.start(30)
+        wait(lambda:not controller.menuRunning)
+        error="Вимкнення не відбулося" if power_action=="poweroff" else "Перезапуск не відбувся"
+        assert controller.menuError==error
+        assert any(item.property("text")==error for item in items(original))
+        assert not watchdog.isActive()
+        assert controller._menu_timer.isActive() and controller._menu_timer.interval()==20000
+        assert one("powerMenu") is original and all(visibility)
+        assert not one("dockMenuTile").isEnabled() and observer.launcher.power_menu_active
+        assert one("powerMenu-cancel").isEnabled()
+        tap("powerMenu-cancel")
+        wait(lambda:not observer.launcher.power_menu_active and sway.focus==42)
+        assert not controller.menuOpen and one("dockMenuTile").isEnabled()
+        assert named("quickShade") and all(not tile.isEnabled() for tile in apps_tiles)
+        escape()
+        assert not named("quickShade")
+        assert all(tile.isEnabled() for tile in apps_tiles) and commands()==expected
+
+        watchdog.setInterval(30000)
+        sample(0,29,"open")
+        controller.menuAction(power_action)
+        wait(watchdog.isActive)
+        radio.release.set()
+        controller.stop()
+        assert not watchdog.isActive()
+        assert not warnings,warnings
+        print("PASS real QML: shade tap/swipe/outside/back, shared radios, volume CLI and failure rollback, status prefs, power event/touch gates")
+    finally:
+        if radio.release is not None:radio.release.set()
+        observer.stop()
+        launch_worker.shutdown(wait=True,cancel_futures=True)
+        controller.stop();view.close()
+'''
+
+BT_RETRY_SCRIPT=r'''
+import tempfile
+import time
+from PySide6.QtCore import QCoreApplication
+from PySide6.QtTest import QTest
+from desktop_runtime import BluetoothReader
+
+class Bus:
+    def __init__(self):
+        self.attempts = 0
+        self.callback = None
+        self.reads = 0
+
+    def watch(self, callback):
+        self.attempts += 1
+        if self.attempts > 1:
+            self.callback = callback
+
+    def begin(self, timeout):
+        pass
+
+    def managed(self, service):
+        self.reads += 1
+        return {}
+
+app = QCoreApplication([])
+with tempfile.TemporaryDirectory() as root:
+    bus = Bus()
+    reader = BluetoothReader(root, bus)
+    reader.start()
+    assert bus.attempts == 1 and bus.callback is None
+    assert reader.retry.isActive() and reader.retry.interval() == 30000
+    reader.retry.start(20)
+    deadline = time.monotonic() + 2
+    while bus.callback is None and time.monotonic() < deadline:
+        QTest.qWait(10)
+    reader.retry.stop()
+    assert bus.callback is not None and bus.reads == 1
+'''
+
+class DesktopQmlTests(unittest.TestCase):
+    def test_actual_desktop_interactions(self):
+        for action in ("poweroff","reboot"):
+            with self.subTest(action=action):
+                result=subprocess.run([sys.executable,"-c",SCRIPT,action],cwd=SHELL,
+                  env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software",
+                       "QT_SCALE_FACTOR":"1","QML_DISABLE_DISK_CACHE":"1","PYTHONDONTWRITEBYTECODE":"1"},
+                  capture_output=True,text=True,timeout=60)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                self.assertNotIn(".qml:",result.stderr)
+
+    def test_bluetooth_retry_timer_reestablishes_subscription_without_read(self):
+        result=subprocess.run([sys.executable,"-c",BT_RETRY_SCRIPT],cwd=SHELL,
+          env={**os.environ,"PYTHONDONTWRITEBYTECODE":"1"},capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)

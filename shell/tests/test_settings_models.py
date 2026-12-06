@@ -158,7 +158,7 @@ class PowerTests(unittest.TestCase):
         script.write_text("#!/usr/bin/python3\nimport json,sys\nfrom pathlib import Path\n"
             "p=Path(__file__).with_name('calls')\n"
             "with p.open('a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\n"
-            "if sys.argv[1:]==['status']: print(json.dumps(dict(mode='default',kernel='6.12.118-sklocp1',kernels=[dict(id='cp1',label='SKLO CP1'),dict(id='debian',label='Debian')])))\n"
+            "if sys.argv[1:]==['status']: print(json.dumps(dict(mode='default',kernel='6.12.118-sklocp1',volume=11,kernels=[dict(id='cp1',label='SKLO CP1'),dict(id='debian',label='Debian')])))\n"
             "else: print('OK')\n")
         script.chmod(0o700)
         self.env=patch.dict(os.environ,PATH=str(self.root)+os.pathsep+os.environ.get("PATH",""))
@@ -166,6 +166,28 @@ class PowerTests(unittest.TestCase):
         self.model=PowerModel("sklo-power")
     def calls(self):
         return [json.loads(v) for v in self.log.read_text().splitlines()] if self.log.exists() else []
+    def test_optional_volume_does_not_invalidate_power_status(self):
+        baseline=self.model.refresh()
+        self.assertEqual(baseline.pop("volume"),11)
+        for extra in ({},{"volume":None},{"volume":-1},{"volume":17},
+                      {"volume":True},{"volume":1.5},{"volume":"11"}):
+            with self.subTest(extra=extra),patch.object(self.model,"_call",
+                    return_value=json.dumps({**baseline,**extra}).encode()):
+                self.assertEqual(self.model.refresh(),baseline)
+                self.assertIsNotNone(self.model.prepare("kernel","cp1"))
+
+    def test_set_volume_validates_and_reaches_cli(self):
+        for level in (0,8,16):
+            self.model.set_volume(level)
+        for level in (-1,17,True,1.5,"8"):
+            with self.subTest(level=level),self.assertRaises(PowerError):
+                self.model.set_volume(level)
+        self.assertEqual(self.calls(),[["volume","0"],["volume","8"],["volume","16"]])
+        with patch.object(self.model,"_call",return_value=b"unexpected") as call:
+            with self.assertRaises(PowerError):
+                self.model.set_volume(5)
+        call.assert_called_once_with("volume","5")
+
     def test_confirmation_all_actions_and_kernel_labels(self):
         s=self.model.refresh()
         self.assertEqual([x["id"] for x in s["kernels"]],["cp1","debian"])
@@ -502,8 +524,8 @@ class AdapterTests(unittest.TestCase):
             handlers[NM,SETTINGS,member,None](None,None,None,None,None,None)
         self.assertEqual(seen,[NM,BLUEZ,NM,NM])
 
-    def watch_backend(self):
-        adapter=GioAdapter()
+    def watch_backend(self,**kwargs):
+        adapter=GioAdapter(**kwargs)
         adapter.cancellable=MagicMock()
         connection=MagicMock()
         adapter.Gio=MagicMock()
@@ -536,6 +558,45 @@ class AdapterTests(unittest.TestCase):
         loop.run.assert_not_called()
         cancellable.source_new.return_value.destroy.assert_called_once()
         adapter.GLib.MainContext.new.return_value.pop_thread_default.assert_called_once()
+
+    def test_bluez_only_watch_recovers_from_subscription_failure(self):
+        adapter,connection,_,_,dispatch,loop=self.watch_backend(services=(BLUEZ,))
+        subscribing=threading.Event()
+        fail=threading.Event()
+        ready=threading.Event()
+
+        def broken(*args):
+            subscribing.set()
+            fail.wait(2)
+            raise RuntimeError("fixture failure")
+
+        def run():
+            ready.set()
+            dispatch.get(timeout=2)()
+
+        connection.signal_subscribe.side_effect=broken
+        loop.run.side_effect=run
+        callback=MagicMock()
+        adapter.watch(callback)
+        try:
+            self.assertTrue(subscribing.wait(1))
+            watcher=adapter._watcher
+        finally:
+            fail.set()
+        watcher.join(1)
+        self.assertFalse(watcher.is_alive())
+        callback.assert_not_called()
+        connection.signal_subscribe.reset_mock(side_effect=True)
+        connection.signal_subscribe.side_effect=range(1,5)
+        adapter.watch(callback)
+        self.assertTrue(ready.wait(1))
+        watch_calls=connection.signal_subscribe.call_args_list
+        self.assertEqual(len(watch_calls),4)
+        self.assertEqual(watch_calls[0].args[4],BLUEZ)
+        self.assertTrue(all(call.args[0]==BLUEZ for call in watch_calls[1:]))
+        callback.assert_called_once_with(BLUEZ)
+        watch_calls[-1].args[-1](None,None,None,None,None,None)
+        self.assertEqual(callback.call_count,2)
 
     def test_stop_during_bus_connect_skips_subscription_and_joins(self):
         adapter,connection,cancellable,cancelled,_,_=self.watch_backend()

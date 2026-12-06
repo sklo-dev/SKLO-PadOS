@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Running order, overflow, live calendar, and serialized sway observation."""
+"""Running order, overflow and serialized sway observation."""
 from copy import deepcopy
-from datetime import datetime, timedelta
 import io
 import json
 from pathlib import Path
@@ -12,7 +11,6 @@ from unittest.mock import patch
 SHELL=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(SHELL))
 from dock_model import RunningOrder,dock_entries
-from sources import clock_data
 from main import validate_config
 from test_launcher import Fixture, TERM, FILES, tree
 
@@ -153,30 +151,6 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(f.commands,[])
         self.assertFalse(f.launcher.focus_existing(FILES))
         f.spawn.assert_not_called()
-
-
-class CalendarTests(unittest.TestCase):
-    def test_all_months_and_weekdays(self):
-        months="Січень Лютий Березень Квітень Травень Червень Липень Серпень Вересень Жовтень Листопад Грудень".split()
-        for i,name in enumerate(months,1):
-            self.assertEqual(clock_data(datetime(2026,i,1))["today"]["month"],name)
-        days=("Понеділок","Вівторок","Середа","Четвер","П’ятниця","Субота","Неділя")
-        for i,day in enumerate(days):
-            now=datetime(2026,1,5)+timedelta(days=i)
-            self.assertEqual(clock_data(now)["today"],dict(day=str(5+i),month="Січень",weekday=day))
-
-    def test_midnight_and_legacy_fields(self):
-        self.assertEqual(clock_data(datetime(2026,12,31,23,59,59))["today"],
-                         dict(day="31",month="Грудень",weekday="Четвер"))
-        self.assertEqual(clock_data(datetime(2027,1,1))["today"],
-                         dict(day="1",month="Січень",weekday="П’ятниця"))
-        c=deepcopy(CONFIG)
-        c["today"].update(day="1",month="Грудень",weekday="Вівторок")
-        with patch("sys.stderr",new_callable=io.StringIO) as log:
-            actual=validate_config(c)
-        self.assertEqual(actual["today"],CONFIG["today"])
-        self.assertIn("ігноруються",log.getvalue())
-        self.assertIn("day",c["today"])
 
 
 if __name__=="__main__":

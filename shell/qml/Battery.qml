@@ -9,6 +9,7 @@ Item {
     required property var theme
     required property string typeface
     required property real renderScale
+    property bool showPercent: true
     readonly property bool plugged: dataState.state === "plug"
     readonly property bool charging: dataState.state === "charging"
     readonly property bool known: dataState.state !== "unknown"
@@ -51,7 +52,7 @@ Item {
         objectName: "batteryLabel"
         anchorX: 62; baselineY: 17; metric: battery.theme.typeScale.footnote; weight: 600; centered: true
         color: battery.theme.colorFor("status"); typeface: battery.typeface; text: battery.labelText
-        visible: !battery.plugged
+        visible: !battery.plugged && battery.showPercent
     }
     Accessible.role: Accessible.StaticText
     Accessible.name: battery.plugged ? "Живлення від мережі" : battery.charging ? "Заряджається, " + battery.labelText : "Батарея, " + battery.labelText

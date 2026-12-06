@@ -27,6 +27,11 @@ class WindowObserver(QObject):
             self.timer.start()
             self.collect()
 
+    @Slot(bool)
+    def show_power_menu(self, opened):
+        if not self.stopped:
+            self.executor.submit(self.launcher.show_power_menu, opened)
+
     @Slot(object)
     def operation_done(self, future):
         if self.stopped or future is not self.requests.launch_future:
