@@ -153,10 +153,11 @@ class SettingsModel(QObject):
     def openPage(self,page):
         if page not in PAGES or self._closed:
             return
+        was_radio=self._page in RADIO_PAGES
         if self._page=="bluetooth" and page!="bluetooth":
             self._stop_scan=True
-            if self._pair is not None:
-                self._pair.cancel()
+        self._queued_action=None
+        self._cancel_pair()
         self._page=page
         self._generation+=1
         self._set_dialog({})
@@ -165,26 +166,39 @@ class SettingsModel(QObject):
         self._pending_refresh="open"
         self._debounce.stop()
         self._fallback.stop()
-        if not self.fixture and page in RADIO_PAGES:
-            self._fallback.start()
+        if not self.fixture:
+            if page in RADIO_PAGES:
+                self.bus.watch(self._busChanged.emit)
+                self._fallback.start()
+            elif was_radio:
+                self.bus.unwatch()
         self._kick()
 
     @Slot()
     def closePage(self):
         if self._closed:
             return
+        was_radio=self._page in RADIO_PAGES
         if self._page=="bluetooth":
             self._stop_scan=True
         self._page=""
         self._generation+=1
+        self._queued_action=None
         self._pending_refresh=None
         self._fallback.stop()
         self._debounce.stop()
         self._set_dialog({})
         self.power.pending=None
+        self._cancel_pair()
+        if was_radio and not self.fixture:
+            self.bus.unwatch()
+        self._kick()
+
+    def _cancel_pair(self):
         if self._pair is not None:
             self._pair.cancel()
-        self._kick()
+            self._pair=None
+        self._last_prompt={}
 
     def _kick(self):
         if self.fixture or self._closed:
@@ -200,18 +214,13 @@ class SettingsModel(QObject):
             elif self._pending_refresh is not None:
                 kind,self._pending_refresh=self._pending_refresh,None
                 page=self._page
-                self._start(lambda:self._refresh_page(page),kind,self._generation)
+                self._start(lambda:self._read(page),kind,self._generation)
             else:
                 self._timer.stop()
                 if not self._page and self._executor is not None:
                     self._executor.shutdown(wait=False)
                     self._executor=None
         self._update_busy()
-
-    def _refresh_page(self,page):
-        if page in RADIO_PAGES:
-            self.bus.watch(self._busChanged.emit)
-        return self._read(page)
 
     @Slot(str)
     def _on_bus_changed(self,service):
@@ -223,7 +232,9 @@ class SettingsModel(QObject):
 
     @Slot()
     def refresh(self):
-        if self._page in RADIO_PAGES and self._pending_refresh is None:
+        if not self._closed and self._page in RADIO_PAGES and self._pending_refresh is None:
+            if not self.fixture:
+                self.bus.watch(self._busChanged.emit)
             self._pending_refresh="background"
             self._kick()
 
@@ -250,9 +261,7 @@ class SettingsModel(QObject):
         if kind!="background" and generation==self._generation:
             self._set_error(error)
         if kind=="action" and self._pair is not None:
-            self._pair.cancel()
-            self._pair=None
-            self._last_prompt={}
+            self._cancel_pair()
             if self._dialog.get("source")=="pair":
                 self._set_dialog({})
         self._kick()
@@ -366,10 +375,10 @@ class SettingsModel(QObject):
         self._fallback.stop()
         self._debounce.stop()
         self._timer.stop()
+        self._pending_refresh=None
         self._queued_action=None
         self.bus.stop()
-        if self._pair is not None:
-            self._pair.cancel()
+        self._cancel_pair()
         self.power.stop()
         if self._executor is not None:
             self._executor.shutdown(wait=False,cancel_futures=True)

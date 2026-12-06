@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Offline settings contracts, without a system bus, radio or power service."""
 from contextlib import contextmanager,redirect_stdout,redirect_stderr
+import importlib.util
 import io,json,os,stat,subprocess
 from pathlib import Path
+from queue import Queue
 import tempfile
 import threading
 import unittest
 from unittest.mock import MagicMock,patch
 from types import SimpleNamespace
-from rfkill_model import RfkillModel,EVENT,RadioError
+from rfkill_model import RfkillModel,EVENT,MAX_STATE_BYTES,RadioError
 from power_model import PowerModel,PowerError,MODES
 from dbus_adapter import GioAdapter,BusError,BLUEZ,NM,DBUS,PROPERTIES,OBJECT_MANAGER
 from bluez_model import BluezModel,ADAPTER,DEVICE
@@ -92,6 +94,48 @@ class RadioTests(unittest.TestCase):
         self.assertTrue(self.model.snapshot()["airplane"])
         self.model.airplane(False)
         self.assertFalse(self.model.snapshot()["airplane"])
+
+    def assert_rejects_state(self):
+        for operation in (self.model.snapshot,lambda:self.model.airplane(True),
+                          lambda:self.model.airplane(False)):
+            with self.assertRaisesRegex(RadioError,"Збережений стан авіарежиму"):
+                operation()
+        self.assertEqual(self.writes,[])
+
+    def test_rejects_airplane_file_and_directory_symlinks(self):
+        self.state_path.parent.mkdir(mode=0o700)
+        target=self.root/"valid.json"
+        target.write_bytes(b"[]")
+        target.chmod(0o600)
+        self.state_path.symlink_to(target)
+        self.assert_rejects_state()
+        self.assertTrue(self.state_path.is_symlink())
+        self.state_path.unlink()
+        real_directory=self.root/"real-state"
+        self.state_path.parent.rename(real_directory)
+        target.rename(real_directory/self.state_path.name)
+        self.state_path.parent.symlink_to(real_directory,target_is_directory=True)
+        self.assert_rejects_state()
+        self.assertEqual((real_directory/self.state_path.name).read_bytes(),b"[]")
+
+    def test_rejects_unsafe_airplane_permissions(self):
+        self.state_path.parent.mkdir(mode=0o700)
+        self.state_path.write_bytes(b"[]")
+        self.state_path.chmod(0o644)
+        self.assert_rejects_state()
+        self.state_path.chmod(0o600)
+        self.state_path.parent.chmod(0o755)
+        self.assert_rejects_state()
+
+    def test_rejects_corrupt_or_overlong_airplane_json(self):
+        self.state_path.parent.mkdir(mode=0o700)
+        for payload in (b"[",b"[]".ljust(MAX_STATE_BYTES+1)):
+            with self.subTest(size=len(payload)):
+                self.state_path.write_bytes(payload)
+                self.state_path.chmod(0o600)
+                self.assert_rejects_state()
+                self.assertEqual(self.state_path.read_bytes(),payload)
+
     def test_absent_invalid_and_fallback(self):
         with self.assertRaises(RadioError):self.model.set_radio("wwan",True)
         (self.devices/"rfkill0/soft").write_text("bad")
@@ -208,7 +252,8 @@ class FakeBus:
     def variant(self,sig,value):return (sig,value)
     def call(self,name,path,iface,method,signature="",args=(),**kwargs):
         self.calls.append((name,path,iface,method,signature,args))
-        if self.unavailable:raise BusError("offline",name=DBUS+".ServiceUnknown")
+        if self.unavailable:
+            raise BusError("offline",name="org.freedesktop.DBus.Error.ServiceUnknown")
         if method in ("StartDiscovery","StopDiscovery"):
             self.objects[path][ADAPTER]["Discovering"]=method=="StartDiscovery"
         answer=self.answers.get(method,())
@@ -216,7 +261,8 @@ class FakeBus:
             raise answer
         return answer
     def managed(self,name):
-        if self.unavailable:raise BusError("offline")
+        if self.unavailable:
+            raise BusError("offline",name="org.freedesktop.DBus.Error.NameHasNoOwner")
         return self.objects
     def properties(self,name,path,iface):
         value=self.props[path,iface]
@@ -261,6 +307,17 @@ class BluezTests(unittest.TestCase):
                 model.scan(False)
         self.assertFalse(model.discovery_owned)
         self.assertFalse(model.refresh()["discovering"])
+
+    def test_service_disappearance_clears_adapter_and_discovery_ownership(self):
+        bus=FakeBus()
+        bus.objects={"/a":{ADAPTER:{"Powered":True,"Discovering":False}}}
+        model=BluezModel(bus)
+        self.assertTrue(model.scan(True)["discovering"])
+        bus.unavailable=True
+        with self.assertRaises(BusError):
+            model.refresh()
+        self.assertIsNone(model.adapter)
+        self.assertFalse(model.discovery_owned)
 
 
 class AgentTests(unittest.TestCase):
@@ -340,29 +397,161 @@ class AgentTests(unittest.TestCase):
             self.assert_rejected(pending)
             self.assertFalse(self.prompt.snapshot())
 
+    def test_display_pin_and_passkey_reply_immediately_and_update_prompt(self):
+        for method,args,code in (("DisplayPinCode",("/device","0042"),"0042"),
+                                 ("DisplayPasskey",("/device",42,0),"000042"),
+                                 ("DisplayPasskey",("/device",42,2),"000042")):
+            with self.subTest(method=method,args=args):
+                self.assertEqual(self.invoke(method,args),[("value",None)])
+                prompt=self.prompt.snapshot()
+                self.assertEqual(prompt["kind"],"display")
+                self.assertEqual(prompt["message"],"Введіть на пристрої код: "+code)
+        self.assertEqual(self.invoke("Cancel",()),[("value",None)])
+        self.assertFalse(self.prompt.snapshot())
+
 
 class AdapterTests(unittest.TestCase):
+    def test_dbus_error_names(self):
+        for suffix,absent,denied in (("ServiceUnknown",True,False),
+                                     ("NameHasNoOwner",True,False),
+                                     ("AccessDenied",False,True),
+                                     ("UnknownObject",False,False)):
+            with self.subTest(suffix=suffix):
+                error=BusError("fixture",name="org.freedesktop.DBus.Error."+suffix)
+                self.assertEqual((error.absent,error.denied),(absent,denied))
+
+    @unittest.skipUnless(importlib.util.find_spec("gi"),"Потрібний PyGObject (gi)")
+    def test_glib_remote_error_is_converted_to_bus_error(self):
+        adapter=GioAdapter()
+        adapter._load()
+        adapter.connection=MagicMock()
+        adapter.connection.is_closed.return_value=False
+        for suffix in ("ServiceUnknown","NameHasNoOwner","AccessDenied","UnknownObject"):
+            with self.subTest(suffix=suffix):
+                name="org.freedesktop.DBus.Error."+suffix
+                remote=adapter.Gio.DBusError.new_for_dbus_error(name,"fixture")
+                self.assertIsInstance(remote,adapter.GLib.Error)
+                adapter.connection.call_sync.side_effect=remote
+                with self.assertRaises(BusError) as caught:
+                    adapter.call(NM,ROOT,NAME,"GetDevices")
+                self.assertEqual(caught.exception.name,name)
+
     def test_signal_filters_and_dispatch(self):
         adapter=GioAdapter()
         adapter.Gio=SimpleNamespace(DBusSignalFlags=SimpleNamespace(NONE=0))
         connection=MagicMock()
         seen=[]
-        adapter._subscribe(connection,seen.append)
+        adapter._subscribe(connection,seen.append,[],lambda:True)
         handlers={(sender,iface,member,arg0):callback for sender,iface,member,_,arg0,_,callback
                   in (call.args for call in connection.signal_subscribe.call_args_list)}
-        expected={(BLUEZ,PROPERTIES,"PropertiesChanged",None),
+        expected={(DBUS,DBUS,"NameOwnerChanged",BLUEZ),(DBUS,DBUS,"NameOwnerChanged",NM),
+                  (BLUEZ,PROPERTIES,"PropertiesChanged",None),
                   (BLUEZ,OBJECT_MANAGER,"InterfacesAdded",None),
                   (BLUEZ,OBJECT_MANAGER,"InterfacesRemoved",None),
                   (NM,PROPERTIES,"PropertiesChanged",None),(NM,NM,"StateChanged",None),
-                  (NM,WIFI,"AccessPointAdded",None),(NM,WIFI,"AccessPointRemoved",None)}
-        self.assertTrue(expected.issubset(handlers))
+                  (NM,DEV,"StateChanged",None),
+                  (NM,WIFI,"AccessPointAdded",None),(NM,WIFI,"AccessPointRemoved",None),
+                  (NM,SETTINGS,"NewConnection",None),(NM,SETTINGS,"ConnectionRemoved",None)}
+        self.assertEqual(expected,handlers.keys())
         handlers[BLUEZ,PROPERTIES,"PropertiesChanged",None](
             None,None,None,None,None,SimpleNamespace(unpack=lambda:(DEVICE,{"RSSI":-40},[])))
         self.assertEqual(seen,[])
         handlers[NM,PROPERTIES,"PropertiesChanged",None](
             None,None,None,None,None,SimpleNamespace(unpack=lambda:(AP,{},["Strength"])))
         handlers[BLUEZ,OBJECT_MANAGER,"InterfacesRemoved",None](None,None,None,None,None,None)
-        self.assertEqual(seen,[NM,BLUEZ])
+        for member in ("NewConnection","ConnectionRemoved"):
+            handlers[NM,SETTINGS,member,None](None,None,None,None,None,None)
+        self.assertEqual(seen,[NM,BLUEZ,NM,NM])
+
+    def watch_backend(self):
+        adapter=GioAdapter()
+        adapter.cancellable=MagicMock()
+        connection=MagicMock()
+        adapter.Gio=MagicMock()
+        adapter.Gio.bus_get_sync.return_value=connection
+        adapter.GLib=MagicMock()
+        cancellable=adapter.Gio.Cancellable.new.return_value
+        cancelled=threading.Event()
+        dispatch=Queue()
+        source=cancellable.source_new.return_value
+        loop=adapter.GLib.MainLoop.new.return_value
+
+        def cancel():
+            cancelled.set()
+            if source.attach.called:
+                dispatch.put(source.set_callback.call_args.args[0])
+
+        cancellable.cancel.side_effect=cancel
+        cancellable.is_cancelled.side_effect=cancelled.is_set
+        self.addCleanup(adapter.stop)
+        return adapter,connection,cancellable,cancelled,dispatch,loop
+
+    def test_failed_subscription_unsubscribes_partial_list(self):
+        adapter,connection,cancellable,_,_,loop=self.watch_backend()
+        connection.signal_subscribe.side_effect=[11,12,RuntimeError("fixture failure")]
+        callback=MagicMock()
+        adapter._watch_signals(connection,callback,cancellable,0)
+        self.assertEqual([call.args for call in connection.signal_unsubscribe.call_args_list],
+                         [(11,),(12,)])
+        callback.assert_not_called()
+        loop.run.assert_not_called()
+        cancellable.source_new.return_value.destroy.assert_called_once()
+        adapter.GLib.MainContext.new.return_value.pop_thread_default.assert_called_once()
+
+    def test_stop_during_bus_connect_skips_subscription_and_joins(self):
+        adapter,connection,cancellable,cancelled,_,_=self.watch_backend()
+        connecting=threading.Event()
+
+        def connect(_kind,token):
+            connecting.set()
+            cancelled.wait(2)
+            return connection
+
+        adapter.Gio.bus_get_sync.side_effect=connect
+        callback=MagicMock()
+        adapter.watch(callback)
+        self.assertTrue(connecting.wait(1))
+        watcher=adapter._watcher
+        adapter.stop()
+        self.assertIs(adapter.Gio.bus_get_sync.call_args.args[-1],cancellable)
+        self.assertFalse(watcher.is_alive())
+        adapter.cancellable.cancel.assert_called_once()
+        connection.signal_subscribe.assert_not_called()
+        callback.assert_not_called()
+
+    def test_watch_is_idempotent_and_can_restart_after_unwatch(self):
+        adapter,connection,cancellable,cancelled,dispatch,loop=self.watch_backend()
+        entered=threading.Event()
+
+        def run():
+            entered.set()
+            dispatch.get(timeout=2)()
+
+        loop.run.side_effect=run
+        connection.signal_subscribe.side_effect=range(1,25)
+        callback=MagicMock(side_effect=RuntimeError("Signal source has been deleted"))
+        for first in (1,13):
+            with self.subTest(first=first):
+                adapter.watch(callback)
+                self.assertTrue(entered.wait(1))
+                watcher=adapter._watcher
+                adapter.watch(callback)
+                self.assertEqual(connection.signal_subscribe.call_count,first+11)
+                handler=connection.signal_subscribe.call_args.args[-1]
+                handler(None,None,None,None,None,None)
+                self.assertEqual(callback.call_count,3)
+                adapter.unwatch()
+                self.assertFalse(watcher.is_alive())
+                handler(None,None,None,None,None,None)
+                self.assertEqual(callback.call_count,3)
+                self.assertEqual([call.args[0] for call in connection.signal_unsubscribe.call_args_list],
+                                 list(range(1,first+12)))
+                entered.clear()
+                cancelled.clear()
+                cancellable.source_new.return_value.reset_mock()
+                callback.reset_mock()
+        adapter.cancellable.cancel.assert_not_called()
+        self.assertEqual(loop.quit.call_count,2)
 
     def test_shared_cancellable_and_pairing_cancellation(self):
         adapter=GioAdapter()
@@ -438,9 +627,9 @@ class NmTests(unittest.TestCase):
         self.bus.answers["GetDevices"]=([],)
         self.assertEqual(self.model.refresh()["message"],NO_WIFI)
         self.bus.answers["GetDevices"]=(["/other","/w"],)
-        self.bus.props["/other",DEV]=BusError("unplugged",name=DBUS+".UnknownObject")
+        self.bus.props["/other",DEV]=BusError("unplugged",name="org.freedesktop.DBus.Error.UnknownObject")
         self.assertTrue(self.model.refresh()["available"])
-        denied=BusError("denied",name=DBUS+".AccessDenied")
+        denied=BusError("denied",name="org.freedesktop.DBus.Error.AccessDenied")
         self.bus.answers["RequestScan"]=denied
         with self.assertRaisesRegex(BusError,ACCESS_DENIED):
             self.model.scan()

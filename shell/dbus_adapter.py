@@ -6,6 +6,7 @@ import time
 BLUEZ = "org.bluez"
 NM = "org.freedesktop.NetworkManager"
 DBUS = "org.freedesktop.DBus"
+DBUS_ERROR = DBUS + ".Error"
 PROPERTIES = DBUS + ".Properties"
 OBJECT_MANAGER = DBUS + ".ObjectManager"
 
@@ -37,7 +38,7 @@ class BusError(Exception):
 
     @property
     def absent(self):
-        return self.name in (DBUS + ".ServiceUnknown", DBUS + ".NameHasNoOwner")
+        return self.name in (DBUS_ERROR + ".ServiceUnknown", DBUS_ERROR + ".NameHasNoOwner")
 
 
 class GioAdapter:
@@ -47,6 +48,9 @@ class GioAdapter:
         self._lock = threading.Lock()
         self._stopped = False
         self._watcher = None
+        self._watch_callback = None
+        self._watch_cancel = None
+        self._watch_generation = 0
 
     def begin(self, seconds=15):
         self.deadline = time.monotonic() + seconds
@@ -65,10 +69,11 @@ class GioAdapter:
                 except Exception:
                     raise BusError("Системна шина недоступна", bus_unavailable=True) from None
 
-    def _system_bus(self):
+    def _system_bus(self, cancellable=None):
         self._load()
         try:
-            return self.Gio.bus_get_sync(self.Gio.BusType.SYSTEM, self.cancellable)
+            return self.Gio.bus_get_sync(self.Gio.BusType.SYSTEM,
+                self.cancellable if cancellable is None else cancellable)
         except Exception:
             raise BusError("Системна шина недоступна", bus_unavailable=True) from None
 
@@ -120,42 +125,85 @@ class GioAdapter:
     def watch(self, callback):
         """Start signal delivery on a GLib context independent of blocking calls."""
         with self._lock:
-            if self._stopped or (self._watcher is not None and self._watcher.is_alive()):
+            if self._stopped or self._watch_callback is not None:
                 return
-            self._watcher = threading.Thread(target=self._watch, args=(callback,),
-                                             name="sklo-dbus-signals", daemon=True)
-            self._watcher.start()
+            self._watch_callback = callback
+            if self._watcher is None:
+                self._start_watcher()
 
-    def _watch(self, callback):
+    def _start_watcher(self):
+        self._watcher = threading.Thread(target=self._watch,
+            args=(self._watch_callback, self._watch_generation),
+            name="sklo-dbus-signals", daemon=True)
+        self._watcher.start()
+
+    def _watch(self, callback, generation):
         try:
-            connection = self._system_bus()
+            self._load()
+            with self._lock:
+                if self._stopped or generation != self._watch_generation:
+                    return
+                cancellable = self._watch_cancel = self.Gio.Cancellable.new()
+            connection = self._system_bus(cancellable)
+            self._watch_signals(connection, callback, cancellable, generation)
         except BusError:
+            pass
+        finally:
+            with self._lock:
+                self._watcher = self._watch_cancel = None
+                if generation == self._watch_generation:
+                    self._watch_callback = None
+                elif self._watch_callback is not None:
+                    # A page may reopen before the old subscriptions finish unwinding.
+                    self._start_watcher()
+
+    def _watch_signals(self, connection, callback, cancellable, generation):
+        def active():
+            return (not self._stopped and generation == self._watch_generation
+                    and not cancellable.is_cancelled())
+
+        def notify(service):
+            if active():
+                try:
+                    callback(service)
+                except RuntimeError:
+                    # The target QObject may have been destroyed during shutdown.
+                    pass
+
+        if not active():
             return
         context = self.GLib.MainContext.new()
         loop = self.GLib.MainLoop.new(context, False)
-        # Wake the context on cancellation even if it happens before run().
-        cancelled = self.cancellable.source_new()
+        # Quit on the watcher's context, including cancellation before run().
+        cancelled = cancellable.source_new()
         cancelled.set_callback(lambda *_: loop.quit() or False)
         cancelled.attach(context)
         subscriptions = []
         context.push_thread_default()
         try:
-            subscriptions = self._subscribe(connection, callback)
+            if not active():
+                return
+            try:
+                self._subscribe(connection, notify, subscriptions, active)
+            except Exception:
+                # The refresh timer can still read state after subscription failure.
+                return
             # The first snapshot may have raced subscription setup.
-            callback(BLUEZ)
-            callback(NM)
-            loop.run()
+            notify(BLUEZ)
+            notify(NM)
+            if active():
+                loop.run()
         finally:
             for ident in subscriptions:
                 connection.signal_unsubscribe(ident)
             cancelled.destroy()
             context.pop_thread_default()
 
-    def _subscribe(self, connection, callback):
-        subscriptions = []
-
+    def _subscribe(self, connection, callback, subscriptions, active):
         def subscribe(service, sender, iface, member, arg0=None):
             def received(_connection, _sender, _path, _iface, _member, params):
+                if not active():
+                    return
                 if iface == PROPERTIES:
                     changed_iface, changed, invalidated = params.unpack()
                     keys = WATCHED_PROPERTIES[service].get(changed_iface, ())
@@ -163,8 +211,9 @@ class GioAdapter:
                         return
                 callback(service)
 
-            subscriptions.append(connection.signal_subscribe(
-                sender, iface, member, None, arg0, self.Gio.DBusSignalFlags.NONE, received))
+            if active():
+                subscriptions.append(connection.signal_subscribe(
+                    sender, iface, member, None, arg0, self.Gio.DBusSignalFlags.NONE, received))
 
         for service in (BLUEZ, NM):
             subscribe(service, DBUS, DBUS, "NameOwnerChanged", service)
@@ -175,11 +224,27 @@ class GioAdapter:
         subscribe(NM, NM, NM + ".Device", "StateChanged")
         for member in ("AccessPointAdded", "AccessPointRemoved"):
             subscribe(NM, NM, NM + ".Device.Wireless", member)
-        return subscriptions
+        for member in ("NewConnection", "ConnectionRemoved"):
+            subscribe(NM, NM, NM + ".Settings", member)
+
+    def unwatch(self):
+        self._stop_watcher()
 
     def stop(self):
+        self._stop_watcher(shutdown=True)
+
+    def _stop_watcher(self, *, shutdown=False):
         with self._lock:
-            self._stopped = True
-            cancellable = self.cancellable
+            if shutdown:
+                self._stopped = True
+            self._watch_generation += 1
+            self._watch_callback = None
+            watcher = self._watcher
+            watch_cancel = self._watch_cancel
+            cancellable = self.cancellable if shutdown else None
+        if watch_cancel is not None:
+            watch_cancel.cancel()
         if cancellable is not None:
             cancellable.cancel()
+        if watcher is not None and watcher is not threading.current_thread():
+            watcher.join(0.5)

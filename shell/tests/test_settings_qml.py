@@ -36,8 +36,18 @@ class Radio:
         calls.append(("radio",kind,value))
 class Bus:
     callback=None
-    def watch(self,callback):self.callback=callback
-    def stop(self):pass
+    starts=0
+    stops=0
+    def watch(self,callback):
+        if self.callback is None:
+            self.starts+=1
+            self.callback=callback
+    def unwatch(self):
+        assert self.callback is not None
+        self.stops+=1
+        self.callback=None
+    def stop(self):
+        if self.callback is not None:self.unwatch()
 bus=Bus()
 class Wifi:
     hold=None
@@ -53,7 +63,13 @@ class Wifi:
         calls.append(("scan",))
         raise BusError("Сканування відхилено")
 class Blue:
-    def refresh(self):return state["bluetooth"]
+    hold=None
+    entered=Event()
+    def refresh(self):
+        if self.hold is not None:
+            self.entered.set()
+            self.hold.wait(4)
+        return state["bluetooth"]
     def stop_discovery(self):calls.append(("stopDiscovery",))
     def action(self,action,ident,prompt):
         calls.append(("bluetooth",action,ident))
@@ -72,8 +88,9 @@ def fake_popen(argv,**kwargs):
     context.__enter__.return_value=process
     return context
 wifi=Wifi()
+blue=Blue()
 with patch("power_model.subprocess.Popen",side_effect=fake_popen):
-    controller=SettingsModel(view,radio=Radio(),power=power,bluez=Blue(),nm=wifi,bus=bus)
+    controller=SettingsModel(view,radio=Radio(),power=power,bluez=blue,nm=wifi,bus=bus)
     app.aboutToQuit.connect(controller.stop)
     live={"clock":"12:34","date":"Неділя, 6 грудня","today":{"day":"6","month":"Грудень","weekday":"Неділя"},
           "tone":"night","battery":{"state":"battery","percent":84,"severity":"normal"},
@@ -116,8 +133,27 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         QTest.qWait(40)
     def commands():
         return [c for c in calls if c[0]=="fixture-power" and c[1] in ("power","reboot-kernel")]
+    def abandon_queued_pair(button):
+        blue.hold=Event()
+        blue.entered.clear()
+        try:
+            bus.callback(BLUEZ)
+            wait(blue.entered.is_set)
+            assert not controller.busy
+            tap("settingRow-/fixture/device3",50)
+            assert controller._queued_action is not None
+            prompt=controller._pair
+            assert prompt is not None
+            tap(button)
+            assert controller._queued_action is None
+            assert controller._pair is None and prompt.cancelled
+        finally:
+            blue.hold.set()
+        wait(lambda:controller._future is None)
+        assert ("bluetooth","pair","/fixture/device3") not in calls
     try:
         page("root")
+        assert (bus.starts,bus.stops)==(1,0)
         for key in ("airplane","wifi","bluetooth","power"):
             row=one("settingRow-"+key)
             assert row.height()>=44
@@ -214,16 +250,19 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         tap("settingRow-/fixture/device2",one("settingRow-/fixture/device2").width()-35)
         ready()
         assert ("bluetooth","forget","/fixture/device2") in calls
-        back()
+        abandon_queued_pair("settingsBack")
         page("root")
         assert ("stopDiscovery",) in calls
+        assert (bus.starts,bus.stops)==(1,0)
+        previous_callback=bus.callback
         tap("settingRow-power")
         page("power")
+        assert (bus.starts,bus.stops)==(1,1) and bus.callback is None
         status=("fixture-power","status")
         count=calls.count(status)
         controller.refresh()
-        bus.callback(NM)
-        bus.callback(BLUEZ)
+        previous_callback(NM)
+        previous_callback(BLUEZ)
         QTest.qWait(280)
         assert calls.count(status)==count
         assert not controller._fallback.isActive()
@@ -267,8 +306,12 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         page("power")
         back()
         page("root")
-        tap("settingsClose")
+        assert (bus.starts,bus.stops)==(2,1) and bus.callback is not None
+        tap("settingRow-bluetooth",70)
+        page("bluetooth")
+        abandon_queued_pair("settingsClose")
         wait(lambda:root.property("screenName")=="apps")
+        assert (bus.starts,bus.stops)==(2,2) and bus.callback is None
         assert root.findChild(type(root),"settingsPanel") is None
         assert not named("settingsPanel")
         assert not warnings,warnings
