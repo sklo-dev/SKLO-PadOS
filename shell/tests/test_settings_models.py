@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Offline settings contracts, without a system bus, radio or power service."""
 from contextlib import contextmanager,redirect_stdout,redirect_stderr
-import io,json,os
+import io,json,os,stat,subprocess
 from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock,patch
 from types import SimpleNamespace
 from rfkill_model import RfkillModel,EVENT,RadioError
 from power_model import PowerModel,PowerError,MODES
-from dbus_adapter import GioAdapter,BusError
+from dbus_adapter import GioAdapter,BusError,BLUEZ,NM,DBUS,PROPERTIES,OBJECT_MANAGER
 from bluez_model import BluezModel,ADAPTER,DEVICE
-from bluez_agent import PairingPrompt
-from nm_model import NmModel,NAME,ROOT,DEV,WIFI,AP,IP4,SETTINGS,CONNECTION,FALLBACK,fallback_network
+from bluez_agent import PairingPrompt,PairingAgent,PATH
+from nm_model import NmModel,NAME,ROOT,DEV,WIFI,AP,IP4,SETTINGS,CONNECTION,FALLBACK,NO_WIFI,ACCESS_DENIED,fallback_network
 
 class RadioTests(unittest.TestCase):
     def setUp(self):
@@ -27,19 +27,25 @@ class RadioTests(unittest.TestCase):
             for k,v in (("type",kind),("soft",soft),("hard",hard)):
                 (p/k).write_text(str(v))
         self.writes=[]
-        self.model=RfkillModel(self.root,self.write)
+        self.state_path=self.root/"state"/"airplane.json"
+        self.model=RfkillModel(self.root,self.write,state_path=self.state_path)
     def write(self,data):
         event=EVENT.unpack(data);self.writes.append(event)
         idx,kind,op,soft,hard=event
-        for p in self.devices.iterdir():
-            if (op==2 and int(p.name[6:])==idx) or (op==3 and
-                    (kind==0 or (p/"type").read_text()=={1:"wlan",2:"bluetooth"}.get(kind))):
-                (p/"soft").write_text(str(soft))
+        self.assertEqual(op,2)
+        self.assertEqual(hard,0)
+        radio=self.devices/f"rfkill{idx}"
+        self.assertEqual((radio/"type").read_text(),{1:"wlan",2:"bluetooth"}[kind])
+        (radio/"soft").write_text(str(soft))
     def test_airplane_restore_and_manual_exception(self):
         before=self.model.read()
         self.model.airplane(True)
-        self.assertEqual(self.writes,[(0,0,3,1,0)])
-        self.assertTrue(all(v[1]==1 for v in self.model.read().values()))
+        self.assertEqual(self.writes,[(0,1,2,1,0)])
+        self.assertEqual([row[1] for row in self.model.read().values()],[1,1,0])
+        self.assertEqual(stat.S_IMODE(self.state_path.stat().st_mode),0o600)
+        self.assertEqual(stat.S_IMODE(self.state_path.parent.stat().st_mode),0o700)
+        self.assertEqual(list(self.state_path.parent.iterdir()),[self.state_path])
+        self.model=RfkillModel(self.root,self.write,state_path=self.state_path)
         self.assertTrue(self.model.snapshot()["airplane"])
         self.model.set_radio("bluetooth",True)
         self.assertTrue(self.model.snapshot()["bluetooth"])
@@ -48,11 +54,34 @@ class RadioTests(unittest.TestCase):
         self.model.airplane(False)
         self.assertEqual(self.model.read(),before)
         self.assertFalse(self.model.snapshot()["airplane"])
+        self.assertFalse(self.state_path.exists())
+        self.assertEqual(self.writes,[(0,1,2,1,0),(1,2,2,0,0),(0,1,2,0,0),(1,2,2,1,0)])
+
+    def test_hotplug_is_not_changed_and_active_switch_survives_removal(self):
+        self.model.airplane(True)
+        (self.devices/"rfkill0").rename(self.root/"unplugged-wifi")
+        (self.devices/"rfkill1").rename(self.root/"unplugged-bluetooth")
+        self.assertTrue(self.model.snapshot()["airplaneAvailable"])
+        (self.root/"unplugged-wifi").rename(self.devices/"rfkill3")
+        (self.devices/"rfkill3/soft").write_text("0")
+        self.model.airplane(False)
+        self.assertEqual(self.writes,[(0,1,2,1,0)])
+        self.assertTrue(self.model.snapshot()["wifi"])
+
+    def test_write_error_is_wrapped_and_snapshot_can_be_recovered(self):
+        model=RfkillModel(self.root,state_path=self.state_path)
+        with self.assertRaisesRegex(RadioError,"радіомодуля"):
+            model.airplane(True)
+        self.assertTrue(model.snapshot()["airplane"])
+        self.assertTrue(model.snapshot()["wifi"])
+        model.airplane(False)
+        self.assertFalse(self.state_path.exists())
+
     def test_device_file_event_and_hard_block(self):
         dev=self.root/"dev";dev.mkdir();(dev/"rfkill").touch()
-        model=RfkillModel(self.root)
+        model=RfkillModel(self.root,state_path=self.state_path)
         model.set_radio("wlan",False)
-        self.assertEqual((dev/"rfkill").read_bytes(),EVENT.pack(0,1,3,1,0))
+        self.assertEqual((dev/"rfkill").read_bytes(),EVENT.pack(0,1,2,1,0))
         (self.devices/"rfkill0/hard").write_text("1")
         self.assertFalse(model.snapshot()["wifi"])
         self.assertTrue(model.snapshot()["wifiHard"])
@@ -116,9 +145,57 @@ class PowerTests(unittest.TestCase):
             self.model.charge(mode)
             self.assertEqual(self.calls()[-2:],[["charge-mode",mode],["status"]])
         with self.assertRaises(PowerError):self.model.charge("wrong")
-        with patch("power_model.subprocess.run",return_value=SimpleNamespace(returncode=2,stdout=b"",stderr=b"secret")):
-            with self.assertRaisesRegex(PowerError,"недоступний"):self.model.refresh()
-        self.assertIsNone(self.model.status)
+        for code,message in ((1,"відхилив запит"),(2,"недоступний")):
+            with self.subTest(code=code),patch("power_model.subprocess.Popen") as popen:
+                process=popen.return_value.__enter__.return_value
+                process.returncode=code
+                process.communicate.return_value=(b"",None)
+                with self.assertRaisesRegex(PowerError,message):
+                    self.model.refresh()
+                self.assertIsNone(self.model.status)
+
+    def test_timeout_terminates_helper(self):
+        with patch("power_model.subprocess.Popen") as popen:
+            process=popen.return_value.__enter__.return_value
+            process.communicate.side_effect=subprocess.TimeoutExpired("fixture",16)
+            with self.assertRaisesRegex(PowerError,"не відповідає"):
+                self.model.refresh()
+            process.communicate.assert_called_once_with(timeout=16)
+            process.kill.assert_called_once()
+            self.assertIsNone(self.model.status)
+
+    def test_stop_cancels_running_helper(self):
+        entered=threading.Event()
+        killed=threading.Event()
+
+        def communicate(timeout):
+            entered.set()
+            killed.wait(2)
+            return b"",None
+
+        with patch("power_model.subprocess.Popen") as popen:
+            process=popen.return_value.__enter__.return_value
+            process.returncode=-9
+            process.communicate.side_effect=communicate
+            process.kill.side_effect=killed.set
+            errors=[]
+            def run():
+                try:
+                    self.model.refresh()
+                except PowerError as exc:
+                    errors.append(exc)
+            worker=threading.Thread(target=run)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                self.model.stop()
+                self.assertTrue(killed.is_set())
+            finally:
+                worker.join(2)
+            self.assertEqual(len(errors),1)
+            with self.assertRaises(PowerError):
+                self.model.refresh()
+            popen.assert_called_once()
 
 class FakeBus:
     def __init__(self):
@@ -131,12 +208,21 @@ class FakeBus:
     def variant(self,sig,value):return (sig,value)
     def call(self,name,path,iface,method,signature="",args=(),**kwargs):
         self.calls.append((name,path,iface,method,signature,args))
-        if self.unavailable:raise BusError("offline")
-        return self.answers.get(method,())
+        if self.unavailable:raise BusError("offline",name=DBUS+".ServiceUnknown")
+        if method in ("StartDiscovery","StopDiscovery"):
+            self.objects[path][ADAPTER]["Discovering"]=method=="StartDiscovery"
+        answer=self.answers.get(method,())
+        if isinstance(answer,BusError):
+            raise answer
+        return answer
     def managed(self,name):
         if self.unavailable:raise BusError("offline")
         return self.objects
-    def properties(self,name,path,iface):return self.props[path,iface]
+    def properties(self,name,path,iface):
+        value=self.props[path,iface]
+        if isinstance(value,BusError):
+            raise value
+        return value
     def set(self,name,path,iface,key,sig,value):
         self.calls.append(("set",name,path,iface,key,sig,value))
         self.objects[path][iface][key]=value
@@ -162,27 +248,146 @@ class BluezTests(unittest.TestCase):
         self.assertIn(("agent","/d"),bus.calls)
         self.assertTrue(any(len(c)>3 and c[3]=="StopDiscovery" for c in bus.calls))
         with self.assertRaises(BusError):model.action("connect","/x",PairingPrompt())
-    def test_prompt_confirmation_and_cancel(self):
-        prompt=PairingPrompt()
-        answers=[]
-        thread=threading.Thread(target=lambda:answers.append(prompt.request("pin","PIN")))
-        thread.start()
-        self.addCleanup(prompt.cancel)
-        self.addCleanup(lambda:thread.join(2))
-        import time
-        deadline=time.monotonic()+2
-        while not prompt.snapshot() and time.monotonic()<deadline:time.sleep(.005)
-        token=prompt.snapshot()["token"]
-        prompt.respond(token+1,True,"wrong")
-        self.assertTrue(thread.is_alive())
-        prompt.respond(token,True,"1234")
-        thread.join(2)
-        self.assertEqual(answers,[(True,"1234")])
-        self.assertFalse(prompt.snapshot())
-        hook=[]
-        prompt.attach_cancel(lambda:hook.append(True))
-        prompt.cancel()
-        self.assertEqual(hook,[True])
+    def test_discovery_ownership_clears_on_external_stop_or_failed_stop(self):
+        bus=FakeBus()
+        bus.objects={"/a":{ADAPTER:{"Powered":True,"Discovering":False}}}
+        model=BluezModel(bus)
+        self.assertTrue(model.scan(True)["discovering"])
+        bus.objects["/a"][ADAPTER]["Discovering"]=False
+        self.assertFalse(model.refresh()["discovering"])
+        self.assertTrue(model.scan(True)["discovering"])
+        with patch.object(bus,"call",side_effect=BusError("StopDiscovery failed")):
+            with self.assertRaises(BusError):
+                model.scan(False)
+        self.assertFalse(model.discovery_owned)
+        self.assertFalse(model.refresh()["discovering"])
+
+
+class AgentTests(unittest.TestCase):
+    def setUp(self):
+        self.prompt=PairingPrompt()
+        self.addCleanup(self.prompt.cancel)
+        self.agent=PairingAgent(SimpleNamespace(GLib=SimpleNamespace(Variant=lambda *value:value)),
+                                "/device",self.prompt)
+        self.agent.owner=":1.42"
+
+    def invoke(self,method,args=("/device",),sender=":1.42",path=PATH,iface=BLUEZ+".Agent1"):
+        replies=[]
+        invocation=SimpleNamespace(
+            return_value=lambda value:replies.append(("value",value)),
+            return_dbus_error=lambda name,message:replies.append(("error",name)))
+        self.agent._method(None,sender,path,iface,method,SimpleNamespace(unpack=lambda:args),invocation)
+        return replies
+
+    def assert_rejected(self,replies):
+        self.assertEqual(replies,[("error","org.bluez.Error.Rejected")])
+
+    def test_reject_foreign_sender_device_path_interface_and_service(self):
+        self.assert_rejected(self.invoke("RequestPinCode",sender=":1.50"))
+        self.assert_rejected(self.invoke("RequestPinCode",args=("/other",)))
+        self.assert_rejected(self.invoke("RequestPinCode",path="/other"))
+        self.assert_rejected(self.invoke("RequestPinCode",iface="example.Foo"))
+        self.assert_rejected(self.invoke("AuthorizeService",args=("/device","fixture-uuid")))
+        self.assertFalse(self.prompt.snapshot())
+
+    def test_cancel_or_release_while_waiting(self):
+        for method in ("Cancel","Release"):
+            with self.subTest(method=method):
+                self.prompt=PairingPrompt()
+                self.agent.prompt=self.prompt
+                hook=[]
+                self.prompt.attach_cancel(lambda:hook.append(True))
+                pending=self.invoke("RequestConfirmation",("/device",123456))
+                self.assertEqual(pending,[])
+                token=self.prompt.snapshot()["token"]
+                self.assert_rejected(self.invoke(method,(),sender=":1.50"))
+                self.assertEqual(pending,[])
+                self.assertEqual(self.invoke(method,()),[("value",None)])
+                self.assert_rejected(pending)
+                self.assertFalse(self.prompt.snapshot())
+                self.assertEqual(hook,[True])
+                self.prompt.respond(token,True)
+                self.assert_rejected(pending)
+
+    def test_pin_and_passkey_validation_and_malformed_request(self):
+        cases=(("RequestPinCode","я"*8,("(s)",("я"*8,))),
+               ("RequestPinCode","я"*9,None),("RequestPinCode","",None),
+               ("RequestPasskey","000042",("(u)",(42,))),("RequestPasskey","１２",None),
+               ("RequestPasskey","1234567",None))
+        for method,value,expected in cases:
+            with self.subTest(method=method,value=value):
+                pending=self.invoke(method)
+                token=self.prompt.snapshot()["token"]
+                self.prompt.respond(token+1,True,"stale")
+                self.assertEqual(pending,[])
+                self.prompt.respond(token,True,value)
+                if expected is None:
+                    self.assert_rejected(pending)
+                else:
+                    self.assertEqual(pending,[("value",expected)])
+                self.assertFalse(self.prompt.snapshot())
+        self.assert_rejected(self.invoke("RequestConfirmation",("/device",)))
+        pending=self.invoke("RequestAuthorization")
+        self.prompt.respond(self.prompt.snapshot()["token"],False,"discarded")
+        self.assert_rejected(pending)
+
+    def test_timer_expiry_rejects_pending_invocation(self):
+        with patch("bluez_agent.threading.Timer") as timer:
+            pending=self.invoke("RequestPinCode")
+            seconds,resolve=timer.call_args.args
+            self.assertEqual(seconds,45)
+            resolve(*timer.call_args.kwargs["args"])
+            self.assert_rejected(pending)
+            self.assertFalse(self.prompt.snapshot())
+
+
+class AdapterTests(unittest.TestCase):
+    def test_signal_filters_and_dispatch(self):
+        adapter=GioAdapter()
+        adapter.Gio=SimpleNamespace(DBusSignalFlags=SimpleNamespace(NONE=0))
+        connection=MagicMock()
+        seen=[]
+        adapter._subscribe(connection,seen.append)
+        handlers={(sender,iface,member,arg0):callback for sender,iface,member,_,arg0,_,callback
+                  in (call.args for call in connection.signal_subscribe.call_args_list)}
+        expected={(BLUEZ,PROPERTIES,"PropertiesChanged",None),
+                  (BLUEZ,OBJECT_MANAGER,"InterfacesAdded",None),
+                  (BLUEZ,OBJECT_MANAGER,"InterfacesRemoved",None),
+                  (NM,PROPERTIES,"PropertiesChanged",None),(NM,NM,"StateChanged",None),
+                  (NM,WIFI,"AccessPointAdded",None),(NM,WIFI,"AccessPointRemoved",None)}
+        self.assertTrue(expected.issubset(handlers))
+        handlers[BLUEZ,PROPERTIES,"PropertiesChanged",None](
+            None,None,None,None,None,SimpleNamespace(unpack=lambda:(DEVICE,{"RSSI":-40},[])))
+        self.assertEqual(seen,[])
+        handlers[NM,PROPERTIES,"PropertiesChanged",None](
+            None,None,None,None,None,SimpleNamespace(unpack=lambda:(AP,{},["Strength"])))
+        handlers[BLUEZ,OBJECT_MANAGER,"InterfacesRemoved",None](None,None,None,None,None,None)
+        self.assertEqual(seen,[NM,BLUEZ])
+
+    def test_shared_cancellable_and_pairing_cancellation(self):
+        adapter=GioAdapter()
+        shared=MagicMock()
+        adapter.cancellable=shared
+        connection=MagicMock()
+        connection.call_sync.return_value.unpack.return_value=("result",)
+        adapter.Gio=SimpleNamespace(BusType=SimpleNamespace(SYSTEM=1),
+            DBusCallFlags=SimpleNamespace(NO_AUTO_START=1),
+            bus_get_sync=MagicMock(return_value=connection))
+        self.assertEqual(adapter.call(NM,ROOT,NAME,"GetDevices"),("result",))
+        adapter.Gio.bus_get_sync.assert_called_once_with(1,shared)
+        self.assertIs(connection.call_sync.call_args.args[-1],shared)
+        connection.is_closed.return_value=False
+        pairing=MagicMock()
+        def pair_call(*args):
+            self.assertIs(args[-1],pairing)
+            adapter.stop()
+            shared.connect.call_args.args[0]()
+            return SimpleNamespace(unpack=lambda:())
+        connection.call_sync.side_effect=pair_call
+        adapter.call(BLUEZ,"/device",DEVICE,"Pair",cancellable=pairing)
+        shared.cancel.assert_called_once()
+        pairing.cancel.assert_called_once()
+        shared.disconnect.assert_called_once_with(shared.connect.return_value)
 
 class NmTests(unittest.TestCase):
     def setUp(self):
@@ -229,6 +434,35 @@ class NmTests(unittest.TestCase):
         self.assertFalse(s["available"])
         self.assertEqual(s["message"],FALLBACK)
         self.assertEqual(s["current"],"fixture0")
+    def test_no_device_access_denied_and_failed_unrelated_probe(self):
+        self.bus.answers["GetDevices"]=([],)
+        self.assertEqual(self.model.refresh()["message"],NO_WIFI)
+        self.bus.answers["GetDevices"]=(["/other","/w"],)
+        self.bus.props["/other",DEV]=BusError("unplugged",name=DBUS+".UnknownObject")
+        self.assertTrue(self.model.refresh()["available"])
+        denied=BusError("denied",name=DBUS+".AccessDenied")
+        self.bus.answers["RequestScan"]=denied
+        with self.assertRaisesRegex(BusError,ACCESS_DENIED):
+            self.model.scan()
+        self.bus.props["/w",DEV]=denied
+        self.assertEqual(self.model.refresh()["message"],ACCESS_DENIED)
+        self.bus.answers["GetDevices"]=denied
+        self.assertEqual(self.model.refresh()["message"],ACCESS_DENIED)
+
+    def test_strongest_duplicate_and_connected_hidden_ssid(self):
+        self.bus.answers["GetAllAccessPoints"]=(["/ap","/open","/better","/hidden"],)
+        self.bus.props["/better",AP]={"Ssid":[115],"Strength":97,"Flags":0}
+        self.bus.props["/hidden",AP]={"Ssid":[],"Strength":38,"Flags":1}
+        result=self.model.refresh()
+        self.assertEqual([(r["id"],r["connected"]) for r in result["networks"]],
+                         [("/better",True),("/ap",False),("/hidden",False)])
+        self.assertEqual(result["networks"][0]["strength"],97)
+        self.bus.props["/w",WIFI]["ActiveAccessPoint"]="/hidden"
+        result=self.model.refresh()
+        self.assertEqual(result["current"],"Прихована мережа")
+        self.assertFalse(result["networks"][0]["connectable"])
+        self.assertTrue(result["networks"][0]["connected"])
+
     def test_missing_gi_does_not_crash(self):
         import builtins
         original=builtins.__import__

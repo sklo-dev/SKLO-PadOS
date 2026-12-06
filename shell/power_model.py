@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Only the documented CLI. OK means acceptance, not shutdown."""
-import json,re,subprocess
+import json,re,subprocess,threading
 MODES={"default":"За замовчуванням (до 80 %)","travel":"Перед дорогою (до 100 %)","fast":"Швидка (до 80 %)","perm":"Постійно на зарядці (тримати 60 %)"}
 ACTIONS={"poweroff":"Вимкнути?","reboot":"Перезапустити?","firmware":"Перезапустити в меню UEFI?"}
 IDENT=re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z")
@@ -11,15 +11,51 @@ class PowerModel:
         self.executable=executable
         self.status=None
         self.pending=None
-    def _call(self,*args):
+        self._lock=threading.Lock()
+        self._stopped=False
+        self._process=None
+
+    @staticmethod
+    def _kill(process):
         try:
-            result=subprocess.run([self.executable,*args],stdin=subprocess.DEVNULL,capture_output=True,timeout=16,check=False)
+            process.kill()
+        except OSError:
+            pass
+
+    def stop(self):
+        with self._lock:
+            self._stopped=True
+            if self._process is not None:
+                self._kill(self._process)
+
+    def _call(self,*args):
+        unavailable="Помічник живлення недоступний або не відповідає"
+        try:
+            with self._lock:
+                if self._stopped:
+                    raise PowerError(unavailable)
+            with subprocess.Popen([self.executable,*args],stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as process:
+                with self._lock:
+                    self._process=process
+                    if self._stopped:
+                        self._kill(process)
+                try:
+                    output,_=process.communicate(timeout=16)
+                except subprocess.TimeoutExpired:
+                    self._kill(process)
+                    raise
+                finally:
+                    with self._lock:
+                        self._process=None
         except (OSError,subprocess.TimeoutExpired):
-            raise PowerError("Помічник живлення недоступний або не відповідає") from None
-        if result.returncode:
-            raise PowerError("Помічник живлення відхилив запит" if result.returncode==1 else "Помічник живлення недоступний")
-        if len(result.stdout)>16384:raise PowerError("Некоректна відповідь помічника")
-        return result.stdout
+            raise PowerError(unavailable) from None
+        if process.returncode:
+            raise PowerError("Помічник живлення відхилив запит" if process.returncode==1 else "Помічник живлення недоступний")
+        if len(output)>16384:
+            raise PowerError("Некоректна відповідь помічника")
+        return output
+
     def refresh(self):
         self.status=None
         try:

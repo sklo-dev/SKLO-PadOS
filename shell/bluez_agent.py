@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Temporary, device-scoped BlueZ Agent1 with a dedicated GLib context."""
 import threading
-import time
 from dbus_adapter import BusError
 
 NAME="org.bluez"
@@ -23,41 +22,49 @@ class PairingPrompt:
     """Only one pending prompt; UI answers never enter the process arguments."""
     def __init__(self):
         self.lock=threading.Lock()
-        self.event=threading.Event()
         self.current={}
-        self.answer=None
+        self.callback=None
+        self.timeout=None
         self.cancelled=False
         self.sequence=0
         self.cancel_hook=None
 
-    def request(self,kind,message,wait=True):
+    def request(self,kind,message,callback=None):
         with self.lock:
-            if self.cancelled:
-                return None
+            if self.cancelled or self.callback is not None:
+                return False
             self.sequence+=1
-            self.event.clear()
-            self.answer=None
-            self.current=dict(token=self.sequence,kind=kind,message=message)
-        if not wait:
+            token=self.sequence
+            self.current=dict(token=token,kind=kind,message=message)
+            self.callback=callback
+            if callback is not None:
+                self.timeout=threading.Timer(45,self._resolve,args=(token,None))
+                self.timeout.daemon=True
+                self.timeout.start()
             return True
-        self.event.wait(45)
-        with self.lock:
-            answer=self.answer
-            self.current={}
-            self.answer=None
-            return answer
 
     def snapshot(self):
         with self.lock:
             return dict(self.current)
 
-    def respond(self,token,accepted,value=""):
+    def _clear(self):
+        callback,self.callback=self.callback,None
+        self.current={}
+        if self.timeout is not None:
+            self.timeout.cancel()
+            self.timeout=None
+        return callback
+
+    def _resolve(self,token,answer):
         with self.lock:
             if self.current.get("token")!=token:
                 return
-            self.answer=(bool(accepted),value)
-            self.current={}
-            self.event.set()
+            callback=self._clear()
+        if callback is not None:
+            callback(answer)
+
+    def respond(self,token,accepted,value=""):
+        self._resolve(token,(accepted,value) if accepted else None)
 
     def attach_cancel(self,hook):
         with self.lock:
@@ -67,12 +74,17 @@ class PairingPrompt:
 
     def cancel(self):
         with self.lock:
+            if self.cancelled:
+                return
             self.cancelled=True
-            self.current={}
-            self.answer=None
-            self.event.set()
+            callback=self._clear()
             hook=self.cancel_hook
-        if hook is not None:hook()
+        try:
+            if callback is not None:
+                callback(None)
+        finally:
+            if hook is not None:
+                hook()
 
 
 class PairingAgent:
@@ -118,7 +130,7 @@ class PairingAgent:
         if self.context is not None:
             self.context.wakeup()
         if self.thread is not None:
-            self.thread.join(4)
+            self.thread.join(0.5)
 
     def _serve(self):
         glib,gio=self.bus.GLib,self.bus.Gio
@@ -137,52 +149,63 @@ class PairingAgent:
                 self.bus.connection.unregister_object(self.registration)
             self.context.pop_thread_default()
 
+    @staticmethod
+    def _reject(invocation):
+        invocation.return_dbus_error("org.bluez.Error.Rejected","Rejected")
+
     def _method(self,connection,sender,path,iface,method,params,invocation):
-        def reject():
-            invocation.return_dbus_error("org.bluez.Error.Rejected","Rejected")
-        if sender!=self.owner or path!=PATH or iface!=NAME+".Agent1":
-            reject()
-            return
-        glib=self.bus.GLib
-        args=params.unpack()
-        if method in ("Cancel","Release"):
-            self.prompt.cancel()
-            invocation.return_value(None)
-            return
-        if not args or args[0]!=self.device:
-            reject()
-            return
-        # The user initiated Pair on precisely this device. No blanket
-        # authorization of unrelated incoming connections or services.
-        if method=="RequestConfirmation":
-            answer=self.prompt.request("confirm",f"Підтвердити код {args[1]:06d}?")
-        elif method=="RequestAuthorization":
-            answer=self.prompt.request("confirm","Дозволити спарювання?")
-        elif method=="RequestPinCode":
-            answer=self.prompt.request("pin","Введіть PIN пристрою")
-        elif method=="RequestPasskey":
-            answer=self.prompt.request("passkey","Введіть цифровий код (до 6 цифр)")
-        elif method in ("DisplayPinCode","DisplayPasskey"):
-            pin=str(args[1]) if method=="DisplayPinCode" else f"{args[1]:06d}"
-            self.prompt.request("display","Введіть на пристрої код: "+pin,wait=False)
-            invocation.return_value(None)
-            return
-        else:
-            reject()
-            return
-        if not answer or not answer[0]:
-            reject()
-            return
-        value=answer[1]
-        if method=="RequestPinCode":
-            if not 1<=len(value)<=16 or not value.isprintable():
-                reject()
+        try:
+            if sender!=self.owner or path!=PATH or iface!=NAME+".Agent1":
+                self._reject(invocation)
                 return
-            invocation.return_value(glib.Variant("(s)",(value,)))
-        elif method=="RequestPasskey":
-            if not (1<=len(value)<=6 and value.isascii() and value.isdecimal()):
-                reject()
+            if method in ("Cancel","Release"):
+                self.prompt.cancel()
+                invocation.return_value(None)
                 return
-            invocation.return_value(glib.Variant("(u)",(int(value),)))
-        else:
-            invocation.return_value(None)
+            args=params.unpack()
+            if not args or args[0]!=self.device:
+                self._reject(invocation)
+                return
+            if method=="RequestConfirmation":
+                kind,message="confirm",f"Підтвердити код {args[1]:06d}?"
+            elif method=="RequestAuthorization":
+                kind,message="confirm","Дозволити спарювання?"
+            elif method=="RequestPinCode":
+                kind,message="pin","Введіть PIN пристрою"
+            elif method=="RequestPasskey":
+                kind,message="passkey","Введіть цифровий код (до 6 цифр)"
+            elif method in ("DisplayPinCode","DisplayPasskey"):
+                pin=str(args[1]) if method=="DisplayPinCode" else f"{args[1]:06d}"
+                # DisplayPasskey updates are informational and need an immediate reply.
+                self.prompt.request("display","Введіть на пристрої код: "+pin)
+                invocation.return_value(None)
+                return
+            else:
+                # AuthorizeService is outside the scope of the initiated Pair.
+                self._reject(invocation)
+                return
+            if not self.prompt.request(kind,message,lambda answer:self._answer(method,invocation,answer)):
+                self._reject(invocation)
+        except Exception:
+            self._reject(invocation)
+
+    def _answer(self,method,invocation,answer):
+        try:
+            if not answer or not answer[0]:
+                self._reject(invocation)
+                return
+            value=answer[1]
+            response=None
+            if method=="RequestPinCode":
+                if not 1<=len(value.encode("utf-8"))<=16 or not value.isprintable():
+                    self._reject(invocation)
+                    return
+                response=self.bus.GLib.Variant("(s)",(value,))
+            elif method=="RequestPasskey":
+                if not (1<=len(value)<=6 and value.isascii() and value.isdecimal()):
+                    self._reject(invocation)
+                    return
+                response=self.bus.GLib.Variant("(u)",(int(value),))
+            invocation.return_value(response)
+        except Exception:
+            self._reject(invocation)

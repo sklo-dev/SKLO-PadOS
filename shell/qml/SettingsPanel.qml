@@ -14,11 +14,12 @@ FocusScope {
     readonly property string typeface: settings.font
     readonly property var emptyData: ({
         radio:{airplane:false,airplaneAvailable:false,wifi:false,wifiAvailable:false,wifiHard:false,bluetooth:false,bluetoothAvailable:false,bluetoothHard:false},
-        wifi:{available:false,message:"Мережами керує система; керування з’явиться після встановлення NetworkManager",networks:[],saved:[],current:"Невідомо",ip:""},
+        wifi:{available:false,message:"NetworkManager не запущено; мережами керує система",networks:[],saved:[],current:"Невідомо",ip:""},
         bluetooth:{available:false,powered:false,discovering:false,devices:[]},
         power:{available:false,mode:"",kernel:"",kernels:[]}
     })
     readonly property var snapshot: controller ? controller.data : emptyData
+    property var visibleGroups: []
     readonly property bool busy: controller ? controller.busy : false
     readonly property var dialog: controller ? controller.dialog : ({})
     readonly property bool modal: !!dialog.source
@@ -38,7 +39,7 @@ FocusScope {
         else navigate(page==="battery" || page==="shutdown" ? "power" : "root")
     }
     function answer(accepted) {
-        const value=secret.text
+        const value=accepted ? secret.text : ""
         secret.text=""
         Qt.inputMethod.hide()
         if (controller) controller.respond(accepted,value)
@@ -88,7 +89,7 @@ FocusScope {
             groups.push(group([{id:"scan",label:"Оновити список",action:"wifiScan",enabled:snapshot.radio.wifi}]))
             groups.push(group(w.networks.length ? w.networks.map(n=>({id:n.id,label:n.label,
                 detail:(n.connected?"Під’єднано · ":"")+n.strength+" % · "+(n.secure?"Захищена":"Відкрита"),
-                action:"wifiConnect",chevron:!n.connected,enabled:!n.connected && snapshot.radio.wifi})) :
+                action:"wifiConnect",chevron:!n.connected,enabled:!n.connected && n.connectable!==false && snapshot.radio.wifi})) :
                 [{id:"none",label:"Мереж не знайдено"}],"Доступні мережі"))
             groups.push(group(w.saved.length?w.saved.map(n=>({id:n.id,label:n.label,
                 detail:"Натисніть, щоб забути мережу",action:"wifiForget",danger:true})):
@@ -130,7 +131,14 @@ FocusScope {
             group([{id:"currentKernel",label:"Зараз: "+(p.kernel||"Невідомо")}])]
         return []
     }
+    function updateGroups() {
+        const next = groupsForPage()
+        if (JSON.stringify(visibleGroups) !== JSON.stringify(next)) visibleGroups = next
+    }
+    onSnapshotChanged: updateGroups()
+    onPageChanged: updateGroups()
     Component.onCompleted: {
+        updateGroups()
         if (controller) controller.openPage(page)
         panel.forceActiveFocus()
     }
@@ -177,7 +185,7 @@ FocusScope {
         sourceComponent: Component {
             SettingsList {
                 theme: panel.theme; typeface: panel.typeface
-                groups: panel.groupsForPage()
+                groups: panel.visibleGroups
                 busy: panel.busy || panel.modal
                 onActivated: function(entry) { panel.action(entry) }
                 onToggled: function(entry,value) { panel.toggle(entry,value) }
@@ -219,7 +227,7 @@ FocusScope {
                         inputMethodHints: Qt.ImhHiddenText | Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
                         maximumLength: panel.dialog.kind==="passkey" ? 6 : panel.dialog.kind==="pin" ? 16 : 256
                         selectByMouse: true
-                        onAccepted: panel.answer(true)
+                        onAccepted: if (secret.text.length > 0) panel.answer(true)
                     }
                     TapHandler { onTapped: { secret.forceActiveFocus(); Qt.inputMethod.show() } }
                 }
@@ -244,7 +252,7 @@ FocusScope {
             }
         }
     }
-    onModalChanged: {
+    onDialogChanged: {
         secret.text=""
         if (modal && ["password","pin","passkey"].includes(dialog.kind)) {
             secret.forceActiveFocus()

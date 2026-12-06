@@ -24,8 +24,9 @@ Item {
     }
     Column {
         x: 16; y: (row.height-height)/2
-        width: Math.max(0,mainArea.width-32-(row.spec.chevron ? 22 : 0))
+        width: Math.max(0,mainArea.width-32-((row.spec.chevron || row.spec.selected) ? 22 : 0))
         spacing: 4
+        opacity: row.actionable && !row.usable ? .45 : 1
         SettingText {
             id: primary
             width: parent.width
@@ -60,6 +61,7 @@ Item {
             theme: row.theme; typeface: row.typeface
             text: row.spec.selected ? "✓" : row.spec.chevron ? "›" : ""
             horizontalAlignment: Text.AlignHCenter; role: "accent"
+            opacity: row.actionable && !row.usable ? .45 : 1
         }
     }
     Item {

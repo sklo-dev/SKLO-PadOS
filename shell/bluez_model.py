@@ -11,13 +11,24 @@ class BluezModel:
         self.discovery_owned=False
     def refresh(self):
         self.bus.begin()
-        self.adapter=None
+        previous_adapter=self.adapter
         self.devices={}
-        objects=self.bus.managed(NAME)
+        try:
+            objects=self.bus.managed(NAME)
+        except BusError as exc:
+            if exc.absent:
+                self.adapter=None
+                self.discovery_owned=False
+            raise
         adapters=sorted(p for p,v in objects.items() if ADAPTER in v)
-        if not adapters:raise BusError("Адаптер Bluetooth відсутній")
+        if not adapters:
+            self.adapter=None
+            self.discovery_owned=False
+            raise BusError("Адаптер Bluetooth відсутній")
         self.adapter=adapters[0]
         props=objects[self.adapter][ADAPTER]
+        if self.adapter!=previous_adapter or not props.get("Discovering"):
+            self.discovery_owned=False
         rows=[]
         for path,ifaces in sorted(objects.items()):
             d=ifaces.get(DEVICE)
@@ -33,15 +44,20 @@ class BluezModel:
         if not enabled:self.discovery_owned=False
         return self.refresh()
     def scan(self,enabled):
-        self.refresh()
-        if self.discovery_owned!=enabled:
-            self.bus.call(NAME,self.adapter,ADAPTER,"StartDiscovery" if enabled else "StopDiscovery")
-            self.discovery_owned=enabled
+        if not enabled:
+            self.stop_discovery()
+        else:
+            self.refresh()
+            if not self.discovery_owned:
+                self.bus.call(NAME,self.adapter,ADAPTER,"StartDiscovery")
+                self.discovery_owned=True
         return self.refresh()
     def stop_discovery(self):
-        if self.discovery_owned and self.adapter:
-            self.bus.begin(4)
-            self.bus.call(NAME,self.adapter,ADAPTER,"StopDiscovery")
+        try:
+            if self.discovery_owned and self.adapter:
+                self.bus.begin(4)
+                self.bus.call(NAME,self.adapter,ADAPTER,"StopDiscovery")
+        finally:
             self.discovery_owned=False
     def action(self,action,path,prompt):
         self.refresh()

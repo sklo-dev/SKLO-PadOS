@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Actual Settings QML, backed exclusively by synthetic services."""
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -9,6 +10,7 @@ import unittest
 SHELL=Path(__file__).resolve().parents[1]
 SCRIPT=r'''
 import time
+from threading import Event
 from types import SimpleNamespace
 from PySide6.QtCore import QPointF,QPoint,QUrl,Qt
 from PySide6.QtGui import QGuiApplication
@@ -18,7 +20,8 @@ from main import HERE,load_config
 from settings_model import SettingsModel,fixture_state
 from power_model import PowerModel
 from nm_model import FALLBACK
-from unittest.mock import patch
+from dbus_adapter import NM,BLUEZ,BusError
+from unittest.mock import MagicMock,patch
 
 app=QGuiApplication([])
 view=QQuickView()
@@ -31,23 +34,46 @@ class Radio:
     def set_radio(self,kind,value):
         state["radio"]["wifi" if kind=="wlan" else kind]=value
         calls.append(("radio",kind,value))
+class Bus:
+    callback=None
+    def watch(self,callback):self.callback=callback
+    def stop(self):pass
+bus=Bus()
 class Wifi:
-    def refresh(self):return state["wifi"]
+    hold=None
+    def refresh(self):
+        calls.append(("wifi-refresh",))
+        if self.hold is not None:
+            self.hold.wait(4)
+        return state["wifi"]
     def connect(self,ident,password):
         calls.append(("wifi",ident,password));return self.refresh()
     def forget(self,ident):calls.append(("forget",ident));return self.refresh()
-    def scan(self):calls.append(("scan",));return self.refresh()
+    def scan(self):
+        calls.append(("scan",))
+        raise BusError("Сканування відхилено")
 class Blue:
     def refresh(self):return state["bluetooth"]
     def stop_discovery(self):calls.append(("stopDiscovery",))
+    def action(self,action,ident,prompt):
+        calls.append(("bluetooth",action,ident))
+        return self.refresh()
 power=PowerModel("fixture-power")
-def fake_run(argv,**kwargs):
+def fake_popen(argv,**kwargs):
     import json
     calls.append(tuple(argv))
+    if argv[1]=="charge-mode":
+        state["power"]["mode"]=argv[2]
     response=json.dumps({k:v for k,v in state["power"].items() if k!="available"})+"\n" if argv[1:]==["status"] else "OK\n"
-    return SimpleNamespace(returncode=0,stdout=response.encode(),stderr=b"")
-with patch("power_model.subprocess.run",side_effect=fake_run):
-    controller=SettingsModel(view,radio=Radio(),power=power,bluez=Blue(),nm=Wifi())
+    process=MagicMock()
+    process.returncode=0
+    process.communicate.return_value=(response.encode(),None)
+    context=MagicMock()
+    context.__enter__.return_value=process
+    return context
+wifi=Wifi()
+with patch("power_model.subprocess.Popen",side_effect=fake_popen):
+    controller=SettingsModel(view,radio=Radio(),power=power,bluez=Blue(),nm=wifi,bus=bus)
     app.aboutToQuit.connect(controller.stop)
     live={"clock":"12:34","date":"Неділя, 6 грудня","today":{"day":"6","month":"Грудень","weekday":"Неділя"},
           "tone":"night","battery":{"state":"battery","percent":84,"severity":"normal"},
@@ -108,20 +134,68 @@ with patch("power_model.subprocess.run",side_effect=fake_run):
         tap("settingRow-wifi",70)
         page("wifi")
         assert not named("settingRow-airplane")
+        assert controller._fallback.interval()>=30000
+        delegate=one("settingRow-/fixture/ap2")
+        data_changes=[]
+        busy_changes=[]
+        controller.dataChanged.connect(lambda:data_changes.append(True))
+        controller.busyChanged.connect(lambda:busy_changes.append(controller.busy))
+        tap("settingRow-scan")
+        ready()
+        assert controller.error=="Сканування відхилено"
+        assert one("settingRow-/fixture/ap2") is delegate
+        assert data_changes==[]
+        busy_changes.clear()
+        before=calls.count(("wifi-refresh",))
+        wifi.hold=Event()
+        try:
+            bus.callback(NM)
+            bus.callback(NM)
+            wait(lambda:calls.count(("wifi-refresh",))==before+1)
+            assert not controller.busy and busy_changes==[]
+            assert controller.error=="Сканування відхилено"
+            assert one("settingRow-/fixture/ap2") is delegate
+        finally:
+            wifi.hold.set()
+        wait(lambda:controller._future is None)
+        assert not data_changes and not busy_changes
+        assert one("settingRow-/fixture/ap2") is delegate
+        assert controller.error=="Сканування відхилено"
+        state["wifi"]["networks"][1]["strength"]=58
+        bus.callback(NM)
+        wait(lambda:controller.data["wifi"]["networks"][1]["strength"]==58)
+        assert data_changes==[True]
+        assert controller.error=="Сканування відхилено"
+        assert not busy_changes
+        delegate=one("settingRow-/fixture/ap2")
+        before=calls.count(("wifi-refresh",))
+        bus.callback(BLUEZ)
+        QTest.qWait(260)
+        assert calls.count(("wifi-refresh",))==before
         # A protected new network requires a password; cancellation does
         # not initiate a connection and accepted input is cleared.
         tap("settingRow-/fixture/ap2",90)
         assert controller.dialog["kind"]=="password"
-        one("settingsSecret").setProperty("text","synthetic-secret")
+        secret=one("settingsSecret")
+        assert one("settingRow-/fixture/ap2") is delegate
+        QTest.keyClick(view,Qt.Key.Key_Return)
+        assert controller.dialog["kind"]=="password"
+        assert not [c for c in calls if c[0]=="wifi"]
+        secret.setProperty("text","synthetic-secret")
         tap("settingsCancel")
+        assert secret.property("text")==""
         assert not [c for c in calls if c[0]=="wifi"]
         tap("settingRow-/fixture/ap2",90)
-        one("settingsSecret").setProperty("text","synthetic-secret")
+        secret.setProperty("text","synthetic-secret")
         tap("settingsConfirm")
         ready()
         assert ("wifi","/fixture/ap2","synthetic-secret") in calls
         assert not controller.dialog
         assert not named("settingsSecret")
+        assert secret.property("text")==""
+        tap("settingRow-/fixture/saved1")
+        ready()
+        assert ("forget","/fixture/saved1") in calls
         back()
         page("root")
         state["wifi"]=dict(available=False,message=FALLBACK,networks=[],saved=[],current="example0",ip="")
@@ -134,14 +208,37 @@ with patch("power_model.subprocess.run",side_effect=fake_run):
         tap("settingRow-bluetooth",70)
         page("bluetooth")
         assert one("settingRow-/fixture/device1")
+        tap("settingRow-/fixture/device1",50)
+        ready()
+        assert ("bluetooth","disconnect","/fixture/device1") in calls
+        tap("settingRow-/fixture/device2",one("settingRow-/fixture/device2").width()-35)
+        ready()
+        assert ("bluetooth","forget","/fixture/device2") in calls
         back()
         page("root")
         assert ("stopDiscovery",) in calls
         tap("settingRow-power")
         page("power")
+        status=("fixture-power","status")
+        count=calls.count(status)
+        controller.refresh()
+        bus.callback(NM)
+        bus.callback(BLUEZ)
+        QTest.qWait(280)
+        assert calls.count(status)==count
+        assert not controller._fallback.isActive()
+        tap("settingToggle-perm")
+        ready()
+        assert calls[-2:]==[("fixture-power","charge-mode","perm"),status]
+        tap("settingToggle-perm")
+        ready()
+        assert calls[-2:]==[("fixture-power","charge-mode","default"),status]
         tap("settingRow-battery")
         page("battery")
         for key in ("default","travel","fast","perm"):assert one("settingRow-"+key)
+        tap("settingRow-fast")
+        ready()
+        assert calls[-2:]==[("fixture-power","charge-mode","fast"),status]
         back()
         page("power")
         tap("settingRow-shutdown")
@@ -162,6 +259,10 @@ with patch("power_model.subprocess.run",side_effect=fake_run):
             tap("settingsConfirm")
             ready()
             assert commands()==before+[argv]
+            assert calls[-1]==status
+            assert controller.error=="Запит прийнято"
+            controller.refresh()
+            assert controller.error=="Запит прийнято"
         back()
         page("power")
         back()
@@ -171,12 +272,26 @@ with patch("power_model.subprocess.run",side_effect=fake_run):
         assert root.findChild(type(root),"settingsPanel") is None
         assert not named("settingsPanel")
         assert not warnings,warnings
-        print("PASS Settings navigation, modal Back, independent toggles, unavailable NM, password and five power confirmations")
+
+        class SlowBus(Bus):
+            def stop(self): wifi.hold.set()
+        wifi.hold=Event()
+        slow=SettingsModel(view,radio=Radio(),power=PowerModel("fixture-power"),
+                           bluez=Blue(),nm=wifi,bus=SlowBus())
+        before=calls.count(("wifi-refresh",))
+        slow.openPage("wifi")
+        wait(lambda:calls.count(("wifi-refresh",))==before+1)
+        started=time.monotonic()
+        slow.stop()
+        assert time.monotonic()-started<2
+        assert wifi.hold.is_set()
+        print("PASS Settings navigation, D-Bus refresh, cancellation, secret clearing, power and radio actions")
     finally:
         controller.stop()
         view.close()
 '''
 
+@unittest.skipUnless(importlib.util.find_spec("PySide6"), "Потрібний PySide6")
 class SettingsQmlTests(unittest.TestCase):
     def test_navigation_password_and_power_confirmation(self):
         result=subprocess.run([sys.executable,"-c",SCRIPT],cwd=SHELL,
