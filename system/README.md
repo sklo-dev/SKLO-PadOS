@@ -183,3 +183,194 @@ python3 -m unittest discover -s system/tests -v
 ~~~
 
 test_sleep_xhci.py запускає справжній хук із тимчасовим підробленим sysfs/run та реальними shell-записами у звичайні файли. Тестова обгортка timeout перевіряє аргументи й межу шляхів, журналює дії та моделює зміну посилання driver (звичайний файл цього не робить). Перевіряються фільтри й невалідні імена, повторний pre, точний post, помилки bind/unbind і mv, подвійний збій збереження/відкату, тайм-аут блокувального відкриття FIFO, безпечні типи й права стану, некоректні списки, аргументи й корені. Окремі тести синхронізують post із pre до першого збереження списку та два перші pre до mkdir, перевіряють обмеження очікування flock, відсутній flock, зникнення списку під час очікування, закритий fd 9 і stdin у timeout та його дочірнього sh. Живий sysfs, справжній сон чи зміни пристроїв не використовуються.
+
+## sklo-location
+
+Статичне місце зберігається один раз і читається офлайн. Короткоживучий
+root-помічник запускається socket activation лише на один запит `set` або
+`clear`; мережевих джерел і постійного процесу немає. Вибір місця на мапі —
+окрема задача 007-б.
+
+### Точність, доступ і файли
+
+- `/etc/geolocation`: приблизне місце для програм, `root:root`, **0644**.
+  Широта й довгота округлені до **0,01°**, половини — від нуля; радіус
+  точності `max(1000, acc)` метрів. Це мінімум точності за політикою,
+  а не гарантія покриття всіх похибок вимірювання та округлення.
+- `/etc/sklo/location.precise`: точне місце для системи,
+  `root:sklo-location`, **0640**, координати до шести десяткових знаків.
+  `andriy` **не входить** у `sklo-location`; членство отримують лише явно
+  дозволені системні служби. Висота в обох файлах лишається введеною.
+- Обидва файли: чотири числа, кожне на окремому рядку — широта, довгота,
+  висота (метри), радіус точності (метри), завершальний LF.
+- `/etc/sklo/location.conf`: `root:root`, рекомендовано **0600**; один
+  десятковий uid на рядок, порожні рядки та `#` коментарі дозволені.
+  Приклад містить `1000`; справжній uid треба звірити перед встановленням.
+- `/run/sklo-location.sock`: `root:sklo-location-write`, **0660**.
+  Окрема група запису дає змогу підключитися, а `SO_PEERCRED` і список uid
+  незалежно перевіряють клієнта. Група запису не дає читання точного файла.
+  `/etc` і `/etc/sklo` мають належати root і не дозволяти запис групі/іншим;
+  конфіг має такі самі вимоги до власника та заборони запису.
+
+Чесна межа — **«програми користувача ↔ система»**: правами файлів неможливо
+розділити програми одного uid. Усі програми дозволеного користувача з
+відповідною групою можуть змінювати або очищати місце. Програма, яка вводить
+точні координати, вже їх знає; цей механізм не приховує їх від неї.
+
+Читач `usr/local/lib/sklo/sklo_location.py` надає
+`read_location(path="/etc/geolocation") -> (lat, lon, alt, acc) | None`.
+Дозволяє коментарі й порожні рядки, вимагає рівно чотири скінченні числа
+в діапазонах нижче; помилки повертають `None`. Програмі треба додати
+`/usr/local/lib/sklo` до шляху імпорту. CLI `show` читає лише приблизний файл.
+
+### Протокол і захист
+
+AF_UNIX SOCK_STREAM; один UTF-8 рядок JSON, максимум **256 байт разом з LF**,
+загальний дедлайн читання **5 с**, одна операція на з'єднання:
+
+~~~json
+{"op":"set","lat":-12.3456789,"lon":123.4567891,"alt":15,"acc":5}
+{"op":"clear"}
+~~~
+
+Це два окремі приклади запитів. `lat` −90…90, `lon` −180…180,
+`alt` −500…9000 (необов'язкове, типово 0), `acc` 1…100000 (обов'язкове).
+Лише числа, без bool, NaN/Inf, зайвих або повторених ключів. Відповідь —
+`OK\n` або `ERR <код>\n`: `peer`, `size`, `json`, `range`, `io`, `timeout`,
+`busy`. Журнал містить лише статус, код помилки й uid, без координат чи JSON.
+Шляхи фіксовані; підміна Store доступна лише всередині тестів, не через CLI
+помічника або сокет.
+
+Каталоги відкриваються через `O_DIRECTORY|O_NOFOLLOW`; конфіг і тимчасові
+файли — з `O_NOFOLLOW`, тимчасові також з `O_CREAT|O_EXCL`. Цілі перевіряються
+без переходу за симлінками. Під блокуванням каталогу спочатку готуються обидва
+файли: `fchown`, `fchmod`, `fsync`; потім `os.replace` точного, приблизного,
+з `fsync` відповідного каталогу. Кожен файл атомарний окремо: помилка між
+замінами може лишити новий точний і старий приблизний файл; `clear` теж може
+завершитися частково. Повертається `ERR io`, потрібна повторна операція або
+відновлення. Після аварійного завершення можуть лишитися `.sklo-location-*`
+з правами 0600 або кінцевими 0640/0644; прибирати лише після огляду й зупинки
+екземплярів служби.
+
+Служба має `NoNewPrivileges`, `PrivateNetwork`, `ProtectSystem=strict`,
+`ProtectHome`, `PrivateTmp`, `RestrictAddressFamilies=AF_UNIX`,
+`SystemCallFilter=@system-service`, `UMask=0077`, `MemoryMax=48M`,
+`RuntimeMaxSec=10`. `CapabilityBoundingSet=CAP_CHOWN` потрібний для gid
+точного файла; `CAP_DAC_OVERRIDE` не потрібна, бо root володіє каталогами.
+`ReadWritePaths=/etc` — найвужчий звичайний спільний каталог: атомарна заміна
+`/etc/geolocation` потребує створення тимчасового файла безпосередньо в
+`/etc`. Виняток лише для цільового файла цього не дозволяє. Отже sandbox
+дозволяє запис у весь `/etc`; фіксовані шляхи коду не є захистом від повністю
+скомпрометованого процесу.
+
+### Встановлення (команди для керівника)
+
+Під час розробки нічого не встановлюється. Наведені команди — для окремо
+погодженого root-сеансу на цільовій системі, з кореня репозиторію. Спочатку
+перевірити фактичні власники, права й відсутність симлінків у каталогах та
+цілях; зберегти наявні конфіги й обидва файли місця в захищену резервну копію.
+Чужі файли не перезаписувати: цей приклад розрахований на нове встановлення.
+Не змінювати права вже наявних каталогів без огляду. Звірити uid і групи:
+
+~~~sh
+id andriy
+stat -c '%U:%G %a %n' /etc
+# Якщо каталоги вже існують:
+stat -c '%U:%G %a %n' /etc/sklo /usr/local/lib/sklo
+~~~
+
+Перед копіюванням перевірити відсутність усіх встановлюваних файлів
+(команда завершується з помилкою, якщо хоч одна ціль існує, включно з симлінком):
+
+~~~sh
+for target in /usr/local/sbin/sklo-location-helper /usr/local/bin/sklo-location \
+  /usr/local/lib/sklo/sklo_location.py /usr/lib/sysusers.d/sklo-location.conf \
+  /etc/sklo/location.conf /etc/systemd/system/sklo-location.socket \
+  /etc/systemd/system/sklo-location@.service; do
+  if test -e "$target" || test -L "$target"; then
+    printf 'Ціль вже існує: %s\n' "$target"
+    exit 1
+  fi
+done
+~~~
+
+Лише після успішної перевірки, якщо `id -u andriy` дорівнює **1000**
+(інакше спочатку підготувати конфіг зі справжнім uid):
+
+~~~sh
+install -d -o root -g root -m 0755 /etc/sklo /usr/local/lib/sklo
+install -o root -g root -m 0755 system/usr/local/sbin/sklo-location-helper /usr/local/sbin/sklo-location-helper
+install -o root -g root -m 0755 system/usr/local/bin/sklo-location /usr/local/bin/sklo-location
+install -o root -g root -m 0644 system/usr/local/lib/sklo/sklo_location.py /usr/local/lib/sklo/sklo_location.py
+install -o root -g root -m 0644 system/usr/lib/sysusers.d/sklo-location.conf /usr/lib/sysusers.d/sklo-location.conf
+systemd-sysusers /usr/lib/sysusers.d/sklo-location.conf
+install -o root -g root -m 0600 system/etc/sklo/location.conf.example /etc/sklo/location.conf
+usermod -aG sklo-location-write andriy
+install -o root -g root -m 0644 system/etc/systemd/system/sklo-location.socket /etc/systemd/system/sklo-location.socket
+install -o root -g root -m 0644 system/etc/systemd/system/sklo-location@.service /etc/systemd/system/sklo-location@.service
+systemctl daemon-reload
+systemctl enable --now sklo-location.socket
+~~~
+
+Не додавати `andriy` до `sklo-location`. Для нової групи запису потрібен
+новий сеанс користувача. Після встановлення перевірити `id andriy`, власників
+і права конфіга/сокета, `systemctl status sklo-location.socket`.
+
+### Перевірка
+
+В окремо погодженій пробі від `andriy`, після збереження попередніх даних;
+координати нижче штучні, `set` їх запише, а `clear` видалить обидва файли:
+
+~~~sh
+sklo-location set --alt 15 --acc 5 -- -12.3456789 123.4567891
+sklo-location show
+sklo-location clear
+sklo-location show
+~~~
+
+Перше `show` очікує `lat=-12.35`, `lon=123.46`, `alt=15`, `acc=1000`;
+після `clear` — `ERR location`, код 1. CLI типово використовує `--alt 0`,
+`--acc 1000`; виходи: 0 успіх, 1 ERR/невалідне місце, 2 недоступна служба
+(також стандартні помилки синтаксису argparse). У root-сеансі перевірити
+`stat -c '%U:%G %a %n' /etc/geolocation /etc/sklo/location.precise` після set,
+журнал `journalctl -b -u 'sklo-location@*.service'`; у звичайному сеансі
+читання точного файла має бути заборонене. Перевірки живої socket activation,
+capabilities і sandbox на цільовій версії systemd потрібні окремо.
+
+Офлайн-перевірки з кореня репозиторію:
+
+~~~sh
+for m in 0002 0022 0077; do
+  (umask "$m"; python3 -m unittest discover -s system/tests -v)
+done
+python3 -m py_compile system/usr/local/sbin/sklo-location-helper system/usr/local/bin/sklo-location system/usr/local/lib/sklo/sklo_location.py system/tests/test_location.py
+systemd-analyze verify system/etc/systemd/system/sklo-location.socket system/etc/systemd/system/sklo-location@.service
+~~~
+
+### Відкат
+
+У погодженому root-сеансі спочатку зупинити активацію, звірити екземпляри:
+
+~~~sh
+systemctl disable --now sklo-location.socket
+systemctl list-units --all 'sklo-location@*.service'
+~~~
+
+Дочекатися завершення всіх активних екземплярів (ліміт 10 с); не видаляти
+файли під час запиту. Після огляду фактичного стану прибрати лише файли,
+додані цим встановленням; якщо вони замінювали попередні — відновити резервні
+копії замість видалення:
+
+~~~sh
+rm -- /etc/systemd/system/sklo-location.socket /etc/systemd/system/sklo-location@.service
+rm -- /usr/local/sbin/sklo-location-helper /usr/local/bin/sklo-location /usr/local/lib/sklo/sklo_location.py
+rm -- /usr/lib/sysusers.d/sklo-location.conf /etc/sklo/location.conf
+systemctl daemon-reload
+# Лише якщо членство додано саме цим встановленням:
+gpasswd -d andriy sklo-location-write
+~~~
+
+Групи й каталоги автоматично не видаляти: на них можуть посилатися інші
+служби. Дані місця зберігаються; їх видалення або відновлення попередньої
+версії з резервної копії — окреме рішення керівника. Повторно перевірити
+стан socket/unit, встановлювані шляхи та збереження потрібних даних.

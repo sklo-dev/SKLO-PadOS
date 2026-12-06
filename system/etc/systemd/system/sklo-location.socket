@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS location request socket
+
+[Socket]
+ListenStream=/run/sklo-location.sock
+Accept=yes
+SocketMode=0660
+SocketUser=root
+SocketGroup=sklo-location-write
+RemoveOnStop=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

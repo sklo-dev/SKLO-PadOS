@@ -1,0 +1,66 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+import argparse
+import json
+import socket
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/local/lib/sklo")
+from sklo_location import read_location, valid_location
+
+SOCKET = "/run/sklo-location.sock"
+ERRORS = {"peer", "size", "json", "range", "io", "timeout", "busy"}
+
+
+def request(obj, path=SOCKET):
+    data = (json.dumps(obj, allow_nan=False, separators=(",", ":")) + "\n").encode("ascii")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(7)
+            conn.connect(path)
+            conn.sendall(data)
+            with conn.makefile("rb") as stream:
+                response = stream.readline(65)
+    except OSError:
+        print("ERR service", file=sys.stderr)
+        return 2
+    if response == b"OK\n":
+        print("OK")
+        return 0
+    for code in ERRORS:
+        if response == ("ERR " + code + "\n").encode("ascii"):
+            print("ERR " + code, file=sys.stderr)
+            return 1
+    print("ERR protocol", file=sys.stderr)
+    return 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="SKLO Pad OS — статичне місце")
+    sub = parser.add_subparsers(dest="op", required=True)
+    set_parser = sub.add_parser("set")
+    set_parser.add_argument("lat", type=float)
+    set_parser.add_argument("lon", type=float)
+    set_parser.add_argument("--alt", type=float, default=0)
+    set_parser.add_argument("--acc", type=float, default=1000)
+    sub.add_parser("clear")
+    sub.add_parser("show")
+    args = parser.parse_args(argv)
+    if args.op == "show":
+        values = read_location()
+        if values is None:
+            print("ERR location", file=sys.stderr)
+            return 1
+        print(json.dumps(dict(zip(("lat", "lon", "alt", "acc"), values)), allow_nan=False))
+        return 0
+    if args.op == "set":
+        if not valid_location((args.lat, args.lon, args.alt, args.acc)):
+            print("ERR range", file=sys.stderr)
+            return 1
+        return request(vars(args))
+    return request({"op": "clear"})
+
+
+if __name__ == "__main__":
+    sys.exit(main())
