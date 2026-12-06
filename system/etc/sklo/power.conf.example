@@ -5,3 +5,10 @@ SCREEN_OFF_AFTER=120
 SLEEP_AFTER=300
 # 1 — прокидатися, коли планшет знімають з магніту/відкривають чохол
 LID_WAKE=0
+
+# One-time boot choices: data only, no shell expansion.
+# Verify the actual installed menuentry IDs before enabling these examples.
+kernel.cp1=SKLO CP1|grub|gnulinux-advanced-f4e1a188-afc7-4601-b557-68cd33e909b0>gnulinux-6.12.118-sklocp1-advanced-f4e1a188-afc7-4601-b557-68cd33e909b0
+kernel.debian=Debian|grub|gnulinux-advanced-f4e1a188-afc7-4601-b557-68cd33e909b0>gnulinux-6.12.118+deb13-amd64-advanced-f4e1a188-afc7-4601-b557-68cd33e909b0
+# Future example: requires efivarfs write access and CAP_LINUX_IMMUTABLE.
+# kernel.cp1-sd=SKLO CP1|systemd-boot|sklo-cp1.conf

@@ -76,10 +76,10 @@ class VTTests(unittest.TestCase):
         with patch.object(pk,'rd',return_value='') as rd, \
              patch.object(pk.subprocess,'run',side_effect=run), \
              patch.object(pk.os,'open') as op, \
-             patch.object(pk,'shell_request',return_value=True) as request:
+             patch.object(pk,'log') as log:
             menu.open(pk.CHARGE_ITEMS)
             op.assert_not_called()
-            request.assert_called_once_with('charge-mode')
+            self.assertTrue(any('suppressed' in c.args[0] for c in log.call_args_list))
             self.assertFalse(menu.active)
             rd.assert_called_once_with(pk.ACTIVE_VT)
 
@@ -99,6 +99,7 @@ class VTTests(unittest.TestCase):
             menu.open()
             self.assertEqual(menu.prev_vt,'4')
             self.assertTrue(menu.prev_graphics)
+            self.assertEqual([key for key,_ in menu.items],['cancel','poweroff','reboot'])
             menu.close()
             self.assertEqual([c.args for c in switch.call_args_list],[('8',),('4',)])
             current.assert_called_once()
@@ -148,16 +149,14 @@ class VTTests(unittest.TestCase):
             run.assert_called_once_with(['chvt','4'],timeout=3)
             log.assert_called_once()
 
-    def test_power_menu_charge_submenu_available_in_graphics(self):
+    def test_power_menu_charge_submenu_available_only_in_text(self):
         menu=pk.Menu()
-        menu.active,menu.prev_graphics,menu.prev_vt=True,True,'4'
+        menu.active,menu.prev_graphics,menu.prev_vt=True,False,'4'
         menu.sel=next(i for i,(name,_) in enumerate(pk.ITEMS) if name=='charge')
-        with patch.object(pk,'shell_request') as request, \
-             patch.object(pk,'switch_vt') as switch, \
+        with patch.object(pk,'switch_vt') as switch, \
              patch.object(pk.time,'time',return_value=123), \
              patch.object(menu,'close') as close, patch.object(menu,'draw') as draw:
             menu.confirm()
-            request.assert_not_called()
             switch.assert_not_called()
             close.assert_not_called()
             draw.assert_called_once()
@@ -242,7 +241,6 @@ class RequestTests(unittest.TestCase):
         self.sync=Mock()
         stack=ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch.object(pk,'_shell_request_errors',{}))
         stack.enter_context(patch.object(pk,'REQUEST_DIR',str(self.run)))
         stack.enter_context(patch.object(pk,'CHARGE_RUN',str(self.charge)))
         self.mode=self.charge/'mode'
@@ -254,25 +252,23 @@ class RequestTests(unittest.TestCase):
     def handle(self, permanent=False):
         pk.handle_charge_request(self.menu,self.state,10,None,self.sync,permanent)
 
-    def test_graphical_ask_delivered_atomically_without_vt_or_mode_change(self):
+    def test_graphical_ask_suppressed_without_publication_vt_or_mode_change(self):
         with patch.object(pk,'graphical_session',return_value=True), \
              patch.object(self.menu,'open') as op, \
+             patch.object(self.menu,'draw') as draw, \
              patch.object(pk.subprocess,'run') as run, \
              patch.object(pk.os,'replace',wraps=os.replace) as replace:
             self.handle()
-            replace.assert_called_once()
-            source,target=replace.call_args.args
-            self.assertEqual(Path(source).parent,self.run)
-            self.assertEqual(Path(target),self.run/'charge-mode')
+            replace.assert_not_called()
             op.assert_not_called()
+            draw.assert_not_called()
             run.assert_not_called()
         self.assertFalse(self.ask.exists())
-        self.assertEqual((self.run/'charge-mode').read_text(),'charge-mode\n')
-        self.assertEqual(stat.S_IMODE((self.run/'charge-mode').stat().st_mode),0o644)
-        self.assertEqual(list(self.run.iterdir()),[self.run/'charge-mode'])
+        self.assertEqual(list(self.run.iterdir()),[])
         self.assertEqual(self.mode.read_text(),'travel')
         self.sync.assert_not_called()
         self.assertFalse(self.state.on)
+        self.logs.assert_called_once_with('charge menu suppressed (graphics)')
 
     def test_text_mode_opens_existing_menu(self):
         with patch.object(pk,'graphical_session',return_value=False), \
@@ -284,14 +280,18 @@ class RequestTests(unittest.TestCase):
         self.assertTrue(self.state.on)
         self.sync.assert_called_once_with(10)
 
-    def test_failed_publication_retains_original_ask(self):
+    def test_failed_removal_retains_original_ask_without_publication(self):
         with patch.object(pk,'graphical_session',return_value=True), \
-             patch.object(pk.os,'replace',side_effect=OSError('failure')), \
+             patch.object(pk.os,'remove',side_effect=OSError('failure')), \
              patch.object(self.menu,'open') as op:
             self.handle()
             op.assert_not_called()
         self.assertTrue(self.ask.exists())
         self.assertEqual(list(self.run.iterdir()),[])
+        self.logs.assert_called_once()
+        with patch.object(pk,'graphical_session',return_value=True):
+            self.handle()
+        self.assertFalse(self.ask.exists())
 
     def test_ask_waits_for_confirmed_power(self):
         self.state.charging=False
@@ -310,7 +310,8 @@ class RequestTests(unittest.TestCase):
             graphics.assert_not_called()
             op.assert_not_called()
         self.assertEqual(self.menu.prev_vt,'4')
-        self.assertEqual((self.run/'charge-mode').read_text(),'charge-mode\n')
+        self.assertEqual(list(self.run.iterdir()),[])
+        self.assertFalse(self.ask.exists())
 
     def test_graphical_perm_offer_keeps_existing_policy(self):
         self.state.wake(0)
@@ -322,71 +323,94 @@ class RequestTests(unittest.TestCase):
             self.handle(permanent=True)
             op.assert_not_called()
         self.assertFalse(perm.exists())
-        self.assertEqual((self.run/'charge-perm').read_text(),'charge-perm\n')
-        self.assertFalse((self.charge/'perm_answer').exists())
+        self.assertEqual(list(self.run.iterdir()),[])
+        self.assertEqual((self.charge/'perm_answer').read_text(),'none')
         self.assertEqual(self.mode.read_text(),'travel')
 
-    def test_perm_night_offer_remains_pending(self):
+    def test_text_perm_night_offer_remains_pending(self):
         self.state.wake(0)
         perm=self.charge/'ask_perm'
         perm.write_text('1')
         with patch.object(pk.time,'localtime',return_value=SimpleNamespace(tm_hour=2)), \
-             patch.object(pk,'graphical_session') as graphics:
+             patch.object(pk,'graphical_session',return_value=False) as graphics:
             self.handle(permanent=True)
-            graphics.assert_not_called()
+            graphics.assert_called_once()
         self.assertTrue(perm.exists())
 
     def test_unplug_clears_only_charge_requests(self):
-        self.assertTrue(pk.shell_request('charge-mode'))
-        self.assertTrue(pk.shell_request('charge-perm'))
+        (self.run/'charge-mode').write_text('legacy')
+        (self.run/'charge-perm').write_text('legacy')
         (self.run/'wake').touch()
         pk.clear_shell_charge_requests()
         self.assertEqual(list(self.run.iterdir()),[self.run/'wake'])
 
-    def test_request_directory_symlink_refused(self):
+    def test_graphical_request_never_writes_to_symlinked_shell_directory(self):
         self.run.rmdir()
         self.run.symlink_to(self.charge,target_is_directory=True)
-        self.assertFalse(pk.shell_request('charge-mode'))
+        with patch.object(pk,'graphical_session',return_value=True):
+            self.handle()
+        self.assertFalse(self.ask.exists())
         self.assertFalse((self.charge/'charge-mode').exists())
 
-    def test_failed_automatic_request_refreshes_menu_and_reports_on_screen(self):
+    def test_graphical_request_does_not_extend_or_redraw_active_power_menu(self):
         self.menu.active,self.menu.prev_graphics=True,True
-        with patch.object(pk,'shell_request',return_value=False), \
-             patch.object(pk.time,'time',return_value=123), \
-             patch.object(self.menu,'draw') as draw:
+        self.menu.t0=10
+        with patch.object(self.menu,'draw') as draw:
             self.handle()
-            self.assertEqual(self.menu.t0,123)
-            self.assertIn('Не вдалося',self.menu.notice)
-            draw.assert_called_once()
-        self.assertTrue(self.ask.exists())
-        with patch.object(pk,'airplane_state',return_value=False), \
-             patch.object(pk.subprocess,'run',return_value=SimpleNamespace(stdout='battery')), \
-             patch.object(pk,'open',mock_open(),create=True) as op:
-            self.menu.draw()
-            self.assertIn(self.menu.notice,op().write.call_args.args[0])
+            self.assertEqual(self.menu.t0,10)
+            self.assertIsNone(self.menu.notice)
+            draw.assert_not_called()
+        self.assertFalse(self.ask.exists())
+        self.assertEqual(list(self.run.iterdir()),[])
 
-    def test_directory_errors_logged_once_until_changed_or_recovered(self):
-        self.run.rmdir()
-        with patch.object(pk,'graphical_session',return_value=True):
-            for _ in range(3): self.handle()
-            self.assertEqual(self.logs.call_count,1)
-            self.assertTrue(self.ask.exists())
-            self.run.symlink_to(self.charge,target_is_directory=True)
-            for _ in range(3): self.handle()
-            self.assertEqual(self.logs.call_count,2)
-            self.run.unlink()
-            self.run.mkdir()
-            self.handle()
-            self.assertFalse(self.ask.exists())
-            (self.run/'charge-mode').unlink()
-            self.run.rmdir()
-            self.ask.write_text('1')
-            self.logs.reset_mock()
-            for _ in range(3): self.handle()
-            self.assertEqual(self.logs.call_count,1)
-            pk.clear_shell_charge_requests()  # confirmed unplug starts a new state
-            self.handle()
-            self.assertEqual(self.logs.call_count,2)
+    def test_perm_write_failure_retains_request_then_retries_silently(self):
+        perm=self.charge/'ask_perm'
+        perm.write_text('1')
+        with patch.object(pk,'graphical_session',return_value=True), \
+             patch.object(pk,'wr',return_value=False) as wr, \
+             patch.object(self.menu,'open') as op:
+            self.handle(permanent=True)
+            wr.assert_called_once_with(str(self.charge/'perm_answer'),'none')
+            op.assert_not_called()
+        self.assertTrue(perm.exists())
+        self.assertFalse((self.charge/'perm_answer').exists())
+        self.assertEqual(list(self.run.iterdir()),[])
+        with patch.object(pk,'graphical_session',return_value=True), \
+             patch.object(pk.time,'localtime',return_value=SimpleNamespace(tm_hour=2)), \
+             patch.object(self.menu,'open') as op:
+            self.handle(permanent=True)
+            op.assert_not_called()
+        self.assertFalse(perm.exists())
+        self.assertEqual((self.charge/'perm_answer').read_text(),'none')
+        self.assertFalse(self.state.on)
+        self.sync.assert_not_called()
+
+    def test_text_perm_day_offer_keeps_existing_menu(self):
+        self.state.wake(0)
+        perm=self.charge/'ask_perm'
+        perm.write_text('1')
+        with patch.object(pk,'graphical_session',return_value=False), \
+             patch.object(pk.time,'localtime',return_value=SimpleNamespace(tm_hour=12)), \
+             patch.object(self.menu,'open') as op:
+            self.handle(permanent=True)
+            op.assert_called_once_with(pk.PERM_ITEMS)
+        self.assertFalse(perm.exists())
+        self.assertFalse((self.charge/'perm_answer').exists())
+
+    def test_graphical_stale_submenu_actions_are_refused(self):
+        self.menu.active,self.menu.prev_graphics=True,True
+        for items,key in ((pk.ITEMS,'charge'),(pk.ITEMS,'more'),(pk.ITEMS,'airplane'),
+                          (pk.MORE_ITEMS,'reboot_grub'),(pk.CHARGE_ITEMS,'chg_fast'),
+                          (pk.PERM_ITEMS,'perm_yes')):
+            self.menu.items=items
+            self.menu.sel=next(i for i,(name,_) in enumerate(items) if name==key)
+            with patch.object(pk,'wr') as wr, patch.object(pk.subprocess,'run') as run, \
+                 patch.object(pk,'airplane_toggle') as air, patch.object(self.menu,'close') as close:
+                self.menu.confirm()
+                wr.assert_not_called()
+                run.assert_not_called()
+                air.assert_not_called()
+                close.assert_not_called()
 
     def test_clear_requests_does_not_follow_directory_symlink(self):
         for name in ('charge-mode','charge-perm','wake'):
