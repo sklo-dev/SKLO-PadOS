@@ -46,6 +46,7 @@ class GioAdapter:
         self.Gio = self.GLib = self.connection = self.cancellable = None
         self.deadline = None
         self._lock = threading.Lock()
+        self._load_lock = threading.Lock()
         self._stopped = False
         self._watcher = None
         self._watch_callback = None
@@ -56,18 +57,23 @@ class GioAdapter:
         self.deadline = time.monotonic() + seconds
 
     def _load(self):
-        with self._lock:
-            if self._stopped:
-                raise BusError("Роботу з системною шиною завершено")
-            if self.cancellable is None:
-                try:
-                    import gi
-                    gi.require_version("Gio", "2.0")
-                    from gi.repository import Gio, GLib
-                    self.Gio, self.GLib = Gio, GLib
-                    self.cancellable = Gio.Cancellable.new()
-                except Exception:
-                    raise BusError("Системна шина недоступна", bus_unavailable=True) from None
+        with self._load_lock:
+            with self._lock:
+                if self._stopped:
+                    raise BusError("Роботу з системною шиною завершено")
+                if self.cancellable is not None:
+                    return
+            try:
+                import gi
+                gi.require_version("Gio", "2.0")
+                from gi.repository import Gio, GLib
+                cancellable = Gio.Cancellable.new()
+            except Exception:
+                raise BusError("Системна шина недоступна", bus_unavailable=True) from None
+            with self._lock:
+                if self._stopped:
+                    raise BusError("Роботу з системною шиною завершено")
+                self.Gio, self.GLib, self.cancellable = Gio, GLib, cancellable
 
     def _system_bus(self, cancellable=None):
         self._load()
@@ -246,5 +252,5 @@ class GioAdapter:
             watch_cancel.cancel()
         if cancellable is not None:
             cancellable.cancel()
-        if watcher is not None and watcher is not threading.current_thread():
+        if shutdown and watcher is not None and watcher is not threading.current_thread():
             watcher.join(0.5)

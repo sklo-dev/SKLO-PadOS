@@ -60,7 +60,7 @@ class BluezModel:
         finally:
             self.discovery_owned=False
     def action(self,action,path,prompt):
-        self.refresh()
+        snapshot=self.refresh()
         if path not in self.devices:raise BusError("Пристрій більше не доступний")
         if action=="forget":
             self.bus.call(NAME,self.adapter,ADAPTER,"RemoveDevice","o",(path,))
@@ -68,6 +68,8 @@ class BluezModel:
             self.bus.call(NAME,path,DEVICE,"Connect" if action=="connect" else "Disconnect",timeout=12000)
         elif action=="pair":
             self.bus.begin(80)
+            if prompt.cancelled:
+                return snapshot
             with self.bus.pairing(path,prompt) as agent:
                 try:
                     self.bus.call(NAME,path,DEVICE,"Pair",timeout=65000,cancellable=agent.cancellable)

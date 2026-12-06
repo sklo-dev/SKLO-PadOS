@@ -8,6 +8,7 @@ from queue import Queue
 import tempfile
 import threading
 import unittest
+import sys
 from unittest.mock import MagicMock,patch
 from types import SimpleNamespace
 from rfkill_model import RfkillModel,EVENT,MAX_STATE_BYTES,RadioError
@@ -278,6 +279,23 @@ class FakeBus:
         yield SimpleNamespace(cancellable=None)
 
 class BluezTests(unittest.TestCase):
+    def test_cancel_during_refresh_skips_pairing_agent(self):
+        bus = FakeBus()
+        bus.objects = {"/a": {ADAPTER: {"Powered": True}}, "/d": {DEVICE: {"Adapter": "/a"}}}
+        prompt = PairingPrompt()
+
+        def managed(_name):
+            prompt.cancel()
+            return bus.objects
+
+        with patch.object(bus, "managed", side_effect=managed) as refresh:
+            with patch.object(bus, "pairing", wraps=bus.pairing) as pairing:
+                snapshot = BluezModel(bus).action("pair", "/d", prompt)
+        refresh.assert_called_once_with(BLUEZ)
+        pairing.assert_not_called()
+        self.assertEqual(bus.calls, [])
+        self.assertEqual([device["id"] for device in snapshot["devices"]], ["/d"])
+
     def test_list_scan_power_and_actions(self):
         bus=FakeBus()
         bus.objects={"/a":{ADAPTER:{"Powered":True}},
@@ -411,6 +429,27 @@ class AgentTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_cold_gi_load_releases_watch_lock_and_respects_shutdown(self):
+        adapter = GioAdapter()
+        cancel_factory = MagicMock()
+        lock_held = []
+
+        def require_version(_name, _version):
+            lock_held.append(adapter._lock.locked())
+            if not lock_held[-1]:
+                adapter.stop()
+
+        modules = {
+            "gi": SimpleNamespace(require_version=require_version),
+            "gi.repository": SimpleNamespace(
+                Gio=SimpleNamespace(Cancellable=cancel_factory), GLib=object()),
+        }
+        with patch.dict(sys.modules, modules):
+            with self.assertRaisesRegex(BusError, "Роботу з системною шиною завершено"):
+                adapter._load()
+        self.assertEqual(lock_held, [False])
+        self.assertIsNone(adapter.cancellable)
+
     def test_dbus_error_names(self):
         for suffix,absent,denied in (("ServiceUnknown",True,False),
                                      ("NameHasNoOwner",True,False),
@@ -540,7 +579,10 @@ class AdapterTests(unittest.TestCase):
                 handler=connection.signal_subscribe.call_args.args[-1]
                 handler(None,None,None,None,None,None)
                 self.assertEqual(callback.call_count,3)
-                adapter.unwatch()
+                with patch.object(watcher,"join",wraps=watcher.join) as join:
+                    adapter.unwatch()
+                    join.assert_not_called()
+                watcher.join(1)
                 self.assertFalse(watcher.is_alive())
                 handler(None,None,None,None,None,None)
                 self.assertEqual(callback.call_count,3)

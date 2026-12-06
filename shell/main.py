@@ -461,6 +461,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         try:
             return app.exec()
         finally:
+            settings_model.stop()
             poller.stop()
             if executor is not None:
                 observer.stop()
@@ -511,6 +512,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     try:
         return app.exec()
     finally:
+        settings_model.stop()
         poller.stop()
 
 

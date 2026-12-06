@@ -2,17 +2,47 @@
 """Reserved settings identity cannot enter the external launcher or Dock."""
 import copy
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import MagicMock, patch
 from launcher import installed_settings
-from main import external_settings, load_config
+from main import external_settings, load_config, run_qt
 from user_dock import UserDock
 
 SHELL=Path(__file__).resolve().parents[1]
 
 
 class BuiltinSettingsTests(unittest.TestCase):
+    def test_run_qt_stops_settings_when_exec_raises_in_both_modes(self):
+        config = load_config(SHELL / "config/shell.example.json")
+        for screenshot in (None, Path("unused.png")):
+            with self.subTest(screenshot=screenshot):
+                app = MagicMock()
+                app.exec.side_effect = KeyboardInterrupt
+                view = MagicMock()
+                quick_view = MagicMock(return_value=view)
+                view.status.return_value = quick_view.Status.Ready
+                settings = MagicMock()
+                modules = {
+                    "PySide6.QtCore": MagicMock(),
+                    "PySide6.QtGui": SimpleNamespace(
+                        QGuiApplication=MagicMock(return_value=app),
+                        QFontDatabase=SimpleNamespace(families=lambda: [config["font"]]),
+                    ),
+                    "PySide6.QtQuick": SimpleNamespace(QQuickView=quick_view),
+                    "polling": SimpleNamespace(SourcePoller=MagicMock()),
+                    "settings_model": SimpleNamespace(SettingsModel=MagicMock(return_value=settings)),
+                }
+                with patch.dict(sys.modules, modules), patch.dict(os.environ):
+                    with self.assertRaises(KeyboardInterrupt):
+                        run_qt(config, "settings", screenshot, fake_root=SHELL)
+                app.exec.assert_called_once_with()
+                settings.stop.assert_called_once_with()
+
     def test_legacy_and_reserved_settings_removed_without_mutating_config(self):
         config=load_config(SHELL/"tests/full-tiles.json")
         legacy=copy.deepcopy(config["apps"][-1])
