@@ -946,7 +946,7 @@ class MainLoopTests(unittest.TestCase):
             (1303.99, [], '0', 0), (1304, [], '0', 0),
         ])
         self.assertEqual(history, [('off', 120), ('wake', 124), ('off', 244)])
-        self.assertEqual(self.cleared_requests, [1004])
+        self.assertEqual(self.cleared_requests, [0, 1004])
         self.assertEqual(self.suspend_times, [1304])
         self.assertEqual(calls[0].args, (['systemctl', 'suspend'],))
 
@@ -968,7 +968,7 @@ class MainLoopTests(unittest.TestCase):
         self.assertFalse(calls)
         self.assertEqual([x for x in self.loop_logs if 'charger changed' in x],
                          ['charger changed: online=True'])
-        self.assertEqual(self.cleared_requests, [])
+        self.assertEqual(self.cleared_requests, [0])
 
     def test_unconfirmed_plug_blocks_sleep_without_waking(self):
         history, calls = self.run_loop([

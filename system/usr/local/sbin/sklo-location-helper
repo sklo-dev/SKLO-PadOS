@@ -1,0 +1,277 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""One authenticated socket request; never log request contents."""
+import fcntl
+import grp
+import json
+import os
+import re
+import secrets
+import socket
+import stat
+import struct
+import sys
+import time
+from decimal import Decimal, ROUND_HALF_UP
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/local/lib/sklo")
+from sklo_location import valid_location
+
+MAX_LINE = 256
+READ_TIMEOUT = 5
+NAMES = ("location.precise", "geolocation")
+
+
+class RequestError(Exception):
+    pass
+
+
+def fail(code):
+    raise RequestError(code)
+
+
+def unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            fail("json")
+        result[key] = value
+    return result
+
+
+def decode(data):
+    try:
+        obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique_pairs)
+    except (ValueError, UnicodeError, RecursionError):
+        fail("json")
+    if type(obj) is not dict:
+        fail("json")
+    if obj == {"op": "clear"}:
+        return None
+    keys = {"op", "lat", "lon", "acc"}
+    if obj.get("op") != "set" or not keys <= obj.keys() <= keys | {"alt"}:
+        fail("json")
+    values = (obj["lat"], obj["lon"], obj.get("alt", 0), obj["acc"])
+    if any(type(v) not in (int, float) for v in values):
+        fail("json")
+    if not valid_location(values):
+        fail("range")
+    return values
+
+
+def receive(conn, timeout=READ_TIMEOUT):
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            fail("timeout")
+        conn.settimeout(remaining)
+        try:
+            part = conn.recv(MAX_LINE + 1 - len(data))
+        except TimeoutError:
+            fail("timeout")
+        if not part:
+            fail("json")
+        data.extend(part)
+        if len(data) > MAX_LINE:
+            fail("size")
+        if b"\n" in data:
+            line, trailing = data.split(b"\n", 1)
+            if trailing:
+                fail("json")
+            return decode(line)
+        if len(data) == MAX_LINE:
+            fail("size")
+
+
+def peer_uid(conn):
+    raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+    return struct.unpack("iII", raw)[1]
+
+
+def coordinate(value, places):
+    rounded = Decimal(str(value)).quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+    if not rounded:
+        rounded = abs(rounded)
+    return format(rounded, f".{places}f")
+
+
+def payloads(values):
+    lat, lon, alt, acc = values
+    precise = (coordinate(lat, 6), coordinate(lon, 6), str(alt if alt else 0), str(acc))
+    approximate = (coordinate(lat, 2), coordinate(lon, 2), coordinate(alt, 0), str(max(1000, acc)))
+    return tuple(("\n".join(items) + "\n").encode("ascii") for items in (precise, approximate))
+
+
+class Store:
+    """Fixed production paths; explicit injection for in-process tests only."""
+    def __init__(self, etc="/etc", owner=0, precise_gid=None, public_gid=0):
+        self.etc = etc
+        self.owner = owner
+        self.precise_gid = precise_gid
+        self.public_gid = public_gid
+
+    def directory(self, name, parent=None):
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     dir_fd=parent)
+        info = os.fstat(fd)
+        if info.st_uid != self.owner or info.st_mode & 0o022:
+            os.close(fd)
+            fail("io")
+        return fd
+
+    def allowed(self, fd):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        with os.fdopen(os.open("location.conf", flags, dir_fd=fd), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != self.owner or info.st_mode & 0o022:
+                fail("io")
+            data = stream.read(4097)
+        if len(data) > 4096:
+            fail("io")
+        allowed = set()
+        try:
+            for line in data.decode("utf-8").splitlines():
+                line = line.partition("#")[0].strip()
+                if not line:
+                    continue
+                if not re.fullmatch(r"[0-9]{1,10}", line) or int(line) > 4294967294:
+                    fail("io")
+                allowed.add(int(line))
+        except UnicodeError:
+            fail("io")
+        return allowed
+
+    def lock(self, directory):
+        # Never flock the publicly readable directory. NONBLOCK also makes an
+        # unexpected FIFO safe to inspect without waiting for another opener.
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        fd = os.open(".location.lock", flags, 0o600, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != self.owner or info.st_mode & 0o077:
+                fail("io")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fail("busy")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def check_target(self, fd, name):
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != self.owner:
+            fail("io")
+
+    def stage(self, fd, data, gid, mode):
+        name = ".sklo-location-" + secrets.token_hex(16)
+        handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=fd)
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fchown(stream.fileno(), self.owner, gid)
+                os.fchmod(stream.fileno(), mode)
+                os.fsync(stream.fileno())
+        except BaseException:
+            os.unlink(name, dir_fd=fd)
+            raise
+        return name
+
+    def apply(self, conn, uid, timeout=READ_TIMEOUT):
+        etc = self.directory(self.etc)
+        try:
+            sklo = self.directory("sklo", etc)
+            try:
+                if uid not in self.allowed(sklo):
+                    fail("peer")
+                values = receive(conn, timeout)
+                lock = self.lock(sklo)
+                try:
+                    targets = ((sklo, NAMES[0]), (etc, NAMES[1]))
+                    for fd, name in targets:
+                        self.check_target(fd, name)
+                    if values is None:
+                        for fd, name in targets:
+                            try:
+                                os.unlink(name, dir_fd=fd)
+                            except FileNotFoundError:
+                                pass
+                            os.fsync(fd)
+                        return "cleared"
+                    gid = self.precise_gid
+                    if gid is None:
+                        gid = grp.getgrnam("sklo-location").gr_gid
+                    staged = []
+                    try:
+                        for (fd, name), data, group, mode in zip(
+                                targets, payloads(values), (gid, self.public_gid), (0o640, 0o644)):
+                            staged.append((fd, self.stage(fd, data, group, mode), name))
+                        for fd, temporary, name in staged:
+                            self.check_target(fd, name)
+                            os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
+                            os.fsync(fd)
+                    finally:
+                        for fd, temporary, _ in staged:
+                            try:
+                                os.unlink(temporary, dir_fd=fd)
+                            except FileNotFoundError:
+                                pass
+                    return "updated"
+                finally:
+                    os.close(lock)
+            finally:
+                os.close(sklo)
+        finally:
+            os.close(etc)
+
+
+def serve(conn, store=None, log=lambda message: print(message, file=sys.stderr), timeout=READ_TIMEOUT):
+    uid = None
+    try:
+        try:
+            uid = peer_uid(conn)
+        except OSError:
+            fail("peer")
+        status = (store if store is not None else Store()).apply(conn, uid, timeout)
+        response = "OK"
+        log(f"location {status}; uid={uid}")
+    except RequestError as error:
+        response = "ERR " + error.args[0]
+        log(f"location error={error.args[0]}; uid={uid}")
+    except (OSError, KeyError, ValueError, OverflowError):
+        response = "ERR io"
+        log(f"location error=io; uid={uid}")
+    try:
+        conn.settimeout(1)
+        conn.sendall((response + "\n").encode("ascii"))
+    except OSError:
+        log(f"location error=reply; uid={uid}")
+
+
+def main():
+    if len(sys.argv) != 1 or os.geteuid() != 0:
+        print("location error=invocation", file=sys.stderr)
+        return 1
+    try:
+        with socket.socket(fileno=0) as conn:
+            if conn.family != socket.AF_UNIX or conn.type != socket.SOCK_STREAM:
+                print("location error=invocation", file=sys.stderr)
+                return 1
+            serve(conn)
+    except OSError:
+        print("location error=invocation", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

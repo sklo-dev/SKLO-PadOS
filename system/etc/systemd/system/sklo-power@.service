@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS power request
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -IB /usr/local/sbin/sklo-power-helper
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+# Atomic replacement of mode needs write access to its directory.
+ReadWritePaths=-/run/sklo-charge
+# grub-editenv creates grubenv.new and renames it over grubenv.
+ReadWritePaths=-/boot/grub
+# Shared root-only lock persists across the short socket instances.
+RuntimeDirectory=sklo-power
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# Power commands use Unix sockets for the system bus and PID 1.
+RestrictAddressFamilies=AF_UNIX
+# systemd-boot needs a separate solution for efivarfs writes and
+# CAP_LINUX_IMMUTABLE. The helper refuses those writes without the capability.
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @keyring @ipc @setuid
+# Python subprocess and the grub-reboot shell script both use pipes.
+SystemCallFilter=pipe pipe2
+MemoryMax=64M
+# 5s receive + up to 5s each for staging, reboot and rollback, plus replies.
+RuntimeMaxSec=25
+TimeoutStopSec=2

@@ -14,11 +14,9 @@ SHELL = Path(__file__).resolve().parents[1]
 
 @unittest.skipUnless(importlib.util.find_spec("PySide6") is not None, "Потрібний PySide6")
 class QmlSmokeTests(unittest.TestCase):
-    def test_charging_100_text_clears_bolt_and_frame(self):
-        # Compare actual 13pt label ink with the battery frame and bolt.
-        # The new percentage label is outside the frame, never squeezed.
+    def test_charging_fill_geometry_and_label_clearance(self):
         code = '''
-import sys
+import xml.etree.ElementTree as ET
 from PySide6.QtCore import QObject, QUrl
 from PySide6.QtGui import QGuiApplication, QFontMetricsF
 from PySide6.QtQuick import QQuickView
@@ -47,7 +45,43 @@ frame_right=frame.property("x")+frame.property("width")
 bolt_right=bolt.property("x")+bolt.property("width")
 assert left>frame_right>bolt_right,(left,frame_right,bolt_right)
 assert right<=88,(right,88)
-assert abs(fill.property("width")-30*40/42)<1e-6
+reference = ET.parse(HERE / "icons/status-symbols.svg").getroot()
+outline = ET.parse(HERE / "icons/status-battery-outline.svg").getroot()
+svg_x, svg_y, svg_width, _ = map(float, outline.get("viewBox").split())
+scale = frame.property("width") / svg_width
+
+def rect(element):
+    return tuple(float(element.get(key)) for key in ("x", "y", "width", "height", "rx"))
+
+def fill_rect():
+    return tuple(fill.property(key) for key in ("x", "y", "width", "height", "radius"))
+
+frame_x, frame_y = frame.property("x"), frame.property("y")
+x, y, w, h, r = rect(outline[0][0])
+half_stroke = float(outline[0].get("stroke-width")) / 2
+inner_left = frame_x + (x - svg_x + half_stroke) * scale
+inner_top = frame_y + (y - svg_y + half_stroke) * scale
+inner_right = inner_left + (w - 2 * half_stroke) * scale
+inner_bottom = inner_top + (h - 2 * half_stroke) * scale
+fx, fy, fw, fh, fr = fill_rect()
+gaps = (fx - inner_left, fy - inner_top, inner_right - (fx + fw), inner_bottom - (fy + fh))
+assert min(gaps) > 0 and max(gaps) - min(gaps) <= .1, gaps
+assert abs(fr - ((r - half_stroke) * scale - gaps[0])) <= .1, (fr, r, gaps)
+
+rx, ry, rw, rh, rr = rect(reference[1])
+expected = (frame_x + (rx - svg_x) * scale, frame_y + (ry - svg_y) * scale,
+            rw * scale, rh * scale, rr * scale)
+assert all(abs(actual - ref) <= .1 for actual, ref in zip(fill_rect(), expected)), (fill_rect(), expected)
+
+for percent, severity in ((100, "normal"), (80, "normal"), (15, "low"), (5, "critical")):
+    live["battery"] = dict(state="charging", percent=percent, severity=severity)
+    root.setProperty("live", dict(live))
+    bx, by, bw, bh = (bolt.property(key) for key in ("x", "y", "width", "height"))
+    px, py, pw, ph, pr = fill_rect()
+    assert abs(pw - fw * percent / 100) <= .1, (percent, pw)
+    assert abs((px + pw / 2) - (bx + bw / 2)) <= .1, (percent, px, pw, bx, bw)
+    assert abs((py + ph / 2) - (by + bh / 2)) <= .1, (percent, py, ph, by, bh)
+    assert abs(pr - min(fr, pw / 2)) <= .1, (percent, pr)
 print(f"100% ink: {left}..{right}; gap to frame: {left-frame_right:.2f}pt")
 '''
         result = subprocess.run([sys.executable, "-c", code], cwd=SHELL,

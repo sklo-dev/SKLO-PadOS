@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: CC-BY-SA-4.0
+# Allowed client UIDs, one decimal UID per line. Verify uid of andriy.
+1000
