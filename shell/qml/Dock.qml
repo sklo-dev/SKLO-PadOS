@@ -61,8 +61,8 @@ Item {
                 else panel.focusRequested(modelData.app_id)
             }
             readonly property string waitState: modelData.state || ""
-            readonly property bool waitingOpen: panel.requesting === modelData.app_id &&
-                                                  panel.requestKind === "open" && waitState === ""
+            readonly property bool waitingOpen: waitState === "opening" ||
+                (panel.requesting === modelData.app_id && panel.requestKind === "open")
             property bool delayedOpen: false
             onWaitingOpenChanged: if (!waitingOpen) delayedOpen = false
             Timer {
@@ -73,7 +73,7 @@ Item {
             Loader {
                 objectName: "tileWait"
                 x: 27; y: 1; width: 18; height: 18
-                active: waitState === "opening" || waitState === "closing" || waitState === "forcing" ||
+                active: waitState === "closing" || waitState === "forcing" ||
                     delayedOpen || (panel.requesting === modelData.app_id && panel.requestKind === "close")
                 sourceComponent: WaitIndicator { theme: panel.theme }
             }

@@ -56,6 +56,72 @@ class ObserverTests(unittest.TestCase):
             executor.shutdown(wait=True,cancel_futures=True)
         self.assertFalse(observer.timer.isActive())
 
+    def test_launch_completion_clears_request_and_accelerates_until_placed(self):
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtTest import QTest
+        from window_observer import WindowObserver
+        from main import LaunchRequests
+        from test_launcher import TERM
+        app=QCoreApplication.instance() or QCoreApplication([])
+        f=Fixture([tree()])
+        executor=ThreadPoolExecutor(max_workers=1)
+        notifications=[]
+        requests=LaunchRequests(f.launcher,executor,{"qterminal":TERM},lambda *args:notifications.append(args))
+        observer=WindowObserver(f.launcher,executor,requests,RunningOrder(["qterminal"]))
+        requests.completed=observer.operation_completed.emit
+        results=[]
+        observer.result.connect(results.append)
+        def until(predicate):
+            deadline=time.monotonic()+1.5
+            while not predicate() and time.monotonic()<deadline: QTest.qWait(5)
+            self.assertTrue(predicate())
+        try:
+            observer.timer.start()
+            requests.launch_requested("qterminal")
+            until(lambda:bool(results))
+            self.assertEqual(notifications[-1],("",""))
+            self.assertEqual(observer.timer.interval(),250)
+            f.trees=[tree((42,"qterminal"))]
+            until(lambda:not f.launcher.pending)
+            until(lambda:observer.timer.interval()==2000)
+            self.assertIn("fullscreen enable",f.commands[-1])
+        finally:
+            observer.stop()
+            executor.shutdown(wait=True,cancel_futures=True)
+
+    def test_pin_write_runs_off_gui_and_returns_cached_config(self):
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtTest import QTest
+        from window_observer import PinWriter
+        from unittest.mock import Mock
+        app=QCoreApplication.instance() or QCoreApplication([])
+        executor=ThreadPoolExecutor(max_workers=1)
+        entered,release=threading.Event(),threading.Event()
+        worker_threads=[]
+        def toggle(app_id):
+            worker_threads.append(threading.get_ident())
+            entered.set()
+            release.wait(2)
+        dock=Mock()
+        dock.toggle.side_effect=toggle
+        dock.effective.return_value={"cached":True}
+        writer=PinWriter(dock,executor)
+        results=[]
+        writer.result.connect(results.append)
+        try:
+            writer.toggle("qterminal")
+            self.assertTrue(entered.wait(1))
+            QTest.qWait(20)
+            self.assertFalse(results)
+            self.assertNotEqual(worker_threads[0],threading.get_ident())
+            release.set()
+            deadline=time.monotonic()+1
+            while not results and time.monotonic()<deadline: QTest.qWait(5)
+            self.assertEqual(results,[{"cached":True}])
+        finally:
+            release.set()
+            executor.shutdown(wait=True,cancel_futures=True)
+
     def test_stop_during_snapshot_joins_worker_and_discards_late_result(self):
         from PySide6.QtCore import QCoreApplication
         from PySide6.QtTest import QTest

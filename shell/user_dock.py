@@ -24,7 +24,7 @@ class UserDock:
         self.path = Path(path) if path is not None else Path.home()/".config/sklo-shell/user.json"
         self.log = log
         self.by_id = {a["app_id"]: a for a in config["apps"]}
-        self.defaults = [a["app_id"] for a in config["dock"]["apps"]]
+        self.defaults = [a["app_id"] for a in config["dock"]["apps"] if a["app_id"] in self.by_id]
         self.styles = {a["app_id"]: a for a in config["dock"]["apps"]}
         self.pins = self.load()
 
@@ -52,9 +52,14 @@ class UserDock:
             if len(data) > 16384:
                 raise ValueError("too large")
             obj = json.loads(data, object_pairs_hook=unique_pairs)
-            if type(obj) is not dict or set(obj) != {"pinned"} or not self.valid(obj["pinned"]):
+            if type(obj) is not dict or set(obj) != {"pinned"} or not (type(obj["pinned"]) is list
+                    and all(type(i) is str for i in obj["pinned"])
+                    and len(set(obj["pinned"])) == len(obj["pinned"])):
                 raise ValueError("bad pins")
-            return obj["pinned"]
+            ids = [i for i in obj["pinned"] if i in self.by_id]
+            if not self.valid(ids):
+                raise ValueError("bad pins")
+            return ids
         except FileNotFoundError:
             pass
         except (OSError, ValueError, UnicodeError, RecursionError):

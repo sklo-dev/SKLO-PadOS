@@ -22,6 +22,7 @@ from test_launcher import Fixture, TERM, FILES, CONFIG, tree
 
 def workspace(name, *ids, focused=True):
     return {"type":"root","nodes":[{"type":"output","nodes":[
+        {"type":"workspace","name":"дім","nodes":[{"app_id":"sklo-shell","id":900}],"focused":False},
         {"type":"workspace","name":name,"focused":focused and not ids,
          "nodes":[{"type":"con","id":i,"app_id":a,"pid":100+i,
                    "focused":focused and n==0,"name":f"Window {i}","nodes":[]}
@@ -89,7 +90,7 @@ class UserTests(unittest.TestCase):
 
     def test_corrupt_extra_unknown_duplicate_and_permissions(self):
         self.path.parent.mkdir(mode=0o700)
-        for obj in ({"pinned":["bad"]},{"pinned":["qterminal"]*2},{"pinned":[],"command":["sh"]},
+        for obj in ({"pinned":["qterminal"]*2},{"pinned":[],"command":["sh"]},
                     {"pinned":["qterminal"]*6},[],{"pinned":[1]}):
             self.path.write_text(json.dumps(obj))
             self.path.chmod(0o600)
@@ -111,6 +112,37 @@ class UserTests(unittest.TestCase):
         self.assertFalse(u.toggle("not-in-apps"))
         self.assertEqual(len(u.pins),5)
         self.assertEqual(len(json.loads(self.path.read_text())["pinned"]),5)
+
+    def test_unknown_defaults_and_uninstalled_pins_do_not_take_slots(self):
+        c=copy.deepcopy(CONFIG)
+        c["dock"]["apps"].append(dict(FILES,app_id="unknown"))
+        u=self.make(c)
+        self.assertEqual(u.pins,["qterminal","pcmanfm-qt"])
+        self.path.parent.mkdir(mode=0o700)
+        self.path.write_text(json.dumps({"pinned":["qterminal","missing1","missing2","missing3","missing4"]}))
+        self.path.chmod(0o600)
+        u=self.make()
+        self.assertEqual(u.pins,["qterminal"])
+        self.assertTrue(u.toggle("pcmanfm-qt"))
+        self.assertEqual(json.loads(self.path.read_text())["pinned"],["qterminal","pcmanfm-qt"])
+
+    def test_duplicate_key_size_directory_permissions_and_symlink(self):
+        self.path.parent.mkdir(mode=0o700)
+        for raw in ('{"pinned":[],"pinned":[]}', ' '*16385):
+            self.path.write_text(raw)
+            self.path.chmod(0o600)
+            self.assertEqual(self.make().pins,["qterminal","pcmanfm-qt"])
+        self.path.write_text('{"pinned":[]}')
+        self.path.parent.chmod(0o755)
+        self.assertEqual(self.make().pins,["qterminal","pcmanfm-qt"])
+        self.assertFalse(self.make().toggle("qterminal"))
+        target=self.path.parent
+        self.path=Path(self.tmp.name)/"link/user.json"
+        self.path.parent.symlink_to(target,target_is_directory=True)
+        target.chmod(0o700)
+        self.assertEqual(self.make().pins,["qterminal","pcmanfm-qt"])
+        self.assertFalse(self.make().toggle("qterminal"))
+        self.assertEqual((target/"user.json").read_text(),'{"pinned":[]}')
 
     def test_replace_failure_preserves_old_file(self):
         u=self.make()
@@ -149,14 +181,52 @@ class LifecycleTests(unittest.TestCase):
 
     def test_quit_all_windows_and_home_if_last(self):
         f=Fixture([workspace("Термінал",(42,"qterminal"),(43,"qterminal")),
-                   workspace("Термінал")])
+                   workspace("Термінал",(42,"qterminal")), workspace("Термінал")])
         self.assertTrue(f.launcher.quit_app(TERM))
         self.assertEqual(f.commands,['[con_id=42] kill; [con_id=43] kill','workspace "дім"'])
         self.assertFalse(f.launcher.closing)
+        self.assertAlmostEqual(f.now,.4)
         f=Fixture([workspace("Термінал",(42,"qterminal"),(43,"other")),
                    workspace("Термінал",(43,"other"))])
         self.assertTrue(f.launcher.quit_app(TERM))
         self.assertEqual(f.commands,['[con_id=42] kill'])
+
+    def test_failed_close_and_cancelled_close_can_focus(self):
+        f=Fixture([tree((42,"qterminal"))])
+        f.fail="command"
+        self.assertFalse(f.launcher.quit_app(TERM))
+        self.assertFalse(f.launcher.closing)
+        f.fail=None
+        self.assertTrue(f.launcher.quit_app(TERM))
+        self.assertIn("qterminal",f.launcher.closing)
+        self.assertLessEqual(f.now,1)
+        self.assertTrue(f.launcher.begin_launch(TERM))
+        self.assertFalse(f.launcher.closing)
+        self.assertEqual(f.commands[-1],"[con_id=42] focus")
+        f.launcher.closing["qterminal"]=0
+        f.launcher.forcing["qterminal"]=None
+        self.assertTrue(f.launcher.repeat_open(TERM))
+        self.assertFalse(f.launcher.forcing)
+        f.spawn.assert_not_called()
+
+    def test_force_close_waits_for_delayed_window_before_home(self):
+        live=workspace("Термінал",(42,"qterminal"))
+        f=Fixture([live, live, live, workspace("Термінал")])
+        f.launcher.closing["qterminal"]=0
+        f.now=5
+        self.assertTrue(f.launcher.force_app(TERM))
+        self.assertEqual(f.commands,['[con_id=42] kill','workspace "дім"'])
+        self.assertAlmostEqual(f.now,5.6)
+        self.assertFalse(f.launcher.closing)
+
+    def test_fast_polling_expires_after_eight_seconds(self):
+        f=Fixture([tree()])
+        f.launcher.begin_launch(TERM)
+        f.now=7.999
+        self.assertEqual(f.launcher.observation_interval(),250)
+        f.now=8
+        self.assertEqual(f.launcher.observation_interval(),2000)
+        self.assertIn("qterminal",f.launcher.pending)
 
     def test_specific_window_requires_fresh_matching_app(self):
         f=Fixture([tree((42,"qterminal"),(43,"other"))])
@@ -189,6 +259,11 @@ class LifecycleTests(unittest.TestCase):
         f.now=7
         f.launcher.observe(RunningOrder(["qterminal"]))
         f.child.kill.assert_called_once()
+        self.assertEqual(f.launcher.snapshot["states"]["qterminal"],"forcing")
+        f.now=8
+        f.launcher.observe(RunningOrder(["qterminal"]))
+        f.child.kill.assert_called_once()
+        self.assertEqual(f.launcher.snapshot["states"]["qterminal"],"forcing")
         foreign.terminate.assert_not_called()
         foreign.kill.assert_not_called()
         f.child.poll.return_value=-9
@@ -237,11 +312,13 @@ class LifecycleTests(unittest.TestCase):
         f=Fixture([tree()])
         self.assertTrue(f.launcher.begin_launch(TERM))
         self.assertEqual(f.now,0)
-        f.now=2
+        self.assertEqual(f.launcher.observation_interval(),250)
+        f.now=.25
         f.trees=[tree((42,"qterminal"))]
         f.launcher.observe(RunningOrder(["qterminal"]))
         self.assertTrue(f.commands[-1].endswith("[con_id=42] focus"))
         self.assertFalse(f.launcher.pending)
+        self.assertEqual(f.launcher.observation_interval(),2000)
 
 
 QML_TEST=r'''
@@ -356,6 +433,55 @@ back()
 assert root.property("screenName")=="home"
 back()
 assert root.property("screenName")=="home"
+# Back dismisses a Dock menu on apps before leaving the apps screen.
+root.setProperty("screenName","apps")
+hold(term);back()
+assert not visible_menu() and root.property("screenName")=="apps"
+back()
+# Both extreme tiles clamp the popup; outside touch on a different tile is consumed.
+import copy
+wide=copy.deepcopy(config)
+wide["apps"] += [dict(config["apps"][0],app_id="fixture"+str(i),name="Fixture"+str(i)) for i in range(3)]
+wide["dock"]["apps"]=wide["apps"]
+root.setProperty("dockModel",decorated_dock(wide,[],{}))
+for point in (QPoint(156,593),QPoint(380,593)):
+    hold(point)
+    surface=named("dockMenuSurface")[0]
+    assert 8<=surface.x() and surface.x()+surface.width()<=472
+    assert surface.property("color").alphaF()==1.0
+    before=len(events)
+    tap(QPoint(212,593))
+    assert not visible_menu() and len(events)==before
+# Long window lists scroll inside the bounded surface.
+root.setProperty("dockModel",decorated_dock(config,["qterminal"],{"windows":{"qterminal":[{"id":i+1,"title":str(i)} for i in range(20)]}}))
+hold(term)
+scroll=named("dockMenuList")[0]
+assert scroll.property("contentHeight")>scroll.height()
+start=pos(scroll)
+QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(start.x(),start.y()+100))
+for delta in range(0,200,20):
+    QTest.mouseMove(view,QPoint(start.x(),start.y()+100-delta),20)
+QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(start.x(),start.y()-80))
+until(lambda:scroll.property("contentY")>0)
+back()
+# Confirmation resets when force disappears while the menu stays open.
+root.setProperty("dockModel",decorated_dock(config,["qterminal"],{"states":{"qterminal":"force"}}))
+hold(term);action("force")
+root.setProperty("dockModel",decorated_dock(config,[],{}))
+QTest.qWait(20)
+assert not named("dockContextMenu")[0].property("confirming")
+back()
+# The combined transient request + observed opening uses one 1-second delay.
+root.setProperty("requesting","qterminal");root.setProperty("requestKind","open")
+QTest.qWait(200)
+root.setProperty("dockModel",decorated_dock(config,[],{"states":{"qterminal":"opening"}}))
+root.setProperty("requesting","")
+QTest.qWait(400)
+assert not any(o.property("active") for o in named("tileWait"))
+until(lambda:any(o.property("active") for o in named("tileWait")),1.2)
+root.setProperty("dockModel",decorated_dock(config,[],{}))
+QTest.qWait(20)
+assert not any(o.property("active") for o in named("tileWait"))
 root.setProperty("dockModel",decorated_dock(config,["qterminal"],{"states":{"qterminal":"closing"}}))
 until(lambda:any(o.property("active") for o in named("tileWait")))
 assert not warnings,warnings

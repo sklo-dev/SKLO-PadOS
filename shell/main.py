@@ -214,9 +214,10 @@ def parser():
 
 class LaunchRequests:
     """GUI-thread request gate; the worker owns all window/child state."""
-    def __init__(self, launcher, executor, programs, notify=lambda app_id, kind: None):
+    def __init__(self, launcher, executor, programs, notify=lambda app_id, kind: None, completed=lambda future: None):
         self.launcher, self.executor, self.programs = launcher, executor, programs
         self.notify = notify
+        self.completed = completed
         self.launch_future = None
         self.active_id = None
         self.active_kind = None
@@ -259,10 +260,10 @@ class LaunchRequests:
         self.launch_future = self.executor.submit(action, self.programs[app_id], *args)
         self.launch_future.add_done_callback(self.finished)
 
-    @staticmethod
-    def finished(future):
+    def finished(self, future):
         if not future.cancelled() and future.exception() is not None:
             print("Помилка запуску: внутрішня помилка", file=sys.stderr)
+        self.completed(future)
 
 
 def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
@@ -296,9 +297,9 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
     # Offscreen captures are explicit visual fixtures, not a way to launch
     # programs on the development machine.
     can_launch = screenshot is None and fake_root is None
-    user_dock = UserDock(config) if can_launch else None
+    user_dock = UserDock(installed_settings(config)) if can_launch else None
     if can_launch:
-        config = installed_settings(user_dock.effective())
+        config = user_dock.effective()
     app = QGuiApplication([sys.argv[0]])
     if config["font"].casefold() not in {f.casefold() for f in QFontDatabase.families()}:
         print(f"Помилка: шрифт {config['font']} не знайдено", file=sys.stderr)
@@ -313,7 +314,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
     view.setTitle("SKLO Pad OS")
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
-                               "dockModel": decorated_dock(config, [], pin_count=len(user_dock.pins) if user_dock else None), "asyncAssets": screenshot is None})
+                               "dockModel": decorated_dock(config, [], pin_count=len(config["dock"]["apps"]) if user_dock else None), "asyncAssets": screenshot is None})
     warnings = []
 
     def on_warnings(errors):
@@ -382,7 +383,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
 
             def refresh_dock():
                 nonlocal previous_model
-                model = decorated_dock(config, previous_ids, previous_snapshot, len(user_dock.pins))
+                model = decorated_dock(config, previous_ids, previous_snapshot, len(config["dock"]["apps"]))
                 if model != previous_model:
                     root.setProperty("dockModel", model)
                     previous_model = model
@@ -398,16 +399,18 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
                 if requests.launch_future is None or requests.launch_future.done():
                     root.setProperty("requesting", "")
 
-            def toggle_pin(app_id):
-                nonlocal config
-                before = list(user_dock.pins)
-                user_dock.toggle(app_id)
-                if user_dock.pins != before:
-                    config = installed_settings(user_dock.effective())
-                    refresh_dock()
+            from window_observer import PinWriter
+            pin_writer = PinWriter(user_dock, executor, view)
 
-            root.pinRequested.connect(toggle_pin)
+            def pins_saved(effective):
+                nonlocal config
+                config = effective
+                refresh_dock()
+
+            pin_writer.result.connect(pins_saved)
+            root.pinRequested.connect(pin_writer.toggle)
             observer = WindowObserver(launcher, executor, requests, order, view)
+            requests.completed = observer.operation_completed.emit
             observer.result.connect(received_windows)
             app.aboutToQuit.connect(observer.stop)
             observer.start()

@@ -217,6 +217,10 @@ class Launcher:
         self.publish(tree, order.app_ids)
         return order.update(tree)
 
+    def observation_interval(self):
+        return 250 if any(self.clock() < until for app_id, until in
+                          self.foreground_until.items() if app_id in self.pending) else 2000
+
     def return_home(self, tree):
         if not self.stopping.is_set() and empty_active_workspace(tree):
             return self.command('workspace "дім"')
@@ -270,14 +274,26 @@ class Launcher:
         self.pending.pop(app_id, None)
         self.pending_apps.pop(app_id, None)
         self.foreground_until.pop(app_id, None)
-        self.closing[app_id] = self.clock()
         ok = self.close_windows(tree, app_id)
-        # One fresh snapshot after explicit close, not an idle polling loop.
-        after = self.checked_tree()
-        if after is not None:
+        if ok:
+            self.closing[app_id] = self.clock()
+            self.settle_close(app_id)
+        return ok
+
+    def settle_close(self, app_id):
+        # Close is asynchronous on Wayland. This runs only on the serial worker;
+        # give clients up to 800 ms, with interruptible pauses, to unmap.
+        for _ in range(4):
+            if self.stopping.is_set():
+                return
+            self.sleep(.2)
+            after = self.checked_tree()
+            if after is None:
+                return
             self.return_home(after)
             self.advance_closing(after)
-        return ok
+            if not list(windows(after, app_id)):
+                return
 
     def signal_owned(self, app_id, force=False):
         # Popen objects are created/reaped only by this serial worker.
@@ -308,17 +324,14 @@ class Launcher:
         if self.owned.get(app_id):
             self.signal_owned(app_id)
             self.forcing[app_id] = self.clock() + 2
-        after = self.checked_tree()
-        if after is not None:
-            self.return_home(after)
-            self.advance_closing(after)
+        self.settle_close(app_id)
         return True
 
     def advance_closing(self, tree):
         for app_id, deadline in list(self.forcing.items()):
-            if self.clock() >= deadline:
+            if deadline is not None and self.clock() >= deadline:
                 self.signal_owned(app_id, force=True)
-                self.forcing.pop(app_id, None)
+                self.forcing[app_id] = None
         self.reap()
         for app_id in list(self.closing):
             if not list(windows(tree, app_id)) and not self.owned.get(app_id):
@@ -327,12 +340,12 @@ class Launcher:
 
     def begin_launch(self, app):
         """GUI path: start once, leave mapping/late placement to the observer."""
-        if self.stopping.is_set() or app["app_id"] in self.closing:
+        if self.stopping.is_set():
             return False
         return self._launch(app, wait=False)
 
     def repeat_open(self, app):
-        if self.stopping.is_set() or app["app_id"] in self.closing:
+        if self.stopping.is_set():
             return False
         if app["app_id"] in self.pending:
             self.foreground_until[app["app_id"]] = self.clock() + self.opening_s
@@ -355,6 +368,8 @@ class Launcher:
             self.foreground_until.pop(app_id, None)
         elif not self.command(f"[con_id={con_id}] focus"):
             return False
+        self.closing.pop(app_id, None)
+        self.forcing.pop(app_id, None)
         if app.get("keyboard", False) and not self.stopping.is_set():
             self.keyboard()
         return True
@@ -375,7 +390,7 @@ class Launcher:
         self.expire_pending()
         app_id = app["app_id"]
         if app_id in self.closing:
-            return False
+            return self.focus_existing(app)
         ok, con_id = self.find(app_id)
         if not ok:
             return False

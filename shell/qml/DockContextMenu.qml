@@ -15,6 +15,7 @@ Item {
         {action: "confirm", label: "Так, завершити примусово", enabled: true, conId: ""},
         {action: "cancel", label: "Скасувати", enabled: true, conId: ""}
     ] : rows
+    onRowsChanged: if (!rows.some(row => row.action === "force")) confirming = false
     onVisibleChanged: {
         confirming = false
         if (visible) {
@@ -32,8 +33,7 @@ Item {
         x: Math.max(8, Math.min(480 - width - 8, popup.anchorX - width / 2))
         y: Math.max(8, 553 - height)
         radius: 17
-        readonly property color glass: popup.theme.colorFor("card")
-        color: Qt.rgba(glass.r, glass.g, glass.b, .96)
+        color: popup.theme.colorFor("card")
         border.color: popup.theme.colorFor("line")
         border.width: 1
         MouseArea { anchors.fill: parent }
@@ -48,6 +48,7 @@ Item {
         }
         Flickable {
             id: list
+            objectName: "dockMenuList"
             x: 8; y: 44; width: surface.width - 16
             height: Math.min(440, column.height)
             contentWidth: width

@@ -108,7 +108,7 @@ class ThemeTests(unittest.TestCase):
     def test_no_qml_animations(self):
         for path in (SHELL/'qml').rglob('*.qml'):
             matches = re.findall(r'\b(?:Behavior|\w*Animation|\w*Animator|Transition)\b', path.read_text())
-            if path.name == "WaitIndicator.qml":
+            if path == SHELL / "qml" / "WaitIndicator.qml":
                 self.assertEqual(matches, ["RotationAnimation", "Animation"])
             else:
                 self.assertEqual(matches, [], str(path))
