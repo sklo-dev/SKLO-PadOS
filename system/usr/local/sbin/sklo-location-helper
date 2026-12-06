@@ -100,8 +100,8 @@ def coordinate(value, places):
 
 def payloads(values):
     lat, lon, alt, acc = values
-    precise = (coordinate(lat, 6), coordinate(lon, 6), str(alt), str(acc))
-    approximate = (coordinate(lat, 2), coordinate(lon, 2), str(alt), str(max(1000, acc)))
+    precise = (coordinate(lat, 6), coordinate(lon, 6), str(alt if alt else 0), str(acc))
+    approximate = (coordinate(lat, 2), coordinate(lon, 2), coordinate(alt, 0), str(max(1000, acc)))
     return tuple(("\n".join(items) + "\n").encode("ascii") for items in (precise, approximate))
 
 
@@ -133,7 +133,7 @@ class Store:
             fail("io")
         allowed = set()
         try:
-            for line in data.decode("ascii").splitlines():
+            for line in data.decode("utf-8").splitlines():
                 line = line.partition("#")[0].strip()
                 if not line:
                     continue
@@ -143,6 +143,24 @@ class Store:
         except UnicodeError:
             fail("io")
         return allowed
+
+    def lock(self, directory):
+        # Never flock the publicly readable directory. NONBLOCK also makes an
+        # unexpected FIFO safe to inspect without waiting for another opener.
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        fd = os.open(".location.lock", flags, 0o600, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != self.owner or info.st_mode & 0o077:
+                fail("io")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fail("busy")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
 
     def check_target(self, fd, name):
         try:
@@ -176,40 +194,40 @@ class Store:
                 if uid not in self.allowed(sklo):
                     fail("peer")
                 values = receive(conn, timeout)
+                lock = self.lock(sklo)
                 try:
-                    fcntl.flock(sklo, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    fail("busy")
-                targets = ((sklo, NAMES[0]), (etc, NAMES[1]))
-                for fd, name in targets:
-                    self.check_target(fd, name)
-                if values is None:
+                    targets = ((sklo, NAMES[0]), (etc, NAMES[1]))
                     for fd, name in targets:
-                        try:
-                            os.unlink(name, dir_fd=fd)
-                        except FileNotFoundError:
-                            pass
-                        os.fsync(fd)
-                    return "cleared"
-                gid = self.precise_gid
-                if gid is None:
-                    gid = grp.getgrnam("sklo-location").gr_gid
-                staged = []
-                try:
-                    for (fd, name), data, group, mode in zip(
-                            targets, payloads(values), (gid, self.public_gid), (0o640, 0o644)):
-                        staged.append((fd, self.stage(fd, data, group, mode), name))
-                    for fd, temporary, name in staged:
                         self.check_target(fd, name)
-                        os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
-                        os.fsync(fd)
+                    if values is None:
+                        for fd, name in targets:
+                            try:
+                                os.unlink(name, dir_fd=fd)
+                            except FileNotFoundError:
+                                pass
+                            os.fsync(fd)
+                        return "cleared"
+                    gid = self.precise_gid
+                    if gid is None:
+                        gid = grp.getgrnam("sklo-location").gr_gid
+                    staged = []
+                    try:
+                        for (fd, name), data, group, mode in zip(
+                                targets, payloads(values), (gid, self.public_gid), (0o640, 0o644)):
+                            staged.append((fd, self.stage(fd, data, group, mode), name))
+                        for fd, temporary, name in staged:
+                            self.check_target(fd, name)
+                            os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
+                            os.fsync(fd)
+                    finally:
+                        for fd, temporary, _ in staged:
+                            try:
+                                os.unlink(temporary, dir_fd=fd)
+                            except FileNotFoundError:
+                                pass
+                    return "updated"
                 finally:
-                    for fd, temporary, _ in staged:
-                        try:
-                            os.unlink(temporary, dir_fd=fd)
-                        except FileNotFoundError:
-                            pass
-                return "updated"
+                    os.close(lock)
             finally:
                 os.close(sklo)
         finally:

@@ -5,6 +5,12 @@ Description=SKLO Pad OS location request socket
 [Socket]
 ListenStream=/run/sklo-location.sock
 Accept=yes
+Backlog=8
+# Disable the fatal trigger limit; transient polling throttles bursts instead.
+TriggerLimitIntervalSec=0
+TriggerLimitBurst=0
+PollLimitIntervalSec=2s
+PollLimitBurst=8
 SocketMode=0660
 SocketUser=root
 SocketGroup=sklo-location-write

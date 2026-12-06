@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Real Unix socketpair and temporary files, no root or system writes."""
 import contextlib
+import configparser
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -72,6 +73,14 @@ class ValidationTests(unittest.TestCase):
                          (b"-1.235000\n2.345000\n0\n1\n",b"-1.24\n2.35\n0\n1000\n"))
         self.assertEqual(helper.payloads((-0.00000001,0,0,4000))[1],
                          b"0.00\n0.00\n0\n4000\n")
+
+    def test_altitude_precision_and_negative_zero(self):
+        for alt, rounded in ((15.5, "16"), (-15.5, "-16"), (0.4, "0"), (-0.4, "0")):
+            precise, approximate = helper.payloads((1, 2, alt, 5))
+            self.assertEqual(precise.decode().splitlines()[2], str(alt))
+            self.assertEqual(approximate.decode().splitlines()[2], rounded)
+        for payload in helper.payloads((1, 2, -0.0, 5)):
+            self.assertEqual(payload.decode().splitlines()[2], "0")
 
 
 class StoreTests(unittest.TestCase):
@@ -149,6 +158,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.request(),b"ERR peer\n")
         self.assertFalse(self.precise.exists())
         self.assertFalse(self.approx.exists())
+        self.assertFalse((self.sklo/".location.lock").exists())
 
     def test_peer_query_error(self):
         with patch.object(helper,"peer_uid",side_effect=OSError("private")):
@@ -161,7 +171,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(helper.peer_uid(fake),3000000000)
 
     def test_unsafe_config(self):
-        for data in ("abc\n","4294967295\n","1;2\n","9"*4097):
+        for data in ("abc\n","4294967295\n","1;2\n","9"*4097,"١٠٠٠\n","１０００\n"):
             self.config.write_text(data)
             self.assertEqual(self.request(),b"ERR io\n")
         self.config.write_text(str(self.uid))
@@ -170,6 +180,12 @@ class StoreTests(unittest.TestCase):
         self.config.unlink()
         self.config.symlink_to(self.etc/"missing")
         self.assertEqual(self.request(),b"ERR io\n")
+
+    def test_utf8_config_comments(self):
+        self.config.write_text(f"# Дозволені користувачі\n{self.uid} # Андрій\n", encoding="utf-8")
+        self.assertEqual(self.request(), b"OK\n")
+        self.config.write_bytes(b"#\xff\n" + str(self.uid).encode() + b"\n")
+        self.assertEqual(self.request(), b"ERR io\n")
 
     def test_request_size_and_framing(self):
         self.assertEqual(self.request(raw=b" "*256+b"\n"),b"ERR size\n")
@@ -184,19 +200,34 @@ class StoreTests(unittest.TestCase):
 
     def test_fragmented_request(self):
         client,server=socket.socketpair()
+        first_received=threading.Event()
+        parts=[]
+        class ObservedConnection:
+            def __getattr__(self, name):
+                return getattr(server, name)
+
+            def recv(self, size):
+                part=server.recv(size)
+                parts.append(part)
+                if b"".join(parts)==b'{"op":':
+                    first_received.set()
+                return part
         with client,server:
             client.settimeout(2)
             thread=threading.Thread(target=helper.serve,
-                                    args=(server,self.store,self.logs.append))
+                                    args=(ObservedConnection(),self.store,self.logs.append))
             thread.start()
             try:
                 client.sendall(b'{"op":')
+                self.assertTrue(first_received.wait(2))
+                self.assertEqual(b"".join(parts), b'{"op":')
                 client.sendall(b'"clear"}\n')
                 self.assertEqual(client.recv(128),b"OK\n")
             finally:
                 client.shutdown(socket.SHUT_WR)
                 thread.join(2)
             self.assertFalse(thread.is_alive())
+            self.assertGreaterEqual(len(parts), 2)
 
     def test_clear_and_idempotence(self):
         self.assertEqual(self.request(),b"OK\n")
@@ -251,14 +282,90 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.request({"op":"clear"}),b"ERR io\n")
         self.assertFalse(self.precise.exists())
 
-    def test_concurrent_request_returns_busy(self):
+    def test_directory_lock_cannot_block_requests(self):
         fd=os.open(self.sklo,os.O_RDONLY|os.O_DIRECTORY)
         try:
+            for kind in (fcntl.LOCK_SH, fcntl.LOCK_EX):
+                fcntl.flock(fd,kind|fcntl.LOCK_NB)
+                self.assertEqual(self.request(),b"OK\n")
+                self.assertEqual(self.request({"op":"clear"}),b"OK\n")
+        finally:
+            os.close(fd)
+
+    def test_concurrent_request_returns_busy(self):
+        lock=self.sklo/".location.lock"
+        fd=os.open(lock,os.O_CREAT|os.O_RDWR,0o600)
+        try:
             fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            self.assertEqual(self.request(),b"ERR busy\n")
+            for obj in (SET, {"op":"clear"}):
+                self.assertEqual(self.request(obj),b"ERR busy\n")
         finally:
             os.close(fd)
         self.assertFalse(self.precise.exists())
+        self.assertEqual(self.request(),b"OK\n")
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode),0o600)
+        self.assertEqual(lock.stat().st_uid,self.uid)
+
+    def test_unsafe_lock_refused(self):
+        lock=self.sklo/".location.lock"
+        victim=self.etc/"victim"
+        victim.write_text("unchanged")
+        for kind in ("symlink", "directory", "fifo", "readable", "writable", "owner"):
+            with self.subTest(kind=kind):
+                if kind=="symlink":
+                    lock.symlink_to(victim)
+                elif kind=="directory":
+                    lock.mkdir()
+                elif kind=="fifo":
+                    os.mkfifo(lock,0o600)
+                else:
+                    lock.touch(mode=0o600)
+                    lock.chmod({"readable":0o644,"writable":0o620,"owner":0o600}[kind])
+                original=os.fstat
+                def fstat(fd):
+                    info=original(fd)
+                    if kind=="owner" and info.st_ino==lock.stat().st_ino:
+                        fields=list(info)
+                        fields[4]=self.uid+1
+                        return os.stat_result(fields)
+                    return info
+                with patch.object(helper.os,"fstat",side_effect=fstat):
+                    for obj in (SET,{"op":"clear"}):
+                        self.assertEqual(self.request(obj),b"ERR io\n")
+                self.assertEqual(victim.read_text(),"unchanged")
+                self.assertFalse(self.precise.exists())
+                self.assertFalse(self.approx.exists())
+                if kind=="directory":
+                    lock.rmdir()
+                else:
+                    lock.unlink()
+
+    def test_group_lookup_success_and_failure(self):
+        self.store.precise_gid=None
+        with patch.object(helper.grp,"getgrnam",return_value=MagicMock(gr_gid=self.gid)) as lookup:
+            self.assertEqual(self.request(),b"OK\n")
+            lookup.assert_called_once_with("sklo-location")
+        before=(self.precise.read_bytes(),self.approx.read_bytes())
+        with patch.object(helper.grp,"getgrnam",side_effect=KeyError("private")):
+            self.assertEqual(self.request(dict(SET,lat=80)),b"ERR io\n")
+        self.assertEqual((self.precise.read_bytes(),self.approx.read_bytes()),before)
+        self.assertNotIn("private"," ".join(self.logs))
+
+    def test_helper_main_serves_inherited_socket(self):
+        client,server=socket.socketpair()
+        with client,server, \
+             patch.object(helper.sys,"argv",["sklo-location-helper"]), \
+             patch.object(helper.os,"geteuid",return_value=0), \
+             patch.object(helper.socket,"socket",return_value=server) as inherited, \
+             patch.object(helper,"Store",return_value=self.store), \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            client.settimeout(2)
+            client.sendall((json.dumps(SET)+"\n").encode())
+            self.assertEqual(helper.main(),0)
+            self.assertEqual(client.recv(128),b"OK\n")
+            inherited.assert_called_once_with(fileno=0)
+            self.assertEqual(err.getvalue(),f"location updated; uid={self.uid}\n")
+        self.assertTrue(self.precise.is_file())
 
     def test_stage_error_keeps_both_old(self):
         self.assertEqual(self.request(),b"OK\n")
@@ -297,11 +404,29 @@ class StoreTests(unittest.TestCase):
 
     def test_logging_invalid_payload_never_echoed(self):
         self.assertEqual(self.request(raw=b'{"op":"private-marker"}\n'),b"ERR json\n")
+        self.assertEqual(self.request(dict(SET,acc=0)),b"ERR range\n")
+        oversized=json.dumps(SET).encode()+b" "*256+b"\n"
+        self.assertEqual(self.request(raw=oversized),b"ERR size\n")
+        self.assertEqual(self.logs,[f"location error={code}; uid={self.uid}"
+                                    for code in ("json","range","size")])
         self.assertNotIn("private-marker"," ".join(self.logs))
-        self.assertNotIn(str(SET["lat"])," ".join(self.logs))
+        for key in ("lat","lon"):
+            self.assertNotIn(str(SET[key])," ".join(self.logs))
 
 
 class ReaderTests(unittest.TestCase):
+    def test_symlink_directory_and_invalid_path_types(self):
+        with tempfile.TemporaryDirectory() as root:
+            p=Path(root)/"location"
+            p.write_text("1\n2\n3\n1000\n")
+            p.chmod(0o600)
+            link=Path(root)/"link"
+            link.symlink_to(p)
+            self.assertIsNone(reader.read_location(link))
+            self.assertIsNone(reader.read_location(root))
+        for path in (None, [], {}):
+            self.assertIsNone(reader.read_location(path))
+
     def test_parse_comments_and_blank_lines(self):
         with tempfile.TemporaryDirectory() as root:
             os.chmod(root,0o700)
@@ -324,23 +449,90 @@ class ReaderTests(unittest.TestCase):
 
 
 class CLITests(unittest.TestCase):
+    def exchange(self, response, invoke):
+        """Use a real listening AF_UNIX socket, including EOF and framing."""
+        with tempfile.TemporaryDirectory() as root:
+            path=str(Path(root)/"location.sock")
+            received=[]
+            failures=[]
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as listener:
+                listener.bind(path)
+                listener.listen(1)
+                listener.settimeout(2)
+                def serve():
+                    try:
+                        conn,_=listener.accept()
+                        with conn:
+                            conn.settimeout(2)
+                            with conn.makefile("rb") as stream:
+                                received.append(stream.readline(257))
+                            conn.sendall(response)
+                    except Exception as error:
+                        failures.append(error)
+                thread=threading.Thread(target=serve)
+                thread.start()
+                try:
+                    result=invoke(path)
+                finally:
+                    thread.join(3)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(failures,[])
+                self.assertEqual(len(received),1)
+                return result,received[0]
+
     def test_socket_response_codes(self):
-        for response,code in ((b"OK\n",0),(b"ERR peer\n",1),(b"ERR io\n",1),
-                              (b"secret coordinate payload\n",1),(b"",1)):
+        responses=[(b"OK\n",0),*((f"ERR {c}\n".encode(),1) for c in cli.ERRORS),
+                   (b"secret coordinate payload\n",1),(b"",1),(b"x"*100+b"\n",1)]
+        for response,code in responses:
             with self.subTest(response=response), \
-                 patch.object(cli.socket,"socket") as create, \
                  contextlib.redirect_stdout(io.StringIO()) as out, \
                  contextlib.redirect_stderr(io.StringIO()) as err:
-                conn=create.return_value.__enter__.return_value
-                conn.makefile.return_value.__enter__.return_value.readline.return_value=response
-                self.assertEqual(cli.request({"op":"clear"}),code)
-                conn.connect.assert_called_once_with("/run/sklo-location.sock")
-                conn.sendall.assert_called_once_with(b'{"op":"clear"}\n')
+                result,received=self.exchange(response,lambda p: cli.request({"op":"clear"},p))
+                self.assertEqual(result,code)
+                self.assertEqual(received,b'{"op":"clear"}\n')
                 self.assertNotIn("secret",out.getvalue()+err.getvalue())
+                self.assertEqual(out.getvalue(),"OK\n" if code==0 else "")
+                if code:
+                    self.assertTrue(err.getvalue().startswith("ERR "))
 
     def test_service_unavailable(self):
-        with patch.object(cli.socket,"socket",side_effect=OSError),contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(cli.request({"op":"clear"}),2)
+        with tempfile.TemporaryDirectory() as root,contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.request({"op":"clear"},str(Path(root)/"absent.sock")),2)
+            self.assertEqual(err.getvalue(),"ERR service\n")
+
+    def test_cli_options_over_real_socket(self):
+        real_request=cli.request
+        def invoke(path):
+            with patch.object(cli,"request",side_effect=lambda obj: real_request(obj,path)), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                return cli.main(["set","--alt","12.75","--acc","4.5","--","-.5","2"])
+        code,data=self.exchange(b"OK\n",invoke)
+        self.assertEqual(code,0)
+        self.assertEqual(json.loads(data),dict(op="set",lat=-.5,lon=2,alt=12.75,acc=4.5))
+
+    def test_argument_errors_exit_one_and_help_zero(self):
+        for argv in ([],["other"],["set","1"],
+                     ["set","x","2"],["set","1","2","--alt","x"],
+                     ["set","1","2","--acc"],["clear","--unknown"]):
+            with self.subTest(argv=argv),patch.object(cli,"request") as request, \
+                 contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    cli.main(argv)
+                self.assertEqual(caught.exception.code,1)
+                request.assert_not_called()
+        with contextlib.redirect_stdout(io.StringIO()),self.assertRaises(SystemExit) as caught:
+            cli.main(["--help"])
+        self.assertEqual(caught.exception.code,0)
+
+    def test_nonfinite_and_option_ranges_rejected_locally(self):
+        for argv in (["set","NaN","2"],["set","1","NaN"],
+                     ["set","1","2","--alt","NaN"],["set","1","2","--acc","NaN"],
+                     ["set","1","2","--alt","9001"],["set","1","2","--acc","0"]):
+            with self.subTest(argv=argv),patch.object(cli,"request") as request, \
+                 contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(cli.main(argv),1)
+                self.assertEqual(err.getvalue(),"ERR range\n")
+                request.assert_not_called()
 
     def test_cli_set_clear_and_local_range(self):
         with patch.object(cli,"request",return_value=0) as request:
@@ -361,6 +553,62 @@ class CLITests(unittest.TestCase):
             read.assert_called_once_with()
             request.assert_not_called()
             self.assertEqual(json.loads(out.getvalue()),dict(lat=1,lon=2,alt=0,acc=1000))
+
+    def test_show_missing_file(self):
+        with tempfile.TemporaryDirectory() as root, \
+             patch.object(cli,"read_location",side_effect=lambda: reader.read_location(Path(root)/"absent")), \
+             patch.object(cli,"request") as request, \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.main(["show"]),1)
+            self.assertEqual(err.getvalue(),"ERR location\n")
+            request.assert_not_called()
+
+
+class HelperMainTests(unittest.TestCase):
+    def test_invalid_invocation(self):
+        for argv,uid in ((["helper","arg"],0),(["helper"],1000)):
+            with patch.object(helper.sys,"argv",argv), \
+                 patch.object(helper.os,"geteuid",return_value=uid), \
+                 patch.object(helper.socket,"socket") as create, \
+                 contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(helper.main(),1)
+                create.assert_not_called()
+                self.assertEqual(err.getvalue(),"location error=invocation\n")
+
+    def test_missing_or_wrong_inherited_socket(self):
+        for family,kind in ((socket.AF_INET,socket.SOCK_STREAM),
+                            (socket.AF_UNIX,socket.SOCK_DGRAM),(None,None)):
+            with self.subTest(family=family,kind=kind), \
+                 patch.object(helper.sys,"argv",["helper"]), \
+                 patch.object(helper.os,"geteuid",return_value=0), \
+                 patch.object(helper.socket,"socket") as create, \
+                 patch.object(helper,"serve") as serve, \
+                 contextlib.redirect_stderr(io.StringIO()) as err:
+                if family is None:
+                    create.side_effect=OSError("private")
+                else:
+                    conn=create.return_value.__enter__.return_value
+                    conn.family,conn.type=family,kind
+                self.assertEqual(helper.main(),1)
+                serve.assert_not_called()
+                self.assertEqual(err.getvalue(),"location error=invocation\n")
+
+
+class UnitPolicyTests(unittest.TestCase):
+    def test_socket_has_transient_limits_and_collects_failed_services(self):
+        unit=configparser.ConfigParser(interpolation=None)
+        unit.read(SYSTEM/"etc/systemd/system/sklo-location.socket")
+        sock=unit["Socket"]
+        self.assertEqual(sock.getint("Backlog"),8)
+        self.assertLessEqual(sock.getint("MaxConnections"),4)
+        self.assertEqual(sock.getint("TriggerLimitIntervalSec"),0)
+        self.assertEqual(sock.getint("TriggerLimitBurst"),0)
+        self.assertEqual(sock["PollLimitIntervalSec"],"2s")
+        self.assertEqual(sock.getint("PollLimitBurst"),8)
+        service=configparser.ConfigParser(interpolation=None,strict=False)
+        service.read(SYSTEM/"etc/systemd/system/sklo-location@.service")
+        self.assertEqual(service["Unit"]["CollectMode"],"inactive-or-failed")
+        self.assertEqual(service["Service"]["StandardOutput"],"null")
 
 
 if __name__=="__main__":
