@@ -11,12 +11,14 @@ Text {
     property real rowHeight: metric.line
     required property bool centered
     required property string typeface
+    property real maxWidth: -1
     property bool shown: true
     opacity: shown ? 1 : 0
     visible: opacity > 0
     // Native logical points; letter spacing and the fixed line metric are
     // explicit rather than inherited from the installed font's defaults.
-    x: anchorX - (centered ? implicitWidth / 2 : 0)
+    width: maxWidth < 0 ? implicitWidth : Math.min(implicitWidth, maxWidth)
+    x: anchorX - (centered ? width / 2 : 0)
     y: baselineY - baselineOffset
     transformOrigin: Item.TopLeft
     font.family: typeface
@@ -27,5 +29,7 @@ Text {
     lineHeight: rowHeight
     textFormat: Text.PlainText
     wrapMode: Text.NoWrap
+    horizontalAlignment: centered ? Text.AlignHCenter : Text.AlignLeft
+    elide: maxWidth < 0 ? Text.ElideNone : Text.ElideRight
     renderType: Text.QtRendering
 }

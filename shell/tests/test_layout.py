@@ -13,9 +13,10 @@ import copy
 import time
 import math
 import xml.etree.ElementTree as ET
-from PySide6.QtCore import QPointF,QPoint,QUrl,QObject,Qt
-from PySide6.QtGui import QGuiApplication,QFontMetricsF
+from PySide6.QtCore import QPointF,QPoint,QRectF,QUrl,QObject,Qt
+from PySide6.QtGui import QGuiApplication,QFontMetricsF,QImage,QPainter
 from PySide6.QtQuick import QQuickView
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtTest import QTest
 from main import HERE,load_config
 
@@ -89,8 +90,8 @@ assert root.width()==768 and root.height()==1024
 for name,expected in {
     "weatherCard":(66,240,306,141),
     "calendarCard":(396,240,306,141),
-    "homeCard":(66,405,635,141),
-    "projectsCard":(66,570,635,306)
+    "homeCard":(66,405,636,141),
+    "projectsCard":(66,570,636,306)
 }.items():
     card=named(name)[0]
     assert rectangle(card)==expected,(name,rectangle(card))
@@ -103,6 +104,40 @@ for name in ("statusBellTarget","statusMailTarget","statusSoundTarget","statusBl
     target=named(name)[0]
     assert target.width()>=44 and target.height()>=44,(name,rectangle(target))
 assert named("settingsGear")[0].parentItem().height()==24
+
+# Measure alpha against each SVG's actual placement, including transparent
+# viewBox padding and strokes. Allow the canvas to extend above the screen.
+def svg_ink_y(asset, suffix):
+    x,y,width,height=rectangle(asset)
+    samples=8
+    image=QImage(math.ceil(width*samples),40*samples,QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    renderer=QSvgRenderer(str(HERE/"icons"/(asset.property("artwork")+suffix+".svg")))
+    assert renderer.isValid(),asset.property("artwork")
+    painter=QPainter(image)
+    renderer.render(painter,QRectF(0,(y+8)*samples,width*samples,height*samples))
+    painter.end()
+    rows=[row for row in range(image.height())
+          if any(image.pixelColor(col,row).alpha() for col in range(image.width()))]
+    return rows[0]/samples-8,(rows[-1]+1)/samples-8
+
+status_assets={}
+for asset in items(root):
+    artwork=asset.property("artwork")
+    if isinstance(artwork,str) and artwork.startswith("status-"):
+        status_assets[artwork]=asset
+assert len(status_assets)==18
+for suffix in ("","-day"):
+    bounds={name:svg_ink_y(asset,suffix) for name,asset in status_assets.items()}
+    for name,(top,bottom) in bounds.items():
+        assert 1<=top<bottom<=23,(name,suffix,top,bottom)
+    bell_top,bell_bottom=bounds["status-bell"]
+    dot_top,dot_bottom=bounds["status-notification"]
+    top,bottom=min(bell_top,dot_top),max(bell_bottom,dot_bottom)
+    assert 16<=bell_bottom-bell_top<=17,(suffix,bell_top,bell_bottom)
+    assert 2<=top<bottom<=22 and abs((top+bottom)/2-12)<=.25,(suffix,top,bottom)
+    print(f"PASS status SVG ink {suffix or 'night'}: bell height {bell_bottom-bell_top:g} pt, "
+          f"bell with dot y={top:g}–{bottom:g} pt, all other icons within y=1–23 pt")
 
 for n in (0,1,2,5):
     config=copy.deepcopy(full)
@@ -162,9 +197,52 @@ for config,n in ((example,2),(full,11)):
         assert label.property("rowHeight")==16
         assert label.property("tracking")==0 and label.property("centered")
         assert label.property("text")==config["apps"][i]["name"]
+        assert not label.property("truncated")
         assert label.property("color").name().upper()=="#F2F6F5"
         assert label.property("typeface")=="Liberation Sans"
 print("PASS five-column Apps grid 2/11, caption metrics, search 36pt, side margins 24pt")
+
+long_config=copy.deepcopy(full)
+long_text="Перевірка довгого українського підпису для віджета й програми " * 2
+expected_labels={}
+
+def long_label(data,key,prefix,left,right):
+    text=prefix+" "+long_text.strip()
+    data[key]=text
+    expected_labels[text]=(left,right)
+
+long_label(long_config["apps"][0],"name","Програма",26,166)
+long_label(long_config,"search","Пошук",64,728)
+long_label(long_config["weather"],"description","Погода",82,356)
+long_label(long_config["today"],"description","Справи",430,686)
+long_label(long_config["home"]["indicators"][0],"label","Індикатор",84,230.75)
+long_label(long_config["home"]["indicators"][0],"value","Значення",84,230.75)
+long_label(long_config["projects"]["items"][0],"name","Проєкт",98,355.5)
+long_label(long_config["projects"]["items"][0],"status","Стан",98,355.5)
+set_config(long_config)
+checked=set()
+for page in ("apps","home"):
+    screen(page)
+    for label in items(root):
+        label_text=label.property("text")
+        if not label.isVisible() or label_text not in expected_labels:
+            continue
+        left,right=expected_labels[label_text]
+        x,_=position(label)
+        assert label.property("truncated"),(label_text,label.width(),label.property("implicitWidth"))
+        assert near(x,left) and near(x+label.width(),right),(label_text,x,label.width(),left,right)
+        assert 0<label.property("contentWidth")<=label.width(),label_text
+        if label_text==long_config["home"]["indicators"][0]["value"]:
+            baseline=position(label.parentItem())[1]+label.property("baselineY")
+            descender=QFontMetricsF(label.property("font")).tightBoundingRect("групі").bottom()
+            card=named("homeCard")[0]
+            assert baseline+descender<=card.y()+card.height()-16,(baseline,descender)
+        checked.add(label_text)
+assert checked==expected_labels.keys(),expected_labels.keys()-checked
+clock=named("homeClock")[0]
+assert not clock.property("truncated") and near(clock.width(),clock.property("implicitWidth"))
+print(f"PASS {len(checked)} long Ukrainian labels elide within grid/card bounds; "
+      "smart-home values clear the bottom inset; uncapped clock keeps natural width")
 
 # No stretched original artwork or sub-11pt labels anywhere in the
 # actual item tree. Check aspect ratio even for hidden delegates.

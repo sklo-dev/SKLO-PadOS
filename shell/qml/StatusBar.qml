@@ -15,8 +15,14 @@ Item {
     Item {
         objectName: "statusBellTarget"
         x: 24; y: 0; width: panel.targetSize; height: panel.targetSize
-        SvgArt { x: 10; y: -5.76; width: 24; height: 35.52; artwork: "status-bell"; renderScale: panel.renderScale; theme: panel.theme }
-        SvgArt { x: 10; y: -5.76; width: 24; height: 35.52; artwork: "status-notification"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.settings.status.notification }
+        Item {
+            x: (parent.width-width)/2
+            // Both SVGs share a viewBox with transparent padding.
+            y: (panel.height-height)/2 + 0.72
+            width: 18; height: width*37/25
+            SvgArt { anchors.fill: parent; artwork: "status-bell"; renderScale: panel.renderScale; theme: panel.theme }
+            SvgArt { anchors.fill: parent; artwork: "status-notification"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.settings.status.notification }
+        }
     }
     Item {
         objectName: "statusMailTarget"

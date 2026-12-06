@@ -11,11 +11,12 @@ Item {
     readonly property real cellWidth: (width-2*theme.screenMargin)/5
     Rectangle { x: 0; y: panel.theme.statusHeight; width: 768; height: 864; color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity }
     Rectangle {
+        id: searchField
         objectName: "searchField"
         x: panel.theme.screenMargin; y: 56; width: panel.width-2*x; height: 36
         radius: 18; color: panel.theme.searchFill; border.width: 1; border.color: panel.theme.searchLine
         SvgArt { x: 12; y: 9; width: 18; height: 18; artwork: "search-glyph"; renderScale: panel.renderScale; theme: panel.theme }
-        SvgLabel { anchorX: 40; baselineY: 24; metric: panel.theme.typeScale.body; centered: false; color: panel.theme.colorFor("search"); typeface: panel.settings.font; text: panel.settings.search }
+        SvgLabel { anchorX: 40; baselineY: 24; maxWidth: searchField.width - anchorX - 16; metric: panel.theme.typeScale.body; centered: false; color: panel.theme.colorFor("search"); typeface: panel.settings.font; text: panel.settings.search }
     }
     Repeater {
         model: panel.settings.apps
@@ -36,6 +37,7 @@ Item {
             SvgLabel {
                 objectName: "appLabel"
                 anchorX: entry.width/2; baselineY: 100; metric: panel.theme.typeScale.caption1; centered: true
+                maxWidth: entry.width - 4
                 color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: entry.modelData.name
             }
         }
