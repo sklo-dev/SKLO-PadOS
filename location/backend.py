@@ -3,6 +3,9 @@
 import http.client
 import json
 import math
+import re
+import struct
+import zlib
 import os
 from pathlib import Path
 import stat
@@ -18,7 +21,6 @@ GEO = "https://get.geojs.io/v1/ip/geo.json"
 CLI = "/usr/local/bin/sklo-location"
 WEEK = 7*86400
 MAX_TILE = 1024*1024
-ERRORS = {"peer","size","json","range","io","timeout","busy","protocol","location"}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -26,22 +28,55 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# At most two daemon transports, including a resolver stuck in libc DNS.
+# The caller has a hard monotonic deadline; abandoned transports use no Qt.
+TRANSPORTS = threading.BoundedSemaphore(2)
+FETCH_TIMEOUT = 10
+
+
 def fetch(url, limit, opener=None):
-    req=urllib.request.Request(url,headers={"User-Agent":UA})
-    opener=opener or urllib.request.build_opener(NoRedirect())
-    deadline=time.monotonic()+10
-    with opener.open(req,timeout=10) as response:
-        chunks=bytearray()
-        while True:
-            if time.monotonic()>=deadline:
-                raise TimeoutError
-            # read1 avoids waiting to fill a large buffer across many packets.
-            part=response.read1(min(65536,limit+1-len(chunks)))
-            if not part:
-                return bytes(chunks)
-            chunks.extend(part)
-            if len(chunks)>limit:
-                raise ValueError("response size")
+    if not url.startswith("https://"):
+        raise ValueError("HTTPS required")
+    deadline=time.monotonic()+FETCH_TIMEOUT
+    done=threading.Event()
+    result=[]
+    if not TRANSPORTS.acquire(timeout=max(0,deadline-time.monotonic())):
+        raise TimeoutError
+    def transport():
+        try:
+            req=urllib.request.Request(url,headers={"User-Agent":UA})
+            client=opener or urllib.request.build_opener(NoRedirect())
+            with client.open(req,timeout=FETCH_TIMEOUT) as response:
+                chunks=bytearray()
+                while True:
+                    remaining=deadline-time.monotonic()
+                    if remaining<=0:
+                        raise TimeoutError
+                    # urllib's HTTPResponse owns the TLS socket here.
+                    sock=getattr(getattr(getattr(response,"fp",None),"raw",None),"_sock",None)
+                    if sock is not None:
+                        sock.settimeout(remaining)
+                    part=response.read1(min(65536,limit+1-len(chunks)))
+                    if time.monotonic()>=deadline:
+                        raise TimeoutError
+                    if not part:
+                        result.append((bytes(chunks),None))
+                        return
+                    chunks.extend(part)
+                    if len(chunks)>limit:
+                        raise ValueError("response size")
+        except Exception as error:
+            result.append((None,error))
+        finally:
+            TRANSPORTS.release()
+            done.set()
+    threading.Thread(target=transport,daemon=True,name="location-http").start()
+    if not done.wait(max(0,deadline-time.monotonic())):
+        raise TimeoutError
+    value,error=result[0]
+    if error is not None:
+        raise error
+    return value
 
 
 def parse_geo(data):
@@ -57,9 +92,12 @@ def parse_geo(data):
             raise ValueError("geo")
         return value
     lat,lon=coordinates(number("latitude"),number("longitude"))
-    acc=number("accuracy") if obj.get("accuracy") is not None else None
-    if acc is not None and acc<0:
-        raise ValueError("geo")
+    try:
+        acc=number("accuracy")
+        if not 0<=acc<=20040:  # km; no more than half Earth's circumference
+            acc=None
+    except (ValueError,TypeError,KeyError,OverflowError):
+        acc=None
     return lat,lon,acc
 
 
@@ -72,7 +110,7 @@ def cli(op, values=(), run=subprocess.run):
     if op=="set":
         lat,lon,acc=values
         coordinates(lat,lon)
-        if not 1<=acc<=100000:
+        if type(acc) is not int or not 1<=acc<=100000:
             raise ValueError("accuracy")
         args += ["--acc",str(acc),"--",format(lat,".12f"),format(lon,".12f")]
     elif op not in ("clear","show"):
@@ -100,7 +138,7 @@ def cli(op, values=(), run=subprocess.run):
     if result.returncode==2:
         return False,"служба місця недоступна"
     err=result.stderr.strip()
-    if err in {"ERR "+e for e in ERRORS}:
+    if re.fullmatch(r"ERR [A-Za-z_][A-Za-z_ -]{0,119}",err):
         return False,err
     return False,"ERR protocol"
 
@@ -119,6 +157,13 @@ class Cache:
         self.limit=limit
         self.clock=clock
         self.lock=threading.RLock()
+        self.maintenance=threading.Lock()
+        self.entries={}
+        self.total=0
+        self.keep=set()
+        self.closed=threading.Event()
+        self.retry_after=0
+        self.failures=0
 
     def path(self,key):
         z,x,y=tile_key(key)
@@ -151,31 +196,59 @@ class Cache:
             return None,False
 
     def put(self,key,data):
-        # Two network workers share this cache. Serialize publication and trim
-        # so continuous pan/zoom cannot postpone the size limit indefinitely.
+        if self.closed.is_set():
+            return None
+        self.validate(data)
         with self.lock:
+            if self.closed.is_set():
+                return None
             path=self._put(key,data)
-            self.prune(keep=[key] if len(data)<=self.limit else [])
-            return path if path.exists() else None
+            if path is None:
+                return None
+            old=self.entries.get(path,(0,0))[1]
+            self.entries[path]=(self.clock(),len(data))
+            self.total+=len(data)-old
+        # No directory traversal here; trim the in-memory index only.
+        if self.total>self.limit:
+            self.trim(self.keep | {key})
+        return path if path in self.entries else None
 
-    def _put(self,key,data):
-        from PySide6.QtGui import QImage
-        # Reject malformed and oversized PNG dimensions before decode.
+    @staticmethod
+    def validate(data):
+        # Bounded structural/CRC validation, entirely independent of Qt.
         if (len(data)>MAX_TILE or len(data)<33 or data[:8]!=b"\x89PNG\r\n\x1a\n"
                 or data[12:16]!=b"IHDR" or data[16:24]!=b"\x00\x00\x01\x00"*2):
             raise ValueError("tile image")
-        image=QImage.fromData(data,"PNG")
-        if image.isNull() or image.width()!=256 or image.height()!=256:
+        offset=8
+        ended=False
+        while offset+12<=len(data):
+            size=struct.unpack("!I",data[offset:offset+4])[0]
+            chunk=data[offset+4:offset+8+size]
+            if offset+12+size>len(data) or zlib.crc32(chunk)!=struct.unpack("!I",data[offset+8+size:offset+12+size])[0]:
+                raise ValueError("tile image")
+            offset+=size+12
+            if chunk[:4]==b"IEND":
+                ended=True
+                break
+        if not ended or offset!=len(data):
             raise ValueError("tile image")
+
+    def _put(self,key,data):
         path=self.path(key)
+        if self.closed.is_set():
+            return None
         self.ensure(path)
         fd,tmp=tempfile.mkstemp(dir=path.parent,prefix=".tile-")
         try:
             with os.fdopen(fd,"wb") as stream:
                 os.fchmod(stream.fileno(),0o600)
+                if self.closed.is_set():
+                    return None
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
+            if self.closed.is_set():
+                return None
             os.replace(tmp,path)
         finally:
             if os.path.exists(tmp):
@@ -183,11 +256,11 @@ class Cache:
         return path
 
     def prune(self,keep=()):
-        with self.lock:
+        """Explicit startup/reconciliation scan, never called per tile."""
+        with self.maintenance:
             return self._prune(keep)
 
     def _prune(self,keep=()):
-        protected={self.path(k) for k in keep}
         try:
             for d in (self.root.parent,self.root):
                 info=d.lstat()
@@ -195,10 +268,11 @@ class Cache:
                     return 0
         except FileNotFoundError:
             return 0
-        entries=[]
-        total=0
+        entries={}
         # Never traverse symlink directories or remove unrelated files.
         for directory,dirs,files in os.walk(self.root,followlinks=False):
+            if self.closed.is_set():
+                return self.total
             dirs[:]=[d for d in dirs if d.isascii() and d.isdecimal()
                      and not (Path(directory)/d).is_symlink()]
             for name in files:
@@ -213,28 +287,57 @@ class Cache:
                     info=p.lstat()
                     if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid():
                         continue
-                    total+=info.st_size
-                    entries.append((info.st_mtime,p,info.st_size))
+                    entries[p]=(info.st_mtime,info.st_size)
                 except (OSError,ValueError):
                     continue
-        # Prefer retaining the viewport, but the configured disk bound wins
-        # when even the protected set cannot fit.
-        for _,path,size in sorted(entries,key=lambda entry:(entry[1] in protected,entry[0])):
-            if total<=self.limit:
-                break
-            try:
-                path.unlink()
-                total-=size
-            except OSError:
-                pass
-        return total
+        with self.lock:
+            # Publication may have happened during the scan. Preserve it.
+            entries.update({p:v for p,v in self.entries.items() if p not in entries})
+            self.entries=entries
+            self.total=sum(size for _,size in entries.values())
+        return self.trim(keep)
+
+    def trim(self,keep=()):
+        protected={self.path(k) for k in keep}
+        with self.lock:
+            entries=sorted(self.entries.items(),key=lambda e:(e[0] in protected,e[1][0]))
+            for path,(_,size) in entries:
+                if self.total<=self.limit or self.closed.is_set():
+                    break
+                try:
+                    path.unlink()
+                    self.total-=size
+                    del self.entries[path]
+                    for directory in (path.parent,path.parent.parent):
+                        try:
+                            directory.rmdir()
+                        except OSError:
+                            pass
+                except OSError:
+                    pass
+            return self.total
+
+    def close(self):
+        self.closed.set()
 
     def tile(self,key,online,fetcher=fetch):
         cached,fresh=self.get(key)
-        if fresh or not online:
+        if fresh or not online or self.closed.is_set() or time.monotonic()<self.retry_after:
             return cached
         z,x,y=tile_key(key)
         try:
-            return self.put(key,fetcher(f"https://tile.openstreetmap.org/{z}/{x}/{y}.png",MAX_TILE))
-        except (OSError,ValueError,http.client.HTTPException):
+            data=fetcher(f"https://tile.openstreetmap.org/{z}/{x}/{y}.png",MAX_TILE)
+            if self.closed.is_set():
+                return cached
+            path=self.put(key,data)
+            with self.lock:
+                self.failures=0
+            return path
+        except (OSError,ValueError,http.client.HTTPException) as error:
+            with self.lock:
+                self.failures+=1
+                if getattr(error,"code",None)==429:
+                    self.retry_after=time.monotonic()+60
+                elif self.failures>=3:
+                    self.retry_after=time.monotonic()+min(60,2**min(self.failures,6))
             return cached

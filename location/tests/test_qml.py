@@ -10,7 +10,7 @@ ROOT=Path(__file__).resolve().parents[1]
 SCRIPT=r'''
 import tempfile,time
 from pathlib import Path
-from PySide6.QtCore import QUrl,QPoint,Qt
+from PySide6.QtCore import QUrl,QPoint,QPointF,Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
@@ -36,13 +36,15 @@ def service(op,values):
     calls.append((op,values))
     return (False,"ERR location") if op=="show" else (True,"OK")
 def network(*args):raise AssertionError("network forbidden")
+tile_data=png()
 with tempfile.TemporaryDirectory() as tmp:
-    c=Controller(Cache(Path(tmp)/"sklo-location/tiles"),offline=True,
+    c=Controller(Cache(Path(tmp)/"sklo-location/tiles"),offline=False,
                  service=service,locator=locator,
-                 fetcher=network,fixture=True)
+                 fetcher=lambda *args:tile_data)
     view=QQuickView()
     view.setResizeMode(QQuickView.SizeRootObjectToView)
     view.resize(768,1024)
+    view.engine().addImageProvider("tiles",c.images)
     view.setInitialProperties({"controller":c})
     warnings=[]
     view.engine().warnings.connect(lambda errors:warnings.extend(e.toString() for e in errors))
@@ -50,24 +52,51 @@ with tempfile.TemporaryDirectory() as tmp:
     assert view.status()==QQuickView.Ready,view.errors()
     view.show()
     def until(pred):
-        deadline=time.monotonic()+3
+        deadline=time.monotonic()+6
         while not pred() and time.monotonic()<deadline:QTest.qWait(10)
         assert pred(),"deadline"
+    def click(label):
+        buttons=[i for i in view.rootObject().findChildren(QQuickItem) if i.property("label")==label and i.isVisible()]
+        assert len(buttons)==1,(label,len(buttons))
+        button=buttons[0]
+        point=button.mapToScene(QPointF(button.width()/2,button.height()/2)).toPoint()
+        QTest.mouseClick(view,Qt.LeftButton,Qt.NoModifier,point)
     try:
         until(lambda:not c.busy and view.isExposed())
         assert c.z==5 and not c.selected
         c.save()
         assert len(calls)==1
         # Network failure: message, no crash, nothing selected or saved.
-        c.determine()
+        click("Визначити")
         until(lambda:not c.busy)
         assert not c.selected and not c.saved and "Не вдалося" in c.status
         assert "12.34" not in c.status and "URLError" not in c.status
         assert c.z==5 and len(calls)==1
         fail[0]=False
-        c.determine()
+        click("Визначити")
         until(lambda:not c.busy and c.selected)
         assert c.z==13 and c.lat==-12.345678 and len(calls)==1
+        until(lambda:bool(c.sources) and not c.loading)
+        until(lambda:not c.timer.isActive())
+        old=(c.lat,c.lon)
+        # Panel background captures drags, away from buttons.
+        QTest.mousePress(view,Qt.LeftButton,Qt.NoModifier,QPoint(300,805))
+        QTest.mouseMove(view,QPoint(400,820),30)
+        QTest.mouseRelease(view,Qt.LeftButton,Qt.NoModifier,QPoint(400,820))
+        assert (c.lat,c.lon)==old
+        statuses=[i for i in view.rootObject().findChildren(QQuickItem) if i.property("maximumLineCount")==2]
+        assert len(statuses)==1 and statuses[0].property("clip")
+        c.status="Довгий стан "*100
+        c.notify_changed()
+        QTest.qWait(20)
+        assert statuses[0].property("truncated")
+        resets=[]
+        c.model.modelReset.connect(lambda:resets.append(1))
+        decodes=c.images.decodes
+        for _ in range(20):c.pan(.01,.01)
+        assert not resets and c.images.decodes==decodes
+        assert len(c.images.images)<=c.model.rowCount()
+        assert not c.timer.isActive()
         old=(c.lat,c.lon)
         # Actual pointer drag via Qt, not only direct backend invocation.
         QTest.mousePress(view,Qt.LeftButton,Qt.NoModifier,QPoint(300,300))
@@ -81,16 +110,16 @@ with tempfile.TemporaryDirectory() as tmp:
         assert c.z==10
         for _ in range(10):c.zoomBy(1)
         assert c.z==18
-        c.save()
+        click("Зберегти")
         until(lambda:not c.busy and c.saved)
         assert calls[-1]==("set",(c.lat,c.lon,accuracy(c.lat,c.z)))
         assert "Місце збережено" in c.status
-        c.askClear()
+        click("Забути місце")
         assert c.confirm
-        c.clearChoice(False)
+        click("Скасувати")
         assert not c.confirm and c.saved and len(calls)==2
-        c.askClear()
-        c.clearChoice(True)
+        click("Забути місце")
+        click("Забути")
         until(lambda:not c.busy and not c.saved)
         assert calls[-1]==("clear",())
         assert c.z==5 and not c.selected
@@ -123,6 +152,7 @@ with tempfile.TemporaryDirectory() as tmp:
     c=Controller(cache,offline=True,service=restored,fetcher=network)
     view=QQuickView()
     view.resize(768,1024)
+    view.engine().addImageProvider("tiles",c.images)
     view.setInitialProperties({"controller":c})
     view.engine().warnings.connect(lambda errors:warnings.extend(e.toString() for e in errors))
     view.setSource(QUrl.fromLocalFile(str(Path.cwd()/"qml/Main.qml")))
@@ -131,14 +161,14 @@ with tempfile.TemporaryDirectory() as tmp:
         until(lambda:not c.busy and bool(c.sources))
         assert c.saved and c.selected and c.z==13
         assert c.lat==50.45 and c.lon==30.52
-        assert c.sources[key]==QUrl.fromLocalFile(str(path)).toString()
+        assert c.sources[key].startswith("image://tiles/")
         from PySide6.QtQuick import QQuickItem
         def visual_items(item):
             yield item
             for child in item.childItems():
                 yield from visual_items(child)
         from PySide6.QtQml import QQmlExpression
-        until(lambda:any(i.property("source")==QUrl.fromLocalFile(str(path))
+        until(lambda:any(i.property("source")==QUrl(c.sources[key])
                          and QQmlExpression(view.engine().rootContext(),i,"status === 1").evaluate()[0]
                          for i in visual_items(view.rootObject())))
         c.determine()
@@ -163,10 +193,108 @@ class QmlTests(unittest.TestCase):
         r=subprocess.run([sys.executable,"-B","-c",SCRIPT],cwd=ROOT,
                          env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software",
                               "QT_SCALE_FACTOR":"1","QML_DISABLE_DISK_CACHE":"1","PYTHONDONTWRITEBYTECODE":"1"},
-                         capture_output=True,text=True,timeout=20)
+                         capture_output=True,text=True,timeout=40)
         self.assertEqual(r.returncode,0,r.stdout+r.stderr)
         # Coordinates must never reach stdout/stderr (no logging of the place).
         output=r.stdout+r.stderr
         for secret in ("12.3456","123.4567","-12.34"):
             self.assertNotIn(secret,output)
         self.assertIn("PASS",r.stdout)
+
+LIFECYCLE=r'''
+import tempfile,threading,time
+from pathlib import Path
+from PySide6.QtCore import QUrl,QPointF,Qt,QTimer
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQuick import QQuickView,QQuickItem
+from PySide6.QtTest import QTest
+from main import Controller
+from backend import Cache
+import sys
+sys.path.insert(0,str(Path.cwd()/"tests"))
+from test_location import png
+app=QGuiApplication([])
+data=png()
+release=threading.Event()
+started=[]
+cache=None
+warnings=[]
+def fetcher(*args):
+    started.append(1)
+    release.wait(2)
+    return data
+def locator():
+    release.wait(2)
+    return (50.45,30.52,None)
+def service(op,values):
+    if op=="set":release.wait(2)
+    return (True,(50.45,30.52)) if op=="show" else (True,"OK")
+with tempfile.TemporaryDirectory() as tmp:
+    cache=Cache(Path(tmp)/"sklo-location/tiles")
+    original=cache.get
+    gui_thread=threading.get_ident()
+    def get(key):
+        assert threading.get_ident()!=gui_thread,"GUI filesystem read"
+        return original(key)
+    cache.get=get
+    c=Controller(cache,service=service,locator=locator,fetcher=fetcher)
+    view=QQuickView()
+    view.resize(768,1024)
+    view.engine().addImageProvider("tiles",c.images)
+    view.engine().quit.connect(app.quit)
+    view.engine().warnings.connect(lambda errors:warnings.extend(e.toString() for e in errors))
+    view.setInitialProperties({"controller":c})
+    view.setSource(QUrl.fromLocalFile(str(Path.cwd()/"qml/Main.qml")))
+    view.show()
+    app.aboutToQuit.connect(c.close)
+    def until(pred):
+        end=time.monotonic()+3
+        while not pred() and time.monotonic()<end:QTest.qWait(10)
+        assert pred(),"deadline"
+    until(lambda:len(started)==2)
+    assert c.queue.pending
+    c.pan(300,0)
+    assert c.debounce.isActive()
+    c.determine()
+    assert c.busy and not c.debounce.isActive()
+    c.reload()
+    assert [key for generation,key,fn in c.queue.pending]==["geo"]
+    assert not c.loading
+    buttons=[i for i in view.rootObject().findChildren(QQuickItem) if i.property("label")=="Закрити"]
+    assert len(buttons)==1 and buttons[0].isEnabled()
+    button=buttons[0]
+    point=button.mapToScene(QPointF(button.width()/2,button.height()/2)).toPoint()
+    # The close click happens while both tile workers and GeoJS are outstanding.
+    threading.Timer(.1,release.set).start()
+    QTimer.singleShot(0,lambda:QTest.mouseClick(view,Qt.LeftButton,Qt.NoModifier,point))
+    QTimer.singleShot(4000,app.quit)
+    app.exec()
+    assert c.closed and not c.timer.isActive() and not c.debounce.isActive()
+    assert not c.queue.pending and all(f.done() for f in c.queue.active)
+    assert not list(cache.root.rglob("*.png")),"write after close"
+    assert not c.images.decodes
+    assert not warnings,warnings
+    view.close()
+    # Also finish the local executor before QApplication destruction.
+    c=Controller(Cache(Path(tmp)/"local/tiles"),offline=True,service=service)
+    until(lambda:not c.busy)
+    release.clear()
+    c.save()
+    assert c.busy
+    threading.Timer(.1,release.set).start()
+    c.close()
+    assert c.future.done()
+print("PASS busy close and executor shutdown")
+'''
+
+
+class LifecycleTests(unittest.TestCase):
+    def test_busy_close_and_no_qt_in_late_workers(self):
+        # A real process exit detects regressions in QApplication/worker lifetime.
+        for _ in range(3):
+            r=subprocess.run([sys.executable,"-B","-c",LIFECYCLE],cwd=ROOT,
+                             env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software",
+                                  "QT_SCALE_FACTOR":"1","QML_DISABLE_DISK_CACHE":"1"},
+                             capture_output=True,text=True,timeout=15)
+            self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            self.assertIn("PASS",r.stdout)

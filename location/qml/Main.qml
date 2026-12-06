@@ -16,16 +16,18 @@ Item {
         anchors.fill: parent
         clip: true
         Repeater {
-            model: root.state.tiles
+            model: root.controller.tileModel
             Rectangle {
-                required property var modelData
-                x: modelData.x; y: modelData.y
+                required property real tileX
+                required property real tileY
+                required property string tileSource
+                x: tileX; y: tileY
                 width: 256; height: 256
                 color: "#D9E3E1"; border.color: "#C9D6D4"; border.width: 1
                 Image {
                     anchors.fill: parent
-                    source: modelData.source
-                    asynchronous: true; cache: false
+                    source: tileSource
+                    asynchronous: false; cache: false
                     fillMode: Image.Stretch
                 }
             }
@@ -68,6 +70,7 @@ Item {
     }
     Rectangle {
         id: panel
+        MouseArea { anchors.fill: parent; preventStealing: true }
         x: 16*root.unit; width: root.width-32*root.unit
         anchors.bottom: parent.bottom; anchors.bottomMargin: 16*root.unit
         height: 248*root.unit; radius: 24*root.unit
@@ -81,6 +84,7 @@ Item {
                 text: root.state.status + (root.state.tileError ? " · Не всі плитки доступні" : "")
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
+                maximumLineCount: 2; elide: Text.ElideRight; clip: true
                 font.family: "Liberation Sans"; font.pixelSize: 17*root.unit; color: "#49596B"
             }
             Row {
@@ -91,7 +95,7 @@ Item {
             Row {
                 width: parent.width; spacing: 10*root.unit
                 ActionButton { width: (parent.width-parent.spacing)/2; height: 53*root.unit; label: "Забути місце"; size: 20*root.unit; enabled: root.state.saved && !root.state.busy; onClicked: root.controller.askClear() }
-                ActionButton { width: (parent.width-parent.spacing)/2; height: 53*root.unit; label: "Закрити"; size: 20*root.unit; enabled: !root.state.busy; onClicked: Qt.quit() }
+                ActionButton { width: (parent.width-parent.spacing)/2; height: 53*root.unit; label: "Закрити"; size: 20*root.unit; onClicked: { root.controller.close(); Qt.quit() } }
             }
         }
     }

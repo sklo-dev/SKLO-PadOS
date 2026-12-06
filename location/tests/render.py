@@ -65,11 +65,12 @@ def main():
         cache=Cache(Path(tmp)/"sklo-location/tiles")
         fixture(cache,48,20,5)
         fixture(cache,50.4501,30.5234,13)
-        controller=Controller(cache,offline=True,fixture=True,service=service,
+        controller=Controller(cache,offline=False,service=service,
                               locator=lambda:(50.4501,30.5234,25),fetcher=forbidden)
         view=QQuickView()
         view.setResizeMode(QQuickView.SizeRootObjectToView)
         view.resize(768,1024)
+        view.engine().addImageProvider("tiles",controller.images)
         view.setInitialProperties({"controller":controller})
         warnings=[]
         view.engine().warnings.connect(lambda errors:warnings.extend(e.toString() for e in errors))
@@ -79,7 +80,8 @@ def main():
         def capture(name):
             controller.debounce.stop()
             controller.reload()
-            QTest.qWait(250)
+            until(lambda:not controller.loading)
+            QTest.qWait(100)
             image=view.grabWindow()
             assert (image.width(),image.height())==(1536,2048)
             assert image.save(str(args.output/name))

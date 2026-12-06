@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Single-use location setup application. Qt UI never performs blocking I/O."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
-import math
 import os
 import sys
 
@@ -18,6 +17,7 @@ from PySide6.QtQuick import QQuickView
 from backend import Cache, cli, locate
 from mercator import world, geographic, tiles, accuracy, LIMIT
 from queueing import RequestQueue
+from tilemodel import TileImages, TileModel
 
 HERE=Path(__file__).resolve().parent
 
@@ -26,19 +26,17 @@ class Controller(QObject):
     changed=Signal()
 
     def __init__(self, cache=None, offline=False, service=cli, locator=locate,
-                 fetcher=None, fixture=False):
+                 fetcher=None):
         super().__init__()
         self.cache=cache if cache is not None else Cache()
         self.offline=offline
         self.service=service
         self.locator=locator
         self.fetcher=fetcher
-        self.fixture=fixture
         self.lat,self.lon,self.z=48.0,20.0,5
         self.width,self.height=768,1024
         # Only this setup application requests map tiles, never other
         # consumers of stored location. --offline disables all requests.
-        self.online=not offline
         self.tile_error=False
         self.saved=False
         self.selected=False
@@ -46,7 +44,8 @@ class Controller(QObject):
         self.loading=False
         self.confirm=False
         self.status="Натисніть «Визначити»"
-        self.model=[]
+        self.model=TileModel()
+        self.images=TileImages()
         self.sources={}
         self.queue=RequestQueue()
         self.local=ThreadPoolExecutor(max_workers=1)
@@ -56,7 +55,6 @@ class Controller(QObject):
         self.timer=QTimer(self)
         self.timer.setInterval(50)
         self.timer.timeout.connect(self.collect)
-        self.timer.start()
         self.debounce=QTimer(self)
         self.debounce.setSingleShot(True)
         self.debounce.setInterval(180)
@@ -68,7 +66,7 @@ class Controller(QObject):
         return dict(lat=f"{self.lat:.5f}",lon=f"{self.lon:.5f}",zoom=self.z,
                     busy=self.busy,loading=self.loading,confirm=self.confirm,
                     saved=self.saved,selected=self.selected,status=self.status,
-                    tileError=self.tile_error,tiles=self.model)
+                    tileError=self.tile_error)
 
     def notify_changed(self):
         self.changed.emit()
@@ -80,41 +78,57 @@ class Controller(QObject):
         self.width,self.height=w,h
         self.refresh()
 
+    @Property(QObject,constant=True)
+    def tileModel(self):
+        return self.model
+
     def layout(self):
-        self.model=[dict(x=t["x"],y=t["y"],key="/".join(map(str,t["key"])),
-                         source=self.sources.get(t["key"],""))
-                    for t in tiles(self.lat,self.lon,self.z,self.width,self.height)]
+        self.model.update([dict(x=t["x"],y=t["y"],key=t["key"],
+                               source=self.sources.get(t["key"],""))
+                           for t in tiles(self.lat,self.lon,self.z,self.width,self.height)])
+
+    def wake(self):
+        if not self.closed and not self.timer.isActive() and (self.future is not None or self.queue.pending or self.queue.active):
+            self.timer.start()
 
     def refresh(self):
         keys={t["key"] for t in tiles(self.lat,self.lon,self.z,self.width,self.height)}
+        previous={row["key"] for row in self.model.rows}
         self.sources={k:v for k,v in self.sources.items() if k in keys}
-        self.queue.replace([])
+        self.images.retain(keys)
+        self.cache.keep=keys
+        if keys!=previous:
+            self.queue.replace([])
         self.layout()
-        self.loading=False
-        self.tile_error=False
-        self.debounce.start()
+        self.loading=bool(self.queue.pending or self.queue.active)
+        if keys!=previous:
+            self.tile_error=False
+            self.debounce.start()
+        self.wake()
         self.notify_changed()
 
     def reload(self):
+        if self.busy or self.closed:
+            return
         jobs=[]
-        keep=[]
         for tile in tiles(self.lat,self.lon,self.z,self.width,self.height):
             key=tile["key"]
-            keep.append(key)
-            cached,fresh=self.cache.get(key)
-            if cached:
-                self.sources[key]=QUrl.fromLocalFile(str(cached)).toString()
-            if key not in [k for k,_ in jobs] and not fresh and self.online and not self.offline:
-                def load(key=key):
-                    if self.fetcher is None:
-                        return self.cache.tile(key,True)
-                    return self.cache.tile(key,True,self.fetcher)
-                jobs.append((key,load))
+            def load(key=key):
+                if self.closed:
+                    return None
+                if self.fetcher is None:
+                    path=self.cache.tile(key,not self.offline)
+                else:
+                    path=self.cache.tile(key,not self.offline,self.fetcher)
+                if path is None or self.closed:
+                    return None
+                # Filesystem and encoded bytes stay in a worker. Qt stays in GUI.
+                return path.read_bytes()
+            jobs.append((key,load))
         self.queue.replace(jobs)
         self.loading=bool(jobs)
-        self.layout()
+        self.wake()
         self.notify_changed()
-        # Pruning is deferred until the current batch has completed.
 
     @Slot(float,float)
     def pan(self,dx,dy):
@@ -137,13 +151,17 @@ class Controller(QObject):
     def determine(self):
         if self.busy or self.confirm:
             return
-        if self.offline and not self.fixture:
+        if self.offline:
             self.status="Мережу вимкнено"
             self.notify_changed()
             return
+        self.debounce.stop()
+        self.queue.replace([])
+        self.loading=False
         self.busy=True
         self.status="Визначення району за IP…"
         self.queue.priority("geo",self.locator)
+        self.wake()
         self.notify_changed()
 
     def local_call(self,op,values=()):
@@ -151,7 +169,14 @@ class Controller(QObject):
             return
         self.operation=op
         self.busy=True
-        self.future=self.local.submit(self.service,op,values)
+        def operation():
+            if op=="show":
+                self.cache.prune()
+            if self.closed:
+                return False,"ERR location"
+            return self.service(op,values)
+        self.future=self.local.submit(operation)
+        self.wake()
         self.notify_changed()
 
     @Slot()
@@ -199,6 +224,7 @@ class Controller(QObject):
                 else:
                     self.status="Натисніть «Визначити»" if value=="ERR location" else str(value)
                 self.refresh()
+                self.debounce.start()
             elif op=="set":
                 self.saved=self.saved or ok
                 self.status="Місце збережено (для програм — приблизно, ~1 км)" if ok else str(value)
@@ -221,29 +247,27 @@ class Controller(QObject):
                     self.lon=lon
                     self.z=13
                     self.selected=True
-                    self.online=True
                     self.status="Перемістіть мапу під міткою та натисніть «Зберегти»"
                     if acc is not None:
                         self.status=f"Район за IP (≈ {acc:g} км). Уточніть мітку."
                     self.refresh()
                 dirty=True
-            elif key=="prune":
-                if error:
-                    self.tile_error=True
-                    dirty=True
             elif key in {t["key"] for t in tiles(self.lat,self.lon,self.z,self.width,self.height)}:
                 if value is not None and not error:
-                    self.sources[key]=QUrl.fromLocalFile(str(value)).toString()
+                    source=self.images.publish(key,value)
+                    if source:
+                        self.sources[key]=source
+                    else:
+                        self.tile_error=True
                 else:
                     self.tile_error=True
                 dirty=True
         pending=bool(self.queue.pending or self.queue.active)
         if self.loading and not pending:
             self.loading=False
-            # Run a single cache trim on the same bounded worker pool.
-            # No additional network request; errors are separate from save status.
-            self.queue.priority("prune", lambda keep=tuple(self.sources): self.cache.prune(keep))
             dirty=True
+        if not pending and self.future is None:
+            self.timer.stop()
         if dirty:
             self.layout()
             self.notify_changed()
@@ -255,8 +279,18 @@ class Controller(QObject):
         self.closed=True
         self.timer.stop()
         self.debounce.stop()
+        self.cache.close()
         self.queue.close()
         self.local.shutdown(wait=False,cancel_futures=True)
+        futures=list(self.queue.active)
+        if self.future is not None:
+            futures.append(self.future)
+        # Built-in HTTP and CLI calls have 10 s deadlines. Keep QApplication
+        # alive until they finish, with a bound even for injected/stuck services.
+        wait(futures,timeout=11)
+        if all(f.done() for f in futures):
+            self.queue.executor.shutdown(wait=True,cancel_futures=True)
+            self.local.shutdown(wait=True,cancel_futures=True)
 
 
 def main():
@@ -270,6 +304,7 @@ def main():
     view.setResizeMode(QQuickView.SizeRootObjectToView)
     view.setFlags(Qt.FramelessWindowHint)
     view.setTitle("Місцезнаходження")
+    view.engine().addImageProvider("tiles",controller.images)
     view.engine().quit.connect(app.quit)
     view.setInitialProperties({"controller":controller})
     view.setSource(QUrl.fromLocalFile(str(HERE/"qml/Main.qml")))
