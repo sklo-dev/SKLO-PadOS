@@ -7,12 +7,12 @@
     <path d="M45 19l7 5 7-5" />
     <path d="M319 18h4l5-4v16l-5-4h-4z M333 19l7 7 M340 19l-7 7" />
     <path d="M351 13v20l7-6-12-10 M351 13l7 6-12 10" />
-    <path d="M367 19q10-9 20 0 M371 23q6-5 12 0 M375 27q2-2 4 0" />
+    <path d="M366.393398 19.393398 A15 15 0 0 1 387.606602 19.393398 M369.928932 22.928932 A10 10 0 0 1 384.071068 22.928932 M373.464466 26.464466 A5 5 0 0 1 380.535534 26.464466" />
     <circle cx="377" cy="30" r="0.7" fill="#E4EEEE" />
     <rect x="394" y="15" width="34" height="17" rx="4" fill="none" />
-    <path d="M431 21v5" />
+    <path d="M430.7 21v5" />
     <path d="M448 12h6l1 4 3 2 4-1 3 5-3 3v3l3 3-3 5-4-1-3 2-1 4h-6l-1-4-3-2-4 1-3-5 3-3v-3l-3-3 3-5 4 1 3-2z" transform="translate(0 -3) translate(451 23) scale(.8) translate(-451 -23)" fill="#B6C8CE" stroke="none" />
     <circle cx="451" cy="22.5" r="5.1" fill="#10222F" stroke="none" />
   </g>
-  <rect x="396" y="17" width="25" height="13" rx="2" fill="#BDE4D9" />
+  <rect x="395.85" y="16.85" width="30.3" height="13.3" rx="2.15" fill="#BDE4D9" />
   </svg>
