@@ -9,7 +9,7 @@ QtObject {
     property real blend: 0
     property bool initialized: false
     property bool preparing: false
-    property real deadline: 0
+    property int preparationTicks: 0
     property bool stableDay: false
     Component.onCompleted: {
         blend = day ? 1 : 0
@@ -26,7 +26,7 @@ QtObject {
             return
         }
         preparing = true
-        deadline = Date.now() + 10000
+        preparationTicks = 0
     }
     function assetsReady(item) {
         if (!item || !item.visible) return true
@@ -35,24 +35,40 @@ QtObject {
             if (!assetsReady(item.children[i])) return false
         return true
     }
+    function assetsFailed(item) {
+        if (!item || !item.visible) return false
+        if (item.objectName === "svgAsset" && item.failed) return true
+        for (let i=0; i<item.children.length; ++i)
+            if (assetsFailed(item.children[i])) return true
+        return false
+    }
+    function cancelPreparation() {
+        console.warn("Тон: ресурс не готовий; збережено попередню палітру")
+        blend = stableDay ? 1 : 0
+        preparing = false
+    }
+    function preparationStep() {
+        if (!preparing) return
+        preparationTicks += 1
+        if (assetsFailed(sceneRoot)) {
+            cancelPreparation()
+        } else if (assetsReady(sceneRoot)) {
+            fade.from = blend
+            fade.to = day ? 1 : 0
+            // Hold both sources until the animation starts.
+            fade.start()
+            preparing = false
+        } else if (preparationTicks >= 625) {
+            cancelPreparation()
+        }
+    }
     property Timer waitForAssets: Timer {
         interval: 16
         repeat: true
         running: theme.preparing
-        onTriggered: {
-            if (theme.assetsReady(theme.sceneRoot)) {
-                fade.from = theme.blend
-                fade.to = theme.day ? 1 : 0
-                // Start animation while both sources are still held.
-                fade.start()
-                theme.preparing = false
-            } else if (Date.now() >= theme.deadline) {
-                console.warn("Тон: ресурс не готовий; збережено попередню палітру")
-                theme.blend = theme.stableDay ? 1 : 0
-                theme.preparing = false
-            }
-        }
+        onTriggered: theme.preparationStep()
     }
+
     property NumberAnimation fade: NumberAnimation {
         target: theme; property: "blend"; duration: 600; easing.type: Easing.InOutQuad
         onFinished: theme.stableDay = theme.day

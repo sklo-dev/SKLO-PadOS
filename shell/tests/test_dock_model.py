@@ -85,7 +85,7 @@ class ObservationTests(unittest.TestCase):
         f=Fixture([tree()])
         f.launcher.opening_s=0
         self.assertFalse(f.launcher.launch(TERM))
-        f.now=90  # still-running child; no eight-second/30-second limit
+        f.now=59  # late window inside the bounded 60-second intent
         f.trees=[tree((42,"qterminal"))]
         order=RunningOrder(["qterminal"])
         self.assertEqual(f.launcher.observe(order),["qterminal"])
@@ -107,6 +107,44 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(f.launcher.observe(RunningOrder(["qterminal"])),["qterminal"])
         self.assertTrue(f.commands[-1].endswith("[con_id=42] focus"))
         self.assertEqual(f.calls[-1][0],"dbus-send")
+
+    def test_pending_crash_limit_and_failed_placement(self):
+        for code in (None, 0, 7):
+            for mapped in (False, True):
+                with self.subTest(code=code,mapped=mapped):
+                    f=Fixture([tree()]);f.launcher.opening_s=0
+                    f.launcher.launch(TERM)
+                    f.child.poll.return_value=code
+                    if mapped:
+                        f.trees=[tree((42,"qterminal"))]
+                        f.fail="command"
+                    f.now=59
+                    f.launcher.observe(RunningOrder(["qterminal"]))
+                    if code in (None, 0):
+                        self.assertIn("qterminal",f.launcher.pending)
+                    f.now=60
+                    before=len(f.commands)
+                    f.launcher.observe(RunningOrder(["qterminal"]))
+                    f.launcher.observe(RunningOrder(["qterminal"]))
+                    self.assertEqual(len(f.commands),before)
+                    self.assertFalse(f.launcher.pending)
+                    self.assertFalse(f.launcher.pending_apps)
+                    self.assertTrue(any("очікування вікна завершено" in m for m in f.logs))
+
+    def test_expiry_during_ipc_outage(self):
+        f=Fixture([tree()]);f.launcher.opening_s=0
+        f.launcher.launch(TERM)
+        f.now=60;f.fail="ipc"
+        f.launcher.observe(RunningOrder(["qterminal"]))
+        self.assertFalse(f.launcher.pending)
+
+    def test_own_pid_never_matches_dock_focus_or_placement(self):
+        import os
+        f=Fixture([tree((42,"qterminal"))])
+        f.trees[0]["nodes"][0]["floating_nodes"][0]["pid"]=os.getpid()
+        self.assertEqual(f.launcher.observe(RunningOrder(["qterminal"])),[])
+        self.assertFalse(f.launcher.focus_existing(TERM))
+        self.assertFalse(f.commands)
 
     def test_manual_window_not_moved_and_stale_extra_not_spawned(self):
         f=Fixture([tree((51,"pcmanfm-qt")),tree()])

@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Exercise the wire protocol with real local socket pairs, never swaymsg."""
+import json
+import os
+import socket
+import struct
+import threading
+import unittest
+from unittest.mock import patch
+from sway_ipc import request, GET_TREE, RUN_COMMAND
+
+
+class IpcTests(unittest.TestCase):
+    def exchange(self, kind, payload, response, header=None):
+        client, server = socket.socketpair()
+        server.settimeout(3)
+        seen=[]
+        def serve():
+            with server:
+                data=bytearray()
+                while len(data)<14:
+                    data.extend(server.recv(14-len(data)))
+                magic,size,message_type=struct.unpack('<6sII',data)
+                body=bytearray()
+                while len(body)<size:
+                    body.extend(server.recv(size-len(body)))
+                seen.append((magic,message_type,body.decode()))
+                body=json.dumps(response).encode()
+                packet=(header if header is not None else struct.pack('<6sII',b'i3-ipc',len(body),kind))+body
+                for byte in packet:
+                    try:
+                        server.sendall(bytes([byte]))
+                    except BrokenPipeError:
+                        break
+        thread=threading.Thread(target=serve)
+        thread.start()
+        # Keep actual send/recv/settimeout; only replace path connection.
+        class Connected:
+            def __enter__(self): return self
+            def __exit__(self,*args): client.close()
+            def connect(self,path): self.path=path
+            def __getattr__(self,name): return getattr(client,name)
+        try:
+            with patch.dict(os.environ,SWAYSOCK='/fixture/sway.sock'), patch('sway_ipc.socket.socket',return_value=Connected()):
+                result=request(kind,payload)
+        finally:
+            client.close()
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(seen,[(b'i3-ipc',kind,payload)])
+        return result
+
+    def test_fragmented_tree_and_utf8_command(self):
+        tree={'type':'root','nodes':[]}
+        self.assertEqual(self.exchange(GET_TREE,'',tree),tree)
+        result=[{'success':True}]
+        self.assertEqual(self.exchange(RUN_COMMAND,'workspace "дім"',result),result)
+
+    def test_invalid_magic_type_size_and_json(self):
+        for magic,size,kind in ((b'badipc',2,4),(b'i3-ipc',2,0),(b'i3-ipc',33*1024*1024,4)):
+            with self.subTest(magic=magic,size=size,kind=kind), self.assertRaises(ValueError):
+                self.exchange(GET_TREE,'',{},struct.pack('<6sII',magic,size,kind))
+
+    def test_missing_socket_closed_reply_and_timeout(self):
+        with patch.dict(os.environ,{},clear=True), self.assertRaises(OSError):
+            request(GET_TREE)
+        with patch.dict(os.environ,SWAYSOCK='/nonexistent/sklo-sway'), self.assertRaises(OSError):
+            request(GET_TREE)
+        from sway_ipc import _receive
+        a,b=socket.socketpair()
+        try:
+            b.close()
+            import time
+            with self.assertRaises(OSError): _receive(a,14,time.monotonic()+2)
+        finally: a.close()
+        # Verify the real two-second socket deadline on a silent peer.
+        a,b=socket.socketpair()
+        try:
+            start=time.monotonic()
+            with self.assertRaises(TimeoutError): _receive(a,14,start+2)
+            self.assertLess(time.monotonic()-start,2.5)
+        finally: a.close();b.close()

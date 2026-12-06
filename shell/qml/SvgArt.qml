@@ -17,13 +17,16 @@ Item {
     readonly property bool sharedSmall: !themed && (artwork === "app-outline" || artwork === "dock-outline")
     readonly property bool ready: (!loadNight || nightImage.status === Image.Ready) &&
                                   (!loadDay || dayImage.status === Image.Ready)
+    readonly property bool failed: themed && (theme.day ? dayImage.status === Image.Error
+                                                      : nightImage.status === Image.Error)
+    onFailedChanged: if (failed && theme.preparing) theme.cancelPreparation()
     readonly property size rasterSize: Qt.size(Math.max(1, Math.ceil(width * renderScale)),
                                                 Math.max(1, Math.ceil(height * renderScale)))
     Image {
         id: nightImage
         objectName: "nightRaster"
         anchors.fill: parent
-        asynchronous: art.themed && art.theme.preparing && !art.theme.day
+        asynchronous: art.themed && art.theme.animate
         source: art.loadNight ? Qt.resolvedUrl("../icons/" + art.artwork + ".svg") : ""
         cache: art.sharedSmall
         sourceSize: art.rasterSize
@@ -36,7 +39,7 @@ Item {
         id: dayImage
         objectName: "dayRaster"
         anchors.fill: parent
-        asynchronous: art.themed && art.theme.preparing && art.theme.day
+        asynchronous: art.themed && art.theme.animate
         source: art.loadDay ? Qt.resolvedUrl("../icons/" + art.artwork + "-day.svg") : ""
         cache: false
         sourceSize: art.rasterSize

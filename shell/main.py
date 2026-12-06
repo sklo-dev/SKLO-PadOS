@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Native QML shell, step 3a: live data and configured application launch."""
+"""Native QML shell, step 3б-1: live data, Dock observation and configured launch."""
 
 from __future__ import annotations
 
@@ -210,11 +210,10 @@ def parser():
 
 
 class LaunchRequests:
-    """GUI-thread requests; serialize child access without losing taps to reap."""
+    """GUI-thread requests; serialize child access without losing taps to observation."""
     def __init__(self, launcher, executor, programs):
         self.launcher, self.executor, self.programs = launcher, executor, programs
         self.launch_future = None
-        self.reap_future = None
 
     def launch_requested(self, app_id):
         self.request(app_id, self.launcher.launch)
@@ -235,12 +234,6 @@ class LaunchRequests:
     def finished(future):
         if not future.cancelled() and future.exception() is not None:
             print("Помилка запуску: внутрішня помилка", file=sys.stderr)
-
-    def reap_idle(self):
-        if (self.launch_future is None or self.launch_future.done()) and (
-                self.reap_future is None or self.reap_future.done()) and self.launcher.children:
-            self.reap_future = self.executor.submit(self.launcher.reap)
-            self.reap_future.add_done_callback(self.finished)
 
 
 def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
@@ -336,34 +329,19 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
             root.launchRequested.connect(requests.launch_requested)
             root.focusRequested.connect(requests.focus_requested)
             order = RunningOrder(programs)
-            snapshot = None
+            from window_observer import WindowObserver
             previous_ids = []
 
-            def observe():
-                return launcher.observe(order)
+            def received_windows(ids):
+                nonlocal previous_ids
+                if ids is not None and ids != previous_ids:
+                    previous_ids = ids
+                    root.setProperty("dockModel", dock_entries(config, ids))
 
-            def collect_windows():
-                nonlocal snapshot, previous_ids
-                if snapshot is not None:
-                    if not snapshot.done():
-                        return
-                    try:
-                        ids = snapshot.result()
-                        if ids is not None and ids != previous_ids:
-                            previous_ids = ids
-                            root.setProperty("dockModel", dock_entries(config, ids))
-                    except Exception:
-                        print("Помилка спостереження: внутрішня помилка", file=sys.stderr)
-                    snapshot = None
-                if requests.launch_future is None or requests.launch_future.done():
-                    snapshot = executor.submit(observe)
-
-            windows_timer = QTimer(view)
-            windows_timer.setInterval(2000)
-            windows_timer.timeout.connect(collect_windows)
-            windows_timer.start()
-            collect_windows()
-            timers.append(windows_timer)
+            observer = WindowObserver(launcher, executor, requests, order, view)
+            observer.result.connect(received_windows)
+            app.aboutToQuit.connect(observer.stop)
+            observer.start()
 
         # Single-shot aligned to the next wall-clock second; a minute
         # rollover and system clock change are reflected without accumulation.
@@ -394,6 +372,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
         finally:
             poller.stop()
             if executor is not None:
+                observer.stop()
                 launcher.stop()
                 executor.shutdown(wait=True, cancel_futures=True)
 

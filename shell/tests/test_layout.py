@@ -12,7 +12,7 @@ SCRIPT=r'''
 import copy
 import time
 from PySide6.QtCore import QPointF,QPoint,QUrl,QObject,Qt
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication,QFontMetricsF
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
 from main import HERE,load_config
@@ -206,6 +206,25 @@ def check_rasters(tone):
     assert count>10,count
 
 check_rasters("night")
+assert len(named("backgroundLayer"))==1
+# The raster decoding policy is stable before preparation and during animation.
+assert all(not o.property("asynchronous") for asset in named("svgAsset")
+           for o in asset.findChildren(QObject) if o.objectName() in ("nightRaster","dayRaster"))
+# Render a two-digit calendar date and verify it ends before the month.
+root.setProperty("live",{**live,"today":{"day":"31","month":"Грудень","weekday":"Четвер"}})
+wait_ready()
+labels=[o for o in items(root) if o.property("text")=="31"]
+assert len(labels)==1 and labels[0].property("logicalSize")==32
+label=labels[0]
+bounds=QFontMetricsF(label.property("font")).tightBoundingRect("31")
+right=label.property("x")+bounds.right()*label.property("scale")
+month=next(o for o in items(root) if o.property("text")=="Грудень")
+assert right<month.property("x"),(right,month.property("x"))
+image=view.grabWindow()
+assert not image.isNull()
+# Calendar ink must actually be rendered in the two-digit day region.
+assert any(image.pixelColor(x,y).lightnessF()>.6 for x in range(263,300) for y in range(209,233))
+root.setProperty("live",live)
 assert not any(o.property("artwork")=="background" for o in named("svgAsset"))
 assert len(named("nativeBackground"))==1
 assert all(o.property("source").isEmpty() for item in named("appTile")
@@ -213,6 +232,8 @@ assert all(o.property("source").isEmpty() for item in named("appTile")
 outlines=[o for o in named("svgAsset") if o.property("artwork") in ("app-outline","dock-outline")]
 assert outlines and all(o.findChild(QObject,"nightRaster").property("cache") for o in outlines)
 root.setProperty("animate",True)
+assert all(o.property("asynchronous") for asset in named("svgAsset") if asset.property("themed")
+           for o in asset.findChildren(QObject) if o.objectName() in ("nightRaster","dayRaster"))
 root.setProperty("live",{**live,"tone":"day"})
 theme=next(o for o in root.findChildren(QObject) if o.metaObject().indexOfProperty("nightPalette")>=0)
 def wait_blend(predicate):
@@ -222,6 +243,7 @@ def wait_blend(predicate):
     assert predicate(theme.property("blend")),theme.property("blend")
 wait_blend(lambda b: 0<b<1)
 assert 0<theme.property("blend")<1,theme.property("blend")
+assert len(named("backgroundLayer"))==2
 # At first nonzero blend every visible themed source is ready.
 for asset in named("svgAsset"):
     if asset.property("themed") and asset.isVisible():
@@ -232,6 +254,7 @@ wait_blend(lambda b: b==1)
 wait_ready()
 wait_until(lambda: not theme.property("preparing"))
 assert theme.property("blend")==1
+assert len(named("backgroundLayer"))==1
 check_rasters("day")
 screen("apps")
 check_rasters("day")
