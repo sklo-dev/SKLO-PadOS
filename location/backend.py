@@ -1,0 +1,240 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Bounded local cache and network/CLI operations. No coordinate logging."""
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+from mercator import coordinates
+
+UA = "SKLO-PadOS-location/1.0 (+https://github.com/sklo-dev/SKLO-PadOS)"
+GEO = "https://get.geojs.io/v1/ip/geo.json"
+CLI = "/usr/local/bin/sklo-location"
+WEEK = 7*86400
+MAX_TILE = 1024*1024
+ERRORS = {"peer","size","json","range","io","timeout","busy","protocol","location"}
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def fetch(url, limit, opener=None):
+    req=urllib.request.Request(url,headers={"User-Agent":UA})
+    opener=opener or urllib.request.build_opener(NoRedirect())
+    deadline=time.monotonic()+10
+    with opener.open(req,timeout=10) as response:
+        chunks=bytearray()
+        while True:
+            if time.monotonic()>=deadline:
+                raise TimeoutError
+            # read1 avoids waiting to fill a large buffer across many packets.
+            part=response.read1(min(65536,limit+1-len(chunks)))
+            if not part:
+                return bytes(chunks)
+            chunks.extend(part)
+            if len(chunks)>limit:
+                raise ValueError("response size")
+
+
+def parse_geo(data):
+    obj=json.loads(data)
+    if not isinstance(obj,dict):
+        raise ValueError("geo")
+    def number(key):
+        value=obj[key]
+        if type(value) not in (str,int,float):
+            raise ValueError("geo")
+        value=float(value)
+        if not math.isfinite(value):
+            raise ValueError("geo")
+        return value
+    lat,lon=coordinates(number("latitude"),number("longitude"))
+    acc=number("accuracy") if obj.get("accuracy") is not None else None
+    if acc is not None and acc<0:
+        raise ValueError("geo")
+    return lat,lon,acc
+
+
+def locate(fetcher=fetch):
+    return parse_geo(fetcher(GEO,65536))
+
+
+def cli(op, values=(), run=subprocess.run):
+    args=[CLI,op]
+    if op=="set":
+        lat,lon,acc=values
+        coordinates(lat,lon)
+        if not 1<=acc<=100000:
+            raise ValueError("accuracy")
+        args += ["--acc",str(acc),"--",format(lat,".12f"),format(lon,".12f")]
+    elif op not in ("clear","show"):
+        raise ValueError("operation")
+    try:
+        result=run(args, capture_output=True,text=True,timeout=10,check=False,shell=False)
+    except FileNotFoundError:
+        return False,"служба місця недоступна"
+    except subprocess.TimeoutExpired:
+        return False,"Час очікування служби вичерпано; стан запису невідомий"
+    except (OSError,UnicodeError):
+        return False,"Помилка служби місця"
+    if result.returncode==0:
+        if op=="show":
+            try:
+                obj=json.loads(result.stdout)
+                if type(obj.get("lat")) not in (int,float) or type(obj.get("lon")) not in (int,float):
+                    raise ValueError
+                return True,coordinates(obj["lat"],obj["lon"])
+            except (ValueError,TypeError,KeyError,AttributeError):
+                return False,"ERR location"
+        if result.stdout.strip()=="OK":
+            return True,"OK"
+        return False,"ERR protocol"
+    if result.returncode==2:
+        return False,"служба місця недоступна"
+    err=result.stderr.strip()
+    if err in {"ERR "+e for e in ERRORS}:
+        return False,err
+    return False,"ERR protocol"
+
+
+def tile_key(key):
+    if (len(key)!=3 or any(type(i) is not int for i in key)
+            or not 5<=key[0]<=18 or not all(0<=i<2**key[0] for i in key[1:])):
+        raise ValueError("tile")
+    return key
+
+
+class Cache:
+    """Only numeric paths; private directories and atomic PNG files."""
+    def __init__(self,root=None,limit=50*1024*1024,clock=time.time):
+        self.root=Path(root) if root is not None else Path.home()/".cache/sklo-location/tiles"
+        self.limit=limit
+        self.clock=clock
+        self.lock=threading.RLock()
+
+    def path(self,key):
+        z,x,y=tile_key(key)
+        return self.root/str(z)/str(x)/(str(y)+".png")
+
+    def private(self,path):
+        path.mkdir(mode=0o700,exist_ok=True)
+        s=path.lstat()
+        if not stat.S_ISDIR(s.st_mode) or s.st_uid!=os.getuid() or stat.S_IMODE(s.st_mode)!=0o700:
+            raise OSError("cache directory")
+
+    def ensure(self,path):
+        self.root.parent.parent.mkdir(parents=True,exist_ok=True)
+        for directory in (self.root.parent,self.root,path.parent.parent,path.parent):
+            self.private(directory)
+
+    def get(self,key):
+        path=self.path(key)
+        try:
+            # Do not follow symlinks in application-owned directories.
+            for d in (self.root.parent,self.root,path.parent.parent,path.parent):
+                info=d.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:
+                    return None,False
+            info=path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or not 0<info.st_size<=MAX_TILE:
+                return None,False
+            return path,self.clock()-info.st_mtime<WEEK
+        except OSError:
+            return None,False
+
+    def put(self,key,data):
+        # Two network workers share this cache. Serialize publication and trim
+        # so continuous pan/zoom cannot postpone the size limit indefinitely.
+        with self.lock:
+            path=self._put(key,data)
+            self.prune(keep=[key] if len(data)<=self.limit else [])
+            return path if path.exists() else None
+
+    def _put(self,key,data):
+        from PySide6.QtGui import QImage
+        # Reject malformed and oversized PNG dimensions before decode.
+        if (len(data)>MAX_TILE or len(data)<33 or data[:8]!=b"\x89PNG\r\n\x1a\n"
+                or data[12:16]!=b"IHDR" or data[16:24]!=b"\x00\x00\x01\x00"*2):
+            raise ValueError("tile image")
+        image=QImage.fromData(data,"PNG")
+        if image.isNull() or image.width()!=256 or image.height()!=256:
+            raise ValueError("tile image")
+        path=self.path(key)
+        self.ensure(path)
+        fd,tmp=tempfile.mkstemp(dir=path.parent,prefix=".tile-")
+        try:
+            with os.fdopen(fd,"wb") as stream:
+                os.fchmod(stream.fileno(),0o600)
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp,path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        return path
+
+    def prune(self,keep=()):
+        with self.lock:
+            return self._prune(keep)
+
+    def _prune(self,keep=()):
+        protected={self.path(k) for k in keep}
+        try:
+            for d in (self.root.parent,self.root):
+                info=d.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:
+                    return 0
+        except FileNotFoundError:
+            return 0
+        entries=[]
+        total=0
+        # Never traverse symlink directories or remove unrelated files.
+        for directory,dirs,files in os.walk(self.root,followlinks=False):
+            dirs[:]=[d for d in dirs if d.isascii() and d.isdecimal()
+                     and not (Path(directory)/d).is_symlink()]
+            for name in files:
+                p=Path(directory)/name
+                try:
+                    parts=p.relative_to(self.root).parts
+                    if len(parts)!=3 or p.suffix!=".png":
+                        continue
+                    key=tuple(int(x) for x in (*parts[:2],p.stem))
+                    if self.path(key)!=p:
+                        continue
+                    info=p.lstat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid():
+                        continue
+                    total+=info.st_size
+                    entries.append((info.st_mtime,p,info.st_size))
+                except (OSError,ValueError):
+                    continue
+        # Prefer retaining the viewport, but the configured disk bound wins
+        # when even the protected set cannot fit.
+        for _,path,size in sorted(entries,key=lambda entry:(entry[1] in protected,entry[0])):
+            if total<=self.limit:
+                break
+            try:
+                path.unlink()
+                total-=size
+            except OSError:
+                pass
+        return total
+
+    def tile(self,key,online,fetcher=fetch):
+        cached,fresh=self.get(key)
+        if fresh or not online:
+            return cached
+        z,x,y=tile_key(key)
+        try:
+            return self.put(key,fetcher(f"https://tile.openstreetmap.org/{z}/{x}/{y}.png",MAX_TILE))
+        except (OSError,ValueError,http.client.HTTPException):
+            return cached
