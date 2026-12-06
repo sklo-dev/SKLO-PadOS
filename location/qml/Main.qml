@@ -95,7 +95,7 @@ Item {
             Row {
                 width: parent.width; spacing: 10*root.unit
                 ActionButton { width: (parent.width-parent.spacing)/2; height: 53*root.unit; label: "Забути місце"; size: 20*root.unit; enabled: root.state.saved && !root.state.busy; onClicked: root.controller.askClear() }
-                ActionButton { width: (parent.width-parent.spacing)/2; height: 53*root.unit; label: "Закрити"; size: 20*root.unit; onClicked: { root.controller.close(); Qt.quit() } }
+                ActionButton { width: (parent.width-parent.spacing)/2; height: 53*root.unit; label: "Закрити"; size: 20*root.unit; onClicked: Qt.quit() }
             }
         }
     }

@@ -3,6 +3,7 @@
 """Single-use location setup application. Qt UI never performs blocking I/O."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, wait
+from functools import partial
 from pathlib import Path
 import os
 import sys
@@ -14,7 +15,8 @@ os.environ["QT_QUICK_BACKEND"]="software"
 from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer, QUrl, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickView
-from backend import Cache, cli, locate
+from shiboken6 import delete
+from backend import Cache, TILE_EVICTED, cli, locate
 from mercator import world, geographic, tiles, accuracy, LIMIT
 from queueing import RequestQueue
 from tilemodel import TileImages, TileModel
@@ -25,13 +27,13 @@ HERE=Path(__file__).resolve().parent
 class Controller(QObject):
     changed=Signal()
 
-    def __init__(self, cache=None, offline=False, service=cli, locator=locate,
+    def __init__(self, cache=None, offline=False, service=None, locator=None,
                  fetcher=None):
         super().__init__()
         self.cache=cache if cache is not None else Cache()
         self.offline=offline
-        self.service=service
-        self.locator=locator
+        self.service=service if service is not None else partial(cli,cancel=self.cache.closed)
+        self.locator=locator if locator is not None else partial(locate,cancel=self.cache.closed)
         self.fetcher=fetcher
         self.lat,self.lon,self.z=48.0,20.0,5
         self.width,self.height=768,1024
@@ -47,6 +49,7 @@ class Controller(QObject):
         self.model=TileModel()
         self.images=TileImages()
         self.sources={}
+        self.visible={}
         self.queue=RequestQueue()
         self.local=ThreadPoolExecutor(max_workers=1)
         self.operation=None
@@ -60,6 +63,7 @@ class Controller(QObject):
         self.debounce.setInterval(180)
         self.debounce.timeout.connect(self.reload)
         self.local_call("show")
+        self.pruning=self.local.submit(self.cache.prune)
 
     @Property("QVariantMap",notify=changed)
     def state(self):
@@ -83,17 +87,18 @@ class Controller(QObject):
         return self.model
 
     def layout(self):
-        self.model.update([dict(x=t["x"],y=t["y"],key=t["key"],
-                               source=self.sources.get(t["key"],""))
-                           for t in tiles(self.lat,self.lon,self.z,self.width,self.height)])
+        self.model.update([dict(x=t["x"],y=t["y"],key=key,
+                               source=self.sources.get(key,""))
+                           for key,t in self.visible.items()])
 
     def wake(self):
         if not self.closed and not self.timer.isActive() and (self.future is not None or self.queue.pending or self.queue.active):
             self.timer.start()
 
     def refresh(self):
-        keys={t["key"] for t in tiles(self.lat,self.lon,self.z,self.width,self.height)}
-        previous={row["key"] for row in self.model.rows}
+        previous=self.visible.keys()
+        self.visible={t["key"]:t for t in tiles(self.lat,self.lon,self.z,self.width,self.height)}
+        keys=set(self.visible)
         self.sources={k:v for k,v in self.sources.items() if k in keys}
         self.images.retain(keys)
         self.cache.keep=keys
@@ -110,22 +115,10 @@ class Controller(QObject):
     def reload(self):
         if self.busy or self.closed:
             return
-        jobs=[]
-        for tile in tiles(self.lat,self.lon,self.z,self.width,self.height):
-            key=tile["key"]
-            def load(key=key):
-                if self.closed:
-                    return None
-                if self.fetcher is None:
-                    path=self.cache.tile(key,not self.offline)
-                else:
-                    path=self.cache.tile(key,not self.offline,self.fetcher)
-                if path is None or self.closed:
-                    return None
-                # Filesystem and encoded bytes stay in a worker. Qt stays in GUI.
-                return path.read_bytes()
-            jobs.append((key,load))
+        jobs=[(key,partial(self.cache.load_tile,key,not self.offline,self.fetcher))
+              for key in self.visible if key not in self.sources]
         self.queue.replace(jobs)
+        self.tile_error=False
         self.loading=bool(jobs)
         self.wake()
         self.notify_changed()
@@ -160,7 +153,12 @@ class Controller(QObject):
         self.loading=False
         self.busy=True
         self.status="Визначення району за IP…"
-        self.queue.priority("geo",self.locator)
+        locator,cache=self.locator,self.cache
+        def locate_and_reset():
+            result=locator()
+            cache.reset_backoff()
+            return result
+        self.queue.priority("geo",locate_and_reset)
         self.wake()
         self.notify_changed()
 
@@ -169,13 +167,7 @@ class Controller(QObject):
             return
         self.operation=op
         self.busy=True
-        def operation():
-            if op=="show":
-                self.cache.prune()
-            if self.closed:
-                return False,"ERR location"
-            return self.service(op,values)
-        self.future=self.local.submit(operation)
+        self.future=self.local.submit(self.service,op,values)
         self.wake()
         self.notify_changed()
 
@@ -251,8 +243,12 @@ class Controller(QObject):
                     if acc is not None:
                         self.status=f"Район за IP (≈ {acc:g} км). Уточніть мітку."
                     self.refresh()
+                if self.visible.keys()-self.sources.keys():
+                    self.debounce.start()
                 dirty=True
-            elif key in {t["key"] for t in tiles(self.lat,self.lon,self.z,self.width,self.height)}:
+            elif key in self.visible:
+                if value is TILE_EVICTED:
+                    continue
                 if value is not None and not error:
                     source=self.images.publish(key,value)
                     if source:
@@ -272,7 +268,6 @@ class Controller(QObject):
             self.layout()
             self.notify_changed()
 
-    @Slot()
     def close(self):
         if self.closed:
             return
@@ -282,15 +277,10 @@ class Controller(QObject):
         self.cache.close()
         self.queue.close()
         self.local.shutdown(wait=False,cancel_futures=True)
-        futures=list(self.queue.active)
+        futures=[*self.queue.active,self.pruning]
         if self.future is not None:
             futures.append(self.future)
-        # Built-in HTTP and CLI calls have 10 s deadlines. Keep QApplication
-        # alive until they finish, with a bound even for injected/stuck services.
-        wait(futures,timeout=11)
-        if all(f.done() for f in futures):
-            self.queue.executor.shutdown(wait=True,cancel_futures=True)
-            self.local.shutdown(wait=True,cancel_futures=True)
+        wait([f for f in futures if not f.done()],timeout=1)
 
 
 def main():
@@ -301,19 +291,28 @@ def main():
     app.setDesktopFileName("sklo-location")
     controller=Controller(offline=args.offline)
     view=QQuickView()
-    view.setResizeMode(QQuickView.SizeRootObjectToView)
-    view.setFlags(Qt.FramelessWindowHint)
-    view.setTitle("Місцезнаходження")
-    view.engine().addImageProvider("tiles",controller.images)
-    view.engine().quit.connect(app.quit)
-    view.setInitialProperties({"controller":controller})
-    view.setSource(QUrl.fromLocalFile(str(HERE/"qml/Main.qml")))
-    if view.status()!=QQuickView.Ready:
+    try:
+        view.setResizeMode(QQuickView.SizeRootObjectToView)
+        view.setFlags(Qt.FramelessWindowHint)
+        view.setTitle("Місцезнаходження")
+        view.engine().addImageProvider("tiles",controller.images)
+        view.engine().quit.connect(view.hide)
+        view.engine().quit.connect(app.quit)
+        view.setInitialProperties({"controller":controller})
+        view.setSource(QUrl.fromLocalFile(str(HERE/"qml/Main.qml")))
+        if view.status()!=QQuickView.Ready:
+            for error in view.errors():
+                print(error.toString(),file=sys.stderr)
+            return 1
+        view.showFullScreen()
+        return app.exec()
+    finally:
+        view.hide()
         controller.close()
-        return 1
-    app.aboutToQuit.connect(controller.close)
-    view.showFullScreen()
-    return app.exec()
+        view.close()
+        # Destroy the QML engine and its image provider while Qt is still alive.
+        delete(view)
+        delete(controller)
 
 
 if __name__=="__main__":

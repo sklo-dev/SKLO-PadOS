@@ -108,7 +108,8 @@ class GeoTests(unittest.TestCase):
             request=opener.open.call_args.args[0]
             self.assertEqual(request.full_url,url)
             self.assertEqual(request.get_header("User-agent"),UA)
-            self.assertEqual(opener.open.call_args.kwargs["timeout"],10)
+            self.assertGreater(opener.open.call_args.kwargs["timeout"],0)
+            self.assertLessEqual(opener.open.call_args.kwargs["timeout"],10)
             opener.open.return_value=Response(b"0123456789")
             with self.assertRaises(ValueError):
                 fetch(url,8,opener)
@@ -321,8 +322,9 @@ class UserAgentCallerTests(unittest.TestCase):
             with patch("backend.urllib.request.build_opener",return_value=Opener()):
                 self.assertEqual(locate(),(1,2,None))
                 self.assertTrue(cache.tile((13,11,12),True))
-        self.assertEqual(seen,[(GEO,UA,10,"GET"),
-                               ("https://tile.openstreetmap.org/13/11/12.png",UA,10,"GET")])
+        self.assertEqual([(url,agent,method) for url,agent,_,method in seen],
+                         [(GEO,UA,"GET"),("https://tile.openstreetmap.org/13/11/12.png",UA,"GET")])
+        self.assertTrue(all(0<timeout<=10 for _,_,timeout,_ in seen))
         self.assertEqual(UA,"SKLO-PadOS-location/1.0 (+https://github.com/sklo-dev/SKLO-PadOS)")
         self.assertTrue(all(u.startswith("https://") for u,_,_,_ in seen))
 
@@ -347,7 +349,9 @@ class CacheLocationAndLimitTests(unittest.TestCase):
             for i in range(10):
                 path=cache.put((13,11,i),data)
                 self.assertTrue(path.exists())
-                self.assertLessEqual(cache.total,cache.limit)
+                on_disk=sum(path.stat().st_size for path in cache.root.rglob("*.png"))
+                self.assertLessEqual(on_disk,cache.limit)
+                self.assertEqual(cache.total,on_disk)
 
     def test_protected_set_cannot_exceed_limit(self):
         with tempfile.TemporaryDirectory() as tmp:

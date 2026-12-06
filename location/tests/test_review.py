@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Regression cases from review 1. All transports and services are local fakes."""
 import email.message
+from concurrent.futures import CancelledError
 import io
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -14,7 +17,7 @@ import urllib.response
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from backend import Cache, NoRedirect, cli, fetch, parse_geo, GEO
+from backend import Cache, NoRedirect, cli, fetch, parse_geo, run_cli, GEO
 from test_location import png
 from tilemodel import TileImages, TileModel
 
@@ -46,18 +49,52 @@ class TransportReviewTests(unittest.TestCase):
     def test_deadline_reduces_socket_timeout_and_rejects_late_read(self):
         now=[0.0]
         sock=Mock()
+        slots=threading.BoundedSemaphore(2)
+        class Slots:
+            def acquire(self,timeout):
+                now[0]+=3
+                return slots.acquire(timeout=timeout)
+            def release(self):
+                slots.release()
         class Response(io.BytesIO):
             fp=SimpleNamespace(raw=SimpleNamespace(_sock=sock))
             def read1(self,n):
                 now[0]+=2
                 return b"x"
         class Opener:
-            def open(self,*args,**kwargs):
+            def open(self,request,*,timeout):
+                self.timeout=timeout
                 now[0]=9
                 return Response()
-        with patch("backend.time.monotonic",side_effect=lambda:now[0]):
-            with self.assertRaises(TimeoutError):fetch(GEO,100,Opener())
+        opener=Opener()
+        with patch("backend.time.monotonic",side_effect=lambda:now[0]), patch("backend.TRANSPORTS",Slots()):
+            with self.assertRaises(TimeoutError):fetch(GEO,100,opener)
+        self.assertEqual(opener.timeout,7)
         sock.settimeout.assert_called_once_with(1)
+
+    def test_cancel_while_waiting_for_transport_slot(self):
+        waiting=threading.Event()
+        cancel=threading.Event()
+        class Slots:
+            def acquire(self,timeout):
+                waiting.set()
+                cancel.wait(timeout)
+                return False
+        opener=Mock()
+        def finish():
+            if waiting.wait(1):
+                cancel.set()
+        trigger=threading.Thread(target=finish)
+        trigger.start()
+        try:
+            with patch("backend.TRANSPORTS",Slots()), patch("backend.FETCH_TIMEOUT",1):
+                start=time.monotonic()
+                with self.assertRaises(CancelledError):
+                    fetch(GEO,100,opener,cancel=cancel)
+                self.assertLess(time.monotonic()-start,.5)
+        finally:
+            trigger.join(1)
+        opener.open.assert_not_called()
 
     def test_dns_or_open_stall_has_total_deadline(self):
         release=threading.Event()
@@ -128,6 +165,44 @@ class CacheReviewTests(unittest.TestCase):
         self.assertFalse(path.parent.exists())
         self.assertFalse(path.parent.parent.exists())
 
+    def test_trim_removes_missing_file_from_index(self):
+        path=self.cache.put((13,1,1),self.data)
+        path.unlink()
+        self.cache.limit=0
+        self.assertEqual(self.cache.trim(),0)
+        self.assertNotIn(path,self.cache.entries)
+
+    def test_prune_preserves_writes_and_evictions_during_scan(self):
+        key=(13,1,1)
+        path=self.cache.put(key,self.data)
+        evicted=self.cache.put((13,1,2),self.data)
+        scan=self.cache._scan
+        updated=png(0xff000000)
+        self.assertNotEqual(len(updated),len(self.data))
+        def concurrent_changes():
+            snapshot=scan()
+            self.cache.limit=len(updated)
+            self.cache.put(key,updated)
+            return snapshot
+        with patch.object(self.cache,"_scan",side_effect=concurrent_changes):
+            self.assertEqual(self.cache.prune(),len(updated))
+        self.assertEqual(path.read_bytes(),updated)
+        self.assertFalse(evicted.exists())
+        self.assertEqual(self.cache.entries,{path:(path.stat().st_mtime,path.stat().st_size)})
+
+    def test_read_reloads_tile_evicted_after_lookup(self):
+        key=(13,1,1)
+        path=self.cache.put(key,self.data)
+        original=Path.read_bytes
+        def read(candidate):
+            if not fetcher.called:
+                path.unlink()
+            return original(candidate)
+        fetcher=Mock(return_value=self.data)
+        with patch.object(Path,"read_bytes",read):
+            self.assertEqual(self.cache.load_tile(key,True,fetcher),self.data)
+        fetcher.assert_called_once()
+
     def test_backoff_after_429_and_three_errors(self):
         for error,count in ((urllib.error.HTTPError(GEO,429,"busy",{},None),1),(OSError(),3)):
             self.cache.retry_after=0
@@ -165,6 +240,26 @@ class CacheReviewTests(unittest.TestCase):
         self.assertEqual(result,[None])
         self.assertFalse(self.cache.root.exists())
         self.assertIsNone(self.cache.put((13,1,1),b"invalid"))
+
+
+class LocalShutdownTests(unittest.TestCase):
+    def test_running_helper_is_reaped_on_cancel(self):
+        processes=[]
+        cancel=threading.Event()
+        popen=subprocess.Popen
+        def start(*args,**kwargs):
+            process=popen(*args,**kwargs)
+            processes.append(process)
+            cancel.set()
+            return process
+        args=[sys.executable,"-c","import time; time.sleep(10)"]
+        with patch("backend.subprocess.Popen",side_effect=start):
+            before=time.monotonic()
+            with self.assertRaises(CancelledError):
+                run_cli(args,cancel)
+            self.assertLess(time.monotonic()-before,2)
+        process,=processes
+        self.assertIsNotNone(process.poll())
 
 
 class ModelAndProtocolReviewTests(unittest.TestCase):
