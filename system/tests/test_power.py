@@ -11,6 +11,7 @@ import sys
 
 SBIN = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "usr", "local", "sbin"))
 sys.path.insert(0, SBIN)
+sys.path.insert(0, os.path.join(os.path.dirname(SBIN), 'lib', 'sklo'))
 
 from sklo_power_state import DEFAULTS, PowerConfig, PowerState, WakeRequest
 
@@ -592,7 +593,7 @@ class DiscoveryTests(unittest.TestCase):
 
 class MainLoopTests(unittest.TestCase):
     def run_loop(self, frames, real_inputs=False, discovery=None, open_failure=None, grab_failure=None,
-                 config_override=None, wake_at=None, snapshot_failure=None):
+                 config_override=None, wake_at=None, snapshot_failure=None, graphical_menu=False):
         """Frames: (time, events, charger, slept[, snapshot contact]).
 
         Events are (key, value) or (fd, type, code, value). Real Inputs and
@@ -605,7 +606,7 @@ class MainLoopTests(unittest.TestCase):
         self.refresh_states, self.wake_checks, self.wake_removed, self.suspend_times = [], [], [], []
         self.grab_calls, self.sysfs_writes, self.cleared_requests = [], [], []
         screen = SimpleNamespace(on=True)
-        menu = SimpleNamespace(active=False, t0=0)
+        menu = powerkey.Menu() if graphical_menu else SimpleNamespace(active=False, t0=0)
         history = []
 
         def off():
@@ -625,10 +626,11 @@ class MainLoopTests(unittest.TestCase):
             history.append(('menu', clock.now))
 
         screen.off, screen.wake, screen.update_led = off, wake, lambda: None
-        menu.open = menu_open
-        menu.close = lambda: setattr(menu, 'active', False)
-        menu.confirm = lambda: history.append(('confirm', clock.now))
-        menu.move = lambda direction: history.append(('move', direction))
+        if not graphical_menu:
+            menu.open = menu_open
+            menu.close = lambda: setattr(menu, 'active', False)
+            menu.confirm = lambda: history.append(('confirm', clock.now))
+            menu.move = lambda direction: history.append(('move', direction))
         frames = iter(frames)
 
         def select_frame(*args):
@@ -714,10 +716,19 @@ class MainLoopTests(unittest.TestCase):
                 ('rd', read_status), ('log', self.loop_logs.append),
                 ('wr', lambda path, value: self.sysfs_writes.append((path, value))),
                 ('clear_shell_charge_requests', lambda: self.cleared_requests.append(clock.now)),
-                ('vol_get', lambda: 11),
-                ('vol_set', lambda level: history.append(('volume', level))),
+                ('vol_step', lambda delta: history.append(('volume', 11 + delta))),
+                ('clear_power_menu', lambda: None),
             ):
                 stack.enter_context(patch.object(powerkey, name, value))
+            if graphical_menu:
+                def publish(event):
+                    history.append(('power-menu', event))
+                    return True
+                stack.enter_context(patch.object(powerkey, 'current_vt', return_value='4'))
+                stack.enter_context(patch.object(powerkey, 'graphical_session', return_value=True))
+                stack.enter_context(patch.object(powerkey, 'publish_power_menu', side_effect=publish))
+                stack.enter_context(patch.object(powerkey, 'switch_vt', side_effect=AssertionError('live VT')))
+                stack.enter_context(patch.object(menu, 'draw', side_effect=AssertionError('console draw')))
             if real_inputs:
                 stack.enter_context(patch.object(powerkey, 'find_inputs', side_effect=find))
                 stack.enter_context(patch.object(powerkey.os, 'open', side_effect=opening))
@@ -903,6 +914,27 @@ class MainLoopTests(unittest.TestCase):
     def test_volume_on_screen_keeps_changing_volume(self):
         history, _ = self.run_loop([(1, [(115, 1)], '0', 0), (2, [(114, 1)], '0', 0)])
         self.assertEqual(history, [('volume', 12), ('volume', 10)])
+
+    def test_graphical_menu_routes_actual_keys_without_volume_or_power_commands(self):
+        history, calls = self.run_loop([
+            (1, [(116, 1)], '0', 0), (2.5, [], '0', 0),
+            (2.6, [(116, 0)], '0', 0), (3, [(115, 1)], '0', 0),
+            (4, [(114, 1)], '0', 0), (5, [(116, 1)], '0', 0),
+            (5.1, [(116, 0)], '0', 0), (6, [(115, 1)], '0', 0),
+        ], graphical_menu=True)
+        self.assertEqual(history, [('power-menu','open'),('power-menu','up'),
+                                  ('power-menu','down'),('power-menu','confirm'),('volume',12)])
+        self.assertFalse(calls)
+
+    def test_graphical_menu_timeout_after_last_move(self):
+        history, calls = self.run_loop([
+            (1, [(116, 1)], '0', 0), (2.5, [(116, 0)], '0', 0),
+            (3, [(114, 1)], '0', 0), (23, [], '0', 0), (23.1, [], '0', 0),
+            (24, [(114, 1)], '0', 0),
+        ], graphical_menu=True)
+        self.assertEqual(history, [('power-menu','open'),('power-menu','down'),
+                                   ('power-menu','close'),('volume',10)])
+        self.assertFalse(calls)
 
     def test_short_power_off_and_battery_suspend(self):
         history, calls = self.run_loop([

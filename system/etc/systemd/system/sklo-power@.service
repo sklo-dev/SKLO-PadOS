@@ -19,6 +19,10 @@ ProtectSystem=strict
 ReadWritePaths=-/run/sklo-charge
 # grub-editenv creates grubenv.new and renames it over grubenv.
 ReadWritePaths=-/boot/grub
+# Atomic volume level replacement and the shared root-only volume lock.
+ReadWritePaths=-/var/lib/sklo
+# alsactl persists mixer state and its lock file in this directory.
+ReadWritePaths=-/var/lib/alsa
 # Shared root-only lock persists across the short socket instances.
 RuntimeDirectory=sklo-power
 RuntimeDirectoryMode=0700
@@ -26,6 +30,10 @@ RuntimeDirectoryPreserve=yes
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+# Expose only ALSA nodes in the private /dev; no general host device access.
+BindPaths=-/dev/snd
+DevicePolicy=closed
+DeviceAllow=char-alsa rw
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
