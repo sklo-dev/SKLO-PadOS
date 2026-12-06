@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Native QML shell, step 3в: Dock context menus and window lifecycle."""
+"""Native QML shell, step 3г: built-in settings and a shared clock."""
 
 from __future__ import annotations
 
@@ -199,7 +199,7 @@ def load_config(path):
 
 
 def parser():
-    cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3в")
+    cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3г")
     cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
     cli.add_argument("--screen", choices=("home", "apps", "settings"), default="home")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
@@ -266,6 +266,18 @@ class LaunchRequests:
         self.completed(future)
 
 
+def external_settings(config):
+    """The built-in settings tile cannot become an external process or pin."""
+    from copy import deepcopy
+    result = deepcopy(config)
+    def external(item):
+        return (item["name"].strip().casefold() != "налаштування" and
+                item["app_id"] not in ("sklo-settings", "design-Налаштування"))
+    result["apps"] = [item for item in result["apps"] if external(item)]
+    result["dock"]["apps"] = [item for item in result["dock"]["apps"] if external(item)]
+    return result
+
+
 def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
     # The standalone screenshot uses an actual native-sized Qt render target,
     # independent of compositor scaling. No image enlargement after capture.
@@ -296,6 +308,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
 
     # Offscreen captures are explicit visual fixtures, not a way to launch
     # programs on the development machine.
+    config = external_settings(config)
     can_launch = screenshot is None and fake_root is None
     user_dock = UserDock(installed_settings(config)) if can_launch else None
     if can_launch:

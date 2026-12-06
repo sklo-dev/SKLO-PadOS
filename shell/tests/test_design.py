@@ -2,6 +2,7 @@
 """Structural reference checks, NOT a Qt rendering or QML linter."""
 import copy
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -82,7 +83,14 @@ class DesignTests(unittest.TestCase):
 
     def test_background_and_status(self):
         self.assert_art("background", H[1:4], H[0])
-        self.assert_art("status-symbols", H[4:6])
+        # The shell's status-symbols SVG owns the revised Wi-Fi, battery
+        # terminal and fill. The rest still matches the archived concept.
+        original_group = copy.deepcopy(H[4])
+        revised_group = copy.deepcopy(artwork("status-symbols")[0])
+        for index in (9, 6):
+            del original_group[index]
+            del revised_group[index]
+        self.assertEqual(tree(revised_group), tree(original_group))
 
     def test_home_art(self):
         for name, indices, defs in (
@@ -154,9 +162,11 @@ class DesignTests(unittest.TestCase):
         self.assertIn('font.letterSpacing: tracking',label)
         self.assertIn('lineHeight: rowHeight',label)
         self.assertIn('font.pixelSize: Math.round(logicalSize)',label)
-        self.assertIn('text: panel.live.clock',qml("Home"))
+        self.assertNotIn('text: panel.live.clock',qml("Home"))
         self.assertIn('text: panel.live.date',qml("Home"))
         self.assertIn('text: panel.live.clock; shown: panel.isApps',qml("StatusBar"))
+        self.assertIn('text: panel.live.clock; shown: !panel.isApps',qml("StatusBar"))
+        self.assertNotIn('objectName: "settingsGear"',qml("StatusBar"))
         for key in ("weather.city","weather.temperature","weather.description","today.heading","today.description","home.heading","projects.heading"):
             self.assertIn("panel.settings."+key,qml("Home"))
         for key in ("day","month","weekday"):
@@ -173,7 +183,9 @@ class DesignTests(unittest.TestCase):
         for name in names:
             self.assertEqual(geometry(artwork(name)), geometry(artwork(name+"-day")), name)
         for name in ("background", "weather-card", "calendar-card", "home-card", "projects-card",
-                     "dock-panel", "search-field", "status-battery-outline", "status-bolt"):
+                     "dock-panel", "search-field", "status-battery-outline", "status-bolt",
+                     "status-battery-low", "status-battery-critical", "status-wifi-dot",
+                     "status-wifi-1", "status-wifi-2", "status-wifi-3", "status-wifi-off"):
             self.assertIn(name, names)
         self.assertFalse(any(n.startswith(("app-", "dock-grid", "dock-house", "dock-sunburst",
                                            "dock-prompt", "dock-folder", "dock-compass")) for n in names))
@@ -206,9 +218,20 @@ class DesignTests(unittest.TestCase):
 
     def test_clock_visibility(self):
         self.assertIn("visible: opacity > 0", qml("SvgLabel"))
-        clock_line = next(line for line in qml("Home").splitlines() if "text: panel.live.clock" in line)
-        self.assertNotIn("shown:", clock_line)
         self.assertIn('visible: root.screenName === "home"', qml("Main"))
+        self.assertNotIn("panel.live.clock", qml("Home"))
+        status = qml("StatusBar")
+        for name, condition in (("statusClock", "panel.isApps"),
+                                ("homeClock", "!panel.isApps")):
+            marker = f'objectName: "{name}"'
+            self.assertEqual(status.count(marker), 1)
+            block = status.split(marker, 1)[1].split("\n    }", 1)[0]
+            self.assertIn("anchorX: 384;", block)
+            self.assertIn("text: panel.live.clock; shown: " + condition, block)
+            self.assertIn("centered: true", block)
+        self.assertIn("clockTop: 17 + smallInk.tightBoundingRect.y", status)
+        self.assertIn("baselineY: panel.clockTop - largeInk.tightBoundingRect.y", status)
+        self.assertIn('isApps: root.screenName !== "home"', qml("Main"))
 
     def test_dynamic_status_original_geometry(self):
         original = artwork("status-symbols")
@@ -221,15 +244,69 @@ class DesignTests(unittest.TestCase):
             actual=artwork(name)[0]
             self.assertEqual(actual.attrib, group.attrib, name)
             self.assertEqual([tree(c) for c in actual], [tree(group[i]) for i in indices], name)
-            self.assertIn(f'artwork: "{name}"', qml("Battery") if "battery" in name else qml("StatusBar"))
-        expected = group[6].get("d").split(" M")
-        expected = [expected[0], *("M"+p for p in expected[1:])]
+            if name == "status-gear":
+                # Preserve the original vector comparison above; the old
+                # status artwork and its hit target must no longer be used.
+                self.assertEqual(geometry(artwork(name)), geometry(artwork(name+"-day")))
+                self.assertNotIn('artwork: "status-gear"', qml("StatusBar"))
+                self.assertNotIn('objectName: "settingsGear"', qml("StatusBar"))
+                self.assertNotIn("settingsRequested", qml("StatusBar"))
+                self.assertIn('icon: "gear", app_id: "sklo-settings"', qml("Apps"))
+            else:
+                self.assertIn(f'artwork: "{name}"', qml("Battery") if "battery" in name else qml("StatusBar"))
+        expected = group[6].get("d")
+        arcs = re.findall(r"M[^M]+", expected)
         for i in range(1,4):
             actual=artwork("status-wifi-"+str(i))[0]
             self.assertEqual(actual.attrib,group.attrib)
-            self.assertEqual(actual[0].get("d"),expected[3-i])
-        self.assertIn("width: battery.fillWidth; height: 13*40/42", qml("Battery"))
-        self.assertIn("(30*40/42) * Math.max(0, Math.min(100, dataState.percent)) / 100", qml("Battery"))
+            self.assertEqual(actual[0].get("d"), arcs[3-i].strip())
+        off = artwork("status-wifi-off")[0]
+        self.assertEqual(off.attrib, group.attrib)
+        self.assertEqual([tree(c) for c in off[:2]], [tree(c) for c in group[6:8]])
+        for severity in ("low", "critical"):
+            self.assertEqual(geometry(artwork("status-battery-" + severity)),
+                             geometry(artwork("status-battery-outline")))
+
+    def test_wifi_circular_arcs_centered_on_dot(self):
+        names = [f"status-wifi-{level}" for level in (1, 2, 3)]
+        dot = artwork("status-wifi-dot")[0][0]
+        cx, cy = (float(dot.get(attr)) for attr in ("cx", "cy"))
+        self.assertEqual((cx, cy), (377, 30))
+        radii = []
+        for name in names:
+            svg = artwork(name)
+            left, top, width, _ = map(float, svg.get("viewBox").split())
+            half_stroke = float(svg[0].get("stroke-width")) / 2
+            start, arc = svg[0][0].get("d").removeprefix("M").split(" A")
+            x1, y1 = map(float, start.split())
+            rx, ry, rotation, large_arc, sweep, x2, y2 = map(float, arc.split())
+            self.assertEqual((rx, rotation, large_arc, sweep), (ry, 0, 0, 1))
+            self.assertGreater(rx, 0)
+            offset = rx / math.sqrt(2)
+            for actual, expected in ((x1, cx - offset), (x2, cx + offset),
+                                     (y1, cy - offset), (y2, cy - offset)):
+                self.assertAlmostEqual(actual, expected, delta=1e-5)
+            self.assertGreaterEqual(cy - rx - half_stroke, top)
+            self.assertGreaterEqual(x1 - half_stroke, left)
+            self.assertLessEqual(x2 + half_stroke, left + width)
+            radii.append(rx)
+        self.assertGreater(radii[1], radii[0])
+        self.assertAlmostEqual(radii[1] - radii[0], radii[2] - radii[1])
+
+    def test_battery_terminal_clearance_and_center(self):
+        group = artwork("status-battery-outline")[0]
+        frame, terminal = group
+        x, y, width, height, radius = (float(frame.get(attr))
+                                       for attr in ("x", "y", "width", "height", "rx"))
+        start, length = terminal.get("d").removeprefix("M").split("v")
+        tip_x, tip_y = map(float, start.split())
+        length = float(length)
+        self.assertAlmostEqual(tip_y + length / 2, y + height / 2)
+        self.assertGreaterEqual(tip_y, y + radius)
+        self.assertLessEqual(tip_y + length, y + height - radius)
+        clearance = tip_x - (x + width) - float(group.get("stroke-width"))
+        self.assertAlmostEqual(clearance, 1, delta=.2)
+        self.assertLessEqual(clearance, 1.2)
 
     def test_day_palette_values(self):
         d = palette("day")

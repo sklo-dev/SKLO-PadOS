@@ -68,6 +68,7 @@ Item {
             renderScale: root.rasterScale
             visible: root.screenName === "apps"
             onLaunchRequested: function(appId) { root.launchRequested(appId) }
+            onSettingsRequested: root.showSettings()
         }
         SettingsStub {
             settings: root.settings; theme: palette
@@ -77,7 +78,6 @@ Item {
         StatusBar {
             settings: root.settings; renderScale: root.rasterScale; theme: palette
             live: root.live; isApps: root.screenName !== "home"
-            onSettingsRequested: root.showSettings()
         }
         Dock {
             id: dock
