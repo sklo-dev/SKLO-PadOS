@@ -250,7 +250,16 @@ class LocalShutdownTests(unittest.TestCase):
         def start(*args,**kwargs):
             process=popen(*args,**kwargs)
             processes.append(process)
-            cancel.set()
+            communicate=process.communicate
+
+            def cancel_after_poll(*,timeout):
+                try:
+                    return communicate(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    cancel.set()
+                    raise
+
+            process.communicate=cancel_after_poll
             return process
         args=[sys.executable,"-c","import time; time.sleep(10)"]
         with patch("backend.subprocess.Popen",side_effect=start):
@@ -259,7 +268,56 @@ class LocalShutdownTests(unittest.TestCase):
                 run_cli(args,cancel)
             self.assertLess(time.monotonic()-before,2)
         process,=processes
-        self.assertIsNotNone(process.poll())
+        self.assertTrue(cancel.is_set())
+        self.assertEqual(process.returncode,-9)
+
+    def test_write_cancellation_allows_grace_then_escalates_with_bounded_waits(self):
+        for op in ("set","clear"):
+            for exit_at in ("grace","term","kill","stalled"):
+                with self.subTest(op=op,exit_at=exit_at):
+                    self.check_write_cancellation(op,exit_at)
+
+    def check_write_cancellation(self,op,exit_at):
+        cancel=threading.Event()
+        args=["sklo-location",op]
+        timeout=subprocess.TimeoutExpired(args,0.05)
+        process=Mock(stdout=io.StringIO(),stderr=io.StringIO())
+
+        def first_poll():
+            cancel.set()
+            yield timeout
+            yield ("OK\n","") if exit_at=="grace" else timeout
+
+        process.communicate.side_effect=first_poll()
+        process.poll.return_value=0 if exit_at in ("grace","term") else None
+        if exit_at in ("kill","stalled"):
+            process.wait.side_effect=[timeout,timeout if exit_at=="stalled" else -9]
+        with patch("backend.subprocess.Popen",return_value=process):
+            with self.assertRaises(CancelledError):
+                run_cli(args,cancel)
+        self.assertTrue(process.stdout.closed and process.stderr.closed)
+        calls=[("communicate",0.05),("communicate",0.4)]
+        if exit_at!="grace":
+            calls.extend([("terminate",None),("wait",0.2)])
+        if exit_at in ("kill","stalled"):
+            calls.extend([("kill",None),("wait",0.2)])
+        self.assertEqual(
+            [(call[0],call.kwargs.get("timeout")) for call in process.method_calls if call[0]!="poll"],
+            calls,
+        )
+
+    def test_cli_deadline_kills_and_reaps_show(self):
+        args=["sklo-location","show"]
+        process=Mock(stdout=io.StringIO(),stderr=io.StringIO())
+        process.poll.return_value=None
+        with patch("backend.subprocess.Popen",return_value=process), \
+                patch("backend.time.monotonic",side_effect=[0,10]):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run_cli(args,threading.Event())
+        process.communicate.assert_not_called()
+        process.terminate.assert_not_called()
+        process.kill.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=0.2)
 
 
 class ModelAndProtocolReviewTests(unittest.TestCase):

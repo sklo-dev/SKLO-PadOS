@@ -134,7 +134,8 @@ def locate(fetcher=None, *, cancel=None):
 def run_cli(args, cancel):
     if cancel.is_set():
         raise CancelledError
-    with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as process:
+    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    with process.stdout, process.stderr:
         deadline=time.monotonic()+10
         try:
             while not cancel.is_set():
@@ -146,10 +147,27 @@ def run_cli(args, cancel):
                     return subprocess.CompletedProcess(args,process.returncode,out,err)
                 except subprocess.TimeoutExpired:
                     continue
+            if len(args)>1 and args[1] in ("set","clear"):
+                # The window is already hidden. Let the local write finish
+                # while draining its output, within Controller.close()'s budget.
+                try:
+                    process.communicate(timeout=0.4)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=0.2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                except UnicodeError:
+                    pass  # The child has already exited, and its output is discarded.
             raise CancelledError
         finally:
             if process.poll() is None:
                 process.kill()
+                try:
+                    process.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    pass  # Leave cleanup of a stalled child to Popen.
 
 
 def cli(op, values=(), run=subprocess.run, *, cancel=None):

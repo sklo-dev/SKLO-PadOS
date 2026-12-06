@@ -46,7 +46,7 @@ class Controller(QObject):
         self.loading=False
         self.confirm=False
         self.status="Натисніть «Визначити»"
-        self.model=TileModel()
+        self.model=TileModel(self)
         self.images=TileImages()
         self.sources={}
         self.visible={}
@@ -227,6 +227,8 @@ class Controller(QObject):
                     self.sources={}
                     self.refresh()
                 self.status="Місце забуто" if ok else str(value)
+            if op in ("set","clear") and self.visible.keys()-self.sources.keys():
+                self.debounce.start()
             dirty=True
         for key,value,error in self.queue.collect():
             if key=="geo":

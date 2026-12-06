@@ -262,7 +262,7 @@ def service(op,values,*,cancel):
     return True,(50.45,30.52)
 def make_app(*args):
     app=QGuiApplication(*args)
-    timer=QTimer(app)
+    timer=observed["timer"]=QTimer(app)
     timer.setInterval(10)
     timer.timeout.connect(step)
     timer.start()
@@ -270,7 +270,9 @@ def make_app(*args):
 def make_controller(*args,**kwargs):
     controller=Controller(*args,**kwargs)
     observed["controller"]=controller
+    observed["model"]=controller.model
     controller.destroyed.connect(lambda:record_destruction("controller"))
+    controller.model.destroyed.connect(lambda:record_destruction("model"))
     return controller
 def record_destruction(name):
     destroyed.append((name,QGuiApplication.instance() is not None))
@@ -288,6 +290,8 @@ def step():
     view,=QGuiApplication.topLevelWindows()
     if not view.isExposed() or not c.saved:
         return
+    if mode=="offline" and not prune_started.is_set():
+        return
     if mode=="geo" and not c.busy:
         c.determine()
     with lock:
@@ -296,9 +300,10 @@ def step():
     observed["view"]=view
     view.destroyed.connect(lambda:record_destruction("view"))
     if mode=="offline":
-        assert prune_started.is_set() and calls==["show"] and c.lat==50.45
+        assert calls==["show"] and c.lat==50.45
         prune_allowed.set()
         QGuiApplication.quit()
+        observed["timer"].stop()
         return
     if mode=="tiles":
         assert c.queue.pending
@@ -309,6 +314,7 @@ def step():
     assert button.isEnabled()
     point=button.mapToScene(QPointF(button.width()/2,button.height()/2)).toPoint()
     QTest.mouseClick(view,Qt.LeftButton,Qt.NoModifier,point)
+    observed["timer"].stop()
     assert not view.isVisible()
 
 Controller=main.Controller
@@ -331,9 +337,64 @@ with tempfile.TemporaryDirectory() as tmp:
             patch("backend.urllib.request.build_opener",return_value=Opener()):
         assert main.main()==0
     assert not list(cache.root.rglob("*.png"))
-    assert not isValid(observed["view"]) and not isValid(observed["controller"])
-    assert destroyed==[("view",True),("controller",True)],destroyed
+    assert all(not isValid(observed[name]) for name in ("view","controller","model"))
+    assert destroyed==[("view",True),("controller",True),("model",True)],destroyed
 print("PASS",mode)
+'''
+
+WRITE_TILES=r'''
+import sys,tempfile,threading,time
+from pathlib import Path
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtTest import QTest
+from backend import Cache
+from main import Controller
+sys.path.insert(0,str(Path.cwd()/"tests"))
+from test_location import png
+
+op,ok=sys.argv[1:]
+ok=ok=="True"
+release=threading.Event()
+tile_data=png()
+
+def service(operation,values):
+    if operation=="show":
+        return True,(50.45,30.52)
+    assert operation==op
+    assert release.wait(5)
+    return ok,"OK" if ok else "ERR peer"
+
+def until(predicate):
+    deadline=time.monotonic()+3
+    while not predicate() and time.monotonic()<deadline:
+        QTest.qWait(10)
+    assert predicate()
+
+app=QGuiApplication([])
+with tempfile.TemporaryDirectory() as tmp:
+    cache=Cache(Path(tmp)/"sklo-location/tiles")
+    cache.load_tile=lambda *args:tile_data
+    c=Controller(cache,offline=True,service=service)
+    try:
+        until(lambda:c.saved and c.visible.keys()==c.sources.keys() and not c.loading)
+        c.pan(256,0)
+        assert c.visible.keys()-c.sources.keys() and c.debounce.isActive()
+        if op=="set":
+            c.save()
+        else:
+            c.askClear()
+            c.clearChoice(True)
+        assert c.busy
+        until(lambda:not c.debounce.isActive())
+        assert c.busy and c.visible.keys()-c.sources.keys()
+        assert not c.queue.pending and not c.queue.active
+        release.set()
+        until(lambda:not c.busy and c.visible.keys()==c.sources.keys() and not c.loading)
+        assert c.saved==(op=="set" or not ok)
+        assert ("ERR peer" in c.status)==(not ok)
+    finally:
+        release.set()
+        c.close()
 '''
 
 
@@ -357,6 +418,14 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(r.returncode,0,r.stdout+r.stderr)
                 self.assertEqual(r.stdout.strip(),f"PASS {mode}")
                 self.assertEqual(r.stderr,"")
+
+    def test_tiles_resume_after_set_and_clear(self):
+        for op in ("set","clear"):
+            for ok in (True,False):
+                with self.subTest(op=op,ok=ok):
+                    r=self.run_offscreen(WRITE_TILES,op,str(ok))
+                    self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+                    self.assertEqual(r.stderr,"")
 
     def test_main_reports_qml_load_errors(self):
         r=self.run_offscreen("""

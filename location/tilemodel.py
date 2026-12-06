@@ -39,8 +39,8 @@ class TileModel(QAbstractListModel):
     ROLES={Qt.UserRole+1:b"tileX",Qt.UserRole+2:b"tileY",Qt.UserRole+3:b"tileSource"}
     FIELDS=("x","y","source")
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.rows=[]
 
     def roleNames(self):
