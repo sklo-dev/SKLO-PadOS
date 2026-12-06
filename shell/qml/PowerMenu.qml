@@ -47,5 +47,4 @@ FocusScope {
             horizontalAlignment: Text.AlignHCenter; text: menu.controller.menuError
         }
     }
-    Component.onCompleted: forceActiveFocus()
 }

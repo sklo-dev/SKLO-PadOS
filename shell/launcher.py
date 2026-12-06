@@ -66,12 +66,16 @@ def nodes(tree):
                 yield from nodes(child)
 
 
-def empty_active_workspace(tree):
+def focused_workspace(tree):
     workspaces = [node for node in nodes(tree) if node.get("type") == "workspace"
                   and any(n.get("focused") is True for n in nodes(node))]
-    if len(workspaces) != 1:
+    return workspaces[0] if len(workspaces) == 1 else None
+
+
+def empty_active_workspace(tree):
+    ws = focused_workspace(tree)
+    if ws is None:
         return False
-    ws = workspaces[0]
     if not isinstance(ws.get("name"), str) or ws["name"] in ("дім", "__i3_scratch"):
         return False
     return not any(n.get("app_id") is not None or n.get("window") is not None
@@ -100,6 +104,8 @@ class Launcher:
         self.closing = {}
         self.forcing = {}
         self.foreground_until = {}
+        self.power_menu_active = False
+        self.power_menu_return = None
         self.snapshot = {"windows": {}, "states": {}}
         # A slow-starting application must not be spawned again just because
         # its window has not yet appeared. A crash permits immediate retry;
@@ -203,7 +209,7 @@ class Launcher:
                 target = workspace_name(app["name"])
                 focused = (node.get("focused") is True or
                            self.clock() < self.foreground_until.get(app_id, -1))
-                if focused:
+                if focused and not self.power_menu_active:
                     placed = self.place(con_id, target)
                 else:
                     placed = self.command(f"{criteria} move container to workspace {target}; "
@@ -212,7 +218,7 @@ class Launcher:
                     self.pending.pop(app_id, None)
                     self.pending_apps.pop(app_id, None)
                     self.foreground_until.pop(app_id, None)
-                    if focused and app.get("keyboard", False) and not self.stopping.is_set():
+                    if focused and not self.power_menu_active and app.get("keyboard", False) and not self.stopping.is_set():
                         self.keyboard()
         self.publish(tree, order.app_ids)
         return order.update(tree)
@@ -225,6 +231,40 @@ class Launcher:
         if not self.stopping.is_set() and empty_active_workspace(tree):
             return self.command('workspace "дім"')
         return False
+
+    def show_power_menu(self, opened):
+        """Switch workspaces on the same worker that controls app focus."""
+        if self.stopping.is_set() or opened == self.power_menu_active:
+            return
+        self.power_menu_active = opened
+        if opened:
+            tree = self.checked_tree()
+            workspace = focused_workspace(tree)
+            if workspace is None or not isinstance(workspace.get("name"), str):
+                return
+            name = workspace["name"]
+            if name == "дім":
+                return
+            focused = next((node["id"] for node in nodes(workspace)
+                            if node.get("focused") is True and node.get("type") != "workspace"
+                            and type(node.get("id")) is int and node["id"] > 0), None)
+            self.foreground_until.clear()
+            if self.command('workspace "дім"'):
+                self.power_menu_return = name, focused
+            return
+
+        if self.power_menu_return is None:
+            return
+        name, focused = self.power_menu_return
+        self.power_menu_return = None
+        if not self.command(f"workspace --no-auto-back-and-forth {workspace_name(name)}") or focused is None:
+            return
+        tree = self.checked_tree()
+        workspace = focused_workspace(tree)
+        if (workspace is not None and workspace.get("name") == name
+                and any(node.get("id") == focused and node.get("focused") is not True
+                        for node in nodes(workspace))):
+            self.command(f"[con_id={focused}] focus")
 
     def checked_tree(self):
         tree = self.ipc(["-t", "get_tree"])

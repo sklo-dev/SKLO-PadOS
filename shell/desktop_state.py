@@ -37,8 +37,10 @@ def power_event(root=Path("/")):
     try:
         data=read_regular(Path(root)/"run/sklo-powerkey/power-menu",256,
                           0 if Path(root)==Path("/") else None,0o644 if Path(root)==Path("/") else None)
-        if data.count(b"\n")!=1 or not data.endswith(b"\n"):return None
-        obj=json.loads(data,object_pairs_hook=unique_pairs)
+        body = data.removesuffix(b"\n")
+        if b"\n" in body or b"\r" in body:
+            return None
+        obj=json.loads(body,object_pairs_hook=unique_pairs)
         if (type(obj) is dict and obj.keys()=={"seq","event"} and type(obj["seq"]) is int
                 and 0<=obj["seq"]<=2**53-1 and type(obj["event"]) is str and obj["event"] in EVENTS):
             return obj
@@ -68,8 +70,10 @@ class PowerMenuState:
             if kind in ("up","down"):
                 self.selected=(self.selected+(-1 if kind=="up" else 1))%3
             elif kind=="confirm":
-                self.opened=False
-                return ("poweroff","reboot","cancel")[self.selected]
+                action = ("poweroff","reboot","cancel")[self.selected]
+                if action == "cancel":
+                    self.opened = False
+                return action
         return None
 
 
@@ -106,11 +110,15 @@ class IconPreferences:
                 f.flush();os.fsync(f.fileno())
             os.replace(tmp,self.path)
             tmp=None
-            fd=os.open(self.path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            fd=os.open(self.path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
             try:os.fsync(fd)
             finally:os.close(fd)
         finally:
-            if tmp is not None:os.unlink(tmp)
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
 
 def bluetooth_state(rfkill,objects):

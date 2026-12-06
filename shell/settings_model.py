@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""GUI-facing settings model; one serial worker, no I/O on the GUI thread."""
+"""GUI-facing settings and power menu. No blocking I/O on the GUI thread."""
 from concurrent.futures import ThreadPoolExecutor,wait
 from copy import deepcopy
 from PySide6.QtCore import QObject,Property,Signal,Slot,QTimer,Qt
@@ -46,7 +46,9 @@ class SettingsModel(QObject):
     errorChanged=Signal()
     dialogChanged=Signal()
     _busChanged=Signal(str)
+    _menu_done=Signal(object)
     desktopChanged=Signal()
+    menuVisibilityChanged=Signal(bool)
     saveIconsRequested=Signal(dict)
     radioChanged=Signal()
 
@@ -62,6 +64,9 @@ class SettingsModel(QObject):
         self._menu=PowerMenuState()
         self._menu_running=False
         self._menu_error=""
+        self._menu_executor=None
+        self._menu_future=None
+        self._menu_done.connect(self._menu_finished,Qt.ConnectionType.QueuedConnection)
         self._volume_job=False
         self._desktop_error=""
         self._popup_timer=QTimer(self)
@@ -155,15 +160,21 @@ class SettingsModel(QObject):
         if self._menu_running:
             if event is not None:self._menu.seq=max(self._menu.seq,event["seq"])
         else:
+            was_open = self.menuOpen
             action=self._menu.accept(event)
+            if action in ("poweroff","reboot"):
+                self.menuAction(action)
+                return
             if self._menu.seq!=previous:
                 if self._menu.opened:self._menu_timer.start()
                 else:self._menu_timer.stop()
                 self._menu_error=""
-                self.desktopChanged.emit()
-            if action and action!="cancel":
-                self._menu.opened=True
-                self.menuAction(action)
+                self._menu_changed(was_open)
+
+    def _menu_changed(self,was_open):
+        if self.menuOpen != was_open:
+            self.menuVisibilityChanged.emit(self.menuOpen)
+        self.desktopChanged.emit()
 
     @Slot(dict,str)
     def iconsSaved(self,icons,error):
@@ -200,10 +211,10 @@ class SettingsModel(QObject):
 
     @Slot()
     def closeMenu(self):
-        if self._menu_running:return
+        if self._menu_running or not self.menuOpen:return
         self._menu.opened=False
         self._menu_timer.stop()
-        self.desktopChanged.emit()
+        self._menu_changed(True)
 
     @Slot(str)
     def menuAction(self,action):
@@ -212,17 +223,29 @@ class SettingsModel(QObject):
             self.closeMenu();return
         if action not in ("poweroff","reboot"):return
         if self.fixture:
-            self._menu.opened=False
-            self.desktopChanged.emit()
+            self.closeMenu()
             return
-        if self.busy:
-            self._menu_error="Інша дія ще виконується"
-            self._menu_timer.start();self.desktopChanged.emit();return
         self._menu_running=True
         self._menu_error=""
         self._menu_timer.stop()
         self.desktopChanged.emit()
-        if not self._submit(lambda: ({"menuAccepted":self.power.execute_confirmed(("power",action))},"")):
+        if self._menu_executor is None:
+            self._menu_executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="sklo-power-menu")
+        self._menu_future=self._menu_executor.submit(self.power.execute_confirmed,("power",action))
+        self._menu_future.add_done_callback(self._menu_done.emit)
+
+    @Slot(object)
+    def _menu_finished(self,future):
+        if self._closed:
+            return
+        self._menu_future=None
+        try:
+            future.result()
+        except PowerError as exc:
+            self._menu_error=str(exc)
+        except Exception:
+            self._menu_error="Не вдалося виконати дію"
+        if self._menu_error:
             self._menu_running=False
             self._menu_timer.start()
             self.desktopChanged.emit()
@@ -235,7 +258,8 @@ class SettingsModel(QObject):
             if opened:
                 self.bus.watch(self._busChanged.emit)
                 self._fallback.start()
-                self._pending_refresh="background"
+                if self._pending_refresh is None:
+                    self._pending_refresh="background"
             elif self._page not in RADIO_PAGES:
                 self.bus.unwatch()
                 self._fallback.stop()
@@ -307,22 +331,25 @@ class SettingsModel(QObject):
         was_radio=self._page in RADIO_PAGES
         if self._page=="bluetooth" and page!="bluetooth":
             self._stop_scan=True
-        if not (self._volume_job or self._menu_running):self._queued_action=None
+        if not self._volume_job:self._queued_action=None
         self._cancel_pair()
         self._page=page
         self._generation+=1
         self._set_dialog({})
         self.power.pending=None
         self._set_error("")
+        if self._desktop_error:
+            self._desktop_error=""
+            self.desktopChanged.emit()
         self._pending_refresh="open"
         self._debounce.stop()
-        self._fallback.stop()
         if not self.fixture:
-            if page in RADIO_PAGES:
+            if self._quick or page in RADIO_PAGES:
                 self.bus.watch(self._busChanged.emit)
                 self._fallback.start()
             elif was_radio:
                 self.bus.unwatch()
+                self._fallback.stop()
         self._kick()
 
     @Slot()
@@ -334,14 +361,14 @@ class SettingsModel(QObject):
             self._stop_scan=True
         self._page=""
         self._generation+=1
-        if not (self._volume_job or self._menu_running):self._queued_action=None
-        self._pending_refresh=None
-        self._fallback.stop()
+        if not self._volume_job:self._queued_action=None
+        self._pending_refresh="background" if self._quick else None
+        if not self._quick:self._fallback.stop()
         self._debounce.stop()
         self._set_dialog({})
         self.power.pending=None
         self._cancel_pair()
-        if was_radio and not self.fixture:
+        if was_radio and not (self.fixture or self._quick):
             self.bus.unwatch()
         self._kick()
 
@@ -368,7 +395,7 @@ class SettingsModel(QObject):
                 self._start(lambda:self._read(page),kind,self._generation)
             else:
                 self._timer.stop()
-                if not self._page and self._executor is not None:
+                if not (self._page or self._quick) and self._executor is not None:
                     self._executor.shutdown(wait=False)
                     self._executor=None
         self._update_busy()
@@ -406,7 +433,6 @@ class SettingsModel(QObject):
             values,error=future.result()
             if "desktopVolume" in values:
                 self._volume_sample(values.pop("desktopVolume"),False)
-            values.pop("menuAccepted",None)
             self._update_data(values)
             if "radio" in values and kind=="action":self.radioChanged.emit()
         except (RadioError,PowerError,BusError) as exc:
@@ -415,13 +441,8 @@ class SettingsModel(QObject):
             error="Не вдалося виконати дію"
         if kind=="action" and self._volume_job:
             self._volume_job=False
-            self._desktop_error=error
-            self.desktopChanged.emit()
-        if kind=="action" and self._menu_running and error:
-            self._menu_running=False
-            self._menu.opened=True
-            self._menu_error=error
-            self._menu_timer.start()
+            if generation==self._generation:
+                self._desktop_error=error
             self.desktopChanged.emit()
         if kind!="background" and generation==self._generation:
             self._set_error(error)
@@ -547,12 +568,14 @@ class SettingsModel(QObject):
         self.bus.stop()
         self._cancel_pair()
         self.power.stop()
+        if self._menu_executor is not None:
+            self._menu_executor.shutdown(wait=False,cancel_futures=True)
+            self._menu_executor=None
         if self._executor is not None:
             self._executor.shutdown(wait=False,cancel_futures=True)
             self._executor=None
-        if self._future is not None:
-            wait((self._future,),timeout=1.5)
-            self._future=self._job=None
+        wait([f for f in (self._future,self._menu_future) if f is not None],timeout=1.5)
+        self._future=self._job=self._menu_future=None
         self.power.pending=None
         self._update_busy()
 

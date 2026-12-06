@@ -31,14 +31,16 @@ class StateTests(unittest.TestCase):
         self.assertIsNone(power_event(self.root))
         for kind in ("open","up","down","confirm","close"):
             obj=dict(seq=12345678,event=kind)
-            self.event.write_text(json.dumps(obj)+"\n")
-            self.assertEqual(power_event(self.root),obj)
+            for ending in ("","\n"):
+                self.event.write_text(json.dumps(obj)+ending)
+                self.assertEqual(power_event(self.root),obj)
         for obj in (dict(seq=True,event="open"),dict(seq=1.5,event="open"),
                     dict(seq=-1,event="open"),dict(seq=2**53,event="open"),
                     dict(seq=1,event="invalid"),dict(seq=1,event="open",extra=True),[]):
             self.event.write_text(json.dumps(obj)+"\n")
             self.assertIsNone(power_event(self.root),obj)
-        for data in ('{"seq":1,"seq":2,"event":"open"}\n','{"seq":1,"event":"open"}',
+        for data in ('{"seq":1,"seq":2,"event":"open"}\n','{"seq":1,\n"event":"open"}',
+                     '{"seq":1,\r"event":"open"}','{"seq":1,"event":"open"}\r\n',
                      '{"seq":1,"event":"open"}\n\n'," "*300):
             self.event.write_text(data)
             self.assertIsNone(power_event(self.root),data)
@@ -63,15 +65,17 @@ class StateTests(unittest.TestCase):
         event(103,"up")
         self.assertEqual(model.selected,1)
         self.assertEqual(event(104,"confirm"),"reboot")
-        self.assertFalse(model.opened)
+        self.assertTrue(model.opened)
         self.assertIsNone(event(104,"confirm"))
         event(105,"open");event(106,"down")
         self.assertEqual(event(107,"confirm"),"poweroff")
+        self.assertTrue(model.opened)
         event(108,"open");event(109,"close")
         self.assertFalse(model.opened)
         self.assertIsNone(event(110,"confirm"))
         event(111,"open")
         self.assertEqual(event(112,"confirm"),"cancel")
+        self.assertFalse(model.opened)
     def test_bluetooth_requires_powered_and_rfkill(self):
         objects={"/a":{"org.bluez.Adapter1":{"Powered":True}}}
         for radio,expected in (("on","on"),("off","off"),("absent","off"),("unknown","unknown")):
@@ -109,6 +113,35 @@ class StateTests(unittest.TestCase):
         self.volume.write_text("unchanged")
         with self.assertRaises(ValueError):prefs.save(first)
         self.assertEqual(self.volume.read_text(),"unchanged")
+
+    def test_preferences_load_rejects_unsafe_file_and_directory(self):
+        path=self.root/"config/status.json"
+        prefs=IconPreferences(path)
+        custom=dict(DEFAULT_ICONS,volume=False)
+        prefs.save(custom)
+        path.chmod(0o644)
+        self.assertEqual(prefs.load(),DEFAULT_ICONS)
+        path.chmod(0o600)
+        path.parent.chmod(0o755)
+        self.assertEqual(prefs.load(),DEFAULT_ICONS)
+        path.parent.chmod(0o700)
+        target=path.with_name("valid.json")
+        path.rename(target)
+        self.assertEqual(IconPreferences(target).load(),custom)
+        path.symlink_to(target)
+        self.assertEqual(prefs.load(),DEFAULT_ICONS)
+
+    def test_preferences_directory_cloexec_and_cleanup_error(self):
+        path=self.root/"config/status.json"
+        prefs=IconPreferences(path)
+        with patch("desktop_state.os.open",wraps=os.open) as opened:
+            prefs.save(DEFAULT_ICONS)
+        flags=next(call.args[1] for call in opened.call_args_list if call.args[0]==path.parent)
+        self.assertTrue(flags & os.O_CLOEXEC)
+        with (patch("desktop_state.os.replace",side_effect=OSError("replace failed")),
+              patch("desktop_state.os.unlink",side_effect=OSError("cleanup failed"))):
+            with self.assertRaisesRegex(OSError,"replace failed"):
+                prefs.save(DEFAULT_ICONS)
 
 
 if __name__=="__main__":unittest.main()

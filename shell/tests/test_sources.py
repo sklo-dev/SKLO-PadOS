@@ -292,14 +292,17 @@ class ToneTests(unittest.TestCase):
 
 
 class ClockTests(unittest.TestCase):
-    def test_only_clock_and_zero_padding(self):
+    def test_clock_and_date(self):
         for hour in range(24):
             for minute in (0,1,9,10,59):
-                self.assertEqual(clock_data(datetime(2026,1,5,hour,minute)),{"clock":f"{hour:02}:{minute:02}"})
+                self.assertEqual(clock_data(datetime(2026,1,5,hour,minute)),
+                                 {"clock":f"{hour:02}:{minute:02}","date":"Понеділок, 5 січня"})
 
     def test_midnight_and_minute(self):
-        self.assertEqual(clock_data(datetime(2026,12,1,23,59,59))["clock"],"23:59")
-        self.assertEqual(clock_data(datetime(2026,12,2,0,0))["clock"],"00:00")
+        self.assertEqual(clock_data(datetime(2026,12,1,23,59,59)),
+                         {"clock":"23:59","date":"Вівторок, 1 грудня"})
+        self.assertEqual(clock_data(datetime(2026,12,2,0,0)),
+                         {"clock":"00:00","date":"Середа, 2 грудня"})
 
 
 if __name__ == "__main__":

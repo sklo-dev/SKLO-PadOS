@@ -14,10 +14,16 @@ from dbus_adapter import BLUEZ
 app=QCoreApplication([])
 gui=threading.get_ident()
 class Bus:
-    callback=None
-    objects={"/a":{"org.bluez.Adapter1":{"Powered":True}}}
-    calls=[]
-    def watch(self,callback):self.callback=callback
+    def __init__(self):
+        self.callback=None
+        self.objects={"/a":{"org.bluez.Adapter1":{"Powered":True}}}
+        self.calls=[]
+        self.attempts=0
+    def watch(self,callback):
+        if self.callback is None:
+            self.attempts+=1
+            if self.attempts > 1:
+                self.callback=callback
     def begin(self,seconds):pass
     def managed(self,name):
         assert name==BLUEZ
@@ -50,8 +56,14 @@ with tempfile.TemporaryDirectory() as tmp:
     runtime.start()
     try:
         wait(lambda:samples and states and saved and bus.callback is not None)
+        assert bus.attempts==2
         assert samples[-1][0]["volume"]==11 and states[-1]=="on"
         assert samples[-1][0]["event"]==dict(seq=1,event="open")
+        count=len(samples)
+        (volume.parent.parent/"unrelated").touch()
+        (event.parent.parent/"unrelated").touch()
+        QTest.qWait(250)
+        assert len(samples)==count,"grandparent changes triggered a read"
         for value in (0,16,5):
             replace(volume,str(value))
             wait(lambda:samples[-1][0]["volume"]==value,.5)
@@ -63,12 +75,11 @@ with tempfile.TemporaryDirectory() as tmp:
         wait(lambda:states[-1]=="off",.5)
         bus.objects={"/a":{"org.bluez.Adapter1":{"Powered":True}}}
         (rf/"soft").write_text("1")
-        bus.callback(BLUEZ)
-        wait(lambda:len(bus.calls)>=3)
+        count=len(bus.calls)
+        wait(lambda:len(bus.calls)>count,3)
         assert states[-1]=="off"
         (rf/"soft").write_text("0")
-        bus.callback(BLUEZ)
-        wait(lambda:states[-1]=="on",.5)
+        wait(lambda:states[-1]=="on",3)
         bus.objects={}
         bus.callback(BLUEZ)
         wait(lambda:states[-1]=="absent",.5)

@@ -29,9 +29,15 @@ Item {
     property string requestKind: ""
     property alias dockMenuApp: dock.menuAppId
     focus: true
+    function restoreFocus() {
+        if (powerMenuLoader.item) powerMenuLoader.item.forceActiveFocus()
+        else if (shadeLoader.item) shadeLoader.item.forceActiveFocus()
+        else if (settingsLoader.item) settingsLoader.item.restoreFocus()
+        else root.forceActiveFocus()
+    }
     function back() {
         if (settingsModel && settingsModel.menuOpen) settingsModel.closeMenu()
-        else if (shadeOpen) { shadeOpen=false; root.forceActiveFocus() }
+        else if (shadeOpen) shadeOpen = false
         else if (dock.menuAppId !== "") dock.dismissMenu()
         else if (screenName === "settings") {
             if (settingsLoader.item) settingsLoader.item.back()
@@ -67,7 +73,6 @@ Item {
         Home {
             settings: root.settings
             theme: shellTheme
-            renderScale: root.rasterScale
             live: root.live
             visible: root.screenName === "home"
         }
@@ -125,16 +130,24 @@ Item {
             onToggleRequested: root.screenName = root.screenName === "home" ? "apps" : "home"
         }
         Loader {
+            id: shadeLoader
             active: root.shadeOpen
+            enabled: !powerMenuLoader.active
+            onLoaded: root.restoreFocus()
+            onActiveChanged: if (!active) Qt.callLater(root.restoreFocus)
             sourceComponent: Component {
                 QuickShade {
                     theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel
-                    onCloseRequested: {root.shadeOpen=false;root.forceActiveFocus()}
+                    onCloseRequested: root.shadeOpen = false
                 }
             }
         }
         Loader {
+            id: powerMenuLoader
+            z: 1
             active: root.settingsModel ? root.settingsModel.menuOpen : false
+            onLoaded: root.restoreFocus()
+            onActiveChanged: if (!active) Qt.callLater(root.restoreFocus)
             sourceComponent: Component {
                 PowerMenu { theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel }
             }

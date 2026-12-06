@@ -87,10 +87,14 @@ def near(a,b):
     return math.isclose(a,b,abs_tol=1e-6)
 
 assert root.width()==768 and root.height()==1024
-for name in ("weatherCard","calendarCard","homeCard","projectsCard","projectCard","homeDate",
+for name in ("weatherCard","calendarCard","homeCard","projectsCard","projectCard",
              "statusBellTarget","statusMailTarget"):
     assert not named(name),name
 assert named("homeClock")[0].property("logicalSize")==96
+date=named("homeDate")[0]
+for prop,expected in (("text",live["date"]),("anchorX",384),("baselineY",112),
+                      ("logicalSize",22),("rowHeight",28),("centered",True)):
+    assert date.property(prop)==expected,prop
 for name in ("statusSoundTarget","statusBluetoothTarget","statusWifiTarget","statusBatteryTarget","statusGestureTarget"):
     target=named(name)[0]
     assert target.width()>=44 and target.height()>=44,(name,rectangle(target))
@@ -409,7 +413,7 @@ assert len(named("backgroundLayer"))==1
 assert all(not o.property("asynchronous") for asset in named("svgAsset")
            for o in asset.findChildren(QObject) if o.objectName() in ("nightRaster","dayRaster"))
 # Empty desktop is not a hidden set of former widget delegates.
-assert not any(named(n) for n in ("weatherCard","calendarCard","homeCard","projectsCard","projectCard","homeDate"))
+assert not any(named(n) for n in ("weatherCard","calendarCard","homeCard","projectsCard","projectCard"))
 image=view.grabWindow()
 assert not image.isNull()
 assert not any(o.property("artwork")=="background" for o in named("svgAsset"))

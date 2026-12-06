@@ -4,7 +4,8 @@ import os,subprocess,sys,unittest
 from pathlib import Path
 SHELL=Path(__file__).resolve().parents[1]
 SCRIPT=r'''
-import json,os,sys,tempfile,time
+import json,os,sys,tempfile,threading,time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from PySide6.QtCore import QPointF,QPoint,QUrl,Qt
 from PySide6.QtGui import QGuiApplication
@@ -14,18 +15,53 @@ from main import HERE,load_config
 from desktop_state import DEFAULT_ICONS
 from settings_model import SettingsModel,fixture_state
 from power_model import PowerModel
+from launcher import Launcher
+from sway_ipc import GET_TREE,RUN_COMMAND
+from window_observer import WindowObserver
 app=QGuiApplication([])
 class Bus:
-    def watch(self,callback):pass
-    def unwatch(self):pass
-    def stop(self):pass
+    callback=None
+    unwatched=0
+    def watch(self,callback):self.callback=callback
+    def unwatch(self):self.callback=None;self.unwatched+=1
+    def stop(self):self.callback=None
 class Radio:
-    def __init__(self):self.state=fixture_state()["radio"];self.calls=[]
+    def __init__(self):
+        self.state=fixture_state()["radio"];self.calls=[]
+        self.entered=threading.Event()
+        self.release=None
     def snapshot(self):return dict(self.state)
     def airplane(self,value):self.state["airplane"]=value;self.calls.append(("airplane",value))
     def set_radio(self,kind,value):
+        if self.release is not None:
+            self.entered.set()
+            assert self.release.wait(8),"settings job still blocked"
         self.state["wifi" if kind=="wlan" else kind]=value
         self.calls.append((kind,value))
+class Sway:
+    def __init__(self):
+        self.workspace="дім"
+        self.focus=1
+        self.commands=[]
+    def request(self,kind,payload):
+        if kind==GET_TREE:
+            return {"type":"root","nodes":[
+                {"type":"workspace","name":"дім","nodes":[
+                    {"type":"con","id":1,"focused":self.focus==1}]},
+                {"type":"workspace","name":"Термінал","floating_nodes":[
+                    {"type":"con","id":i,"focused":self.focus==i} for i in (42,43)]}]}
+        assert kind==RUN_COMMAND
+        if payload=='workspace "дім"':
+            self.workspace,self.focus="дім",1
+        elif payload=='workspace --no-auto-back-and-forth "Термінал"':
+            self.workspace,self.focus="Термінал",43
+        elif payload=="[con_id=42] focus":
+            assert self.workspace=="Термінал"
+            self.focus=42
+        else:
+            raise AssertionError(payload)
+        self.commands.append(payload)
+        return [{"success":True}]
 def wait(predicate,seconds=4):
     end=time.monotonic()+seconds
     while not predicate() and time.monotonic()<end:QTest.qWait(10)
@@ -49,17 +85,22 @@ with tempfile.TemporaryDirectory() as tmp:
         return [json.loads(v) for v in calls.read_text().splitlines()] if calls.exists() else []
     view=QQuickView();view.resize(768,1024)
     radio=Radio()
-    controller=SettingsModel(view,radio=radio,bus=Bus(),power=PowerModel(str(helper)),
+    bus=Bus()
+    controller=SettingsModel(view,radio=radio,bus=bus,power=PowerModel(str(helper)),
                              read_volume=lambda:int(volume.read_text()))
+    sway=Sway()
+    launch_worker=ThreadPoolExecutor(max_workers=1)
+    observer=WindowObserver(Launcher(ipc_request=sway.request),launch_worker,None,None,view)
+    controller.menuVisibilityChanged.connect(observer.show_power_menu)
     controller.iconsSaved(DEFAULT_ICONS,"")
     def sample(level,seq=None,kind=None):
         controller.desktopSample(dict(volume=level,event=None if seq is None else dict(seq=seq,event=kind)))
-    sample(11,10,"open")
+    sample(11,5,"open")
     assert not controller.menuOpen
     saves=[]
     def saved(icons):saves.append(dict(icons));controller.iconsSaved(icons,"")
     controller.saveIconsRequested.connect(saved)
-    live={"clock":"12:34","tone":"night","battery":{"state":"battery","percent":84,"severity":"normal"},
+    live={"clock":"12:34","date":"Понеділок, 7 грудня","tone":"night","battery":{"state":"battery","percent":84,"severity":"normal"},
           "wifi":{"state":"up","arcs":3},"bluetooth":"on"}
     view.setInitialProperties({"settings":load_config(HERE/"config/shell.example.json"),"live":live,
         "screenName":"home","settingsModel":controller,"asyncAssets":False})
@@ -91,10 +132,12 @@ with tempfile.TemporaryDirectory() as tmp:
         QTest.qWait(60)
     def back():
         QTest.keyClick(view,Qt.Key.Key_Back);QTest.qWait(60)
+    def escape():
+        QTest.keyClick(view,Qt.Key.Key_Escape);QTest.qWait(60)
     def art(name):
         return any(v.property("artwork")==name and v.isVisible() for v in items(root))
     try:
-        assert not named("weatherCard") and not named("homeDate")
+        assert not named("weatherCard") and one("homeDate").property("text")==live["date"]
         assert not named("statusBellTarget") and not named("statusMailTarget")
         assert art("status-sound") and not art("status-muted")
         assert art("status-bt")
@@ -114,6 +157,7 @@ with tempfile.TemporaryDirectory() as tmp:
         tap_point(700,20)
         assert named("quickShade")
         wait(lambda:controller.data["radio"]["wifi"])
+        shade_executor=controller._executor
         for name in ("wifi","bluetooth","airplane"):
             item=one("settingToggle-quick-"+name)
             assert item.width()>=44 and item.height()>=44
@@ -124,6 +168,31 @@ with tempfile.TemporaryDirectory() as tmp:
         wait(lambda:("bluetooth",False) in radio.calls and not controller.busy)
         tap("settingToggle-quick-airplane")
         wait(lambda:("airplane",True) in radio.calls and not controller.busy)
+        assert controller._executor is shade_executor
+        for page in ("root","volume","root"):
+            controller.openPage(page)
+            assert bus.callback is not None and controller._fallback.isActive()
+        controller.closePage()
+        wait(lambda:not controller.busy)
+        assert controller._executor is shade_executor and bus.unwatched==0
+        assert bus.callback is not None and controller._fallback.isActive()
+        slider=one("volumeSlider")
+        volume.write_text("8")
+        sample(8)
+        wait(lambda:slider.parentItem().property("level")==8)
+        assert commands()==[]
+        assert named("volumePopup")
+        touch=QTest.createTouchDevice()
+        QTest.touchEvent(view,touch).press(0,QPoint(380,830),view).commit()
+        QTest.qWait(20)
+        QTest.touchEvent(view,touch).release(0,QPoint(380,830),view).commit()
+        QTest.qWait(60)
+        assert not named("quickShade"),"volume popup intercepted the click outside the shade"
+        wait(lambda:controller._executor is None)
+        assert bus.callback is None and not controller._fallback.isActive()
+        wait(lambda:not named("volumePopup"))
+        tap_point(700,20)
+        wait(lambda:bool(named("quickShade")))
         slider=one("volumeSlider")
         assert slider.height()>=44
         tap("volumeSlider",slider.width()-5)
@@ -148,10 +217,32 @@ with tempfile.TemporaryDirectory() as tmp:
         wait(lambda:named("settingRow-volume") and not controller.busy)
         tap("settingRow-volume",80)
         wait(lambda:named("volumeSlider") and not controller.busy)
+        assert not controller.desktopError
+        gesture=one("statusGestureTarget")
+        for name in ("settingsBack","settingsClose"):
+            button=one(name)
+            assert button.width()>=44 and button.height()>=44
+            assert gesture.y()+gesture.height() <= button.y()
+        tap_point(700,20)
+        assert one("quickShade").hasActiveFocus()
+        assert not one("settingsPanel").isEnabled()
+        sample(16,6,"open")
+        assert one("powerMenu").hasActiveFocus()
+        escape()
+        assert not named("powerMenu") and one("quickShade").hasActiveFocus()
+        escape()
+        assert not named("quickShade") and one("settingsPanel").hasActiveFocus()
+        sample(16,7,"open")
+        tap("powerMenu-cancel")
+        assert one("settingsPanel").hasActiveFocus()
+        escape()
+        wait(lambda:named("settingRow-volume") and not controller.busy)
+        tap("settingRow-volume",80)
+        wait(lambda:named("volumeSlider") and not controller.busy)
         tap("volumeSlider",5)
         wait(lambda:controller.volume==0 and not controller.busy)
         assert commands()[-1]==["volume","0"]
-        back()
+        tap("settingsBack",localy=2)
         wait(lambda:named("settingRow-status") and not controller.busy)
         tap("settingRow-status",80)
         wait(lambda:named("settingToggle-volume") and not controller.busy)
@@ -162,44 +253,68 @@ with tempfile.TemporaryDirectory() as tmp:
             assert not named(name),name
         assert named("batteryFrame") and named("statusClock")
         back();wait(lambda:named("settingRow-status") and not controller.busy)
-        tap("settingsClose")
+        tap("settingsClose",localy=2)
         wait(lambda:root.property("screenName")=="home")
         # Power protocol: default cancel, wrap, duplicate, close, stale.
         before=commands()
-        sample(0,10,"open");assert not named("powerMenu")
+        sample(0,7,"open");assert not named("powerMenu")
         sample(0,11,"confirm");assert not named("powerMenu")
+        sway.workspace,sway.focus="Термінал",42
         sample(0,12,"open");wait(lambda:bool(named("powerMenu")))
+        wait(lambda:sway.workspace=="дім")
         assert controller.menuSelected==2
         sample(0,13,"up");assert controller.menuSelected==1
         sample(0,13,"up");assert controller.menuSelected==1
         sample(0,14,"down");assert controller.menuSelected==2
         sample(0,15,"close");assert not controller.menuOpen
+        wait(lambda:sway.workspace=="Термінал" and sway.focus==42)
         assert commands()==before
         sample(0,16,"open");wait(lambda:bool(named("powerMenu")))
+        wait(lambda:sway.workspace=="дім")
         tap("powerMenu-cancel")
         assert not controller.menuOpen and commands()==before
-        # The touch reboot executes once; failure makes the menu usable again.
+        wait(lambda:sway.workspace=="Термінал" and sway.focus==42)
+        assert sway.commands==['workspace "дім"','workspace --no-auto-back-and-forth "Термінал"',
+            '[con_id=42] focus']*2
+        # A physical reboot confirm keeps the same overlay, including on failure.
         sample(0,17,"open");fail.touch()
-        tap("powerMenu-reboot")
+        original=one("powerMenu")
+        sample(0,18,"up")
+        visibility=[]
+        controller.desktopChanged.connect(lambda:visibility.append(controller.menuOpen))
+        sample(0,19,"confirm")
         wait(lambda:not controller.busy and bool(controller.menuError))
         assert commands()==before+[["power","reboot"]]
         assert controller.menuOpen and not controller.menuRunning
+        assert one("powerMenu") is original and visibility and all(visibility)
         fail.unlink()
-        sample(0,18,"close")
-        sample(0,19,"open")
-        sample(0,20,"down")
+        sample(0,20,"close")
+        wait(lambda:sway.focus==42)
+        tap_point(700,20)
+        radio.release=threading.Event()
+        tap("settingToggle-quick-wifi")
+        wait(lambda:radio.entered.is_set() and controller.busy)
+        sample(0,21,"open")
+        original=one("powerMenu")
+        visibility.clear()
+        sample(0,22,"down")
         assert controller.menuSelected==0
-        sample(0,21,"confirm")
-        wait(lambda:controller.menuRunning and not controller.busy)
+        sample(0,23,"confirm")
+        wait(lambda:commands()==before+[["power","reboot"],["power","poweroff"]])
+        assert controller.menuRunning and controller.busy
+        assert one("powerMenu") is original and visibility and all(visibility)
         assert commands()==before+[["power","reboot"],["power","poweroff"]]
         assert not one("powerMenu-poweroff").isEnabled()
-        sample(0,21,"confirm")
-        sample(0,22,"confirm")
+        sample(0,23,"confirm")
+        sample(0,24,"confirm")
         QTest.qWait(80)
         assert commands()==before+[["power","reboot"],["power","poweroff"]]
         assert not warnings,warnings
         print("PASS real QML: shade tap/swipe/outside/back, shared radios, volume CLI and failure rollback, status prefs, power event/touch gates")
     finally:
+        if radio.release is not None:radio.release.set()
+        observer.stop()
+        launch_worker.shutdown(wait=True,cancel_futures=True)
         controller.stop();view.close()
 '''
 

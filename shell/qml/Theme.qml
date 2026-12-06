@@ -88,6 +88,7 @@ QtObject {
 
     readonly property var nightPalette: ({
     "primary": "#F2F6F5",
+    "date": "#C5D5DA",
     "muted": "#B9CED5",
     "search": "#A3BBC3",
     "overlay": "#0B1722",
@@ -108,6 +109,7 @@ QtObject {
 })
     readonly property var dayPalette: ({
     "primary": "#14213A",
+    "date": "#49596B",
     "muted": "#49596B",
     "search": "#49596B",
     "overlay": "#FAFCFC",

@@ -96,12 +96,15 @@ class DesignTests(unittest.TestCase):
         for pattern in ("weather-*","calendar-*","home-card*","home-chevron*","indicator-*","project-tile-*","projects-*","status-bell*","status-notification*","status-mail*"):
             self.assertFalse(list((SHELL/"icons").glob(pattern)),pattern)
         self.assertFalse((SHELL/"qml/WidgetCard.qml").exists())
-        for term in ("WidgetCard","SvgArt","SvgLabel","Repeater","Rectangle"):
+        for term in ("WidgetCard","SvgArt","Repeater","Rectangle"):
             self.assertNotIn(term,qml("Home"))
+        self.assertEqual(qml("Home").count("SvgLabel"),1)
         for term in ("widgetStart","widgetEnd","widgetLine","projectFill","projectColor"):
             self.assertNotIn(term,qml("Theme"))
         for tone in ("day","night"):
-            self.assertFalse({"date","city","amber","body"} & palette(tone).keys())
+            self.assertFalse({"city","amber","body"} & palette(tone).keys())
+        self.assertEqual(palette("day")["date"],"#49596B")
+        self.assertEqual(palette("night")["date"],"#C5D5DA")
 
     def test_apps_art(self):
         self.assert_art("search-field", APPS[2:5])
@@ -161,7 +164,7 @@ class DesignTests(unittest.TestCase):
         self.assertIn('lineHeight: rowHeight',label)
         self.assertIn('font.pixelSize: Math.round(logicalSize)',label)
         self.assertNotIn('text: panel.live.clock',qml("Home"))
-        self.assertNotIn("panel.live.date",qml("Home"))
+        self.assertIn("panel.live.date",qml("Home"))
         self.assertIn('text: panel.live.clock; shown: panel.isApps',qml("StatusBar"))
         self.assertIn('text: panel.live.clock; shown: !panel.isApps',qml("StatusBar"))
         self.assertNotIn('objectName: "settingsGear"',qml("StatusBar"))

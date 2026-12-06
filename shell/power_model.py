@@ -13,7 +13,7 @@ class PowerModel:
         self.pending=None
         self._lock=threading.Lock()
         self._stopped=False
-        self._process=None
+        self._processes=set()
 
     @staticmethod
     def _kill(process):
@@ -25,8 +25,8 @@ class PowerModel:
     def stop(self):
         with self._lock:
             self._stopped=True
-            if self._process is not None:
-                self._kill(self._process)
+            for process in self._processes:
+                self._kill(process)
 
     def _call(self,*args):
         unavailable="Помічник живлення недоступний або не відповідає"
@@ -37,7 +37,7 @@ class PowerModel:
             with subprocess.Popen([self.executable,*args],stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as process:
                 with self._lock:
-                    self._process=process
+                    self._processes.add(process)
                     if self._stopped:
                         self._kill(process)
                 try:
@@ -47,7 +47,7 @@ class PowerModel:
                     raise
                 finally:
                     with self._lock:
-                        self._process=None
+                        self._processes.remove(process)
         except (OSError,subprocess.TimeoutExpired):
             raise PowerError(unavailable) from None
         if process.returncode:
@@ -60,8 +60,8 @@ class PowerModel:
         self.status=None
         try:
             obj=json.loads(self._call("status"))
-            if (type(obj) is not dict or obj.keys()!={"mode","kernel","kernels","volume"} or
-                type(obj["volume"]) is not int or not 0<=obj["volume"]<=16 or
+            required={"mode","kernel","kernels"}
+            if (type(obj) is not dict or not required<=obj.keys()<=required|{"volume"} or
                 obj["mode"] not in MODES or type(obj["kernel"]) is not str or
                 not 0<len(obj["kernel"])<=255 or not obj["kernel"].isprintable() or
                 type(obj["kernels"]) is not list or len(obj["kernels"])>16):
@@ -74,6 +74,9 @@ class PowerModel:
                     not 0<len(item["label"])<=80 or not item["label"].isprintable()):
                     raise ValueError
                 ids.add(item["id"])
+            volume=obj.get("volume")
+            if type(volume) is not int or not 0<=volume<=16:
+                obj.pop("volume",None)
         except (ValueError,TypeError,KeyError,RecursionError):
             raise PowerError("Некоректний стан живлення") from None
         self.status=obj

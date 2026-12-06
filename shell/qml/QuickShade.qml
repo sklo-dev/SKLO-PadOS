@@ -91,5 +91,4 @@ FocusScope {
                 anchors.bottom: parent.bottom; anchors.bottomMargin: 20; color: shade.theme.colorFor("muted") }
         }
     }
-    Component.onCompleted: forceActiveFocus()
 }

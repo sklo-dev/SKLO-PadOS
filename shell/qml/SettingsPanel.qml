@@ -38,12 +38,22 @@ FocusScope {
         if (page==="root") closeRequested()
         else navigate(page==="battery" || page==="shutdown" ? "power" : "root")
     }
+    function restoreFocus() {
+        if (!panel.enabled) return
+        if (modal && ["password","pin","passkey"].includes(dialog.kind)) {
+            secret.forceActiveFocus()
+            Qt.inputMethod.show()
+        } else {
+            Qt.inputMethod.hide()
+            panel.forceActiveFocus()
+        }
+    }
     function answer(accepted) {
         const value=accepted ? secret.text : ""
         secret.text=""
         Qt.inputMethod.hide()
         if (controller) controller.respond(accepted,value)
-        panel.forceActiveFocus()
+        panel.restoreFocus()
     }
     function action(entry) {
         if (entry.action==="page") { navigate(entry.target); return }
@@ -161,14 +171,14 @@ FocusScope {
     Rectangle { anchors.fill: parent; color: panel.theme.colorFor("backdrop") }
     SettingButton {
         objectName: "settingsBack"
-        x: 24; y: 40
+        x: 24; y: panel.theme.touchTarget
         theme: panel.theme; typeface: panel.typeface
         label: "‹ Назад"; visible: panel.page!=="root"
         onClicked: panel.back()
     }
     SettingButton {
         objectName: "settingsClose"
-        anchors.right: parent.right; anchors.rightMargin: 24; y: 40
+        anchors.right: parent.right; anchors.rightMargin: 24; y: panel.theme.touchTarget
         theme: panel.theme; typeface: panel.typeface; label: "Закрити"
         onClicked: { if (panel.modal) panel.answer(false); panel.closeRequested() }
     }
@@ -277,12 +287,6 @@ FocusScope {
     }
     onDialogChanged: {
         secret.text=""
-        if (modal && ["password","pin","passkey"].includes(dialog.kind)) {
-            secret.forceActiveFocus()
-            Qt.inputMethod.show()
-        } else {
-            Qt.inputMethod.hide()
-            panel.forceActiveFocus()
-        }
+        panel.restoreFocus()
     }
 }
