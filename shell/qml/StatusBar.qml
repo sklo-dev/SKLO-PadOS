@@ -73,12 +73,6 @@ Item {
         weight: 600; centered: true
         color: panel.theme.colorFor("primary"); typeface: panel.settings.font
         text: panel.live.clock; shown: panel.isApps
-        TextMetrics { id: smallTimeInk; font: smallClock.font; text: smallClock.text }
-        transform: Scale {
-            origin.y: smallClock.baselineOffset
-            yScale: smallTimeInk.tightBoundingRect.y < 0
-                    ? smallInk.tightBoundingRect.y / smallTimeInk.tightBoundingRect.y : 1
-        }
     }
     SvgLabel {
         id: largeClock
@@ -88,13 +82,7 @@ Item {
         logicalSize: 96; rowHeight: 116; weight: 800; tracking: -5.52
         centered: true; color: panel.theme.colorFor("primary")
         typeface: panel.settings.font; text: panel.live.clock; shown: !panel.isApps
-        // Round digits overshoot flat ones. Match the reference ink height
-        // above the baseline while keeping the baseline itself fixed.
-        TextMetrics { id: largeTimeInk; font: largeClock.font; text: largeClock.text }
-        transform: Scale {
-            origin.y: largeClock.baselineOffset
-            yScale: largeTimeInk.tightBoundingRect.y < 0
-                    ? largeInk.tightBoundingRect.y / largeTimeInk.tightBoundingRect.y : 1
-        }
+        // Fixed baseline from the "00:00" reference: round digits may overshoot
+        // flat ones by about 1 pt (normal type overshoot); nothing is rescaled.
     }
 }
