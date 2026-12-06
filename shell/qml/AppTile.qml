@@ -46,8 +46,8 @@ Item {
     // SVG strokes are centered on the outline. Keep the original stroke
     // geometry separate rather than shrinking it with Rectangle.border.
     SvgArt {
-        x: -1; y: -1
-        width: tile.width + 2; height: tile.height + 2
+        x: -1.6; y: -1.6
+        width: tile.width + 3.2; height: tile.height + 3.2
         artwork: tile.tileKind + "-outline"
         renderScale: tile.renderScale
     }

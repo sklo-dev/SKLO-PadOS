@@ -28,20 +28,21 @@ Item {
     Rectangle {
         id: surface
         objectName: "dockMenuSurface"
-        width: 274
-        height: 44 + Math.min(440, popup.shownRows.length * 38) + 10
-        x: Math.max(8, Math.min(480 - width - 8, popup.anchorX - width / 2))
-        y: Math.max(8, 553 - height)
-        radius: 17
+        width: 438.4
+        height: 70.4 + Math.min(704, popup.shownRows.length * 60.8) + 16
+        x: Math.max(12.8, Math.min(768 - width - 12.8, popup.anchorX - width / 2))
+        y: Math.max(12.8, 884.8 - height)
+        radius: 27.2
         color: popup.theme.colorFor("card")
         border.color: popup.theme.colorFor("line")
-        border.width: 1
+        border.width: 1.6
         MouseArea { anchors.fill: parent }
         Text {
-            x: 12; y: 9; width: surface.width - 24; height: 32
+            x: 19.2; y: 14.4; width: (surface.width - 38.4) / scale; height: 51.2 / scale
+            scale: 1.6; transformOrigin: Item.TopLeft
             text: popup.confirming ? "Незбережені дані може бути втрачено" : popup.title
             color: popup.theme.colorFor("primary")
-            font.family: popup.typeface; font.pixelSize: 13; font.bold: true
+            font.family: popup.typeface; property real logicalSize: 20.8; font.pixelSize: Math.round(logicalSize / scale); font.bold: true
             elide: Text.ElideRight
             verticalAlignment: Text.AlignVCenter
             textFormat: Text.PlainText
@@ -49,8 +50,8 @@ Item {
         Flickable {
             id: list
             objectName: "dockMenuList"
-            x: 8; y: 44; width: surface.width - 16
-            height: Math.min(440, column.height)
+            x: 12.8; y: 70.4; width: surface.width - 25.6
+            height: Math.min(704, column.height)
             contentWidth: width
             contentHeight: column.height
             boundsBehavior: Flickable.StopAtBounds
@@ -64,15 +65,16 @@ Item {
                         required property var modelData
                         objectName: "dockMenuRow"
                         readonly property string actionKey: modelData.action
-                        width: column.width; height: 38; radius: 8
+                        width: column.width; height: 60.8; radius: 12.8
                         color: hit.pressed && modelData.enabled ? popup.theme.colorFor("accentSoft") : "transparent"
                         Text {
-                            anchors.fill: parent
-                            anchors.leftMargin: 8; anchors.rightMargin: 8
+                            x: 12.8; y: 0
+                            width: (parent.width - 25.6) / scale; height: parent.height / scale
+                            scale: 1.6; transformOrigin: Item.TopLeft
                             text: modelData.label
                             color: popup.theme.colorFor(modelData.enabled ? "primary" : "muted")
                             opacity: modelData.enabled ? 1 : .65
-                            font.family: popup.typeface; font.pixelSize: 13
+                            font.family: popup.typeface; property real logicalSize: 20.8; font.pixelSize: Math.round(logicalSize / scale)
                             verticalAlignment: Text.AlignVCenter
                             elide: Text.ElideRight
                             textFormat: Text.PlainText

@@ -332,7 +332,7 @@ from dock_model import decorated_dock
 app=QGuiApplication([])
 view=QQuickView()
 view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
-view.resize(480,640)
+view.resize(768,1024)
 config=load_config(HERE/"config/shell.example.json")
 live={"clock":"12:34","date":"Субота, 5 грудня","today":{"day":"5","month":"Грудень","weekday":"Субота"},"tone":"night",
       "battery":{"state":"battery","percent":84,"severity":"normal"},"wifi":{"state":"up","arcs":3},"bluetooth":"on"}
@@ -382,15 +382,16 @@ def action(key,index=0):
     rows=[o for o in named("dockMenuRow") if o.isVisible() and o.property("actionKey")==key]
     assert len(rows)>index,(key,len(rows))
     tap(pos(rows[index]))
-term=QPoint(240,593)
+def legacy_point(x,y): return QPoint(round(x*1.6),round(y*1.6))
+term=legacy_point(240,593)
 tap(term)
 assert events==[("open","qterminal")],events
 hold(term)
 assert root.property("dockMenuApp")=="qterminal"
 assert len(events)==1
 surface=named("dockMenuSurface")[0]
-assert 0<=surface.x() and surface.x()+surface.width()<=480
-assert 0<=surface.y() and surface.y()+surface.height()<=553
+assert 0<=surface.x() and surface.x()+surface.width()<=768.000001
+assert 0<=surface.y() and surface.y()+surface.height()<=884.800001
 action("focus",1)
 assert events[-1]==("focus","qterminal","12"),events
 assert not visible_menu()
@@ -398,14 +399,14 @@ hold(term)
 back()
 assert not visible_menu()
 hold(term)
-tap(QPoint(15,100))
+tap(legacy_point(15,100))
 assert not visible_menu() and len(events)==2
 # Movement past drag threshold cancels long press and short launch.
 QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,term)
-QTest.mouseMove(view,QPoint(280,550),20)
+QTest.mouseMove(view,legacy_point(280,550),20)
 deadline=time.monotonic()+.7
 while time.monotonic()<deadline: QTest.qWait(10)
-QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(280,550))
+QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,legacy_point(280,550))
 assert not visible_menu() and len(events)==2,events
 # Force requires explicit confirmation, cancel is inert.
 root.setProperty("dockModel",decorated_dock(config,["qterminal"],{"states":{"qterminal":"force"}}))
@@ -416,16 +417,16 @@ assert not visible_menu() and len(events)==2
 hold(term);action("force");action("confirm")
 assert events[-1]==("force","qterminal") and not visible_menu()
 # Menu toggle is not a pinnable application.
-QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(184,593))
+QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,legacy_point(184,593))
 deadline=time.monotonic()+.7
 while time.monotonic()<deadline: QTest.qWait(10)
-QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(184,593))
+QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,legacy_point(184,593))
 assert not visible_menu()
 root.setProperty("screenName","apps")
 back()
 assert root.property("screenName")=="home"
 root.setProperty("screenName","apps")
-tap(QPoint(451,23))
+tap(legacy_point(451,23))
 assert root.property("screenName")=="settings"
 back()
 assert root.property("screenName")=="apps"
@@ -444,13 +445,13 @@ wide=copy.deepcopy(config)
 wide["apps"] += [dict(config["apps"][0],app_id="fixture"+str(i),name="Fixture"+str(i)) for i in range(3)]
 wide["dock"]["apps"]=wide["apps"]
 root.setProperty("dockModel",decorated_dock(wide,[],{}))
-for point in (QPoint(156,593),QPoint(380,593)):
+for point in (legacy_point(156,593),legacy_point(380,593)):
     hold(point)
     surface=named("dockMenuSurface")[0]
-    assert 8<=surface.x() and surface.x()+surface.width()<=472
+    assert 12.799999<=surface.x() and surface.x()+surface.width()<=755.200001
     assert surface.property("color").alphaF()==1.0
     before=len(events)
-    tap(QPoint(212,593))
+    tap(legacy_point(212,593))
     assert not visible_menu() and len(events)==before
 # Long window lists scroll inside the bounded surface.
 root.setProperty("dockModel",decorated_dock(config,["qterminal"],{"windows":{"qterminal":[{"id":i+1,"title":str(i)} for i in range(20)]}}))
@@ -458,10 +459,10 @@ hold(term)
 scroll=named("dockMenuList")[0]
 assert scroll.property("contentHeight")>scroll.height()
 start=pos(scroll)
-QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(start.x(),start.y()+100))
+QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(start.x(),start.y()+160))
 for delta in range(0,200,20):
-    QTest.mouseMove(view,QPoint(start.x(),start.y()+100-delta),20)
-QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(start.x(),start.y()-80))
+    QTest.mouseMove(view,QPoint(start.x(),start.y()+160-round(delta*1.6)),20)
+QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(start.x(),start.y()-128))
 until(lambda:scroll.property("contentY")>0)
 back()
 # Confirmation resets when force disappears while the menu stays open.

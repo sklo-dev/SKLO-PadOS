@@ -15,7 +15,7 @@ SHELL = Path(__file__).resolve().parents[1]
 @unittest.skipUnless(importlib.util.find_spec("PySide6") is not None, "Потрібний PySide6")
 class QmlSmokeTests(unittest.TestCase):
     def test_charging_100_text_clears_bolt_and_frame(self):
-        # Use the actual QML label and installed font, including the 0.5 text
+        # Use the actual QML label and installed font, including the 0.8 text
         # scale. Compare ink bounds against the SVG strokes in design units.
         code = '''
 import sys
@@ -33,16 +33,16 @@ view.setInitialProperties({"settings": load_config(HERE / "config/shell.example.
 view.setSource(QUrl.fromLocalFile(str(HERE / "qml/Main.qml")))
 assert view.status() == QQuickView.Status.Ready, view.errors()
 labels = [o for o in view.rootObject().findChildren(QObject)
-          if o.property("text") == "100%" and (o.property("anchorX") or 0) > 100]
+          if o.property("text") == "100%" and (o.property("anchorX") or 0) > 160]
 assert len(labels) == 1, len(labels)
 label = labels[0]
 bounds = QFontMetricsF(label.property("font")).tightBoundingRect("100%")
 left = label.property("x") + bounds.left() * label.property("scale")
 right = label.property("x") + bounds.right() * label.property("scale")
-bolt_right = 403 + .7/2
-frame_left = 428 - 1.7/2
-assert left - bolt_right >= .5, (left, bolt_right)
-assert frame_left - right >= .5, (frame_left, right)
+bolt_right = (403 + .7/2)*1.6
+frame_left = (428 - 1.7/2)*1.6
+assert left - bolt_right >= .8, (left, bolt_right)
+assert frame_left - right >= .8, (frame_left, right)
 print(f"100% ink: {left}..{right}; gaps: {left-bolt_right:.2f}, {frame_left-right:.2f}")
 '''
         result = subprocess.run([sys.executable, "-c", code], cwd=SHELL,

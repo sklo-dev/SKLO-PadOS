@@ -12,16 +12,16 @@ Text {
     property bool shown: true
     opacity: shown ? 1 : 0
     visible: opacity > 0
-    // SVG positions text by baseline. Double the nominal font size so that
-    // the half-pixel size (11.5) is expressible by Qt's integer pixelSize.
-    x: anchorX - (centered ? implicitWidth / 4 : 0)
-    y: baselineY - baselineOffset / 2
-    scale: 0.5
+    // Baseline in points. Keep the original integer raster font size
+    // with an internal 0.8 transform for the units-only migration.
+    x: anchorX - (centered ? implicitWidth * 0.4 : 0)
+    y: baselineY - baselineOffset * 0.8
+    scale: 0.8
     transformOrigin: Item.TopLeft
     font.family: typeface
-    font.pixelSize: Math.round(logicalSize * 2)
+    font.pixelSize: Math.round(logicalSize / scale)
     font.weight: weight
-    font.letterSpacing: tracking * 2
+    font.letterSpacing: tracking / scale
     textFormat: Text.PlainText
     wrapMode: Text.NoWrap
     renderType: Text.QtRendering

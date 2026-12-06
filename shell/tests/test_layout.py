@@ -20,7 +20,7 @@ from main import HERE,load_config
 app=QGuiApplication([])
 view=QQuickView()
 view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
-view.resize(480,640)
+view.resize(768,1024)
 full=load_config(HERE/"tests/full-tiles.json")
 example=load_config(HERE/"config/shell.example.json")
 live={"clock":"12:34","date":"Субота, 5 грудня","today":{"day":"5","month":"Грудень","weekday":"Субота"},"tone":"night",
@@ -43,12 +43,15 @@ def items(parent):
 def named(name):
     return [i for i in items(root) if i.objectName()==name]
 
+def points(*values):
+    return tuple(round(v*1.6,6) for v in values)
+
 def position(item):
     pt=item.mapToItem(root,QPointF(0,0))
-    return pt.x(),pt.y()
+    return round(pt.x(),6),round(pt.y(),6)
 
 def geom(item):
-    return (*position(item),item.width(),item.property("corner"))
+    return (*position(item),round(item.width(),6),round(item.property("corner"),6))
 
 def set_config(config):
     from dock_model import dock_entries
@@ -84,17 +87,17 @@ for n in (0,1,2,5):
     assert len(menu)==1 and len(tiles)==n,(n,len(menu),len(tiles))
     width=70+56*n
     left=(480-width)/2
-    expected=[(left+12+56*i,570,46,12)
+    expected=[points(left+12+56*i,570,46,12)
               for i in range(n+1)]
     actual=[geom(menu[0]),*sorted((geom(t) for t in tiles))]
     assert actual==expected,(n,actual,expected)
     panel=named("compactDockPanel")[0]
     assert panel.isVisible()
-    assert position(panel)==(left+.5,561.5)
-    assert panel.width()==width-1 and panel.height()==66 and panel.property("radius")==21.5
+    assert position(panel)==points(left+.5,561.5)
+    assert (round(panel.width(),6),panel.height(),panel.property("radius"))==points(width-1,66,21.5)
     toggle=named("dockToggle")[0]
-    assert position(toggle)==(left+9,565)
-    assert toggle.width()==52 and toggle.height()==58
+    assert position(toggle)==points(left+9,565)
+    assert (toggle.width(),toggle.height())==points(52,58)
     divider=next(o for o in named("svgAsset") if o.property("artwork")=="dock-divider")
     assert not divider.isVisible()
     assert not any(o.isVisible() for o in named("runningDot"))
@@ -109,9 +112,9 @@ assert root.setProperty("settings",config)
 assert root.setProperty("dockModel",dock_entries(config,[original[-1]["app_id"]]))
 wait_ready()
 assert [geom(named("dockMenuTile")[0]),*sorted(geom(t) for t in named("dockAppTile"))]==[
-    (75,570,46,12),(131,570,46,12),(187,570,46,12),(243,570,46,12),(299,570,46,12),(359,570,46,12)]
+    points(x,570,46,12) for x in (75,131,187,243,299,359)]
 divider=next(o for o in named("svgAsset") if o.property("artwork")=="dock-divider")
-assert divider.isVisible() and position(divider)==(349,575)
+assert divider.isVisible() and position(divider)==points(349,575)
 assert not named("compactDockPanel")[0].isVisible()
 assert sum(o.isVisible() for o in named("runningDot"))==1
 print("PASS Dock layout 0/1/2/5, full original geometry with 4 pinned + 1 extra, hit area")
@@ -125,10 +128,10 @@ for config,n in ((example,2),(full,11)):
     for i,(tile,label) in enumerate(zip(tiles,labels)):
         x=26+(i%4)*113
         y=144+(i//4)*112
-        assert geom(tile)==(x,y,58,15),(i,geom(tile))
+        assert geom(tile)==points(x,y,58,15),(i,geom(tile))
         p=label.parentItem().mapToItem(root,QPointF(label.property("anchorX"),label.property("baselineY")))
-        assert (p.x(),p.y())==(x+29,y+77)
-        assert label.property("logicalSize")==11.5 and label.property("weight")==400
+        assert (round(p.x(),6),round(p.y(),6))==points(x+29,y+77)
+        assert label.property("logicalSize")==18.4 and label.property("weight")==400
         assert label.property("tracking")==0 and label.property("centered")
         assert label.property("text")==config["apps"][i]["name"]
         assert label.property("color").name().upper()=="#F2F6F5"
@@ -141,8 +144,9 @@ set_config(example)
 screen("home")
 requests=[]
 root.launchRequested.connect(requests.append)
-def tap(x,y):
-    QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(x,y),10)
+def tap(x,y,*,native=False):
+    if not native: x,y=points(x,y)
+    QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(round(x),round(y)),10)
     QTest.qWait(80)
 
 # No artificial separator: centers are 184, 240 and 296.
@@ -185,7 +189,7 @@ focus=[]
 root.focusRequested.connect(focus.append)
 tile=max(named("dockAppTile"),key=lambda t:position(t)[0])
 x,y=position(tile)
-tap(int(x+23),int(y+23))
+tap(x+36.8,y+36.8,native=True)
 assert focus==["test-app"] and len(requests)==4
 set_config(example)
 print("PASS running dots, separator, extra focus-only")
@@ -217,7 +221,7 @@ assert all(not o.property("asynchronous") for asset in named("svgAsset")
 root.setProperty("live",{**live,"today":{"day":"31","month":"Грудень","weekday":"Четвер"}})
 wait_ready()
 labels=[o for o in items(root) if o.property("text")=="31"]
-assert len(labels)==1 and labels[0].property("logicalSize")==32
+assert len(labels)==1 and labels[0].property("logicalSize")==51.2
 label=labels[0]
 bounds=QFontMetricsF(label.property("font")).tightBoundingRect("31")
 right=label.property("x")+bounds.right()*label.property("scale")
@@ -226,7 +230,7 @@ assert right<month.property("x"),(right,month.property("x"))
 image=view.grabWindow()
 assert not image.isNull()
 # Calendar ink must actually be rendered in the two-digit day region.
-assert any(image.pixelColor(x,y).lightnessF()>.6 for x in range(263,300) for y in range(209,233))
+assert any(image.pixelColor(x,y).lightnessF()>.6 for x in range(421,480) for y in range(335,373))
 root.setProperty("live",live)
 assert not any(o.property("artwork")=="background" for o in named("svgAsset"))
 assert len(named("nativeBackground"))==1

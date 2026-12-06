@@ -4,8 +4,8 @@ import QtQuick.Window
 
 Item {
     id: root
-    width: 480
-    height: 640
+    width: 768
+    height: 1024
     required property var settings
     required property var live
     property bool asyncAssets: true
@@ -42,7 +42,7 @@ Item {
             screenName = "settings"
         }
     }
-    readonly property real designScale: width / 480
+    readonly property real designScale: width / 768
     // QQuickView's logical dimensions already account for compositor scaling.
     // SVG sourceSize uses the physical scale, while the QML tree uses logical scale.
     readonly property real rasterScale: designScale * Screen.devicePixelRatio
@@ -50,8 +50,8 @@ Item {
     Rectangle { anchors.fill: parent; color: palette.colorFor("backdrop") }
     Item {
         id: scene
-        width: 480
-        height: 640
+        width: 768
+        height: 1024
         scale: root.designScale
         transformOrigin: Item.TopLeft
         Background { settings: root.settings; renderScale: root.rasterScale; theme: palette }

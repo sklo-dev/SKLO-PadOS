@@ -55,6 +55,11 @@ def props(line):
     return dict(re.findall(r"(\w+):\s*([^;{}]+?)(?=;|})", line))
 
 
+def pt(value):
+    # Reference SVGs remain in their original coordinate space.
+    return round(float(value) * 1.6, 6)
+
+
 class DesignTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -129,12 +134,12 @@ class DesignTests(unittest.TestCase):
                 box = artwork(name).get("viewBox").split()
                 if component == "Dock" and name == "dock-divider":
                     # Exact full-set position checked by the live QML test.
-                    self.assertEqual(p["x"], "panel.tileX(panel.pinnedCount + 1) - 10")
+                    self.assertEqual(p["x"], "panel.tileX(panel.pinnedCount + 1) - 16")
                     self.assertEqual([float(p[x]) for x in ("y","width","height")],
-                                     [float(x) for x in box[1:]], name)
+                                     [pt(x) for x in box[1:]], name)
                     continue
                 self.assertEqual([float(p[x]) for x in ("x", "y", "width", "height")],
-                                 [float(x) for x in box], name)
+                                 [pt(x) for x in box], name)
 
     def test_text_geometry(self):
         for component, reference in (
@@ -144,7 +149,7 @@ class DesignTests(unittest.TestCase):
         ):
             lines = [props(l) for l in qml(component).splitlines()
                      if "SvgLabel {" in l and 'text: "?"' not in l
-                     and (component != "Apps" or "baselineY: 94" in l)]
+                     and (component != "Apps" or "baselineY: 150.4" in l)]
             self.assertEqual(len(lines), len(reference), component)
             for p, e in zip(lines, reference):
                 for key, attr, default in (
@@ -154,19 +159,19 @@ class DesignTests(unittest.TestCase):
                 ):
                     actual = p[key]
                     if component == "Home" and key == "logicalSize" and e.get("y") == "230":
-                        self.assertEqual(actual, "panel.live.today && panel.live.today.day.length > 1 ? 32 : 45")
-                        actual = "45"
-                    self.assertEqual(float(actual), float(e.get(attr, default)))
+                        self.assertEqual(actual, "panel.live.today && panel.live.today.day.length > 1 ? 51.2 : 72")
+                        actual = "72"
+                    self.assertEqual(float(actual), float(e.get(attr, default)) if key == "weight" else pt(e.get(attr, default)))
                 self.assertEqual(label_color(p), e.get("fill"))
                 self.assertEqual(p["centered"], str(e.get("text-anchor") == "middle").lower())
         # The old battery percentage is now a two-pass vector text label.
         b = qml("Battery")
         e = H[6]
-        self.assertIn(f'charging ? 415 : {e.get("x")}', b)
-        self.assertIn(f'charging ? 9 : {e.get("font-size")}', b)
-        self.assertIn(f'anchorX: battery.labelX; baselineY: {e.get("y")}; logicalSize: battery.labelSize; weight: {e.get("font-weight")}; tracking: 0; centered: true', b)
+        self.assertIn(f'charging ? 664 : {pt(e.get("x")):g}', b)
+        self.assertIn(f'charging ? 14.4 : {pt(e.get("font-size")):g}', b)
+        self.assertIn(f'anchorX: battery.labelX; baselineY: {pt(e.get("y")):g}; logicalSize: battery.labelSize; weight: {e.get("font-weight")}; tracking: 0; centered: true', b)
         self.assertEqual(palette("night")["batteryFilledInk"], e.get("fill"))
-        self.assertIn('anchorX: battery.labelX - 396; baselineY: 10; logicalSize: battery.labelSize; weight: 750', b)
+        self.assertIn('anchorX: battery.labelX - 633.6; baselineY: 16; logicalSize: battery.labelSize; weight: 750', b)
         self.assertIn('text: panel.live.clock', qml("Home"))
         self.assertIn('text: panel.live.date', qml("Home"))
         self.assertIn('text: panel.live.clock; shown: panel.isApps', qml("StatusBar"))
@@ -233,8 +238,8 @@ class DesignTests(unittest.TestCase):
             actual=artwork("status-wifi-"+str(i))[0]
             self.assertEqual(actual.attrib,group.attrib)
             self.assertEqual(actual[0].get("d"),expected[3-i])
-        self.assertIn("x: 396; y: 17; width: battery.fillWidth; height: 13", qml("Battery"))
-        self.assertIn("30 * Math.max(0, Math.min(100, dataState.percent)) / 100", qml("Battery"))
+        self.assertIn("x: 633.6; y: 27.2; width: battery.fillWidth; height: 20.8", qml("Battery"))
+        self.assertIn("48 * Math.max(0, Math.min(100, dataState.percent)) / 100", qml("Battery"))
 
     def test_day_palette_values(self):
         d = palette("day")
@@ -258,24 +263,24 @@ class DesignTests(unittest.TestCase):
         # The real delegate coordinates/labels for all 5/11 original tiles
         # are also checked in test_layout.py against the same reference SVGs.
         dock = qml("Dock")
-        self.assertIn("70 + 56 * appCount + (hasExtra ? 4 : 0)", dock)
-        self.assertIn("(480 - dockWidth) / 2", dock)
-        self.assertIn("dockX + 12 + 56 * index + (hasExtra && index > pinnedCount ? 4 : 0)", dock)
+        self.assertIn("112 + 89.6 * appCount + (hasExtra ? 6.4 : 0)", dock)
+        self.assertIn("(768 - dockWidth) / 2", dock)
+        self.assertIn("dockX + 19.2 + 89.6 * index + (hasExtra && index > pinnedCount ? 6.4 : 0)", dock)
         self.assertIn("visible: panel.hasExtra", dock)
-        self.assertEqual(dock.count("y: 570; tileSize: 46; corner: 12"), 2)
+        self.assertEqual(dock.count("y: 912; tileSize: 73.6; corner: 19.2"), 2)
         width = 70 + 56*5 + 4
         x = (480-width)/2
         for i, r in enumerate([H[9+2*i] for i in range(6)]):
             self.assertEqual((x+12+56*i+(4 if i==5 else 0),570,46,12),
                              tuple(float(r.get(k)) for k in ("x","y","width","rx")))
         apps=qml("Apps")
-        self.assertIn("tileSize: 58; corner: 15", apps)
-        self.assertIn("x: 26 + (index % 4) * 113",apps)
-        self.assertIn("y: 144 + Math.floor(index / 4) * 112",apps)
+        self.assertIn("tileSize: 92.8; corner: 24", apps)
+        self.assertIn("x: 41.6 + (index % 4) * 180.8",apps)
+        self.assertIn("y: 230.4 + Math.floor(index / 4) * 179.2",apps)
         for i,r in enumerate([APPS[6+3*i] for i in range(11)]):
             self.assertEqual((26+(i%4)*113,144+(i//4)*112,58,15),
                              tuple(float(r.get(k)) for k in ("x","y","width","rx")))
-        self.assertIn("anchorX: 29; baselineY: 77; logicalSize: 11.5; weight: 400; tracking: 0; centered: true",apps)
+        self.assertIn("anchorX: 46.4; baselineY: 123.2; logicalSize: 18.4; weight: 400; tracking: 0; centered: true",apps)
         for i,e in enumerate([APPS[8+3*i] for i in range(11)]):
             self.assertEqual((26+(i%4)*113+29,144+(i//4)*112+77,11.5,400,0),
                              tuple(float(e.get(k,default)) for k,default in
@@ -284,11 +289,11 @@ class DesignTests(unittest.TestCase):
             self.assertEqual(e.get("text-anchor"),"middle")
 
     def test_overlay_and_toggle(self):
-        self.assertIn('x: 0; y: 44; width: 480; height: 512; color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity',
+        self.assertIn('x: 0; y: 70.4; width: 768; height: 819.2; color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity',
                       qml("Apps"))
         self.assertEqual(palette("night")["overlay"],"#0B1722")
         self.assertIn("overlayOpacity: .78 * (1-blend) + .68 * blend",qml("Theme"))
-        self.assertIn("x: panel.tileX(0) - 3; y: 565; width: 52; height: 58", qml("Dock"))
+        self.assertIn("x: panel.tileX(0) - 4.8; y: 904; width: 83.2; height: 92.8", qml("Dock"))
         self.assertIn('root.screenName === "home" ? "apps" : "home"', qml("Main"))
 
     def test_artwork_no_text_or_external_resources(self):
