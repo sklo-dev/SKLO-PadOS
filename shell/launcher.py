@@ -55,6 +55,36 @@ def workspace_name(name):
     return json.dumps(name, ensure_ascii=False)
 
 
+def nodes(tree):
+    if not isinstance(tree, dict):
+        return
+    yield tree
+    for key in ("nodes", "floating_nodes"):
+        children = tree.get(key, [])
+        if isinstance(children, list):
+            for child in children:
+                yield from nodes(child)
+
+
+def empty_active_workspace(tree):
+    workspaces = [node for node in nodes(tree) if node.get("type") == "workspace"
+                  and any(n.get("focused") is True for n in nodes(node))]
+    if len(workspaces) != 1:
+        return False
+    ws = workspaces[0]
+    if not isinstance(ws.get("name"), str) or ws["name"] in ("дім", "__i3_scratch"):
+        return False
+    return not any(n.get("app_id") is not None or n.get("window") is not None
+                   or (type(n.get("pid")) is int and n["pid"] > 0) for n in nodes(ws))
+
+
+def title_for(node, fallback):
+    # No title is a command or log message. Drop controls, cap UI length.
+    value = node.get("name")
+    value = " ".join("".join(c if c.isprintable() else " " for c in value).split()) if isinstance(value, str) else ""
+    return (value[:46] + "…" if len(value) > 47 else value) or fallback
+
+
 class Launcher:
     def __init__(self, run=subprocess.run, spawn=subprocess.Popen,
                  which=shutil.which, clock=time.monotonic, sleep=None,
@@ -66,6 +96,11 @@ class Launcher:
         self.stopping = threading.Event()
         self.sleep = sleep if sleep is not None else self.stopping.wait
         self.children = []
+        self.owned = {}  # direct Popen objects, never arbitrary PIDs
+        self.closing = {}
+        self.forcing = {}
+        self.foreground_until = {}
+        self.snapshot = {"windows": {}, "states": {}}
         # A slow-starting application must not be spawned again just because
         # its window has not yet appeared. A crash permits immediate retry;
         # all launches (including live processes) have a 60-second intent limit.
@@ -119,6 +154,10 @@ class Launcher:
 
     def reap(self):
         self.children[:] = [child for child in self.children if child.poll() is None]
+        for app_id, children in list(self.owned.items()):
+            self.owned[app_id] = [child for child in children if child in self.children]
+            if not self.owned[app_id]:
+                del self.owned[app_id]
 
     def place(self, con_id, target):
         criteria = f"[con_id={con_id}]"
@@ -131,6 +170,7 @@ class Launcher:
             if child.poll() not in (None, 0) or self.clock() >= until:
                 self.pending.pop(app_id, None)
                 self.pending_apps.pop(app_id, None)
+                self.foreground_until.pop(app_id, None)
                 self.log("Запуск: очікування вікна завершено (процес або ліміт 60 с)")
 
     def observe(self, order):
@@ -146,6 +186,8 @@ class Launcher:
             self.last_observation_error = True
             return None
         self.last_observation_error = False
+        self.return_home(tree)
+        self.advance_closing(tree)
         self.expire_pending()
         for app_id, (child, until) in list(self.pending.items()):
             if self.stopping.is_set():
@@ -159,7 +201,8 @@ class Launcher:
                 # another workspace after the request.
                 criteria = f"[con_id={con_id}]"
                 target = workspace_name(app["name"])
-                focused = node.get("focused") is True
+                focused = (node.get("focused") is True or
+                           self.clock() < self.foreground_until.get(app_id, -1))
                 if focused:
                     placed = self.place(con_id, target)
                 else:
@@ -168,9 +211,132 @@ class Launcher:
                 if placed:
                     self.pending.pop(app_id, None)
                     self.pending_apps.pop(app_id, None)
+                    self.foreground_until.pop(app_id, None)
                     if focused and app.get("keyboard", False) and not self.stopping.is_set():
                         self.keyboard()
+        self.publish(tree, order.app_ids)
         return order.update(tree)
+
+    def return_home(self, tree):
+        if not self.stopping.is_set() and empty_active_workspace(tree):
+            return self.command('workspace "дім"')
+        return False
+
+    def checked_tree(self):
+        tree = self.ipc(["-t", "get_tree"])
+        if isinstance(tree, dict) and tree.get("type") == "root" and isinstance(tree.get("nodes"), list):
+            return tree
+        return None
+
+    def publish(self, tree, app_ids):
+        windows_by_app = {}
+        for app_id in app_ids:
+            windows_by_app[app_id] = [
+                {"id": node["id"], "title": title_for(node, app_id)}
+                for node in matching_windows(tree, app_id)]
+        states = {app_id: "opening" for app_id in self.pending}
+        for app_id, started in self.closing.items():
+            states[app_id] = ("forcing" if app_id in self.forcing else
+                              "force" if self.clock() - started >= 5 else "closing")
+        # Assign an immutable-in-practice snapshot; GUI reads only this
+        # replacement, not mutable worker dictionaries.
+        self.snapshot = {"windows": windows_by_app, "states": states}
+
+    def focus_window(self, app, con_id):
+        if self.stopping.is_set() or not isinstance(con_id, str) or not con_id.isascii() or not con_id.isdecimal() or len(con_id) > 20:
+            return False
+        tree = self.checked_tree()
+        if tree is None or int(con_id) not in set(windows(tree, app["app_id"])):
+            return False
+        if not self.command(f"[con_id={int(con_id)}] focus"):
+            return False
+        if app.get("keyboard", False):
+            self.keyboard()
+        return True
+
+    def close_windows(self, tree, app_id):
+        ids = list(dict.fromkeys(windows(tree, app_id)))
+        return not ids or self.command("; ".join(f"[con_id={i}] kill" for i in ids))
+
+    def quit_app(self, app):
+        if self.stopping.is_set():
+            return False
+        app_id = app["app_id"]
+        tree = self.checked_tree()
+        if tree is None or app_id in self.closing:
+            return False
+        if not list(windows(tree, app_id)) and not self.owned.get(app_id):
+            return False
+        self.pending.pop(app_id, None)
+        self.pending_apps.pop(app_id, None)
+        self.foreground_until.pop(app_id, None)
+        self.closing[app_id] = self.clock()
+        ok = self.close_windows(tree, app_id)
+        # One fresh snapshot after explicit close, not an idle polling loop.
+        after = self.checked_tree()
+        if after is not None:
+            self.return_home(after)
+            self.advance_closing(after)
+        return ok
+
+    def signal_owned(self, app_id, force=False):
+        # Popen objects are created/reaped only by this serial worker.
+        # poll before signalling, never enumerate or signal foreign PIDs,
+        # process groups, delegated daemons, or guessed descendants.
+        for child in self.owned.get(app_id, []):
+            if child in self.children and child.poll() is None:
+                try:
+                    (child.kill if force else child.terminate)()
+                except OSError:
+                    self.log("Завершення: сигнал власному процесу не доставлено")
+
+    def force_app(self, app):
+        if self.stopping.is_set():
+            return False
+        app_id = app["app_id"]
+        started = self.closing.get(app_id)
+        if started is None or self.clock() - started < 5 or app_id in self.forcing:
+            return False
+        tree = self.checked_tree()
+        if tree is None:
+            return False
+        self.reap()
+        self.advance_closing(tree)
+        if app_id not in self.closing:
+            return False
+        self.close_windows(tree, app_id)  # foreign windows: close request only
+        if self.owned.get(app_id):
+            self.signal_owned(app_id)
+            self.forcing[app_id] = self.clock() + 2
+        after = self.checked_tree()
+        if after is not None:
+            self.return_home(after)
+            self.advance_closing(after)
+        return True
+
+    def advance_closing(self, tree):
+        for app_id, deadline in list(self.forcing.items()):
+            if self.clock() >= deadline:
+                self.signal_owned(app_id, force=True)
+                self.forcing.pop(app_id, None)
+        self.reap()
+        for app_id in list(self.closing):
+            if not list(windows(tree, app_id)) and not self.owned.get(app_id):
+                self.closing.pop(app_id, None)
+                self.forcing.pop(app_id, None)
+
+    def begin_launch(self, app):
+        """GUI path: start once, leave mapping/late placement to the observer."""
+        if self.stopping.is_set() or app["app_id"] in self.closing:
+            return False
+        return self._launch(app, wait=False)
+
+    def repeat_open(self, app):
+        if self.stopping.is_set() or app["app_id"] in self.closing:
+            return False
+        if app["app_id"] in self.pending:
+            self.foreground_until[app["app_id"]] = self.clock() + self.opening_s
+        return self.focus_existing(app)
 
     def focus_existing(self, app):
         """A running-only Dock tile must never launch after a stale snapshot."""
@@ -186,6 +352,7 @@ class Launcher:
                 return False
             self.pending.pop(app_id, None)
             self.pending_apps.pop(app_id, None)
+            self.foreground_until.pop(app_id, None)
         elif not self.command(f"[con_id={con_id}] focus"):
             return False
         if app.get("keyboard", False) and not self.stopping.is_set():
@@ -203,10 +370,12 @@ class Launcher:
             self.command('workspace "дім"')
         return result
 
-    def _launch(self, app):
+    def _launch(self, app, wait=True):
         self.reap()
         self.expire_pending()
         app_id = app["app_id"]
+        if app_id in self.closing:
+            return False
         ok, con_id = self.find(app_id)
         if not ok:
             return False
@@ -217,6 +386,7 @@ class Launcher:
                     return False
                 self.pending.pop(app_id, None)
                 self.pending_apps.pop(app_id, None)
+                self.foreground_until.pop(app_id, None)
             elif not self.command(f"[con_id={con_id}] focus"):
                 return False
             if app.get("keyboard", False):
@@ -228,6 +398,8 @@ class Launcher:
             child, until = previous
             code = child.poll()
             if code in (None, 0) and self.clock() < until:
+                if not wait:
+                    self.foreground_until[app_id] = self.clock() + self.opening_s
                 self.log("Запуск: очікуємо вікно програми")
                 return False
             self.pending.pop(app_id, None)
@@ -250,9 +422,13 @@ class Launcher:
             self.log("Помилка запуску: не вдалося запустити програму")
             return False
         self.children.append(child)
+        self.owned.setdefault(app_id, []).append(child)
         self.pending[app_id] = (child, self.clock() + self.grace_s)
         self.pending_apps[app_id] = deepcopy(app)
         deadline = self.clock() + self.opening_s
+        if not wait:
+            self.foreground_until[app_id] = deadline
+            return True
         while not self.stopping.is_set():
             code = child.poll()
             if code is not None and code != 0:
