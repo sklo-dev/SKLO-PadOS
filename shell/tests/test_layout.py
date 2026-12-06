@@ -26,7 +26,7 @@ example=load_config(HERE/"config/shell.example.json")
 live={"clock":"12:34","date":"Субота, 5 грудня","today":{"day":"5","month":"Грудень","weekday":"Субота"},"tone":"night",
       "battery":{"state":"battery","percent":84,"severity":"normal"},
       "wifi":{"state":"up","arcs":3},"bluetooth":"on"}
-view.setInitialProperties({"settings":full,"live":live,"screenName":"home","animate":False})
+view.setInitialProperties({"settings":full,"live":live,"screenName":"home","asyncAssets":False})
 warnings=[]
 view.engine().warnings.connect(lambda errors: warnings.extend(e.toString() for e in errors))
 view.setSource(QUrl.fromLocalFile(str(HERE/"qml/Main.qml")))
@@ -58,6 +58,9 @@ def set_config(config):
 
 def screen(name):
     assert root.setProperty("screenName",name)
+    for label in items(root):
+        if label.metaObject().indexOfProperty("shown") >= 0:
+            assert label.property("opacity")==int(label.property("shown"))
     wait_ready()
 
 def wait_until(predicate):
@@ -207,7 +210,7 @@ def check_rasters(tone):
 
 check_rasters("night")
 assert len(named("backgroundLayer"))==1
-# The raster decoding policy is stable before preparation and during animation.
+# Screenshots decode synchronously; live preparation uses asynchronous decoding.
 assert all(not o.property("asynchronous") for asset in named("svgAsset")
            for o in asset.findChildren(QObject) if o.objectName() in ("nightRaster","dayRaster"))
 # Render a two-digit calendar date and verify it ends before the month.
@@ -231,7 +234,7 @@ assert all(o.property("source").isEmpty() for item in named("appTile")
            for o in item.findChildren(QObject) if o.objectName() in ("nightRaster","dayRaster"))
 outlines=[o for o in named("svgAsset") if o.property("artwork") in ("app-outline","dock-outline")]
 assert outlines and all(o.findChild(QObject,"nightRaster").property("cache") for o in outlines)
-root.setProperty("animate",True)
+root.setProperty("asyncAssets",True)
 assert all(o.property("asynchronous") for asset in named("svgAsset") if asset.property("themed")
            for o in asset.findChildren(QObject) if o.objectName() in ("nightRaster","dayRaster"))
 root.setProperty("live",{**live,"tone":"day"})
@@ -241,19 +244,19 @@ def wait_blend(predicate):
     while not predicate(theme.property("blend")) and time.monotonic()<deadline:
         QTest.qWait(10)
     assert predicate(theme.property("blend")),theme.property("blend")
-wait_blend(lambda b: 0<b<1)
-assert 0<theme.property("blend")<1,theme.property("blend")
+assert theme.property("blend")==0 and theme.property("preparing")
 assert len(named("backgroundLayer"))==2
-# At first nonzero blend every visible themed source is ready.
-for asset in named("svgAsset"):
-    if asset.property("themed") and asset.isVisible():
-        assert asset.property("ready"),asset.property("artwork")
-        assert not asset.findChild(QObject,"nightRaster").property("source").isEmpty()
-        assert not asset.findChild(QObject,"dayRaster").property("source").isEmpty()
+changes=[]
+readiness=[]
+def switched():
+    changes.append(theme.property("blend"))
+    readiness.append(all(asset.property("ready") for asset in named("svgAsset") if asset.isVisible()))
+theme.blendChanged.connect(switched)
 wait_blend(lambda b: b==1)
 wait_ready()
 wait_until(lambda: not theme.property("preparing"))
 assert theme.property("blend")==1
+assert changes==[1],changes
 assert len(named("backgroundLayer"))==1
 check_rasters("day")
 screen("apps")
@@ -262,6 +265,9 @@ root.setProperty("live",live)
 wait_blend(lambda b: b==0)
 wait_ready()
 assert theme.property("blend")==0
+assert changes==[1,0],changes
+assert readiness==[True,True],readiness
+assert len(named("backgroundLayer"))==1
 check_rasters("night")
 screen("home")
 check_rasters("night")

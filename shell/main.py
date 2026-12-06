@@ -285,7 +285,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
     view.setTitle("SKLO Pad OS")
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
-                               "dockModel": dock_entries(config, []), "animate": screenshot is None})
+                               "dockModel": dock_entries(config, []), "asyncAssets": screenshot is None})
     warnings = []
 
     def on_warnings(errors):

@@ -2,6 +2,7 @@
 """Deterministic preparation ticks and real Image.Error cancellation."""
 import importlib.util
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -39,11 +40,14 @@ root=component.create()
 assert root,component.errors()
 theme=root.property('theme')
 asset=root.property('asset')
+changes=[]
+theme.blendChanged.connect(lambda: changes.append(theme.property('blend')))
 assert theme.setProperty('day',True)
 assert theme.property('preparing')
 for i in range(624):
     assert QMetaObject.invokeMethod(theme,'preparationStep')
 assert theme.property('preparing') and theme.property('preparationTicks')==624
+assert theme.property('blend')==0 and changes==[]
 QMetaObject.invokeMethod(theme,'preparationStep')
 assert not theme.property('preparing') and theme.property('blend')==0
 assert not theme.property('stableDay')
@@ -56,9 +60,16 @@ asset.setProperty('failed',False)
 asset.setProperty('ready',True)
 theme.setProperty('day',True)
 QMetaObject.invokeMethod(theme,'preparationStep')
-deadline=time.monotonic()+2
-while theme.property('blend')!=1 and time.monotonic()<deadline: QTest.qWait(5)
 assert theme.property('blend')==1 and theme.property('stableDay')
+assert changes==[1],changes
+asset.setProperty('ready',False)
+theme.setProperty('day',False)
+QMetaObject.invokeMethod(theme,'preparationStep')
+assert theme.property('blend')==1 and theme.property('preparing')
+asset.setProperty('ready',True)
+QMetaObject.invokeMethod(theme,'preparationStep')
+assert theme.property('blend')==0 and not theme.property('stableDay')
+assert changes==[1,0],changes
 # Use a real Image.Error in SvgArt: its failure notification cancels immediately.
 component2=QQmlComponent(engine)
 component2.setData((''' + "'''" + '''import QtQuick
@@ -85,14 +96,19 @@ print('PASS monotonic 625-tick timeout, failure, recovery, actual Image.Error')
 '''
 
 
-@unittest.skipUnless(importlib.util.find_spec('PySide6'),'Потрібний PySide6')
 class ThemeTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec('PySide6'),'Потрібний PySide6')
     def test_timeout_error_and_recovery(self):
         result=subprocess.run([sys.executable,'-c',SCRIPT],cwd=SHELL,
                               env={**os.environ,'QT_QPA_PLATFORM':'offscreen','QT_QUICK_BACKEND':'software'},
                               capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('ресурс не готовий',result.stderr)
+
+    def test_no_qml_animations(self):
+        for path in (SHELL/'qml').rglob('*.qml'):
+            self.assertIsNone(re.search(r'\b(?:Behavior|\w*Animation|\w*Animator|Transition)\b',
+                                        path.read_text()), str(path))
 
     def test_background_gradients_are_static_curve_shapes_without_msaa(self):
         self.assertNotIn('Date.now', (SHELL/'qml/Theme.qml').read_text())

@@ -8,8 +8,8 @@ Item {
     height: 640
     required property var settings
     required property var live
-    property bool animate: true
-    Theme { id: palette; day: root.live.tone === "day"; animate: root.animate; sceneRoot: scene }
+    property bool asyncAssets: true
+    Theme { id: palette; day: root.live.tone === "day"; asyncAssets: root.asyncAssets; sceneRoot: scene }
     // Test/standalone QML callers may omit dockModel; production supplies
     // the Python model, not an independently computed running order.
     property var dockModel: ({items: settings.dock.apps, pinnedCount: settings.dock.apps.length, hasExtra: false})
@@ -57,7 +57,7 @@ Item {
         }
         StatusBar {
             settings: root.settings; renderScale: root.rasterScale; theme: palette
-            live: root.live; isApps: root.screenName !== "home"; animate: root.animate
+            live: root.live; isApps: root.screenName !== "home"
             onSettingsRequested: root.showSettings()
         }
         Dock {

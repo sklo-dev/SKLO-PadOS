@@ -3,8 +3,8 @@ import QtQuick
 
 QtObject {
     id: theme
+    property bool asyncAssets: true
     property bool day: false
-    property bool animate: true
     property var sceneRoot: null
     property real blend: 0
     property bool initialized: false
@@ -18,13 +18,6 @@ QtObject {
     }
     onDayChanged: {
         if (!initialized) return
-        fade.stop()
-        if (!animate) {
-            preparing = false
-            blend = day ? 1 : 0
-            stableDay = day
-            return
-        }
         preparing = true
         preparationTicks = 0
     }
@@ -53,10 +46,8 @@ QtObject {
         if (assetsFailed(sceneRoot)) {
             cancelPreparation()
         } else if (assetsReady(sceneRoot)) {
-            fade.from = blend
-            fade.to = day ? 1 : 0
-            // Hold both sources until the animation starts.
-            fade.start()
+            blend = day ? 1 : 0
+            stableDay = day
             preparing = false
         } else if (preparationTicks >= 625) {
             cancelPreparation()
@@ -69,10 +60,6 @@ QtObject {
         onTriggered: theme.preparationStep()
     }
 
-    property NumberAnimation fade: NumberAnimation {
-        target: theme; property: "blend"; duration: 600; easing.type: Easing.InOutQuad
-        onFinished: theme.stableDay = theme.day
-    }
     readonly property var nightPalette: ({
     "primary": "#F2F6F5",
     "date": "#C5D5DA",

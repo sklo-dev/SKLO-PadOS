@@ -10,8 +10,8 @@ Item {
     readonly property bool themed: theme !== null && theme.hasDay(artwork)
     readonly property real blend: themed ? theme.blend : 0
     // Release inactive/hidden pixmaps, including the full-sized background.
-    // Two sources are present only for the 600 ms transition itself.
-    readonly property bool transitioning: themed && (theme.preparing || theme.fade.running)
+    // Both tone sources are held only while preparing the target tone.
+    readonly property bool transitioning: themed && (theme.preparing)
     readonly property bool loadNight: visible && (!themed || blend < 1 || transitioning)
     readonly property bool loadDay: visible && themed && (blend > 0 || transitioning)
     readonly property bool sharedSmall: !themed && (artwork === "app-outline" || artwork === "dock-outline")
@@ -26,7 +26,7 @@ Item {
         id: nightImage
         objectName: "nightRaster"
         anchors.fill: parent
-        asynchronous: art.themed && art.theme.animate
+        asynchronous: art.themed && art.theme.asyncAssets
         source: art.loadNight ? Qt.resolvedUrl("../icons/" + art.artwork + ".svg") : ""
         cache: art.sharedSmall
         sourceSize: art.rasterSize
@@ -39,7 +39,7 @@ Item {
         id: dayImage
         objectName: "dayRaster"
         anchors.fill: parent
-        asynchronous: art.themed && art.theme.animate
+        asynchronous: art.themed && art.theme.asyncAssets
         source: art.loadDay ? Qt.resolvedUrl("../icons/" + art.artwork + "-day.svg") : ""
         cache: false
         sourceSize: art.rasterSize

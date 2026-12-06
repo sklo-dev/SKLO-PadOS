@@ -10,7 +10,7 @@ Item {
     required property var settings
     required property var theme
     required property real renderScale
-    readonly property bool transitioning: theme.preparing || theme.fade.running
+    readonly property bool transitioning: theme.preparing
     Loader {
         objectName: "nightBackgroundLoader"
         anchors.fill: parent
