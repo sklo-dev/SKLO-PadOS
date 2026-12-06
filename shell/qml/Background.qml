@@ -5,8 +5,8 @@ import QtQuick.Shapes
 Item {
     id: panel
     objectName: "nativeBackground"
-    width: 480
-    height: 640
+    width: 768
+    height: 1024
     required property var settings
     required property var theme
     required property real renderScale

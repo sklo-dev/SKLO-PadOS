@@ -60,6 +60,44 @@ QtObject {
         onTriggered: theme.preparationStep()
     }
 
+    // Dynamic Type Large metrics in logical points. Liberation Sans
+    // remains the font; Qt selects its closest installed weight.
+    readonly property var typeScale: ({
+        largeTitle: {size:34, line:41, tracking:0.41, weight:400},
+        title1: {size:28, line:34, tracking:0.38, weight:400},
+        title2: {size:22, line:28, tracking:-0.26, weight:400},
+        title3: {size:20, line:25, tracking:-0.45, weight:400},
+        headline: {size:17, line:22, tracking:-0.43, weight:600},
+        body: {size:17, line:22, tracking:-0.43, weight:400},
+        callout: {size:16, line:21, tracking:-0.31, weight:400},
+        subheadline: {size:15, line:20, tracking:-0.23, weight:400},
+        footnote: {size:13, line:18, tracking:-0.08, weight:400},
+        caption1: {size:12, line:16, tracking:0, weight:400},
+        caption2: {size:11, line:13, tracking:0.06, weight:400}
+    })
+    readonly property real cardRadius: 26
+    readonly property real iconCornerFraction: 0.224
+    readonly property real statusHeight: 24
+    readonly property real gestureInset: 20
+    readonly property real touchTarget: 44
+    readonly property real screenMargin: 24
+    readonly property color widgetStart: Qt.rgba((48*(1-blend)+250*blend)/255,
+        (74*(1-blend)+252*blend)/255, (86*(1-blend)+252*blend)/255, .86*(1-blend)+.90*blend)
+    readonly property color widgetEnd: Qt.rgba((20*(1-blend)+250*blend)/255,
+        (40*(1-blend)+252*blend)/255, (50*(1-blend)+252*blend)/255, .96*(1-blend)+.90*blend)
+    readonly property color widgetLine: {
+        const c = colorFor("line")
+        return Qt.rgba(c.r,c.g,c.b,.4*(1-blend)+blend)
+    }
+    readonly property color projectFill: {
+        const c = colorFor("accentSoft")
+        return Qt.rgba(c.r,c.g,c.b,.75*(1-blend)+blend)
+    }
+    readonly property color searchFill: Qt.rgba((177*(1-blend)+250*blend)/255,
+        (215*(1-blend)+252*blend)/255, (221*(1-blend)+252*blend)/255, .1*(1-blend)+.9*blend)
+    readonly property color searchLine: Qt.rgba((145*(1-blend)+203*blend)/255,
+        (169*(1-blend)+214*blend)/255, (177*(1-blend)+219*blend)/255, .25*(1-blend)+blend)
+
     readonly property var nightPalette: ({
     "primary": "#F2F6F5",
     "date": "#C5D5DA",
@@ -108,7 +146,7 @@ QtObject {
     "sky0": "#E6F1F1", "skyMid": "#C3DDD9", "skyEnd": "#B3CCD3",
     "skyGlow": "#FFFFFF", "skyWave": "#86ADB3"
 })
-    readonly property var dayAssets: ["background", "weather-card", "calendar-card", "home-card", "projects-card", "weather-symbol", "calendar-details", "home-chevron", "projects-chevron", "dock-panel", "dock-divider", "search-field", "page-indicator", "indicator-1", "indicator-2", "indicator-3", "indicator-4", "project-tile-1", "project-tile-2", "project-tile-3", "project-tile-4", "status-bell", "status-notification", "status-mail", "status-muted", "status-sound", "status-bt", "status-bt-off", "status-wifi-1", "status-wifi-2", "status-wifi-3", "status-wifi-dot", "status-wifi-off", "status-gear", "status-battery-outline", "status-battery-low", "status-battery-critical", "status-plug", "status-bolt"]
+    readonly property var dayAssets: ["background", "weather-card", "calendar-card", "home-card", "projects-card", "weather-symbol", "calendar-details", "home-chevron", "projects-chevron", "dock-panel", "dock-divider", "search-field", "search-glyph", "page-indicator", "indicator-1", "indicator-2", "indicator-3", "indicator-4", "project-tile-1", "project-tile-2", "project-tile-3", "project-tile-4", "status-bell", "status-notification", "status-mail", "status-muted", "status-sound", "status-bt", "status-bt-off", "status-wifi-1", "status-wifi-2", "status-wifi-3", "status-wifi-dot", "status-wifi-off", "status-gear", "status-battery-outline", "status-battery-low", "status-battery-critical", "status-plug", "status-bolt"]
     function hasDay(artwork) { return dayAssets.indexOf(artwork) >= 0 }
     function channel(hex, i) { return parseInt(hex.slice(i, i + 2), 16) / 255 }
     function colorFor(role) {

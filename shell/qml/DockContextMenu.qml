@@ -6,6 +6,7 @@ Item {
     required property var rows
     required property string title
     required property real anchorX
+    required property real bottomLimit
     required property var theme
     required property string typeface
     property bool confirming: false
@@ -15,6 +16,30 @@ Item {
         {action: "confirm", label: "Так, завершити примусово", enabled: true, conId: ""},
         {action: "cancel", label: "Скасувати", enabled: true, conId: ""}
     ] : rows
+    readonly property string heading: confirming ? "Незбережені дані може бути втрачено" : title
+    readonly property real headerHeight: confirming ? 66 : 48
+    readonly property real rowHeight: theme.touchTarget
+    readonly property real maxListHeight: Math.min(704,bottomLimit-theme.screenMargin-headerHeight-12)
+    readonly property real preferredWidth: {
+        let widest = titleMetrics.advanceWidth(heading)
+        for (let i=0; i<shownRows.length; ++i)
+            widest=Math.max(widest,bodyMetrics.advanceWidth(shownRows[i].label))
+        return Math.max(250,Math.min(320,Math.ceil(widest+40)))
+    }
+    FontMetrics {
+        id: titleMetrics
+        font.family: popup.typeface
+        font.pixelSize: popup.theme.typeScale.headline.size
+        font.weight: popup.theme.typeScale.headline.weight
+        font.letterSpacing: popup.theme.typeScale.headline.tracking
+    }
+    FontMetrics {
+        id: bodyMetrics
+        font.family: popup.typeface
+        font.pixelSize: popup.theme.typeScale.body.size
+        font.weight: popup.theme.typeScale.body.weight
+        font.letterSpacing: popup.theme.typeScale.body.tracking
+    }
     onRowsChanged: if (!rows.some(row => row.action === "force")) confirming = false
     onVisibleChanged: {
         confirming = false
@@ -28,29 +53,36 @@ Item {
     Rectangle {
         id: surface
         objectName: "dockMenuSurface"
-        width: 274
-        height: 44 + Math.min(440, popup.shownRows.length * 38) + 10
-        x: Math.max(8, Math.min(480 - width - 8, popup.anchorX - width / 2))
-        y: Math.max(8, 553 - height)
-        radius: 17
+        width: popup.preferredWidth
+        height: popup.headerHeight + Math.min(popup.maxListHeight, popup.shownRows.length * popup.rowHeight) + 12
+        x: Math.max(popup.theme.screenMargin, Math.min(768 - width - popup.theme.screenMargin, popup.anchorX - width/2))
+        y: Math.max(popup.theme.screenMargin, popup.bottomLimit-height)
+        radius: popup.theme.cardRadius
         color: popup.theme.colorFor("card")
         border.color: popup.theme.colorFor("line")
         border.width: 1
         MouseArea { anchors.fill: parent }
         Text {
-            x: 12; y: 9; width: surface.width - 24; height: 32
-            text: popup.confirming ? "Незбережені дані може бути втрачено" : popup.title
+            objectName: "dockMenuHeading"
+            x: 16; y: 6; width: surface.width-32; height: popup.headerHeight-12
+            text: popup.heading
             color: popup.theme.colorFor("primary")
-            font.family: popup.typeface; font.pixelSize: 13; font.bold: true
-            elide: Text.ElideRight
+            font.family: popup.typeface
+            font.pixelSize: popup.theme.typeScale.headline.size
+            font.weight: popup.theme.typeScale.headline.weight
+            font.letterSpacing: popup.theme.typeScale.headline.tracking
+            lineHeightMode: Text.FixedHeight
+            lineHeight: popup.theme.typeScale.headline.line
+            wrapMode: popup.confirming ? Text.WordWrap : Text.NoWrap
+            elide: popup.confirming ? Text.ElideNone : Text.ElideRight
             verticalAlignment: Text.AlignVCenter
             textFormat: Text.PlainText
         }
         Flickable {
             id: list
             objectName: "dockMenuList"
-            x: 8; y: 44; width: surface.width - 16
-            height: Math.min(440, column.height)
+            x: 8; y: popup.headerHeight; width: surface.width-16
+            height: Math.min(popup.maxListHeight, column.height)
             contentWidth: width
             contentHeight: column.height
             boundsBehavior: Flickable.StopAtBounds
@@ -64,15 +96,21 @@ Item {
                         required property var modelData
                         objectName: "dockMenuRow"
                         readonly property string actionKey: modelData.action
-                        width: column.width; height: 38; radius: 8
+                        width: column.width; height: popup.rowHeight; radius: 10
                         color: hit.pressed && modelData.enabled ? popup.theme.colorFor("accentSoft") : "transparent"
                         Text {
+                            objectName: "dockMenuRowText"
                             anchors.fill: parent
                             anchors.leftMargin: 8; anchors.rightMargin: 8
                             text: modelData.label
                             color: popup.theme.colorFor(modelData.enabled ? "primary" : "muted")
                             opacity: modelData.enabled ? 1 : .65
-                            font.family: popup.typeface; font.pixelSize: 13
+                            font.family: popup.typeface
+                            font.pixelSize: popup.theme.typeScale.body.size
+                            font.weight: popup.theme.typeScale.body.weight
+                            font.letterSpacing: popup.theme.typeScale.body.tracking
+                            lineHeightMode: Text.FixedHeight
+                            lineHeight: popup.theme.typeScale.body.line
                             verticalAlignment: Text.AlignVCenter
                             elide: Text.ElideRight
                             textFormat: Text.PlainText

@@ -45,9 +45,10 @@ Item {
     }
     // SVG strokes are centered on the outline. Keep the original stroke
     // geometry separate rather than shrinking it with Rectangle.border.
+    readonly property real outlineInset: tile.tileSize / (tile.tileKind === "dock" ? 46 : 58)
     SvgArt {
-        x: -1; y: -1
-        width: tile.width + 2; height: tile.height + 2
+        x: -tile.outlineInset; y: -tile.outlineInset
+        width: tile.width + 2 * tile.outlineInset; height: tile.height + 2 * tile.outlineInset
         artwork: tile.tileKind + "-outline"
         renderScale: tile.renderScale
     }

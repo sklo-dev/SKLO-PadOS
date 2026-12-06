@@ -3,8 +3,8 @@ import QtQuick
 
 Item {
     id: panel
-    width: 480
-    height: 640
+    width: 768
+    height: 1024
     required property var settings
     required property var theme
     required property real renderScale
@@ -30,28 +30,32 @@ Item {
     readonly property int appCount: model.items.length
     readonly property int pinnedCount: model.pinnedCount
     readonly property bool hasExtra: model.hasExtra
-    readonly property real dockWidth: 70 + 56 * appCount + (hasExtra ? 4 : 0)
-    readonly property real dockX: (480 - dockWidth) / 2
-    function tileX(index) { return dockX + 12 + 56 * index + (hasExtra && index > pinnedCount ? 4 : 0) }
+    readonly property real iconSize: 73.6
+    readonly property real iconRadius: iconSize * theme.iconCornerFraction
+    readonly property real field: 16
+    readonly property real pitch: iconSize + field
+    readonly property real panelHeight: iconSize + 2*field
+    readonly property real panelY: height - theme.gestureInset - panelHeight
+    readonly property real dockWidth: panelHeight + pitch*appCount + (hasExtra ? 6.4 : 0)
+    readonly property real dockX: (width-dockWidth)/2
+    function tileX(index) { return dockX + field + pitch*index + (hasExtra && index > pinnedCount ? 6.4 : 0) }
 
-    // Exact original panel when five applications include the separator gap.
-    SvgArt { x: 63; y: 561; width: 354; height: 67; artwork: "dock-panel"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.dockWidth === 354 }
     Rectangle {
         objectName: "compactDockPanel"
-        x: panel.dockX + .5; y: 561.5; width: panel.dockWidth - 1; height: 66
-        radius: 21.5; antialiasing: true; visible: panel.dockWidth !== 354
+        x: panel.dockX; y: panel.panelY; width: panel.dockWidth; height: panel.panelHeight
+        radius: panel.iconRadius + panel.field; antialiasing: true
         color: panel.theme.dockFill
         border.color: panel.theme.dockLine
-        border.width: 1
+        border.width: 1.6
     }
-    AppTile { objectName: "dockMenuTile"; x: panel.tileX(0); y: 570; tileSize: 46; corner: 12; tileKind: "dock"; tileData: panel.settings.dock.menu; renderScale: panel.renderScale }
+    AppTile { objectName: "dockMenuTile"; x: panel.tileX(0); y: panel.panelY+panel.field; tileSize: panel.iconSize; corner: panel.iconRadius; tileKind: "dock"; tileData: panel.settings.dock.menu; renderScale: panel.renderScale }
     Repeater {
         model: panel.model.items
         AppTile {
             required property int index
             required property var modelData
             objectName: "dockAppTile"
-            x: panel.tileX(index + 1); y: 570; tileSize: 46; corner: 12
+            x: panel.tileX(index + 1); y: panel.panelY+panel.field; tileSize: panel.iconSize; corner: panel.iconRadius
             tileKind: "dock"; tileData: modelData; renderScale: panel.renderScale
             clickable: true
             holdEnabled: true
@@ -72,23 +76,23 @@ Item {
             }
             Loader {
                 objectName: "tileWait"
-                x: 27; y: 1; width: 18; height: 18
+                x: 43.2; y: 1.6; width: 28.8; height: 28.8
                 active: waitState === "closing" || waitState === "forcing" ||
                     delayedOpen || (panel.requesting === modelData.app_id && panel.requestKind === "close")
                 sourceComponent: WaitIndicator { theme: panel.theme }
             }
             Rectangle {
                 objectName: "runningDot"
-                x: 21; y: 50; width: 4; height: 4; radius: 2
+                x: 33.6; y: 80; width: 6.4; height: 6.4; radius: 3.2
                 color: panel.theme.colorFor("accent")
                 visible: modelData.running === true
             }
         }
     }
-    SvgArt { x: panel.tileX(panel.pinnedCount + 1) - 10; y: 575; width: 5; height: 36; artwork: "dock-divider"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.hasExtra }
+    SvgArt { x: panel.tileX(panel.pinnedCount + 1) - 16; y: panel.panelY+panel.field+8; width: 8; height: 57.6; artwork: "dock-divider"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.hasExtra }
     Item {
         objectName: "dockToggle"
-        x: panel.tileX(0) - 3; y: 565; width: 52; height: 58
+        x: panel.tileX(0) - 4.8; y: panel.panelY+8; width: 83.2; height: 89.6
         activeFocusOnTab: true
         TapHandler { onTapped: panel.toggleRequested() }
         Keys.onPressed: function(event) {
@@ -106,7 +110,8 @@ Item {
         visible: panel.menuAppId !== "" && panel.menuItem !== null
         rows: panel.menuItem && panel.menuItem.menu ? panel.menuItem.menu : []
         title: panel.menuItem ? panel.menuItem.name : ""
-        anchorX: panel.menuIndex >= 0 ? panel.tileX(panel.menuIndex + 1) + 23 : 240
+        anchorX: panel.menuIndex >= 0 ? panel.tileX(panel.menuIndex + 1) + panel.iconSize/2 : 384
+        bottomLimit: panel.panelY - 10
         theme: panel.theme
         typeface: panel.settings.font
         onDismissed: panel.dismissMenu()

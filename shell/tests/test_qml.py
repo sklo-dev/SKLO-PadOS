@@ -15,8 +15,8 @@ SHELL = Path(__file__).resolve().parents[1]
 @unittest.skipUnless(importlib.util.find_spec("PySide6") is not None, "Потрібний PySide6")
 class QmlSmokeTests(unittest.TestCase):
     def test_charging_100_text_clears_bolt_and_frame(self):
-        # Use the actual QML label and installed font, including the 0.5 text
-        # scale. Compare ink bounds against the SVG strokes in design units.
+        # Compare actual 13pt label ink with the battery frame and bolt.
+        # The new percentage label is outside the frame, never squeezed.
         code = '''
 import sys
 from PySide6.QtCore import QObject, QUrl
@@ -32,18 +32,23 @@ view.setInitialProperties({"settings": load_config(HERE / "config/shell.example.
                            "live": live, "asyncAssets": False})
 view.setSource(QUrl.fromLocalFile(str(HERE / "qml/Main.qml")))
 assert view.status() == QQuickView.Status.Ready, view.errors()
-labels = [o for o in view.rootObject().findChildren(QObject)
-          if o.property("text") == "100%" and (o.property("anchorX") or 0) > 100]
-assert len(labels) == 1, len(labels)
-label = labels[0]
-bounds = QFontMetricsF(label.property("font")).tightBoundingRect("100%")
-left = label.property("x") + bounds.left() * label.property("scale")
-right = label.property("x") + bounds.right() * label.property("scale")
-bolt_right = 403 + .7/2
-frame_left = 428 - 1.7/2
-assert left - bolt_right >= .5, (left, bolt_right)
-assert frame_left - right >= .5, (frame_left, right)
-print(f"100% ink: {left}..{right}; gaps: {left-bolt_right:.2f}, {frame_left-right:.2f}")
+root=view.rootObject()
+label=root.findChild(QObject,"batteryLabel")
+frame=root.findChild(QObject,"batteryFrame")
+bolt=root.findChild(QObject,"batteryBolt")
+fill=root.findChild(QObject,"batteryFill")
+assert label and frame and bolt and fill
+assert label.property("text")=="100%" and label.property("logicalSize")==13
+assert label.property("weight")==600
+bounds=QFontMetricsF(label.property("font")).tightBoundingRect("100%")
+left=label.property("x")+bounds.left()
+right=label.property("x")+bounds.right()
+frame_right=frame.property("x")+frame.property("width")
+bolt_right=bolt.property("x")+bolt.property("width")
+assert left>frame_right>bolt_right,(left,frame_right,bolt_right)
+assert right<=88,(right,88)
+assert abs(fill.property("width")-30*40/42)<1e-6
+print(f"100% ink: {left}..{right}; gap to frame: {left-frame_right:.2f}pt")
 '''
         result = subprocess.run([sys.executable, "-c", code], cwd=SHELL,
                                 env={**os.environ, "QT_QPA_PLATFORM": "offscreen",
