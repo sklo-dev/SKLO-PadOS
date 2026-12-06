@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS power request
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -IB /usr/local/sbin/sklo-power-helper
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+# Atomic replacement of mode needs write access to its directory.
+ReadWritePaths=-/run/sklo-charge
+# grub-reboot updates next_entry in the existing GRUB environment block.
+ReadWritePaths=-/boot/grub/grubenv
+# bootctl sets the one-shot entry through efivarfs on systemd-boot systems.
+ReadWritePaths=-/sys/firmware/efi/efivars
+# Shared root-only lock persists across the short socket instances.
+RuntimeDirectory=sklo-power
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadOnlyPaths=-/etc/sklo/power.conf
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# systemctl uses the pathname Unix socket to PID 1; no IP network.
+RestrictAddressFamilies=AF_UNIX
+# Root owns the files and requests power actions over D-Bus as UID 0.
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @keyring @ipc @setuid
+MemoryMax=48M
+# 5s receive + up to 5s each for one-shot staging and reboot.
+RuntimeMaxSec=20
+TimeoutStopSec=2

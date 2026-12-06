@@ -1,0 +1,110 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+import argparse
+import json
+import re
+import socket
+import sys
+import time
+
+sys.dont_write_bytecode = True
+SOCKET = "/run/sklo-power.sock"
+MODES = ("default", "travel", "fast", "perm")
+ERRORS = ("peer", "size", "json", "range", "io", "timeout", "busy", "command")
+MAX_REPLY = 16384
+
+
+def unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate")
+        result[key] = value
+    return result
+
+
+def valid_status(obj):
+    if (type(obj) is not dict or obj.keys() != {"mode", "kernel", "kernels"} or
+            obj["mode"] not in MODES or type(obj["kernel"]) is not str or
+            not 0 < len(obj["kernel"]) <= 255 or not obj["kernel"].isprintable() or
+            type(obj["kernels"]) is not list or len(obj["kernels"]) > 16):
+        return False
+    ids = set()
+    for item in obj["kernels"]:
+        if (type(item) is not dict or item.keys() != {"id", "label"} or
+                type(item["id"]) is not str or
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", item["id"]) or
+                type(item["label"]) is not str or not 0 < len(item["label"]) <= 80 or
+                not item["label"].isprintable() or item["id"] in ids):
+            return False
+        ids.add(item["id"])
+    return True
+
+
+def request(obj, path=SOCKET):
+    data = (json.dumps(obj, separators=(",", ":"), allow_nan=False)+"\n").encode("ascii")
+    if len(data) > 256:
+        print("ERR size", file=sys.stderr)
+        return 1
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            deadline = time.monotonic()+14
+            conn.settimeout(14)
+            conn.connect(path)
+            conn.sendall(data)
+            response = bytearray()
+            while b"\n" not in response:
+                remaining = deadline-time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                conn.settimeout(remaining)
+                part = conn.recv(MAX_REPLY+1-len(response))
+                if not part:
+                    break
+                response.extend(part)
+                if len(response) > MAX_REPLY:
+                    break
+    except OSError:
+        print("ERR service", file=sys.stderr)
+        return 2
+    for code in ERRORS:
+        if response == ("ERR "+code+"\n").encode("ascii"):
+            print("ERR "+code, file=sys.stderr)
+            return 1
+    if obj["op"] != "status" and response == b"OK\n":
+        print("OK")
+        return 0
+    if obj["op"] == "status" and len(response) <= MAX_REPLY and response.endswith(b"\n") and response.count(b"\n") == 1:
+        try:
+            value = json.loads(response.decode("utf-8"), object_pairs_hook=unique_pairs)
+            if valid_status(value):
+                print(json.dumps(value, ensure_ascii=False))
+                return 0
+        except (ValueError, UnicodeError, RecursionError):
+            pass
+    print("ERR protocol", file=sys.stderr)
+    return 1
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(1, "ERR arguments\n")
+
+
+def main(argv=None):
+    parser = Parser(description="SKLO Pad OS — живлення")
+    sub = parser.add_subparsers(dest="op", required=True)
+    sub.add_parser("status")
+    sub.add_parser("charge-mode").add_argument("mode", choices=MODES)
+    sub.add_parser("power").add_argument("action", choices=("poweroff", "reboot", "firmware"))
+    sub.add_parser("reboot-kernel").add_argument("id")
+    obj = vars(parser.parse_args(argv))
+    if obj["op"] == "reboot-kernel" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", obj["id"]):
+        print("ERR range", file=sys.stderr)
+        return 1
+    return request(obj)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
