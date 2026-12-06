@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Run the actual shell hook with a synthetic PCI tree, never live sysfs."""
+from contextlib import ExitStack
 import fcntl
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import stat
 import subprocess
@@ -485,20 +487,52 @@ class SleepXhciTests(unittest.TestCase):
         self.tool("mkdir", '''
             import os
             from pathlib import Path
+            import select
             import subprocess
             import sys
-            import time
             root = Path(os.environ["SKLO_SLEEP_ROOT"])
-            (root / ("mkdir-ready-" + str(os.getpid()))).touch()
-            deadline = time.monotonic() + 8
-            while len(list(root.glob("mkdir-ready-*"))) != 2:
-                assert time.monotonic() < deadline, "second mkdir did not arrive"
-                time.sleep(0.01)
-            result = subprocess.run([os.environ["TEST_REAL_MKDIR"], *sys.argv[1:]])
-            (root / ("mkdir-result-" + str(os.getpid()))).write_text(str(result.returncode))
+            assert root.is_absolute() and root != Path("/")
+            assert sys.argv[1:] == ["-m", "700", "--", str(root / "run/sklo-sleep-xhci")]
+            role = os.environ["TEST_MKDIR_ROLE"]
+            with (root / (role + "-gate")).open("rb", buffering=0) as gate, \
+                    (root / (role + "-reply")).open("wb", buffering=0) as reply:
+                reply.write(b"R")
+                assert select.select([gate], [], [], 8)[0], "mkdir release timed out"
+                assert gate.read(1) == b"M", "mkdir not released"
+                result = subprocess.run([os.environ["TEST_REAL_MKDIR"], *sys.argv[1:]])
+                (root / ("mkdir-result-" + str(os.getpid()))).write_text(str(result.returncode))
+                reply.write(str(result.returncode).encode("ascii"))
+                assert select.select([gate], [], [], 8)[0], "hook release timed out"
+                assert gate.read(1) == b"X", "hook not released"
             sys.exit(result.returncode)
         ''')
-        first, second = self.start(), self.start()
+
+        def receive(reply):
+            self.assertTrue(select.select([reply], [], [], 8)[0], "mkdir barrier timed out")
+            return reply.read(1)
+
+        with ExitStack() as stack:
+            channels = {}
+            for role in ("creator", "contender"):
+                for channel in ("gate", "reply"):
+                    path = self.root / (role + "-" + channel)
+                    os.mkfifo(path, mode=0o600)
+                    channels[role, channel] = stack.enter_context(
+                        os.fdopen(os.open(path, os.O_RDWR), "r+b", buffering=0))
+            first = self.start(extra_env={"TEST_MKDIR_ROLE": "creator"})
+            second = self.start(extra_env={"TEST_MKDIR_ROLE": "contender"})
+            for role in ("creator", "contender"):
+                self.assertEqual(receive(channels[role, "reply"]), b"R")
+            self.assertFalse(self.state_dir.exists())
+            # Both hooks passed the absent-directory check. Order the real
+            # utility calls: uutils mkdir can return 0 for both if its own
+            # existence checks race, even when one mkdir syscall got EEXIST.
+            # Hold both wrappers here until the 0/1 results are observed.
+            for role, expected in (("creator", b"0"), ("contender", b"1")):
+                channels[role, "gate"].write(b"M")
+                self.assertEqual(receive(channels[role, "reply"]), expected)
+            for role in ("creator", "contender"):
+                channels[role, "gate"].write(b"X")
         for process in (first, second):
             stderr = self.completed(process)
             self.assertNotIn("cannot create runtime directory", stderr)
