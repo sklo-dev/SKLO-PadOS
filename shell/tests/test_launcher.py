@@ -270,7 +270,8 @@ class LauncherTests(unittest.TestCase):
             requests.launch_requested(TERM["app_id"])
             release.set()
             requests.launch_future.result(1)
-        launcher.launch.assert_called_once_with(TERM)
+        launcher.begin_launch.assert_called_once_with(TERM)
+        launcher.repeat_open.assert_called_once_with(TERM)
 
     def test_workspace_quoted(self):
         self.assertEqual(workspace_name('A "B"; C\\D'),'"A \\"B\\"; C\\\\D"')

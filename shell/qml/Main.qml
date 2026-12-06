@@ -17,6 +17,25 @@ Item {
     property string returnScreen: "home"
     signal launchRequested(string appId)
     signal focusRequested(string appId)
+    signal focusWindowRequested(string appId, string conId)
+    signal quitRequested(string appId)
+    signal forceRequested(string appId)
+    signal pinRequested(string appId)
+    property string requesting: ""
+    property string requestKind: ""
+    property alias dockMenuApp: dock.menuAppId
+    focus: true
+    function back() {
+        if (dock.menuAppId !== "") dock.dismissMenu()
+        else if (screenName === "settings") screenName = returnScreen
+        else if (screenName === "apps") screenName = "home"
+    }
+    Keys.onPressed: function(event) {
+        if (event.key === Qt.Key_Back) {
+            root.back()
+            event.accepted = true
+        }
+    }
     function showSettings() {
         if (screenName !== "settings") {
             returnScreen = screenName
@@ -61,13 +80,20 @@ Item {
             onSettingsRequested: root.showSettings()
         }
         Dock {
+            id: dock
             settings: root.settings
             model: root.dockModel
+            requesting: root.requesting
+            requestKind: root.requestKind
             theme: palette
             renderScale: root.rasterScale
             visible: root.screenName !== "settings"
             onLaunchRequested: function(appId) { root.launchRequested(appId) }
             onFocusRequested: function(appId) { root.focusRequested(appId) }
+            onFocusWindowRequested: function(appId, conId) { root.focusWindowRequested(appId, conId) }
+            onQuitRequested: function(appId) { root.quitRequested(appId) }
+            onForceRequested: function(appId) { root.forceRequested(appId) }
+            onPinRequested: function(appId) { root.pinRequested(appId) }
             onToggleRequested: root.screenName = root.screenName === "home" ? "apps" : "home"
         }
     }
