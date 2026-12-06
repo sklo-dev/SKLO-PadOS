@@ -1,4 +1,5 @@
 {
+  "renderer": "software",
   "font": "Liberation Sans",
   "tone": "auto",
   "day_lux": 40,

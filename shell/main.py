@@ -104,7 +104,7 @@ def validate_config(value):
     """Validate settings, accepting the legacy static fields for migration."""
     config = dict(_object(value, "config", (
         "font", "weather", "today", "home", "projects", "search", "apps", "dock",
-    ), ("clock", "date", "batteryPercent", "tone", "day_lux", "night_lux", "hold_s", "status")))
+    ), ("clock", "date", "batteryPercent", "tone", "day_lux", "night_lux", "hold_s", "status", "renderer")))
     for key in ("font", "search"):
         _text(config[key], key)
     # Accept old configurations, but never use their time or charge data.
@@ -117,10 +117,12 @@ def validate_config(value):
         battery = config["batteryPercent"]
         if type(battery) is not int or not 0 <= battery <= 100:
             raise ConfigError("batteryPercent: ціле число від 0 до 100")
-    defaults = {"tone": "auto", "day_lux": 40, "night_lux": 10, "hold_s": 20,
+    defaults = {"renderer": "software", "tone": "auto", "day_lux": 40, "night_lux": 10, "hold_s": 20,
                 "status": {"muted": True, "notification": True, "mail": True}}
     for key, default in defaults.items():
         config.setdefault(key, default)
+    if not isinstance(config["renderer"], str) or config["renderer"] not in ("software", "gpu"):
+        raise ConfigError("renderer: очікується software або gpu")
     if config["tone"] not in ("auto", "day", "night"):
         raise ConfigError("tone: очікується auto, day або night")
     for key, minimum, maximum in (("day_lux", 0, 1000000), ("night_lux", 0, 1000000), ("hold_s", 1, 3600)):
@@ -245,6 +247,15 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
         os.environ["QT_SCALE_FACTOR"] = "1"
         os.environ.pop("QT_SCREEN_SCALE_FACTORS", None)
         os.environ.pop("QT_FONT_DPI", None)
+
+    else:
+        if "QT_QUICK_BACKEND" in os.environ:
+            print(f"Рендер: QT_QUICK_BACKEND={os.environ['QT_QUICK_BACKEND']} (з оточення)",
+                  file=sys.stderr)
+        else:
+            if config["renderer"] == "software":
+                os.environ["QT_QUICK_BACKEND"] = "software"
+            print(f"Рендер: {config['renderer']}", file=sys.stderr)
 
     try:
         from PySide6.QtCore import QObject, QTimer, QUrl, Qt
