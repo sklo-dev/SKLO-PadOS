@@ -17,15 +17,12 @@ PrivateNetwork=yes
 ProtectSystem=strict
 # Atomic replacement of mode needs write access to its directory.
 ReadWritePaths=-/run/sklo-charge
-# grub-reboot updates next_entry in the existing GRUB environment block.
-ReadWritePaths=-/boot/grub/grubenv
-# bootctl sets the one-shot entry through efivarfs on systemd-boot systems.
-ReadWritePaths=-/sys/firmware/efi/efivars
+# grub-editenv creates grubenv.new and renames it over grubenv.
+ReadWritePaths=-/boot/grub
 # Shared root-only lock persists across the short socket instances.
 RuntimeDirectory=sklo-power
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
-ReadOnlyPaths=-/etc/sklo/power.conf
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -39,13 +36,16 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
-# systemctl uses the pathname Unix socket to PID 1; no IP network.
+# Power commands use Unix sockets for the system bus and PID 1.
 RestrictAddressFamilies=AF_UNIX
-# Root owns the files and requests power actions over D-Bus as UID 0.
+# systemd-boot needs a separate solution for efivarfs writes and
+# CAP_LINUX_IMMUTABLE. The helper refuses those writes without the capability.
 CapabilityBoundingSet=
 SystemCallFilter=@system-service
 SystemCallFilter=~@resources @keyring @ipc @setuid
-MemoryMax=48M
-# 5s receive + up to 5s each for one-shot staging and reboot.
-RuntimeMaxSec=20
+# Python subprocess and the grub-reboot shell script both use pipes.
+SystemCallFilter=pipe pipe2
+MemoryMax=64M
+# 5s receive + up to 5s each for staging, reboot and rollback, plus replies.
+RuntimeMaxSec=25
 TimeoutStopSec=2

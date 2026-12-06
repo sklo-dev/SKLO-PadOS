@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, mock_open, patch
 
 
 SYSTEM = Path(__file__).resolve().parents[1]
@@ -32,10 +32,34 @@ helper = load("sklo_power_helper_fixture", "usr/local/sbin/sklo-power-helper")
 cli = load("sklo_power_cli_fixture", "usr/local/bin/sklo-power")
 STATUS = b'{"op":"status"}'
 MODE = b'{"op":"charge-mode","mode":"perm"}'
+FIRMWARE = b'{"op":"power","action":"firmware"}'
+GRUB = b'{"op":"reboot-kernel","id":"cp1"}'
+SYSTEMD_BOOT = b'{"op":"reboot-kernel","id":"debian"}'
 KERNELS = (
-    "kernel.cp1=SKLO CP1|grub|advanced>linux-cp1\n"
-    "kernel.debian=Debian|systemd-boot|debian.conf\n"
+    "kernel.cp1=SKLO CP1|grub|advanced_menu>linux_cp1\n"
+    "kernel.debian=Debian|systemd-boot|debian_13.conf\n"
 )
+REBOOT = ("/usr/bin/systemctl", "reboot")
+FIRMWARE_FLAG = (
+    "/usr/bin/busctl", "--system", "--allow-interactive-authorization=no", "call",
+    "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+    "SetRebootToFirmwareSetup", "b",
+)
+GRUB_STAGE = ("/usr/sbin/grub-reboot", "advanced_menu>linux_cp1")
+GRUB_CLEAR = ("/usr/bin/grub-editenv", "/boot/grub/grubenv", "unset", "next_entry")
+SYSTEMD_BOOT_STAGE = ("/usr/bin/bootctl", "set-oneshot", "debian_13.conf")
+SYSTEMD_BOOT_CLEAR = ("/usr/bin/bootctl", "set-oneshot", "")
+ONESHOTS = ((GRUB, GRUB_STAGE, GRUB_CLEAR), (SYSTEMD_BOOT, SYSTEMD_BOOT_STAGE, SYSTEMD_BOOT_CLEAR))
+
+
+class UnitTests(unittest.TestCase):
+    def test_sandbox_reallows_pipes_and_grants_grub_directory_write_access(self):
+        unit = (SYSTEM / "etc/systemd/system/sklo-power@.service").read_text().splitlines()
+        filters = [line for line in unit if line.startswith("SystemCallFilter=")]
+        self.assertIn("SystemCallFilter=~@resources @keyring @ipc @setuid", filters)
+        self.assertEqual(filters[-1], "SystemCallFilter=pipe pipe2")
+        self.assertIn("ReadWritePaths=-/boot/grub", unit)
+        self.assertNotIn("ReadWritePaths=-/boot/grub/grubenv", unit)
 
 
 class HelperTests(unittest.TestCase):
@@ -151,16 +175,14 @@ class HelperTests(unittest.TestCase):
         })
         self.runner.assert_not_called()
 
-    def test_power_commands_and_kernel_staging_order(self):
+    @patch.object(helper, "has_linux_immutable", return_value=True)
+    def test_power_commands_and_kernel_staging_order(self, _capability):
         cases = (
             (b'{"op":"power","action":"poweroff"}', (), ("/usr/bin/systemctl", "poweroff")),
-            (b'{"op":"power","action":"reboot"}', (), ("/usr/bin/systemctl", "reboot")),
-            (b'{"op":"power","action":"firmware"}', (),
-             ("/usr/bin/systemctl", "reboot", "--firmware-setup")),
-            (b'{"op":"reboot-kernel","id":"cp1"}',
-             (("/usr/sbin/grub-reboot", "advanced>linux-cp1"),), ("/usr/bin/systemctl", "reboot")),
-            (b'{"op":"reboot-kernel","id":"debian"}',
-             (("/usr/bin/bootctl", "set-oneshot", "debian.conf"),), ("/usr/bin/systemctl", "reboot")),
+            (b'{"op":"power","action":"reboot"}', (), REBOOT),
+            (FIRMWARE, ((*FIRMWARE_FLAG, "true"),), REBOOT),
+            (GRUB, (GRUB_STAGE,), REBOOT),
+            (SYSTEMD_BOOT, (SYSTEMD_BOOT_STAGE,), REBOOT),
         )
         for request, staging, action in cases:
             client, server = socket.socketpair()
@@ -184,10 +206,27 @@ class HelperTests(unittest.TestCase):
                 self.assertEqual(client.recv(64), b"")
 
     def test_failed_staging_blocks_reboot(self):
-        command = ("/usr/sbin/grub-reboot", "advanced>linux-cp1")
-        self.runner.side_effect = subprocess.CalledProcessError(1, command)
-        self.assertEqual(self.exchange(b'{"op":"reboot-kernel","id":"cp1"}\n'), b"ERR command\n")
-        self.runner.assert_called_once_with(command)
+        for request, command, binary in ((GRUB, GRUB_STAGE, "grub-reboot"),
+                                         (FIRMWARE, (*FIRMWARE_FLAG, "true"), "busctl")):
+            with self.subTest(request=request):
+                self.runner.reset_mock()
+                self.log.reset_mock()
+                self.runner.side_effect = subprocess.CalledProcessError(1, command, stderr="private details")
+                self.assertEqual(self.exchange(request + b"\n"), b"ERR command\n")
+                self.runner.assert_called_once_with(command)
+                self.assertEqual(self.log.call_args_list, [
+                    call(f"power command binary={binary}; returncode=1"),
+                    call(f"power error=command; uid={os.geteuid()}"),
+                ])
+
+    def test_systemd_boot_requires_effective_immutable_capability(self):
+        for status in ("CapEff:\t0000000000000100\nCapBnd:\t0000000000000200\n", "CapEff:\tbad!\n", ""):
+            with self.subTest(status=status), patch("builtins.open", mock_open(read_data=status)):
+                self.assertEqual(self.exchange(SYSTEMD_BOOT + b"\n"), b"ERR command\n")
+        self.runner.assert_not_called()
+        self.log.assert_any_call("power systemd-boot refused; CAP_LINUX_IMMUTABLE unavailable")
+        with patch("builtins.open", mock_open(read_data="CapEff:\t0000000000000200\n")):
+            self.assertTrue(helper.has_linux_immutable())
 
     def test_failed_power_ack_blocks_action(self):
         client, server = socket.socketpair()
@@ -198,11 +237,54 @@ class HelperTests(unittest.TestCase):
         self.runner.assert_not_called()
 
     def test_power_failure_after_ack_only_logs(self):
-        command = ("/usr/bin/systemctl", "reboot")
-        self.runner.side_effect = subprocess.TimeoutExpired(command, 5)
+        self.runner.side_effect = subprocess.TimeoutExpired(REBOOT, 5)
         self.assertEqual(self.exchange(b'{"op":"power","action":"reboot"}\n'), b"OK\n")
-        self.runner.assert_called_once_with(command)
+        self.runner.assert_called_once_with(REBOOT)
+        self.log.assert_any_call("power command binary=systemctl; timeout")
         self.log.assert_any_call(f"power error=command; uid={os.geteuid()}")
+
+    @patch.object(helper, "has_linux_immutable", return_value=True)
+    def test_disconnected_client_clears_oneshot_without_reboot(self, _capability):
+        for request, stage, clear in ONESHOTS:
+            client, server = socket.socketpair()
+            with self.subTest(request=request), client, server:
+                self.runner.reset_mock()
+                self.log.reset_mock()
+                client.sendall(request + b"\n")
+                client.close()
+                self.serve(server)
+                self.assertEqual(self.runner.call_args_list, [call(stage), call(clear)])
+                self.log.assert_any_call(f"power rollback completed; uid={os.geteuid()}")
+
+    @patch.object(helper, "has_linux_immutable", return_value=True)
+    def test_reboot_failure_clears_staged_target_under_lock(self, _capability):
+        cases = (*ONESHOTS, (FIRMWARE, (*FIRMWARE_FLAG, "true"), (*FIRMWARE_FLAG, "false")))
+        for request, stage, clear in cases:
+            with self.subTest(request=request):
+                self.runner.reset_mock()
+                self.log.reset_mock()
+
+                def check_lock(argv):
+                    if argv == REBOOT:
+                        raise subprocess.CalledProcessError(3, argv)
+                    if argv == clear:
+                        with self.assertRaisesRegex(helper.RequestError, "busy"), self.store.lock():
+                            self.fail("rollback ran without the request lock")
+
+                self.runner.side_effect = check_lock
+                self.assertEqual(self.exchange(request + b"\n"), b"OK\n")
+                self.assertEqual(self.runner.call_args_list, [call(stage), call(REBOOT), call(clear)])
+                self.log.assert_any_call("power command binary=systemctl; returncode=3")
+                self.log.assert_any_call(f"power rollback completed; uid={os.geteuid()}")
+
+    def test_failed_rollback_logs_both_errors(self):
+        self.runner.side_effect = [None, subprocess.CalledProcessError(3, REBOOT),
+                                   subprocess.TimeoutExpired(GRUB_CLEAR, 5)]
+        self.assertEqual(self.exchange(GRUB + b"\n"), b"OK\n")
+        self.assertEqual(self.runner.call_args_list, [call(GRUB_STAGE), call(REBOOT), call(GRUB_CLEAR)])
+        self.log.assert_any_call("power command binary=systemctl; returncode=3")
+        self.log.assert_any_call("power command binary=grub-editenv; timeout")
+        self.log.assert_any_call(f"power rollback failed; uid={os.geteuid()}")
 
     def test_mode_is_replaced_atomically_with_expected_owner_and_permissions(self):
         for mode in ("travel", "fast", "perm", "default"):
@@ -237,6 +319,30 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(self.exchange(MODE + b"\n"), b"ERR io\n")
         self.assertEqual(self.exchange(STATUS + b"\n"), b"ERR io\n")
         self.assertTrue(stat.S_ISFIFO(self.mode.lstat().st_mode))
+
+    def test_mode_rejects_symlink_charge_directory(self):
+        directory = self.mode.parent
+        outside = directory.rename(directory.with_name("other-charge"))
+        directory.symlink_to(outside, target_is_directory=True)
+        self.assertEqual(self.exchange(MODE + b"\n"), b"ERR io\n")
+        self.assertEqual(self.exchange(STATUS + b"\n"), b"ERR io\n")
+        self.assertTrue(directory.is_symlink())
+        self.assertEqual(list(outside.iterdir()), [outside / "mode"])
+        self.assertEqual((outside / "mode").read_bytes(), b"default")
+
+    def test_mode_rejects_multiple_hard_links(self):
+        alias = self.mode.parent.with_name("other-mode")
+        os.link(self.mode, alias)
+        self.assertEqual(self.exchange(MODE + b"\n"), b"ERR io\n")
+        self.assertEqual(self.exchange(STATUS + b"\n"), b"ERR io\n")
+        self.assertEqual(self.mode.stat().st_nlink, 2)
+        self.assertEqual(alias.read_bytes(), b"default")
+
+    def test_missing_mode_is_not_created(self):
+        self.mode.unlink()
+        self.assertEqual(self.exchange(MODE + b"\n"), b"ERR io\n")
+        self.assertEqual(self.exchange(STATUS + b"\n"), b"ERR io\n")
+        self.assertEqual(list(self.mode.parent.iterdir()), [])
 
     def test_mode_rejects_foreign_owner_and_writable_group(self):
         def foreign_stat(name, **kwargs):
@@ -372,6 +478,13 @@ class CliTests(unittest.TestCase):
         self.assertEqual((code, stdout), (1, ""))
         self.assertTrue(stderr.endswith("ERR arguments\n"))
         self.assertEqual(self.run_cli(["status"]), (2, "", "ERR service\n"))
+
+    def test_cli_reboot_kernel_rejects_invalid_id_before_socket(self):
+        with patch.object(cli.socket, "socket") as connect:
+            for ident in ("", "--override", "a/b", "a b", "a" * 33):
+                with self.subTest(ident=ident):
+                    self.assertEqual(self.run_cli(["reboot-kernel", "--", ident]), (1, "", "ERR range\n"))
+        connect.assert_not_called()
 
     def test_cli_rejects_malformed_status(self):
         base = {"mode": "fast", "kernel": "6.12.118", "kernels": [{"id": "cp1", "label": "CP1"}]}

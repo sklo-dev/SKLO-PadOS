@@ -24,11 +24,19 @@ MAX_KERNELS = 16
 MAX_REPLY = 16384
 MODES = ("default", "travel", "fast", "perm")
 SYSTEMCTL = "/usr/bin/systemctl"
+REBOOT = (SYSTEMCTL, "reboot")
+FIRMWARE_SETUP = (
+    "/usr/bin/busctl", "--system", "--allow-interactive-authorization=no", "call",
+    "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+    "SetRebootToFirmwareSetup", "b",
+)
 COMMANDS = {
     "poweroff": (SYSTEMCTL, "poweroff"),
-    "reboot": (SYSTEMCTL, "reboot"),
-    "firmware": (SYSTEMCTL, "reboot", "--firmware-setup"),
+    "reboot": REBOOT,
+    "firmware": (*FIRMWARE_SETUP, "true"),
 }
+BOOTCTL_ONESHOT = ("/usr/bin/bootctl", "set-oneshot")
+CAP_LINUX_IMMUTABLE = 9  # linux/capability.h
 IDENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z")
 ENTRY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,254}\Z")
 
@@ -262,6 +270,33 @@ def execute(argv):
                    env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
 
 
+def run_command(argv, runner, log):
+    try:
+        runner(argv)
+    except subprocess.CalledProcessError as error:
+        detail = f"returncode={error.returncode}"
+    except subprocess.TimeoutExpired:
+        detail = "timeout"
+    except OSError as error:
+        detail = f"errno={error.errno}"
+    else:
+        return
+    log(f"power command binary={os.path.basename(argv[0])}; {detail}")
+    fail("command")
+
+
+def has_linux_immutable():
+    try:
+        with open("/proc/self/status", encoding="ascii") as status:
+            for line in status:
+                if line.startswith("CapEff:"):
+                    effective = int(line.partition(":")[2], 16)
+                    return bool(effective & (1 << CAP_LINUX_IMMUTABLE))
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def reply(conn, message):
     conn.settimeout(1)
     conn.sendall(message)
@@ -300,30 +335,47 @@ def serve(conn, store=None, log=lambda message: print(message, file=sys.stderr),
                 reply(conn, b"OK\n")
                 log(f"power charge-mode updated; uid={uid}")
                 return
+            rollback = None
             if op == "reboot-kernel":
                 kernels = store.kernels(log)
                 if obj["id"] not in kernels:
                     fail("range")
                 _, loader, target = kernels[obj["id"]]
                 if loader == "grub":
-                    runner(("/usr/sbin/grub-reboot", target))
+                    staging = ("/usr/sbin/grub-reboot", target)
+                    rollback = ("/usr/bin/grub-editenv", "/boot/grub/grubenv", "unset", "next_entry")
                 else:
-                    runner(("/usr/bin/bootctl", "set-oneshot", target))
-                command = COMMANDS["reboot"]
+                    if not has_linux_immutable():
+                        log("power systemd-boot refused; CAP_LINUX_IMMUTABLE unavailable")
+                        fail("command")
+                    staging = (*BOOTCTL_ONESHOT, target)
+                    rollback = (*BOOTCTL_ONESHOT, "")
+                run_command(staging, runner, log)
+                command = REBOOT
+            elif obj["action"] == "firmware":
+                run_command(COMMANDS["firmware"], runner, log)
+                rollback = (*FIRMWARE_SETUP, "false")
+                command = REBOOT
             else:
                 command = COMMANDS[obj["action"]]
-            # Do not execute shutdown if sending acceptance fails. For a
-            # kernel choice the one-shot has already been staged successfully.
-            reply(conn, b"OK\n")
-            replied = True
-            log(f"power {op} accepted; uid={uid}")
-            runner(command)
+            try:
+                reply(conn, b"OK\n")
+                replied = True
+                log(f"power {op} accepted; uid={uid}")
+                run_command(command, runner, log)
+            except (OSError, RequestError):
+                if rollback is not None:
+                    try:
+                        run_command(rollback, runner, log)
+                    except RequestError:
+                        log(f"power rollback failed; uid={uid}")
+                    else:
+                        log(f"power rollback completed; uid={uid}")
+                raise
     except RequestError as error:
         code = error.args[0]
     except (OSError, UnicodeError, ValueError, OverflowError, KeyError):
         code = "io"
-    except subprocess.SubprocessError:
-        code = "command"
     else:
         return
     log(f"power error={code}; uid={uid}")
