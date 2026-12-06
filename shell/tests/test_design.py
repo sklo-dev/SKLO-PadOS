@@ -154,9 +154,11 @@ class DesignTests(unittest.TestCase):
         self.assertIn('font.letterSpacing: tracking',label)
         self.assertIn('lineHeight: rowHeight',label)
         self.assertIn('font.pixelSize: Math.round(logicalSize)',label)
-        self.assertIn('text: panel.live.clock',qml("Home"))
+        self.assertNotIn('text: panel.live.clock',qml("Home"))
         self.assertIn('text: panel.live.date',qml("Home"))
         self.assertIn('text: panel.live.clock; shown: panel.isApps',qml("StatusBar"))
+        self.assertIn('text: panel.live.clock; shown: !panel.isApps',qml("StatusBar"))
+        self.assertNotIn('objectName: "settingsGear"',qml("StatusBar"))
         for key in ("weather.city","weather.temperature","weather.description","today.heading","today.description","home.heading","projects.heading"):
             self.assertIn("panel.settings."+key,qml("Home"))
         for key in ("day","month","weekday"):
@@ -206,9 +208,20 @@ class DesignTests(unittest.TestCase):
 
     def test_clock_visibility(self):
         self.assertIn("visible: opacity > 0", qml("SvgLabel"))
-        clock_line = next(line for line in qml("Home").splitlines() if "text: panel.live.clock" in line)
-        self.assertNotIn("shown:", clock_line)
         self.assertIn('visible: root.screenName === "home"', qml("Main"))
+        self.assertNotIn("panel.live.clock", qml("Home"))
+        status = qml("StatusBar")
+        for name, condition in (("statusClock", "panel.isApps"),
+                                ("homeClock", "!panel.isApps")):
+            marker = f'objectName: "{name}"'
+            self.assertEqual(status.count(marker), 1)
+            block = status.split(marker, 1)[1].split("\n    }", 1)[0]
+            self.assertIn("anchorX: 384;", block)
+            self.assertIn("text: panel.live.clock; shown: " + condition, block)
+            self.assertIn("centered: true", block)
+        self.assertIn("clockTop: 17 + smallInk.tightBoundingRect.y", status)
+        self.assertIn("baselineY: panel.clockTop - largeInk.tightBoundingRect.y", status)
+        self.assertIn('isApps: root.screenName !== "home"', qml("Main"))
 
     def test_dynamic_status_original_geometry(self):
         original = artwork("status-symbols")
@@ -221,7 +234,15 @@ class DesignTests(unittest.TestCase):
             actual=artwork(name)[0]
             self.assertEqual(actual.attrib, group.attrib, name)
             self.assertEqual([tree(c) for c in actual], [tree(group[i]) for i in indices], name)
-            self.assertIn(f'artwork: "{name}"', qml("Battery") if "battery" in name else qml("StatusBar"))
+            if name == "status-gear":
+                # Preserve the original vector comparison above; the old
+                # status artwork and its hit target must no longer be used.
+                self.assertNotIn('artwork: "status-gear"', qml("StatusBar"))
+                self.assertNotIn('objectName: "settingsGear"', qml("StatusBar"))
+                self.assertNotIn("settingsRequested", qml("StatusBar"))
+                self.assertIn('icon: "gear", app_id: "sklo-settings"', qml("Apps"))
+            else:
+                self.assertIn(f'artwork: "{name}"', qml("Battery") if "battery" in name else qml("StatusBar"))
         expected = group[6].get("d").split(" M")
         expected = [expected[0], *("M"+p for p in expected[1:])]
         for i in range(1,4):

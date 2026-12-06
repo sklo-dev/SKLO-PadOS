@@ -8,6 +8,14 @@ Item {
     required property var theme
     required property real renderScale
     signal launchRequested(string appId)
+    signal settingsRequested()
+    // Legacy fixture/config entry is replaced, not executed. The built-in
+    // tile exists even when no external commands are installed.
+    readonly property var appTiles: settings.apps.filter(a =>
+        a.name !== "Налаштування" && a.app_id !== "sklo-settings" &&
+        a.app_id !== "design-Налаштування").concat([
+            {name: "Налаштування", color: "#56636D", icon: "gear", app_id: "sklo-settings"}
+        ])
     readonly property real cellWidth: (width-2*theme.screenMargin)/5
     Rectangle { x: 0; y: panel.theme.statusHeight; width: 768; height: 864; color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity }
     Rectangle {
@@ -19,7 +27,7 @@ Item {
         SvgLabel { anchorX: 40; baselineY: 24; maxWidth: searchField.width - anchorX - 16; metric: panel.theme.typeScale.body; centered: false; color: panel.theme.colorFor("search"); typeface: panel.settings.font; text: panel.settings.search }
     }
     Repeater {
-        model: panel.settings.apps
+        model: panel.appTiles
         Item {
             id: entry
             required property int index
@@ -32,7 +40,10 @@ Item {
                 x: (entry.width-76)/2; y: 0; tileSize: 76; corner: tileSize*panel.theme.iconCornerFraction
                 tileKind: "app"; tileData: entry.modelData; renderScale: panel.renderScale
                 clickable: true
-                onActivated: panel.launchRequested(entry.modelData.app_id)
+                onActivated: {
+                    if (entry.modelData.app_id === "sklo-settings") panel.settingsRequested()
+                    else panel.launchRequested(entry.modelData.app_id)
+                }
             }
             SvgLabel {
                 objectName: "appLabel"

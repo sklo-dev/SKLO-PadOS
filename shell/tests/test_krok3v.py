@@ -433,7 +433,7 @@ root.setProperty("screenName","apps")
 back()
 assert root.property("screenName")=="home"
 root.setProperty("screenName","apps")
-tap(legacy_point(451,23))
+tap(QPoint(384,158))
 assert root.property("screenName")=="settings"
 back()
 assert root.property("screenName")=="apps"

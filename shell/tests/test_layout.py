@@ -88,22 +88,45 @@ def near(a,b):
 
 assert root.width()==768 and root.height()==1024
 for name,expected in {
-    "weatherCard":(66,240,306,141),
-    "calendarCard":(396,240,306,141),
-    "homeCard":(66,405,636,141),
-    "projectsCard":(66,570,636,306)
+    "weatherCard":(66,152,306,141),
+    "calendarCard":(396,152,306,141),
+    "homeCard":(66,317,636,141),
+    "projectsCard":(66,482,636,306)
 }.items():
     card=named(name)[0]
     assert rectangle(card)==expected,(name,rectangle(card))
     assert card.property("radius")==26
 assert sorted(rectangle(o) for o in named("projectCard"))==sorted([
-    (82,622,289.5,107),(395.5,622,289.5,107),(82,753,289.5,107),(395.5,753,289.5,107)])
-assert named("homeClock")[0].property("logicalSize")==120
+    (82,534,289.5,107),(395.5,534,289.5,107),(82,665,289.5,107),(395.5,665,289.5,107)])
+assert named("homeClock")[0].property("logicalSize")==96
 assert named("homeDate")[0].property("logicalSize")==22
-for name in ("statusBellTarget","statusMailTarget","statusSoundTarget","statusBluetoothTarget","statusWifiTarget","statusBatteryTarget","settingsGear"):
+for name in ("statusBellTarget","statusMailTarget","statusSoundTarget","statusBluetoothTarget","statusWifiTarget","statusBatteryTarget"):
     target=named(name)[0]
     assert target.width()>=44 and target.height()>=44,(name,rectangle(target))
-assert named("settingsGear")[0].parentItem().height()==24
+assert not named("settingsGear")
+assert named("statusBatteryTarget")[0].parentItem().height()==24
+for name,x in (("statusSoundTarget",524),("statusBluetoothTarget",568),
+               ("statusWifiTarget",612),("statusBatteryTarget",656)):
+    assert position(named(name)[0])==(x,0)
+small,large=named("statusClock")[0],named("homeClock")[0]
+assert not small.isVisible() and large.isVisible()
+assert near(small.property("inkTop"),large.property("inkTop"))
+assert near(small.property("anchorX"),384) and near(large.property("anchorX"),384)
+assert near(position(large)[0]+large.width()/2,384)
+assert large.property("inkBottom")<named("homeDate")[0].y()
+assert not large.property("truncated")
+# Every HH:MM, including the widest combinations, must clear all reserved
+# status icon bounds. QFontMetricsF uses the actual installed font.
+fm=QFontMetricsF(large.property("font"))
+width=max(fm.horizontalAdvance(f"{h:02d}:{m:02d}") for h in range(24) for m in range(60))
+assert width/2+384<=516,(width,"clock overlaps status targets")
+print("PASS shared clock: ink top",small.property("inkTop"),"max advance",width,"right clearance",524-384-width/2)
+screen("apps")
+assert small.isVisible() and not large.isVisible()
+screen("settings")
+assert small.isVisible() and not large.isVisible()
+screen("home")
+assert not small.isVisible() and large.isVisible()
 
 # Measure alpha against each SVG's actual placement, including transparent
 # viewBox padding and strokes. Allow the canvas to extend above the screen.
@@ -126,7 +149,7 @@ for asset in items(root):
     artwork=asset.property("artwork")
     if isinstance(artwork,str) and artwork.startswith("status-"):
         status_assets[artwork]=asset
-assert len(status_assets)==18
+assert len(status_assets)==17 and "status-gear" not in status_assets
 for suffix in ("","-day"):
     bounds={name:svg_ink_y(asset,suffix) for name,asset in status_assets.items()}
     for name,(top,bottom) in bounds.items():
@@ -181,7 +204,7 @@ assert sum(o.isVisible() for o in named("runningDot"))==1
 print("PASS Dock layout 0/1/2/5, full geometry with 4 pinned + 1 extra, concentric radius and lower 20pt inset")
 
 screen("apps")
-for config,n in ((example,2),(full,11)):
+for config,n in ((example,3),(full,11)):
     set_config(config)
     tiles=sorted(named("appTile"),key=lambda t:(position(t)[1],position(t)[0]))
     labels=sorted(named("appLabel"),key=lambda t:(position(t.parentItem())[1],position(t.parentItem())[0]))
@@ -196,11 +219,11 @@ for config,n in ((example,2),(full,11)):
         assert label.property("logicalSize")==12 and label.property("weight")==400
         assert label.property("rowHeight")==16
         assert label.property("tracking")==0 and label.property("centered")
-        assert label.property("text")==config["apps"][i]["name"]
+        assert label.property("text")==("Налаштування" if i==n-1 else config["apps"][i]["name"])
         assert not label.property("truncated")
         assert label.property("color").name().upper()=="#F2F6F5"
         assert label.property("typeface")=="Liberation Sans"
-print("PASS five-column Apps grid 2/11, caption metrics, search 36pt, side margins 24pt")
+print("PASS five-column Apps grid 3/11, caption metrics, search 36pt, side margins 24pt")
 
 long_config=copy.deepcopy(full)
 long_text="Перевірка довгого українського підпису для віджета й програми " * 2
@@ -278,21 +301,28 @@ tap(96,158,native=True)
 tap(240,158,native=True)
 assert requests==["qterminal","pcmanfm-qt","qterminal","pcmanfm-qt"],requests
 tap(451,23)
+assert root.property("screenName")=="apps"
+tap(384,158,native=True)
 assert root.property("screenName")=="settings"
 tap(240,345)
 assert root.property("screenName")=="apps"
-tap(451,23)
+tap(384,158,native=True)
 assert root.property("screenName")=="settings"
 QTest.keyClick(view,Qt.Key.Key_Escape)
 assert root.property("screenName")=="apps"
+# The legacy settings entry is replaced and remains last, not an external launch.
+set_config(full)
+tap(96,418,native=True)
+assert root.property("screenName")=="settings"
+tap(240,345)
+assert root.property("screenName")=="apps"
+set_config(example)
 tap(182,593)
 assert root.property("screenName")=="home"
 tap(451,23)
-assert root.property("screenName")=="settings"
-tap(240,345)
 assert root.property("screenName")=="home"
 assert len(requests)==4
-print("PASS Dock/menu launch signals, gear and close restore previous screen")
+print("PASS Dock/menu launch signals, built-in settings, no old gear target, close restores apps")
 
 # Three running apps: both pinned get dots, one extra gets focus-only.
 extra=dict(full["apps"][0],name="Тестова",app_id="test-app")
@@ -349,7 +379,7 @@ assert right<month.property("x"),(right,month.property("x"))
 image=view.grabWindow()
 assert not image.isNull()
 # Calendar ink must actually be rendered in the two-digit day region.
-assert any(image.pixelColor(x,y).lightnessF()>.6 for x in range(412,478) for y in range(300,330))
+assert any(image.pixelColor(x,y).lightnessF()>.6 for x in range(412,478) for y in range(212,242))
 root.setProperty("live",live)
 assert not any(o.property("artwork")=="background" for o in named("svgAsset"))
 assert len(named("nativeBackground"))==1

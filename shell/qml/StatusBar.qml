@@ -9,7 +9,6 @@ Item {
     required property var live
     required property real renderScale
     property bool isApps: false
-    signal settingsRequested()
     readonly property real targetSize: theme.touchTarget
 
     Item {
@@ -31,20 +30,20 @@ Item {
     }
     Item {
         objectName: "statusSoundTarget"
-        x: 480; y: 0; width: panel.targetSize; height: panel.targetSize
+        x: 524; y: 0; width: panel.targetSize; height: panel.targetSize
         SvgArt { x: 11; y: 1.88; width: 22; height: 20.24; artwork: "status-muted"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.settings.status.muted }
         SvgArt { x: 11; y: 1.88; width: 22; height: 20.24; artwork: "status-sound"; renderScale: panel.renderScale; theme: panel.theme; visible: !panel.settings.status.muted }
     }
     Item {
         objectName: "statusBluetoothTarget"
-        x: 524; y: 0; width: panel.targetSize; height: panel.targetSize
+        x: 568; y: 0; width: panel.targetSize; height: panel.targetSize
         SvgArt { x: 14.916667; y: 2; width: 14.166666; height: 20; artwork: "status-bt"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.live.bluetooth === "on" }
         SvgArt { x: 14.916667; y: 2; width: 14.166666; height: 20; artwork: "status-bt-off"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.live.bluetooth === "off" }
         SvgLabel { anchorX: 22; baselineY: 17; metric: panel.theme.typeScale.footnote; weight: 600; centered: true; color: panel.theme.colorFor("status"); typeface: panel.settings.font; text: "?"; visible: panel.live.bluetooth === "unknown" }
     }
     Item {
         objectName: "statusWifiTarget"
-        x: 568; y: 0; width: panel.targetSize; height: panel.targetSize
+        x: 612; y: 0; width: panel.targetSize; height: panel.targetSize
         SvgArt { x: 12; y: 3.25; width: 20; height: 17.5; artwork: "status-wifi-dot"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.live.wifi.state === "up" }
         SvgArt { x: 12; y: 3.25; width: 20; height: 17.5; artwork: "status-wifi-1"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.live.wifi.state === "up" && panel.live.wifi.arcs >= 1 }
         SvgArt { x: 12; y: 3.25; width: 20; height: 17.5; artwork: "status-wifi-2"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.live.wifi.state === "up" && panel.live.wifi.arcs >= 2 }
@@ -52,20 +51,39 @@ Item {
         SvgArt { x: 12; y: 3.25; width: 20; height: 17.5; artwork: "status-wifi-off"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.live.wifi.state === "down" }
         SvgLabel { anchorX: 22; baselineY: 17; metric: panel.theme.typeScale.footnote; weight: 600; centered: true; color: panel.theme.colorFor("status"); typeface: panel.settings.font; text: "?"; visible: panel.live.wifi.state === "unknown" }
     }
-    Battery { x: 612; y: 0; dataState: panel.live.battery; theme: panel.theme; typeface: panel.settings.font; renderScale: panel.renderScale }
-    Item {
-        objectName: "settingsGear"
-        x: 700; y: 0; width: panel.targetSize; height: panel.targetSize
-        activeFocusOnTab: true
-        SvgArt { x: 9.5; y: -2; width: 25; height: 28.030303; artwork: "status-gear"; renderScale: panel.renderScale; theme: panel.theme }
-        TapHandler { onTapped: panel.settingsRequested() }
-        Keys.onPressed: function(event) {
-            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
-                panel.settingsRequested(); event.accepted = true
-            }
-        }
-        Accessible.role: Accessible.Button
-        Accessible.name: "Налаштування"
+    Battery { x: 656; y: 0; dataState: panel.live.battery; theme: panel.theme; typeface: panel.settings.font; renderScale: panel.renderScale }
+    // One clock source and shared optical top. The two presentations are
+    // mutually exclusive; no animation, and no separate clock in Home.
+    TextMetrics {
+        id: smallInk
+        font: smallClock.font
+        text: panel.live.clock
     }
-    SvgLabel { objectName: "statusClock"; anchorX: 384; baselineY: 17; metric: panel.theme.typeScale.subheadline; weight: 600; centered: true; color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: panel.live.clock; shown: panel.isApps }
+    TextMetrics {
+        id: largeInk
+        font: largeClock.font
+        text: panel.live.clock
+    }
+    readonly property real clockTop: 17 + smallInk.tightBoundingRect.y
+    SvgLabel {
+        id: smallClock
+        objectName: "statusClock"
+        anchorX: 384; baselineY: 17; metric: panel.theme.typeScale.subheadline
+        weight: 600; centered: true
+        color: panel.theme.colorFor("primary"); typeface: panel.settings.font
+        text: panel.live.clock; shown: panel.isApps
+        readonly property real inkTop: baselineY + smallInk.tightBoundingRect.y
+        readonly property real inkBottom: baselineY + smallInk.tightBoundingRect.y + smallInk.tightBoundingRect.height
+    }
+    SvgLabel {
+        id: largeClock
+        objectName: "homeClock"
+        anchorX: 384; baselineY: panel.clockTop - largeInk.tightBoundingRect.y
+        metric: panel.theme.typeScale.largeTitle
+        logicalSize: 96; rowHeight: 116; weight: 800; tracking: -5.52
+        centered: true; color: panel.theme.colorFor("primary")
+        typeface: panel.settings.font; text: panel.live.clock; shown: !panel.isApps
+        readonly property real inkTop: baselineY + largeInk.tightBoundingRect.y
+        readonly property real inkBottom: baselineY + largeInk.tightBoundingRect.y + largeInk.tightBoundingRect.height
+    }
 }
