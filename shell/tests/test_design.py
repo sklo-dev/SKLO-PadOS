@@ -129,7 +129,7 @@ class DesignTests(unittest.TestCase):
                 box = artwork(name).get("viewBox").split()
                 if component == "Dock" and name == "dock-divider":
                     # Exact full-set position checked by the live QML test.
-                    self.assertEqual(p["x"], "panel.tileX(panel.appCount) - 10")
+                    self.assertEqual(p["x"], "panel.tileX(panel.pinnedCount + 1) - 10")
                     self.assertEqual([float(p[x]) for x in ("y","width","height")],
                                      [float(x) for x in box[1:]], name)
                     continue
@@ -152,7 +152,11 @@ class DesignTests(unittest.TestCase):
                     ("logicalSize", "font-size", None), ("weight", "font-weight", "400"),
                     ("tracking", "letter-spacing", "0"),
                 ):
-                    self.assertEqual(float(p[key]), float(e.get(attr, default)))
+                    actual = p[key]
+                    if component == "Home" and key == "logicalSize" and e.get("y") == "230":
+                        self.assertEqual(actual, "panel.live.today && panel.live.today.day.length > 1 ? 32 : 45")
+                        actual = "45"
+                    self.assertEqual(float(actual), float(e.get(attr, default)))
                 self.assertEqual(label_color(p), e.get("fill"))
                 self.assertEqual(p["centered"], str(e.get("text-anchor") == "middle").lower())
         # The old battery percentage is now a two-pass vector text label.
@@ -254,9 +258,10 @@ class DesignTests(unittest.TestCase):
         # The real delegate coordinates/labels for all 5/11 original tiles
         # are also checked in test_layout.py against the same reference SVGs.
         dock = qml("Dock")
-        self.assertIn("70 + 56 * appCount + (appCount > 0 ? 4 : 0)", dock)
+        self.assertIn("70 + 56 * appCount + (hasExtra ? 4 : 0)", dock)
         self.assertIn("(480 - dockWidth) / 2", dock)
-        self.assertIn("dockX + 12 + 56 * index + (index > 0 && index === appCount ? 4 : 0)", dock)
+        self.assertIn("dockX + 12 + 56 * index + (hasExtra && index > pinnedCount ? 4 : 0)", dock)
+        self.assertIn("visible: panel.hasExtra", dock)
         self.assertEqual(dock.count("y: 570; tileSize: 46; corner: 12"), 2)
         width = 70 + 56*5 + 4
         x = (480-width)/2

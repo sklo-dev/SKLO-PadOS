@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Native QML shell, step 3a: live data and configured application launch."""
+"""Native QML shell, step 3б-1: live data, Dock observation and configured launch."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ os.environ["QML_DISABLE_DISK_CACHE"] = "1"
 
 from sources import Sources, Tone, clock_data
 from launcher import Launcher, installed_settings
+from dock_model import RunningOrder, dock_entries
 
 HERE = Path(__file__).resolve().parent
 APP_ICONS = frozenset({"house", "sunburst", "prompt", "shield", "server",
@@ -103,7 +104,7 @@ def validate_config(value):
     """Validate settings, accepting the legacy static fields for migration."""
     config = dict(_object(value, "config", (
         "font", "weather", "today", "home", "projects", "search", "apps", "dock",
-    ), ("clock", "date", "batteryPercent", "tone", "day_lux", "night_lux", "hold_s", "status")))
+    ), ("clock", "date", "batteryPercent", "tone", "day_lux", "night_lux", "hold_s", "status", "renderer")))
     for key in ("font", "search"):
         _text(config[key], key)
     # Accept old configurations, but never use their time or charge data.
@@ -116,10 +117,12 @@ def validate_config(value):
         battery = config["batteryPercent"]
         if type(battery) is not int or not 0 <= battery <= 100:
             raise ConfigError("batteryPercent: ціле число від 0 до 100")
-    defaults = {"tone": "auto", "day_lux": 40, "night_lux": 10, "hold_s": 20,
+    defaults = {"renderer": "software", "tone": "auto", "day_lux": 40, "night_lux": 10, "hold_s": 20,
                 "status": {"muted": True, "notification": True, "mail": True}}
     for key, default in defaults.items():
         config.setdefault(key, default)
+    if not isinstance(config["renderer"], str) or config["renderer"] not in ("software", "gpu"):
+        raise ConfigError("renderer: очікується software або gpu")
     if config["tone"] not in ("auto", "day", "night"):
         raise ConfigError("tone: очікується auto, day або night")
     for key, minimum, maximum in (("day_lux", 0, 1000000), ("night_lux", 0, 1000000), ("hold_s", 1, 3600)):
@@ -132,7 +135,12 @@ def validate_config(value):
     if any(type(v) is not bool for v in config["status"].values()):
         raise ConfigError("status: потрібні логічні значення true/false")
     _texts(config["weather"], "weather", ("city", "temperature", "description"))
-    _texts(config["today"], "today", ("heading", "day", "month", "weekday", "description"))
+    today = _object(config["today"], "today", ("heading", "description"), ("day", "month", "weekday"))
+    for key in ("heading", "description"):
+        _text(today[key], f"today.{key}")
+    if any(key in today for key in ("day", "month", "weekday")):
+        print("Налаштування: today.day/month/weekday ігноруються; використовується системна дата", file=sys.stderr)
+    config["today"] = {key: today[key] for key in ("heading", "description")}
     home = _object(config["home"], "home", ("heading", "indicators"))
     _text(home["heading"], "home.heading")
     for i, indicator in enumerate(_array(home["indicators"], "home.indicators", 4)):
@@ -190,7 +198,7 @@ def load_config(path):
 
 
 def parser():
-    cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3а")
+    cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3б-1")
     cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
     cli.add_argument("--screen", choices=("home", "apps", "settings"), default="home")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
@@ -204,31 +212,30 @@ def parser():
 
 
 class LaunchRequests:
-    """GUI-thread requests; serialize child access without losing taps to reap."""
+    """GUI-thread requests; serialize child access without losing taps to observation."""
     def __init__(self, launcher, executor, programs):
         self.launcher, self.executor, self.programs = launcher, executor, programs
         self.launch_future = None
-        self.reap_future = None
 
     def launch_requested(self, app_id):
+        self.request(app_id, self.launcher.launch)
+
+    def focus_requested(self, app_id):
+        self.request(app_id, self.launcher.focus_existing)
+
+    def request(self, app_id, action):
         if app_id not in self.programs:
             return
         if self.launch_future is not None and not self.launch_future.done():
             print("Запуск: попередній запит ще виконується", file=sys.stderr)
             return
-        self.launch_future = self.executor.submit(self.launcher.launch, self.programs[app_id])
+        self.launch_future = self.executor.submit(action, self.programs[app_id])
         self.launch_future.add_done_callback(self.finished)
 
     @staticmethod
     def finished(future):
         if not future.cancelled() and future.exception() is not None:
             print("Помилка запуску: внутрішня помилка", file=sys.stderr)
-
-    def reap_idle(self):
-        if (self.launch_future is None or self.launch_future.done()) and (
-                self.reap_future is None or self.reap_future.done()) and self.launcher.children:
-            self.reap_future = self.executor.submit(self.launcher.reap)
-            self.reap_future.add_done_callback(self.finished)
 
 
 def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
@@ -240,6 +247,15 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
         os.environ["QT_SCALE_FACTOR"] = "1"
         os.environ.pop("QT_SCREEN_SCALE_FACTORS", None)
         os.environ.pop("QT_FONT_DPI", None)
+
+    else:
+        if "QT_QUICK_BACKEND" in os.environ:
+            print(f"Рендер: QT_QUICK_BACKEND={os.environ['QT_QUICK_BACKEND']} (з оточення)",
+                  file=sys.stderr)
+        else:
+            if config["renderer"] == "software":
+                os.environ["QT_QUICK_BACKEND"] = "software"
+            print(f"Рендер: {config['renderer']}", file=sys.stderr)
 
     try:
         from PySide6.QtCore import QObject, QTimer, QUrl, Qt
@@ -268,7 +284,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
     view.setFlags(Qt.WindowType.FramelessWindowHint)
     view.setTitle("SKLO Pad OS")
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
-    view.setInitialProperties({"settings": config, "screenName": screen, "live": live, "animate": screenshot is None})
+    view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
+                               "dockModel": dock_entries(config, []), "asyncAssets": screenshot is None})
     warnings = []
 
     def on_warnings(errors):
@@ -321,11 +338,21 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
             programs = {entry["app_id"]: entry for entry in config["apps"] + config["dock"]["apps"]}
             requests = LaunchRequests(launcher, executor, programs)
             root.launchRequested.connect(requests.launch_requested)
-            reap_timer = QTimer(view)
-            reap_timer.setInterval(5000)
-            reap_timer.timeout.connect(requests.reap_idle)
-            reap_timer.start()
-            timers.append(reap_timer)
+            root.focusRequested.connect(requests.focus_requested)
+            order = RunningOrder(programs)
+            from window_observer import WindowObserver
+            previous_ids = []
+
+            def received_windows(ids):
+                nonlocal previous_ids
+                if ids is not None and ids != previous_ids:
+                    previous_ids = ids
+                    root.setProperty("dockModel", dock_entries(config, ids))
+
+            observer = WindowObserver(launcher, executor, requests, order, view)
+            observer.result.connect(received_windows)
+            app.aboutToQuit.connect(observer.stop)
+            observer.start()
 
         # Single-shot aligned to the next wall-clock second; a minute
         # rollover and system clock change are reflected without accumulation.
@@ -356,6 +383,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
         finally:
             poller.stop()
             if executor is not None:
+                observer.stop()
                 launcher.stop()
                 executor.shutdown(wait=True, cancel_futures=True)
 

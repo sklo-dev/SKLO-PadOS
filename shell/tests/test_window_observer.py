@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+import importlib.util
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from test_launcher import Fixture, tree
+from dock_model import RunningOrder
+
+
+@unittest.skipUnless(importlib.util.find_spec('PySide6'), 'Потрібний PySide6')
+class ObserverTests(unittest.TestCase):
+    def test_real_background_loop_immediate_gui_delivery_and_stop(self):
+        from PySide6.QtCore import QCoreApplication, QThread
+        from PySide6.QtTest import QTest
+        from window_observer import WindowObserver
+        app=QCoreApplication.instance() or QCoreApplication([])
+        f=Fixture([tree((42,'qterminal')),tree()])
+        threads=[]
+        original=f.launcher.observe
+        def observe(order):
+            threads.append(threading.get_ident())
+            return original(order)
+        f.launcher.observe=observe
+        executor=ThreadPoolExecutor(max_workers=1)
+        observer=WindowObserver(f.launcher,executor,SimpleNamespace(launch_future=None),RunningOrder(['qterminal']))
+        results=[]
+        def receive(ids):
+            self.assertEqual(QThread.currentThread(),app.thread())
+            results.append(ids)
+        observer.result.connect(receive)
+        def until(predicate):
+            deadline=time.monotonic()+1
+            while not predicate() and time.monotonic()<deadline: QTest.qWait(5)
+            self.assertTrue(predicate())
+        try:
+            start=time.monotonic()
+            observer.start()
+            until(lambda:len(results)==1)
+            self.assertLess(time.monotonic()-start,1) # no second 2s tick
+            self.assertEqual(results,[['qterminal']])
+            observer.timer.setInterval(20)
+            until(lambda:len(results)>=2)
+            self.assertEqual(results[1],[])
+            self.assertTrue(all(t!=threading.get_ident() for t in threads))
+            observer.stop()
+            count=len(results)
+            calls=len(f.calls)
+            QTest.qWait(60)
+            observer.collect()
+            self.assertEqual(len(f.calls),calls)
+            self.assertEqual(len(results),count)
+        finally:
+            observer.stop()
+            executor.shutdown(wait=True,cancel_futures=True)
+        self.assertFalse(observer.timer.isActive())
+
+    def test_stop_during_snapshot_joins_worker_and_discards_late_result(self):
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtTest import QTest
+        from window_observer import WindowObserver
+        app=QCoreApplication.instance() or QCoreApplication([])
+        f=Fixture([tree()])
+        entered,release=threading.Event(),threading.Event()
+        def observe(order):
+            entered.set()
+            release.wait(2)
+            return ['qterminal']
+        f.launcher.observe=observe
+        executor=ThreadPoolExecutor(max_workers=1)
+        observer=WindowObserver(f.launcher,executor,SimpleNamespace(launch_future=None),RunningOrder(['qterminal']))
+        results=[]
+        observer.result.connect(results.append)
+        try:
+            observer.start()
+            self.assertTrue(entered.wait(1))
+            observer.stop()
+            self.assertTrue(f.launcher.stopping.is_set())
+            release.set()
+            executor.shutdown(wait=True,cancel_futures=True)
+            QTest.qWait(20)
+            self.assertEqual(results,[])
+            self.assertFalse(observer.busy)
+            self.assertFalse(observer.timer.isActive())
+        finally:
+            release.set()
+            observer.stop()
+            executor.shutdown(wait=True,cancel_futures=True)

@@ -3,13 +3,63 @@ import QtQuick
 
 QtObject {
     id: theme
+    property bool asyncAssets: true
     property bool day: false
-    property bool animate: true
-    property real blend: day ? 1.0 : 0.0
-    Behavior on blend {
-        enabled: theme.animate
-        NumberAnimation { duration: 600; easing.type: Easing.InOutQuad }
+    property var sceneRoot: null
+    property real blend: 0
+    property bool initialized: false
+    property bool preparing: false
+    property int preparationTicks: 0
+    property bool stableDay: false
+    Component.onCompleted: {
+        blend = day ? 1 : 0
+        stableDay = day
+        initialized = true
     }
+    onDayChanged: {
+        if (!initialized) return
+        preparing = true
+        preparationTicks = 0
+    }
+    function assetsReady(item) {
+        if (!item || !item.visible) return true
+        if (item.objectName === "svgAsset" && !item.ready) return false
+        for (let i=0; i<item.children.length; ++i)
+            if (!assetsReady(item.children[i])) return false
+        return true
+    }
+    function assetsFailed(item) {
+        if (!item || !item.visible) return false
+        if (item.objectName === "svgAsset" && item.failed) return true
+        for (let i=0; i<item.children.length; ++i)
+            if (assetsFailed(item.children[i])) return true
+        return false
+    }
+    function cancelPreparation() {
+        console.warn("Тон: ресурс не готовий; збережено попередню палітру")
+        blend = stableDay ? 1 : 0
+        preparing = false
+    }
+    function preparationStep() {
+        if (!preparing) return
+        preparationTicks += 1
+        if (assetsFailed(sceneRoot)) {
+            cancelPreparation()
+        } else if (assetsReady(sceneRoot)) {
+            blend = day ? 1 : 0
+            stableDay = day
+            preparing = false
+        } else if (preparationTicks >= 625) {
+            cancelPreparation()
+        }
+    }
+    property Timer waitForAssets: Timer {
+        interval: 16
+        repeat: true
+        running: theme.preparing
+        onTriggered: theme.preparationStep()
+    }
+
     readonly property var nightPalette: ({
     "primary": "#F2F6F5",
     "date": "#C5D5DA",
@@ -30,7 +80,9 @@ QtObject {
     "accent": "#7FE2CC",
     "accentSoft": "#0E202D",
     "card": "#304A56",
-    "line": "#66858B"
+    "line": "#66858B",
+    "sky0": "#0A1723", "skyMid": "#153541", "skyEnd": "#09141F",
+    "skyGlow": "#508D91", "skyWave": "#0B1C28"
 })
     readonly property var dayPalette: ({
     "primary": "#14213A",
@@ -52,7 +104,9 @@ QtObject {
     "accent": "#176353",
     "accentSoft": "#DCEFE9",
     "card": "#FAFCFC",
-    "line": "#CBD6DB"
+    "line": "#CBD6DB",
+    "sky0": "#E6F1F1", "skyMid": "#C3DDD9", "skyEnd": "#B3CCD3",
+    "skyGlow": "#FFFFFF", "skyWave": "#86ADB3"
 })
     readonly property var dayAssets: ["background", "weather-card", "calendar-card", "home-card", "projects-card", "weather-symbol", "calendar-details", "home-chevron", "projects-chevron", "dock-panel", "dock-divider", "search-field", "page-indicator", "indicator-1", "indicator-2", "indicator-3", "indicator-4", "project-tile-1", "project-tile-2", "project-tile-3", "project-tile-4", "status-bell", "status-notification", "status-mail", "status-muted", "status-sound", "status-bt", "status-bt-off", "status-wifi-1", "status-wifi-2", "status-wifi-3", "status-wifi-dot", "status-wifi-off", "status-gear", "status-battery-outline", "status-battery-low", "status-battery-critical", "status-plug", "status-bolt"]
     function hasDay(artwork) { return dayAssets.indexOf(artwork) >= 0 }

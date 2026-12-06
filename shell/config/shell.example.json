@@ -1,4 +1,5 @@
 {
+  "renderer": "software",
   "font": "Liberation Sans",
   "tone": "auto",
   "day_lux": 40,
@@ -16,9 +17,6 @@
   },
   "today": {
     "heading": "СЬОГОДНІ",
-    "day": "1",
-    "month": "Грудень",
-    "weekday": "Вівторок",
     "description": "Найближчі справи"
   },
   "home": {

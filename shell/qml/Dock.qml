@@ -8,27 +8,30 @@ Item {
     required property var settings
     required property var theme
     required property real renderScale
+    required property var model
     signal toggleRequested()
     signal launchRequested(string appId)
-    readonly property int appCount: settings.dock.apps.length
-    readonly property real dockWidth: 70 + 56 * appCount + (appCount > 0 ? 4 : 0)
+    signal focusRequested(string appId)
+    readonly property int appCount: model.items.length
+    readonly property int pinnedCount: model.pinnedCount
+    readonly property bool hasExtra: model.hasExtra
+    readonly property real dockWidth: 70 + 56 * appCount + (hasExtra ? 4 : 0)
     readonly property real dockX: (480 - dockWidth) / 2
-    function tileX(index) { return dockX + 12 + 56 * index + (index > 0 && index === appCount ? 4 : 0) }
+    function tileX(index) { return dockX + 12 + 56 * index + (hasExtra && index > pinnedCount ? 4 : 0) }
 
-    // Keep the original SVG at the full concept-04 size. For smaller
-    // sets draw an equivalent rounded panel without stretching its corners.
-    SvgArt { x: 63; y: 561; width: 354; height: 67; artwork: "dock-panel"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.appCount === 5 }
+    // Exact original panel when five applications include the separator gap.
+    SvgArt { x: 63; y: 561; width: 354; height: 67; artwork: "dock-panel"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.dockWidth === 354 }
     Rectangle {
         objectName: "compactDockPanel"
         x: panel.dockX + .5; y: 561.5; width: panel.dockWidth - 1; height: 66
-        radius: 21.5; antialiasing: true; visible: panel.appCount !== 5
+        radius: 21.5; antialiasing: true; visible: panel.dockWidth !== 354
         color: panel.theme.dockFill
         border.color: panel.theme.dockLine
         border.width: 1
     }
     AppTile { objectName: "dockMenuTile"; x: panel.tileX(0); y: 570; tileSize: 46; corner: 12; tileKind: "dock"; tileData: panel.settings.dock.menu; renderScale: panel.renderScale }
     Repeater {
-        model: panel.settings.dock.apps
+        model: panel.model.items
         AppTile {
             required property int index
             required property var modelData
@@ -36,10 +39,19 @@ Item {
             x: panel.tileX(index + 1); y: 570; tileSize: 46; corner: 12
             tileKind: "dock"; tileData: modelData; renderScale: panel.renderScale
             clickable: true
-            onActivated: panel.launchRequested(modelData.app_id)
+            onActivated: {
+                if (index < panel.pinnedCount) panel.launchRequested(modelData.app_id)
+                else panel.focusRequested(modelData.app_id)
+            }
+            Rectangle {
+                objectName: "runningDot"
+                x: 21; y: 50; width: 4; height: 4; radius: 2
+                color: panel.theme.colorFor("accent")
+                visible: modelData.running === true
+            }
         }
     }
-    SvgArt { x: panel.tileX(panel.appCount) - 10; y: 575; width: 5; height: 36; artwork: "dock-divider"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.appCount > 0 }
+    SvgArt { x: panel.tileX(panel.pinnedCount + 1) - 10; y: 575; width: 5; height: 36; artwork: "dock-divider"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.hasExtra }
     Item {
         objectName: "dockToggle"
         x: panel.tileX(0) - 3; y: 565; width: 52; height: 58

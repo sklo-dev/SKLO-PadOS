@@ -29,7 +29,7 @@ live = {"clock": "12:34", "date": "Субота, 5 грудня", "tone": "day",
         "battery": {"state": "charging", "percent": 100, "severity": "normal"},
         "wifi": {"state": "up", "arcs": 3}, "bluetooth": "on"}
 view.setInitialProperties({"settings": load_config(HERE / "config/shell.example.json"),
-                           "live": live, "animate": False})
+                           "live": live, "asyncAssets": False})
 view.setSource(QUrl.fromLocalFile(str(HERE / "qml/Main.qml")))
 assert view.status() == QQuickView.Status.Ready, view.errors()
 labels = [o for o in view.rootObject().findChildren(QObject)

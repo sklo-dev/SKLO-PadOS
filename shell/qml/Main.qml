@@ -8,11 +8,15 @@ Item {
     height: 640
     required property var settings
     required property var live
-    property bool animate: true
-    Theme { id: palette; day: root.live.tone === "day"; animate: root.animate }
+    property bool asyncAssets: true
+    Theme { id: palette; day: root.live.tone === "day"; asyncAssets: root.asyncAssets; sceneRoot: scene }
+    // Test/standalone QML callers may omit dockModel; production supplies
+    // the Python model, not an independently computed running order.
+    property var dockModel: ({items: settings.dock.apps, pinnedCount: settings.dock.apps.length, hasExtra: false})
     property string screenName: "home"
     property string returnScreen: "home"
     signal launchRequested(string appId)
+    signal focusRequested(string appId)
     function showSettings() {
         if (screenName !== "settings") {
             returnScreen = screenName
@@ -53,15 +57,17 @@ Item {
         }
         StatusBar {
             settings: root.settings; renderScale: root.rasterScale; theme: palette
-            live: root.live; isApps: root.screenName !== "home"; animate: root.animate
+            live: root.live; isApps: root.screenName !== "home"
             onSettingsRequested: root.showSettings()
         }
         Dock {
             settings: root.settings
+            model: root.dockModel
             theme: palette
             renderScale: root.rasterScale
             visible: root.screenName !== "settings"
             onLaunchRequested: function(appId) { root.launchRequested(appId) }
+            onFocusRequested: function(appId) { root.focusRequested(appId) }
             onToggleRequested: root.screenName = root.screenName === "home" ? "apps" : "home"
         }
     }

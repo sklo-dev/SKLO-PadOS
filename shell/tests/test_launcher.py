@@ -37,7 +37,7 @@ class Fixture:
         self.child.poll.return_value=None
         self.spawn=Mock(return_value=self.child)
         self.launcher=Launcher(self.run,self.spawn,lambda cmd:"/fixture/"+cmd,
-                               lambda:self.now,self.sleep,self.logs.append)
+                               lambda:self.now,self.sleep,self.logs.append,ipc_request=self.ipc_request)
 
     def sleep(self,s):
         self.now+=s
@@ -54,6 +54,15 @@ class Fixture:
             value=self.trees.pop(0) if len(self.trees)>1 else self.trees[0]
             return SimpleNamespace(returncode=0,stdout=json.dumps(value))
         return SimpleNamespace(returncode=0,stdout=json.dumps([{"success":self.fail!="command","error":"private"}]))
+
+    def ipc_request(self, kind, payload):
+        # Preserve the existing semantic command assertions; runtime IPC uses sockets.
+        from sway_ipc import GET_TREE
+        if self.fail == "ipc":
+            raise TimeoutError("private")
+        result = self.run(["swaymsg", "-t", "get_tree"] if kind == GET_TREE
+                          else ["swaymsg", "--", payload], timeout=2)
+        return json.loads(result.stdout)
 
     @property
     def commands(self):
@@ -110,6 +119,18 @@ class LauncherTests(unittest.TestCase):
         self.assertFalse(f.launcher.launch(TERM))
         f.spawn.assert_not_called()
         self.assertNotIn("private"," ".join(f.logs))
+
+    def test_ipc_failure_logs_once_until_recovery(self):
+        f=Fixture([tree()]);f.fail="ipc"
+        for _ in range(3):
+            self.assertFalse(f.launcher.command('workspace "дім"'))
+            self.assertEqual(f.launcher.find("qterminal"),(False,None))
+        self.assertEqual(len(f.logs),1)
+        f.fail=None
+        self.assertTrue(f.launcher.command('workspace "дім"'))
+        f.fail="ipc"
+        self.assertFalse(f.launcher.command('workspace "дім"'))
+        self.assertEqual(len(f.logs),2)
 
     def test_invalid_tree_no_spawn(self):
         f=Fixture([{}])
@@ -196,7 +217,7 @@ class LauncherTests(unittest.TestCase):
         f.child.poll.return_value=None
         f.now+=100
         self.assertFalse(f.launcher.launch(FILES))
-        self.assertEqual(f.spawn.call_count,2)
+        self.assertEqual(f.spawn.call_count,3)
 
     def test_reap_collects_exited_children_only(self):
         f=Fixture([tree()])
@@ -212,7 +233,7 @@ class LauncherTests(unittest.TestCase):
     def test_stop_interrupts_real_wait_and_executor_shutdown(self):
         f=Fixture([tree()])
         waiting=threading.Event()
-        launcher=Launcher(f.run,f.spawn,lambda cmd:"/fixture/"+cmd)
+        launcher=Launcher(f.run,f.spawn,lambda cmd:"/fixture/"+cmd,ipc_request=f.ipc_request)
         def wait(seconds):
             waiting.set()
             return launcher.stopping.wait(seconds)
@@ -231,23 +252,25 @@ class LauncherTests(unittest.TestCase):
         self.assertFalse(launcher.launch(TERM))
         f.spawn.assert_called_once()
 
-    def test_main_requests_queue_tap_during_reap(self):
+    def test_main_requests_queue_tap_during_observation(self):
         from main import LaunchRequests
-        launcher=Mock(children=[Mock()])
-        executor=Mock()
-        reap,launch=Future(),Future()
-        executor.submit.side_effect=[reap,launch]
-        requests=LaunchRequests(launcher,executor,{TERM["app_id"]:TERM})
-        requests.reap_idle()
-        requests.reap_idle()
-        requests.launch_requested("unknown")
-        requests.launch_requested(TERM["app_id"])
-        self.assertEqual(executor.submit.call_count,2)
-        self.assertEqual(executor.submit.call_args.args,(launcher.launch,TERM))
-        self.assertIs(requests.reap_future,reap)
-        self.assertIs(requests.launch_future,launch)
-        requests.launch_requested(TERM["app_id"])
-        self.assertEqual(executor.submit.call_count,2)
+        launcher=Mock()
+        entered, release = threading.Event(), threading.Event()
+        def observe():
+            entered.set()
+            release.wait(2)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            snapshot=executor.submit(observe)
+            self.assertTrue(entered.wait(1))
+            requests=LaunchRequests(launcher,executor,{TERM["app_id"]:TERM})
+            requests.launch_requested("unknown")
+            requests.launch_requested(TERM["app_id"])
+            self.assertIsNotNone(requests.launch_future)
+            self.assertFalse(requests.launch_future.done())
+            requests.launch_requested(TERM["app_id"])
+            release.set()
+            requests.launch_future.result(1)
+        launcher.launch.assert_called_once_with(TERM)
 
     def test_workspace_quoted(self):
         self.assertEqual(workspace_name('A "B"; C\\D'),'"A \\"B\\"; C\\\\D"')

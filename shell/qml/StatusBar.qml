@@ -10,7 +10,6 @@ Item {
     required property var live
     required property real renderScale
     property bool isApps: false
-    property bool animate: true
     signal settingsRequested()
 
     // No filled background or separator. All original anchor positions are
@@ -44,5 +43,5 @@ Item {
         Accessible.role: Accessible.Button
         Accessible.name: "Налаштування"
     }
-    SvgLabel { anchorX: 240; baselineY: 29; logicalSize: 23; weight: 750; tracking: -.7; centered: true; color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: panel.live.clock; shown: panel.isApps; animateVisibility: panel.animate }
+    SvgLabel { anchorX: 240; baselineY: 29; logicalSize: 23; weight: 750; tracking: -.7; centered: true; color: panel.theme.colorFor("primary"); typeface: panel.settings.font; text: panel.live.clock; shown: panel.isApps }
 }
