@@ -204,7 +204,7 @@ class ConfigTests(unittest.TestCase):
                     self.assertEqual(main(["--config", str(config), "--tone", tone,
                                            "--fake-root", tmp, "--screen", "apps"]), 0)
                     args = run.call_args.args
-                    self.assertEqual(args[1:], ("apps", None, Path(tmp), tone))
+                    self.assertEqual(args[1:], ("apps", None, Path(tmp), tone, "root"))
             with patch("main.run_qt") as run, patch("sys.stderr"):
                 self.assertEqual(main(["--config", str(config), "--fake-root", str(Path(tmp)/"missing")]), 2)
                 run.assert_not_called()
@@ -214,6 +214,27 @@ class ConfigTests(unittest.TestCase):
                 run.assert_not_called()
         with patch("sys.stderr"), self.assertRaises(SystemExit) as result:
             parser().parse_args(["--config", str(config), "--tone", "auto"])
+        self.assertEqual(result.exception.code, 2)
+
+    def test_cli_settings_page_forwarded_only_for_screenshot(self):
+        config = SHELL / "config/shell.example.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "settings.png"
+            for page in ("root", "wifi", "bluetooth", "power", "battery", "shutdown"):
+                with self.subTest(page=page), patch("main.run_qt", return_value=0) as run:
+                    self.assertEqual(main(["--config", str(config), "--screen", "settings",
+                                           "--settings-page", page, "--screenshot", str(png),
+                                           "--fake-root", tmp, "--tone", "night"]), 0)
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[1:],
+                                     ("settings", png, Path(tmp), "night", page))
+            for extra in (["--screen", "settings"],
+                          ["--screen", "apps", "--screenshot", str(png)]):
+                with self.subTest(extra=extra), patch("main.run_qt") as run, patch("sys.stderr"):
+                    self.assertEqual(main(["--config", str(config), "--settings-page", "wifi", *extra]), 2)
+                    run.assert_not_called()
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as result:
+            parser().parse_args(["--config", str(config), "--settings-page", "invalid"])
         self.assertEqual(result.exception.code, 2)
 
 

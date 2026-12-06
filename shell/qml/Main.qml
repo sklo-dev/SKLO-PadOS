@@ -9,12 +9,14 @@ Item {
     required property var settings
     required property var live
     property bool asyncAssets: true
-    Theme { id: palette; day: root.live.tone === "day"; asyncAssets: root.asyncAssets; sceneRoot: scene }
+    Theme { id: shellTheme; day: root.live.tone === "day"; asyncAssets: root.asyncAssets; sceneRoot: scene }
     // Test/standalone QML callers may omit dockModel; production supplies
     // the Python model, not an independently computed running order.
     property var dockModel: ({items: settings.dock.apps, pinnedCount: settings.dock.apps.length, hasExtra: false})
     property string screenName: "home"
     property string returnScreen: "home"
+    property var settingsModel: null
+    property string settingsPage: "root"
     signal launchRequested(string appId)
     signal focusRequested(string appId)
     signal focusWindowRequested(string appId, string conId)
@@ -27,7 +29,10 @@ Item {
     focus: true
     function back() {
         if (dock.menuAppId !== "") dock.dismissMenu()
-        else if (screenName === "settings") screenName = returnScreen
+        else if (screenName === "settings") {
+            if (settingsLoader.item) settingsLoader.item.back()
+            else screenName = returnScreen
+        }
         else if (screenName === "apps") screenName = "home"
     }
     Keys.onPressed: function(event) {
@@ -47,36 +52,47 @@ Item {
     // SVG sourceSize uses the physical scale, while the QML tree uses logical scale.
     readonly property real rasterScale: designScale * Screen.devicePixelRatio
 
-    Rectangle { anchors.fill: parent; color: palette.colorFor("backdrop") }
+    Rectangle { anchors.fill: parent; color: shellTheme.colorFor("backdrop") }
     Item {
         id: scene
         width: 768
         height: 1024
         scale: root.designScale
         transformOrigin: Item.TopLeft
-        Background { settings: root.settings; renderScale: root.rasterScale; theme: palette }
+        Background { settings: root.settings; renderScale: root.rasterScale; theme: shellTheme }
         Home {
             settings: root.settings
-            theme: palette
+            theme: shellTheme
             renderScale: root.rasterScale
             live: root.live
             visible: root.screenName === "home"
         }
         Apps {
             settings: root.settings
-            theme: palette
+            theme: shellTheme
             renderScale: root.rasterScale
             visible: root.screenName === "apps"
             onLaunchRequested: function(appId) { root.launchRequested(appId) }
             onSettingsRequested: root.showSettings()
         }
-        SettingsStub {
-            settings: root.settings; theme: palette
-            visible: root.screenName === "settings"
-            onCloseRequested: root.screenName = root.returnScreen
+        Loader {
+            id: settingsLoader
+            objectName: "settingsLoader"
+            active: root.screenName === "settings"
+            sourceComponent: Component {
+                SettingsPanel {
+                    settings: root.settings; theme: shellTheme
+                    controller: root.settingsModel
+                    initialPage: root.settingsPage
+                    onCloseRequested: {
+                        root.screenName = root.returnScreen
+                        root.forceActiveFocus()
+                    }
+                }
+            }
         }
         StatusBar {
-            settings: root.settings; renderScale: root.rasterScale; theme: palette
+            settings: root.settings; renderScale: root.rasterScale; theme: shellTheme
             live: root.live; isApps: root.screenName !== "home"
         }
         Dock {
@@ -85,7 +101,7 @@ Item {
             model: root.dockModel
             requesting: root.requesting
             requestKind: root.requestKind
-            theme: palette
+            theme: shellTheme
             renderScale: root.rasterScale
             visible: root.screenName !== "settings"
             onLaunchRequested: function(appId) { root.launchRequested(appId) }

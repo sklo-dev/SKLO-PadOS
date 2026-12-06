@@ -202,6 +202,8 @@ def parser():
     cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3г")
     cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
     cli.add_argument("--screen", choices=("home", "apps", "settings"), default="home")
+    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown"), default="root",
+                     help="початкова сторінка лише для офлайн-знімка Налаштувань")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
     cli.add_argument("--fake-root", type=Path, help="корінь підроблених sys/proc для проб")
     group = cli.add_mutually_exclusive_group()
@@ -278,7 +280,7 @@ def external_settings(config):
     return result
 
 
-def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
+def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, settings_page='root'):
     # The standalone screenshot uses an actual native-sized Qt render target,
     # independent of compositor scaling. No image enlargement after capture.
     if screenshot is not None:
@@ -302,6 +304,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
         from PySide6.QtGui import QGuiApplication, QFontDatabase
         from PySide6.QtQuick import QQuickView
         from polling import SourcePoller
+        from settings_model import SettingsModel
     except ImportError as error:
         print(f"Помилка: потрібні PySide6 та Qt Quick: {error}", file=sys.stderr)
         return 1
@@ -326,7 +329,10 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None):
     view.setFlags(Qt.WindowType.FramelessWindowHint)
     view.setTitle("SKLO Pad OS")
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+    settings_model = SettingsModel(view, fixture=not can_launch)
+    app.aboutToQuit.connect(settings_model.stop)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
+                               "settingsModel": settings_model, "settingsPage": settings_page,
                                "dockModel": decorated_dock(config, [], pin_count=len(config["dock"]["apps"]) if user_dock else None), "asyncAssets": screenshot is None})
     warnings = []
 
@@ -528,7 +534,10 @@ def main(argv=None):
     if args.fake_root is not None and not args.fake_root.is_dir():
         print("Помилка: --fake-root має бути наявною текою", file=sys.stderr)
         return 2
-    return run_qt(config, args.screen, args.screenshot, args.fake_root, args.tone)
+    if args.settings_page != "root" and (args.screen != "settings" or args.screenshot is None):
+        print("Помилка: --settings-page лише для офлайн-знімка Налаштувань", file=sys.stderr)
+        return 2
+    return run_qt(config, args.screen, args.screenshot, args.fake_root, args.tone, args.settings_page)
 
 
 if __name__ == "__main__":
