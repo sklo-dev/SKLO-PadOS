@@ -19,19 +19,20 @@ ProtectSystem=strict
 ReadWritePaths=-/run/sklo-charge
 # grub-editenv creates grubenv.new and renames it over grubenv.
 ReadWritePaths=-/boot/grub
-# Atomic volume level replacement and the shared root-only volume lock.
-ReadWritePaths=-/var/lib/sklo
-# alsactl persists mixer state and its lock file in this directory.
-ReadWritePaths=-/var/lib/alsa
+# Create the volume state directory and allow writes under ProtectSystem=strict.
+StateDirectory=sklo
+StateDirectoryMode=0755
+# alsactl atomically replaces its state and uses the distribution's lock.
+ReadWritePaths=/var/lib/alsa /run/lock
 # Shared root-only lock persists across the short socket instances.
 RuntimeDirectory=sklo-power
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
 ProtectHome=yes
 PrivateTmp=yes
-PrivateDevices=yes
-# Expose only ALSA nodes in the private /dev; no general host device access.
-BindPaths=-/dev/snd
+# systemd.exec(5), PrivateDevices=: use DeviceAllow= for selected host devices.
+# ALSA needs the host /dev/snd nodes, which are absent from the private /dev.
+PrivateDevices=no
 DevicePolicy=closed
 DeviceAllow=char-alsa rw
 ProtectKernelTunables=yes
@@ -51,6 +52,7 @@ RestrictAddressFamilies=AF_UNIX
 CapabilityBoundingSet=
 SystemCallFilter=@system-service
 SystemCallFilter=~@resources @keyring @ipc @setuid
+SystemCallFilter=~@raw-io
 # Python subprocess and the grub-reboot shell script both use pipes.
 SystemCallFilter=pipe pipe2
 MemoryMax=64M

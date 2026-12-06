@@ -4,11 +4,12 @@
 # Коротке натискання: гасить/вмикає екран (система працює далі).
 # Довге (>=1.5 с): меню оболонки або аварійне текстове меню; +/- — вибір, живлення — підтвердити.
 import os, struct, select, time, glob, subprocess, syslog, fcntl, re, stat, json, secrets, signal, sys
+from concurrent.futures import ThreadPoolExecutor
 
 from sklo_power_state import PowerConfig, PowerState, WakeRequest
 
 sys.path.insert(0, '/usr/local/lib/sklo')
-from sklo_volume import Volume, VolumeError, VOL_FILE, VOL_MAX, VOL_DEFAULT, vol_db
+from sklo_volume import STORE_COMMAND, Volume, VolumeError, VOL_FILE, VOL_MAX, VOL_DEFAULT, execute, vol_db
 
 KEY_POWER, KEY_VOLDOWN, KEY_VOLUP = 116, 114, 115
 LONG = 1.5
@@ -339,24 +340,30 @@ class Screen:
 def vol_get():
     try:
         return Volume(VOL_FILE).get()
-    except (OSError, VolumeError):
-        log('volume: state unavailable')
+    except (OSError, VolumeError) as error:
+        log(f'volume get failed: {volume_error_code(error)}')
         return VOL_DEFAULT
+
+def volume_error_code(error):
+    return error.args[0] if isinstance(error, VolumeError) else type(error).__name__
+
+def run_volume_command(argv):
+    execute(argv, timeout=5 if argv == STORE_COMMAND else 1)
 
 def vol_set(level):
     level = max(0, min(VOL_MAX, level))
     try:
-        Volume(VOL_FILE).set(level)
+        Volume(VOL_FILE).set(level, run_volume_command)
         log(f'volume level {level} ({vol_db(level):.0f} dB)')
     except (OSError, VolumeError, subprocess.SubprocessError) as error:
-        log(f'volume set failed: {type(error).__name__}')
+        log(f'volume set failed: {volume_error_code(error)}')
 
 def vol_step(delta):
     try:
-        level = Volume(VOL_FILE).step(delta)
+        level = Volume(VOL_FILE).step(delta, run_volume_command)
         log(f'volume level {level} ({vol_db(level):.0f} dB)')
     except (OSError, VolumeError, subprocess.SubprocessError) as error:
-        log(f'volume step failed: {type(error).__name__}')
+        log(f'volume step failed: {volume_error_code(error)}')
 
 def airplane_state():
     softs = [rd(p) for p in glob.glob('/sys/class/rfkill/rfkill*/soft')]
@@ -611,7 +618,7 @@ class Menu:
             if publish_power_menu('open'):
                 self.prev_vt, self.prev_graphics = previous or '1', True
                 self.notice = None
-                self.active, self.sel, self.t0, self.items = True, 0, time.time(), GRAPHICS_ITEMS
+                self.active, self.sel, self.t0, self.items = True, 0, time.monotonic(), GRAPHICS_ITEMS
                 log('graphical power menu open')
             return  # never fall back to VT8 after a publication error
         if previous == str(MENU_TTY):
@@ -619,7 +626,7 @@ class Menu:
             previous = '1'
         self.prev_vt, self.prev_graphics = previous or '1', graphics
         self.notice = None
-        self.active, self.sel, self.t0, self.items = True, 0, time.time(), (items or ITEMS)
+        self.active, self.sel, self.t0, self.items = True, 0, time.monotonic(), (items or ITEMS)
         try:
             with open(self.tty(), 'w') as f: f.write('\033%G')
         except Exception as e: log(f'utf8: {e}')
@@ -655,9 +662,9 @@ class Menu:
     def move(self, d):
         if self.prev_graphics:
             if self.active and publish_power_menu('up' if d < 0 else 'down'):
-                self.t0 = time.time()
+                self.t0 = time.monotonic()
             return
-        self.sel = (self.sel + d) % len(self.items); self.t0 = time.time(); self.draw()
+        self.sel = (self.sel + d) % len(self.items); self.t0 = time.monotonic(); self.draw()
     def confirm(self):
         if self.prev_graphics:
             if self.active and self.items is GRAPHICS_ITEMS and publish_power_menu('confirm'):
@@ -667,11 +674,11 @@ class Menu:
                 log('graphical power menu confirm')
             return
         act = self.items[self.sel][0]; log(f'menu action {act}')
-        if act == 'airplane': airplane_toggle(); self.t0 = time.time(); self.draw(); return
-        if act == 'more': self.items, self.sel, self.t0 = MORE_ITEMS, 0, time.time(); self.draw(); return
-        if act == 'back': self.items, self.sel, self.t0 = ITEMS, 0, time.time(); self.draw(); return
+        if act == 'airplane': airplane_toggle(); self.t0 = time.monotonic(); self.draw(); return
+        if act == 'more': self.items, self.sel, self.t0 = MORE_ITEMS, 0, time.monotonic(); self.draw(); return
+        if act == 'back': self.items, self.sel, self.t0 = ITEMS, 0, time.monotonic(); self.draw(); return
         if act == 'charge':
-            self.items, self.sel, self.t0 = CHARGE_ITEMS, 0, time.time(); self.draw(); return
+            self.items, self.sel, self.t0 = CHARGE_ITEMS, 0, time.monotonic(); self.draw(); return
         if act.startswith('perm_'):
             self.answered = True; wr(CHARGE_RUN + '/perm_answer', act[5:]); log(f'perm answer {act[5:]}')
             self.close(); return
@@ -688,13 +695,17 @@ class Menu:
 
 def main():
     clear_power_menu()
+    # Serialize key presses while keeping mixer, fsync and ALSA store off the
+    # input loop. The running transaction keeps volume.lock until store ends.
+    volume_worker = ThreadPoolExecutor(max_workers=1)
     try:
-        run_loop()
+        run_loop(lambda delta: volume_worker.submit(vol_step, delta))
     finally:
         clear_power_menu()
+        volume_worker.shutdown(cancel_futures=True)
 
 
-def run_loop():
+def run_loop(queue_volume_step):
     now = time.monotonic()
     config = PowerConfig(log=log)
     config.reload(now)
@@ -841,7 +852,7 @@ def run_loop():
                 elif code in (KEY_VOLUP, KEY_VOLDOWN) and val == 1 and was_on and menu.active:
                     menu.move(-1 if code == KEY_VOLUP else 1)
                 elif code in (KEY_VOLUP, KEY_VOLDOWN) and val == 1 and was_on and down_at is None:
-                    vol_step(1 if code == KEY_VOLUP else -1)
+                    queue_volume_step(1 if code == KEY_VOLUP else -1)
         if wake_request.poll(now):
             state.wake(now)
             sync_screen(now)
@@ -857,7 +868,7 @@ def run_loop():
             state.wake(now)
             sync_screen(now)
             if not menu.active: menu.open()
-        if menu.active and time.time() - menu.t0 > 20: menu.close()
+        if menu.active and time.monotonic() - menu.t0 > 20: menu.close()
         if now >= next_ask_check:
             next_ask_check = now + 1
             handle_charge_request(menu, state, now, down_at, sync_screen)

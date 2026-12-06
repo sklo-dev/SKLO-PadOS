@@ -32,14 +32,16 @@ def mixer_command(level):
     return ("/usr/bin/amixer", "-q", "-c", VOL_CARD, "--", "cset", VOL_CTL, f"{raw},{raw}")
 
 
-# Explicit lock location inside the state directory also works in the
-# restricted helper. Both writers take the additional volume.lock.
-STORE_COMMAND = ("/usr/sbin/alsactl", "-O", "/var/lib/alsa/asound.state.lock", "store", VOL_CARD)
+# Use the same default state file and lock as the distribution's ALSA service.
+STORE_COMMAND = ("/usr/sbin/alsactl", "store", VOL_CARD)
 
 
-def execute(argv):
-    subprocess.run(argv, check=True, timeout=5, stdin=subprocess.DEVNULL,
+def execute(argv, *, timeout=5):
+    # Give asound.state its usual 0644 even when the caller uses UMask=0077.
+    # Setting the child's umask leaves the caller and its other commands alone.
+    subprocess.run(argv, check=True, timeout=timeout, stdin=subprocess.DEVNULL,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   umask=0o022 if argv == STORE_COMMAND else -1,
                    env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
 
 
@@ -57,8 +59,7 @@ class Volume:
         except FileNotFoundError:
             if not create:
                 raise
-            # The root service historically created /var/lib/sklo when absent.
-            # The helper's sandbox requires that it already exists.
+            # powerkey may run before the socket service creates StateDirectory.
             try:
                 os.mkdir(self.directory, 0o755)
             except FileExistsError:

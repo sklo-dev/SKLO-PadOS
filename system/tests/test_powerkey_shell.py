@@ -18,6 +18,10 @@ from unittest.mock import patch, mock_open, Mock
 SBIN = Path(__file__).resolve().parents[1] / 'usr/local/sbin'
 sys.path.insert(0, str(SBIN))
 sys.path.insert(0, str(SBIN.parent/'lib/sklo'))
+import sklo_volume
+
+if Path(sklo_volume.__file__).resolve() != SBIN.parent / 'lib/sklo/sklo_volume.py':
+    raise ImportError(f'expected repository sklo_volume, got {sklo_volume.__file__}')
 
 
 def load(name):
@@ -158,7 +162,7 @@ class VTTests(unittest.TestCase):
         menu.active,menu.prev_graphics,menu.prev_vt=True,False,'4'
         menu.sel=next(i for i,(name,_) in enumerate(pk.ITEMS) if name=='charge')
         with patch.object(pk,'switch_vt') as switch, \
-             patch.object(pk.time,'time',return_value=123), \
+             patch.object(pk.time,'monotonic',return_value=123), \
              patch.object(menu,'close') as close, patch.object(menu,'draw') as draw:
             menu.confirm()
             switch.assert_not_called()
@@ -296,11 +300,26 @@ class GuiEventTests(unittest.TestCase):
         pk.clear_power_menu()
         self.assertEqual((target/'power-menu').read_text(),'unchanged')
 
+    def test_publication_replaces_symlink_and_fifo_without_opening_them(self):
+        target = self.root / 'victim'
+        target.write_text('unchanged')
+        for create in (lambda: self.path.symlink_to(target), lambda: os.mkfifo(self.path)):
+            create()
+            self.assertTrue(pk.publish_power_menu('open'))
+            self.assertTrue(stat.S_ISREG(self.path.lstat().st_mode))
+            self.assertEqual(json.loads(self.path.read_bytes())['event'], 'open')
+            self.assertEqual(target.read_text(), 'unchanged')
+            pk.clear_power_menu()
+            create()
+            pk.clear_power_menu()
+            self.assertFalse(os.path.lexists(self.path))
+            self.assertEqual(target.read_text(), 'unchanged')
+
     def test_startup_and_exit_cleanup_only_own_file(self):
         self.path.write_text('stale')
         other=[self.directory/name for name in ('wake','charge-mode','charge-perm')]
         for path in other:path.touch()
-        def loop():
+        def loop(queue_volume_step):
             self.assertFalse(self.path.exists())
             self.assertTrue(pk.publish_power_menu('open'))
             pk.terminate(15,None)
@@ -322,6 +341,37 @@ class GuiEventTests(unittest.TestCase):
             event.assert_called_once_with('open')
             self.assertFalse(menu.active)
             for mock in (switch,draw,op,run):mock.assert_not_called()
+
+
+class VolumeWrapperTests(unittest.TestCase):
+    def test_get_set_and_step_use_shared_volume(self):
+        volume = Mock(spec=sklo_volume.Volume)
+        volume.get.return_value = 9
+        volume.step.return_value = 10
+        with patch.object(pk, 'Volume', return_value=volume) as factory, patch.object(pk, 'log') as log:
+            self.assertEqual(pk.vol_get(), 9)
+            pk.vol_set(17)
+            pk.vol_step(1)
+        self.assertEqual(factory.call_count, 3)
+        factory.assert_called_with(pk.VOL_FILE)
+        volume.get.assert_called_once_with()
+        volume.set.assert_called_once_with(16, pk.run_volume_command)
+        volume.step.assert_called_once_with(1, pk.run_volume_command)
+        log.assert_any_call('volume level 16 (0 dB)')
+        log.assert_any_call('volume level 10 (-18 dB)')
+
+    def test_volume_error_codes_are_logged(self):
+        volume = Mock(spec=sklo_volume.Volume)
+        volume.get.side_effect = sklo_volume.VolumeError('io')
+        volume.set.side_effect = sklo_volume.VolumeError('range')
+        volume.step.side_effect = sklo_volume.VolumeError('busy')
+        with patch.object(pk, 'Volume', return_value=volume), patch.object(pk, 'log') as log:
+            self.assertEqual(pk.vol_get(), pk.VOL_DEFAULT)
+            pk.vol_set(5)
+            pk.vol_step(-1)
+        log.assert_any_call('volume get failed: io')
+        log.assert_any_call('volume set failed: range')
+        log.assert_any_call('volume step failed: busy')
 
 
 class RequestTests(unittest.TestCase):

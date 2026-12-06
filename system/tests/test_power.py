@@ -2,7 +2,10 @@
 import importlib.machinery
 import importlib.util
 import os
+from pathlib import Path
 import tempfile
+from threading import Event
+from time import perf_counter
 import unittest
 from unittest.mock import patch
 import struct
@@ -12,6 +15,10 @@ import sys
 SBIN = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "usr", "local", "sbin"))
 sys.path.insert(0, SBIN)
 sys.path.insert(0, os.path.join(os.path.dirname(SBIN), 'lib', 'sklo'))
+import sklo_volume
+
+if Path(sklo_volume.__file__).resolve() != Path(SBIN).resolve().parent / 'lib/sklo/sklo_volume.py':
+    raise ImportError(f'expected repository sklo_volume, got {sklo_volume.__file__}')
 
 from sklo_power_state import DEFAULTS, PowerConfig, PowerState, WakeRequest
 
@@ -593,7 +600,8 @@ class DiscoveryTests(unittest.TestCase):
 
 class MainLoopTests(unittest.TestCase):
     def run_loop(self, frames, real_inputs=False, discovery=None, open_failure=None, grab_failure=None,
-                 config_override=None, wake_at=None, snapshot_failure=None, graphical_menu=False):
+                 config_override=None, wake_at=None, snapshot_failure=None, graphical_menu=False,
+                 background_volume=False):
         """Frames: (time, events, charger, slept[, snapshot contact]).
 
         Events are (key, value) or (fd, type, code, value). Real Inputs and
@@ -716,10 +724,14 @@ class MainLoopTests(unittest.TestCase):
                 ('rd', read_status), ('log', self.loop_logs.append),
                 ('wr', lambda path, value: self.sysfs_writes.append((path, value))),
                 ('clear_shell_charge_requests', lambda: self.cleared_requests.append(clock.now)),
-                ('vol_step', lambda delta: history.append(('volume', 11 + delta))),
                 ('clear_power_menu', lambda: None),
             ):
                 stack.enter_context(patch.object(powerkey, name, value))
+            if not background_volume:
+                worker = SimpleNamespace(submit=lambda fn, delta: fn(delta), shutdown=lambda **kwargs: None)
+                stack.enter_context(patch.object(powerkey, 'ThreadPoolExecutor', return_value=worker))
+                stack.enter_context(patch.object(powerkey, 'vol_step',
+                                  side_effect=lambda delta: history.append(('volume', 11 + delta))))
             if graphical_menu:
                 def publish(event):
                     history.append(('power-menu', event))
@@ -735,7 +747,7 @@ class MainLoopTests(unittest.TestCase):
                 stack.enter_context(patch.object(powerkey.os, 'close'))
                 stack.enter_context(patch.object(powerkey.fcntl, 'ioctl', side_effect=ioctl))
             stack.enter_context(patch.object(powerkey.time, 'monotonic', side_effect=lambda: clock.now))
-            stack.enter_context(patch.object(powerkey.time, 'time', side_effect=lambda: clock.now))
+            stack.enter_context(patch.object(powerkey.time, 'time', return_value=0))
             stack.enter_context(patch.object(powerkey.time, 'clock_gettime', side_effect=lambda kind:
                 clock.now + (clock.slept if kind == powerkey.time.CLOCK_BOOTTIME else 0)))
             stack.enter_context(patch.object(powerkey.select, 'select', side_effect=select_frame))
@@ -915,6 +927,51 @@ class MainLoopTests(unittest.TestCase):
         history, _ = self.run_loop([(1, [(115, 1)], '0', 0), (2, [(114, 1)], '0', 0)])
         self.assertEqual(history, [('volume', 12), ('volume', 10)])
 
+    def test_slow_alsactl_leaves_loop_free_to_handle_short_power_press(self):
+        started, release, second_store = Event(), Event(), Event()
+        commands = []
+        store_released = []
+
+        def execute(argv, *, timeout):
+            commands.append((argv, timeout))
+            if argv != sklo_volume.STORE_COMMAND:
+                return
+            if started.is_set():
+                second_store.set()
+                return
+            started.set()
+            store_released.append(release.wait(3))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'volume'
+            volume = sklo_volume.Volume(path, os.geteuid(), os.getegid())
+
+            def frames():
+                start = perf_counter()
+                try:
+                    yield (1, [(115, 1)], '0', 0)
+                    self.assertTrue(started.wait(1), 'alsactl did not start')
+                    self.assertEqual(path.read_bytes(), b'12')
+                    yield (1.05, [(114, 1)], '0', 0)
+                    yield (1.1, [(116, 1)], '0', 0)
+                    yield (1.2, [(116, 0)], '0', 0)
+                    self.assertEqual(path.read_bytes(), b'12')
+                    self.assertLess(perf_counter() - start, 1)
+                finally:
+                    release.set()
+                self.assertTrue(second_store.wait(1), 'second step did not store after the first')
+
+            with patch.object(powerkey, 'Volume', return_value=volume), \
+                 patch.object(powerkey, 'execute', side_effect=execute):
+                history, _ = self.run_loop(frames(), background_volume=True)
+            self.assertEqual(history, [('off', 1.2)])
+            self.assertEqual((path.read_bytes(), stat.S_IMODE(path.stat().st_mode)), (b'11', 0o644))
+        self.assertEqual(store_released, [True])
+        self.assertEqual(commands, [
+            (sklo_volume.mixer_command(12), 1), (sklo_volume.STORE_COMMAND, 5),
+            (sklo_volume.mixer_command(11), 1), (sklo_volume.STORE_COMMAND, 5),
+        ])
+
     def test_graphical_menu_routes_actual_keys_without_volume_or_power_commands(self):
         history, calls = self.run_loop([
             (1, [(116, 1)], '0', 0), (2.5, [], '0', 0),
@@ -934,6 +991,14 @@ class MainLoopTests(unittest.TestCase):
         ], graphical_menu=True)
         self.assertEqual(history, [('power-menu','open'),('power-menu','down'),
                                    ('power-menu','close'),('volume',10)])
+        self.assertFalse(calls)
+
+    def test_resume_closes_graphical_menu(self):
+        history, calls = self.run_loop([
+            (1, [(116, 1)], '0', 0), (2.5, [(116, 0)], '0', 0),
+            (3, [(115, 1)], '0', 6), (5.1, [(115, 1)], '0', 6),
+        ], graphical_menu=True)
+        self.assertEqual(history, [('power-menu', 'open'), ('power-menu', 'close'), ('volume', 12)])
         self.assertFalse(calls)
 
     def test_short_power_off_and_battery_suspend(self):

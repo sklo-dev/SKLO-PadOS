@@ -21,6 +21,10 @@ from unittest.mock import Mock, call, mock_open, patch
 
 SYSTEM = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SYSTEM / "usr/local/lib/sklo"))
+import sklo_volume
+
+if Path(sklo_volume.__file__).resolve() != SYSTEM / "usr/local/lib/sklo/sklo_volume.py":
+    raise ImportError(f"expected repository sklo_volume, got {sklo_volume.__file__}")
 
 
 def load(name, path):
@@ -53,6 +57,7 @@ GRUB_CLEAR = ("/usr/bin/grub-editenv", "/boot/grub/grubenv", "unset", "next_entr
 SYSTEMD_BOOT_STAGE = ("/usr/bin/bootctl", "set-oneshot", "debian_13.conf")
 SYSTEMD_BOOT_CLEAR = ("/usr/bin/bootctl", "set-oneshot", "")
 ONESHOTS = ((GRUB, GRUB_STAGE, GRUB_CLEAR), (SYSTEMD_BOOT, SYSTEMD_BOOT_STAGE, SYSTEMD_BOOT_CLEAR))
+STORE = ("/usr/sbin/alsactl", "store", "chtbswrt5659")
 
 
 class UnitTests(unittest.TestCase):
@@ -66,12 +71,34 @@ class UnitTests(unittest.TestCase):
 
     def test_alsa_sandbox_is_narrow(self):
         unit = (SYSTEM / "etc/systemd/system/sklo-power@.service").read_text().splitlines()
-        for value in ("PrivateDevices=yes", "BindPaths=-/dev/snd", "DevicePolicy=closed",
-                      "DeviceAllow=char-alsa rw", "ReadWritePaths=-/var/lib/sklo",
-                      "ReadWritePaths=-/var/lib/alsa", "ProtectSystem=strict", "CapabilityBoundingSet="):
+        for value in ("PrivateDevices=no", "DevicePolicy=closed", "DeviceAllow=char-alsa rw",
+                      "SystemCallFilter=~@raw-io", "StateDirectory=sklo", "StateDirectoryMode=0755",
+                      "User=root", "Group=root", "ReadWritePaths=/var/lib/alsa /run/lock",
+                      "ProtectSystem=strict", "CapabilityBoundingSet=", "UMask=0077"):
             self.assertIn(value, unit)
-        self.assertNotIn("PrivateDevices=no", unit)
+        self.assertNotIn("PrivateDevices=yes", unit)
+        self.assertNotIn("ReadWritePaths=-/var/lib/sklo", unit)
+        self.assertFalse(any(line.startswith("BindPaths=") for line in unit))
         self.assertEqual([x for x in unit if x.startswith("DeviceAllow=")], ["DeviceAllow=char-alsa rw"])
+
+    def test_alsa_store_child_writes_readable_state_with_restrictive_parent_umask(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "asound.state"
+            command = (
+                sys.executable, "-c",
+                "import os, sys; p = sys.argv[1]; open(p + '.new', 'w').close(); os.replace(p + '.new', p)",
+                str(path),
+            )
+            previous = os.umask(0o077)
+            try:
+                with patch.object(sklo_volume, "STORE_COMMAND", command):
+                    helper.execute(command)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+                other = path.with_name("private")
+                other.touch(mode=0o666)
+                self.assertEqual(stat.S_IMODE(other.stat().st_mode), 0o600)
+            finally:
+                os.umask(previous)
 
 
 class HelperTests(unittest.TestCase):
@@ -206,7 +233,6 @@ class HelperTests(unittest.TestCase):
 
     def test_volume_all_levels_mixer_formula_and_atomic_file(self):
         previous=b"11"
-        store=("/usr/sbin/alsactl","-O","/var/lib/alsa/asound.state.lock","store","chtbswrt5659")
         real_replace=os.replace
         def replace(src,dst,**kwargs):
             self.assertEqual(dst,"volume")
@@ -219,12 +245,12 @@ class HelperTests(unittest.TestCase):
                 mixer=("/usr/bin/amixer","-q","-c","chtbswrt5659","--","cset",
                        "name=codec_out0 Gain 0 Volume",f"{expected},{expected}")
                 def runner(argv):
-                    self.assertIn(argv,(mixer,store))
+                    self.assertIn(argv,(mixer,STORE))
                     self.assertEqual(self.volume.read_bytes(),previous if argv==mixer else str(level).encode())
                 self.runner.reset_mock()
                 self.runner.side_effect=runner
                 self.assertEqual(self.exchange(json.dumps(dict(op="volume",level=level)).encode()+b"\n"),b"OK\n")
-                self.assertEqual(self.runner.call_args_list,[call(mixer),call(store)])
+                self.assertEqual(self.runner.call_args_list,[call(mixer),call(STORE)])
                 self.assertEqual(self.volume.read_bytes(),str(level).encode())
                 info=self.volume.stat()
                 self.assertEqual((stat.S_IMODE(info.st_mode),info.st_uid,info.st_gid),(0o644,os.geteuid(),os.getegid()))
@@ -288,7 +314,7 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(self.runner.call_args_list,[
                 call(("/usr/bin/amixer","-q","-c","chtbswrt5659","--","cset",
                       "name=codec_out0 Gain 0 Volume",f"{raw},{raw}")),
-                call(("/usr/sbin/alsactl","-O","/var/lib/alsa/asound.state.lock","store","chtbswrt5659"))])
+                call(STORE)])
             self.assertEqual(volume.get(),expected)
         fd=os.open(self.volume.parent/"volume.lock",os.O_RDWR)
         try:

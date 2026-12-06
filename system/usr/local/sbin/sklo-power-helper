@@ -18,7 +18,7 @@ import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, '/usr/local/lib/sklo')
-from sklo_volume import Volume, VolumeError, valid_level
+from sklo_volume import Volume, VolumeError, execute, valid_level
 MAX_LINE = 256
 READ_TIMEOUT = 5
 MAX_CONFIG = 16384
@@ -269,14 +269,6 @@ class Store:
                     os.unlink(temporary, dir_fd=directory)
                 except FileNotFoundError:
                     pass
-
-
-def execute(argv):
-    # Fixed executable paths; no client-supplied command, shell or environment.
-    # grub-reboot itself is a trusted distribution script.
-    subprocess.run(argv, check=True, timeout=5, stdin=subprocess.DEVNULL,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                   env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
 
 
 def run_command(argv, runner, log):
