@@ -48,7 +48,7 @@ class SettingsModel(QObject):
     _busChanged=Signal(str)
     _menu_done=Signal(object)
     desktopChanged=Signal()
-    menuVisibilityChanged=Signal(bool)
+    menuWorkspaceRequested=Signal(bool)
     saveIconsRequested=Signal(dict)
     radioChanged=Signal()
 
@@ -158,7 +158,10 @@ class SettingsModel(QObject):
         event=sample["event"]
         previous=self._menu.seq
         if self._menu_running:
-            if event is not None:self._menu.seq=max(self._menu.seq,event["seq"])
+            if event is not None and event["seq"] > previous:
+                self._menu.seq=event["seq"]
+                if event["event"] == "open":
+                    self.menuWorkspaceRequested.emit(True)
         else:
             was_open = self.menuOpen
             action=self._menu.accept(event)
@@ -169,11 +172,11 @@ class SettingsModel(QObject):
                 if self._menu.opened:self._menu_timer.start()
                 else:self._menu_timer.stop()
                 self._menu_error=""
-                self._menu_changed(was_open)
+                self._menu_changed(was_open, reopen=event["event"] == "open")
 
-    def _menu_changed(self,was_open):
-        if self.menuOpen != was_open:
-            self.menuVisibilityChanged.emit(self.menuOpen)
+    def _menu_changed(self,was_open,reopen=False):
+        if self.menuOpen != was_open or (reopen and self.menuOpen):
+            self.menuWorkspaceRequested.emit(self.menuOpen)
         self.desktopChanged.emit()
 
     @Slot(dict,str)

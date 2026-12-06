@@ -59,14 +59,14 @@ class BluetoothReader(QObject):
         super().__init__()
         self.sources=Sources(root);self.bus=bus
         self.refreshRequested.connect(self.schedule,Qt.ConnectionType.QueuedConnection)
-        self.timer=None
+        self.timer=self.retry=None
     @Slot()
     def start(self):
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(80);self.timer.timeout.connect(self.read)
-        retry = QTimer(self)
-        retry.setInterval(30000)
-        retry.timeout.connect(self.watch)
-        retry.start()
+        self.retry = QTimer(self)
+        self.retry.setInterval(30000)
+        self.retry.timeout.connect(self.watch)
+        self.retry.start()
         self.read()
     @Slot()
     def watch(self):

@@ -18,6 +18,7 @@ from power_model import PowerModel
 from launcher import Launcher
 from sway_ipc import GET_TREE,RUN_COMMAND
 from window_observer import WindowObserver
+power_action=sys.argv[1]
 app=QGuiApplication([])
 class Bus:
     callback=None
@@ -42,6 +43,7 @@ class Sway:
     def __init__(self):
         self.workspace="дім"
         self.focus=1
+        self.terminal_windows=(42,43)
         self.commands=[]
     def request(self,kind,payload):
         if kind==GET_TREE:
@@ -49,9 +51,10 @@ class Sway:
                 {"type":"workspace","name":"дім","nodes":[
                     {"type":"con","id":1,"focused":self.focus==1}]},
                 {"type":"workspace","name":"Термінал","floating_nodes":[
-                    {"type":"con","id":i,"focused":self.focus==i} for i in (42,43)]}]}
+                    {"type":"con","id":i,"app_id":"qterminal","focused":self.focus==i}
+                    for i in self.terminal_windows]}]}
         assert kind==RUN_COMMAND
-        if payload=='workspace "дім"':
+        if payload=='workspace --no-auto-back-and-forth "дім"':
             self.workspace,self.focus="дім",1
         elif payload=='workspace --no-auto-back-and-forth "Термінал"':
             self.workspace,self.focus="Термінал",43
@@ -91,7 +94,7 @@ with tempfile.TemporaryDirectory() as tmp:
     sway=Sway()
     launch_worker=ThreadPoolExecutor(max_workers=1)
     observer=WindowObserver(Launcher(ipc_request=sway.request),launch_worker,None,None,view)
-    controller.menuVisibilityChanged.connect(observer.show_power_menu)
+    controller.menuWorkspaceRequested.connect(observer.show_power_menu)
     controller.iconsSaved(DEFAULT_ICONS,"")
     def sample(level,seq=None,kind=None):
         controller.desktopSample(dict(volume=level,event=None if seq is None else dict(seq=seq,event=kind)))
@@ -274,41 +277,66 @@ with tempfile.TemporaryDirectory() as tmp:
         tap("powerMenu-cancel")
         assert not controller.menuOpen and commands()==before
         wait(lambda:sway.workspace=="Термінал" and sway.focus==42)
-        assert sway.commands==['workspace "дім"','workspace --no-auto-back-and-forth "Термінал"',
+        assert sway.commands==['workspace --no-auto-back-and-forth "дім"','workspace --no-auto-back-and-forth "Термінал"',
             '[con_id=42] focus']*2
+
+        sample(0,17,"open")
+        wait(lambda:sway.workspace=="дім")
+        assert not one("dockMenuTile").isEnabled()
+        # Another workspace takes focus while the overlay is open.
+        sway.workspace,sway.focus="Термінал",43
+        sample(0,18,"open")
+        wait(lambda:sway.workspace=="дім")
+        assert controller._menu_timer.isActive() and controller._menu_timer.interval()==20000
+        controller._menu_timer.start(30)
+        wait(lambda:not controller.menuOpen and sway.workspace=="Термінал" and sway.focus==42)
+        assert one("dockMenuTile").isEnabled()
+        controller._menu_timer.setInterval(20000)
+
+        sample(0,19,"open")
+        wait(lambda:sway.workspace=="дім")
+        sway.terminal_windows=()
+        tap("powerMenu-cancel")
+        launch_worker.submit(lambda:None).result(2)
+        assert not controller.menuOpen and sway.workspace=="дім"
+        sway.terminal_windows=(42,43)
+
         # A physical reboot confirm keeps the same overlay, including on failure.
-        sample(0,17,"open");fail.touch()
+        sway.workspace,sway.focus="Термінал",42
+        sample(0,20,"open");fail.touch()
         original=one("powerMenu")
-        sample(0,18,"up")
+        sample(0,21,"up")
         visibility=[]
         controller.desktopChanged.connect(lambda:visibility.append(controller.menuOpen))
-        sample(0,19,"confirm")
-        wait(lambda:not controller.busy and bool(controller.menuError))
+        sample(0,22,"confirm")
+        wait(lambda:not controller.busy and bool(controller.menuError) and sway.workspace=="дім")
         assert commands()==before+[["power","reboot"]]
         assert controller.menuOpen and not controller.menuRunning
         assert one("powerMenu") is original and visibility and all(visibility)
         fail.unlink()
-        sample(0,20,"close")
+        sample(0,23,"close")
         wait(lambda:sway.focus==42)
         tap_point(700,20)
         radio.release=threading.Event()
         tap("settingToggle-quick-wifi")
         wait(lambda:radio.entered.is_set() and controller.busy)
-        sample(0,21,"open")
+        sample(0,24,"open")
         original=one("powerMenu")
         visibility.clear()
-        sample(0,22,"down")
-        assert controller.menuSelected==0
-        sample(0,23,"confirm")
-        wait(lambda:commands()==before+[["power","reboot"],["power","poweroff"]])
+        sample(0,25,"down" if power_action=="poweroff" else "up")
+        assert controller.menuSelected==(0 if power_action=="poweroff" else 1)
+        sample(0,26,"confirm")
+        expected=before+[["power","reboot"],["power",power_action]]
+        wait(lambda:controller._menu_future is None and commands()==expected and sway.workspace=="дім")
         assert controller.menuRunning and controller.busy
         assert one("powerMenu") is original and visibility and all(visibility)
-        assert commands()==before+[["power","reboot"],["power","poweroff"]]
-        assert not one("powerMenu-poweroff").isEnabled()
-        sample(0,23,"confirm")
-        sample(0,24,"confirm")
-        QTest.qWait(80)
-        assert commands()==before+[["power","reboot"],["power","poweroff"]]
+        assert not one("powerMenu-"+power_action).isEnabled()
+        sample(0,26,"confirm")
+        sample(0,27,"confirm")
+        sway.workspace,sway.focus="Термінал",43
+        sample(0,28,"open")
+        wait(lambda:sway.workspace=="дім")
+        assert one("powerMenu") is original and commands()==expected
         assert not warnings,warnings
         print("PASS real QML: shade tap/swipe/outside/back, shared radios, volume CLI and failure rollback, status prefs, power event/touch gates")
     finally:
@@ -318,11 +346,58 @@ with tempfile.TemporaryDirectory() as tmp:
         controller.stop();view.close()
 '''
 
+BT_RETRY_SCRIPT=r'''
+import tempfile
+import time
+from PySide6.QtCore import QCoreApplication
+from PySide6.QtTest import QTest
+from desktop_runtime import BluetoothReader
+
+class Bus:
+    def __init__(self):
+        self.attempts = 0
+        self.callback = None
+        self.reads = 0
+
+    def watch(self, callback):
+        self.attempts += 1
+        if self.attempts > 1:
+            self.callback = callback
+
+    def begin(self, timeout):
+        pass
+
+    def managed(self, service):
+        self.reads += 1
+        return {}
+
+app = QCoreApplication([])
+with tempfile.TemporaryDirectory() as root:
+    bus = Bus()
+    reader = BluetoothReader(root, bus)
+    reader.start()
+    assert bus.attempts == 1 and bus.callback is None
+    assert reader.retry.isActive() and reader.retry.interval() == 30000
+    reader.retry.start(20)
+    deadline = time.monotonic() + 2
+    while bus.callback is None and time.monotonic() < deadline:
+        QTest.qWait(10)
+    reader.retry.stop()
+    assert bus.callback is not None and bus.reads == 1
+'''
+
 class DesktopQmlTests(unittest.TestCase):
     def test_actual_desktop_interactions(self):
-        result=subprocess.run([sys.executable,"-c",SCRIPT],cwd=SHELL,
-          env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software",
-               "QT_SCALE_FACTOR":"1","QML_DISABLE_DISK_CACHE":"1","PYTHONDONTWRITEBYTECODE":"1"},
-          capture_output=True,text=True,timeout=60)
+        for action in ("poweroff","reboot"):
+            with self.subTest(action=action):
+                result=subprocess.run([sys.executable,"-c",SCRIPT,action],cwd=SHELL,
+                  env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software",
+                       "QT_SCALE_FACTOR":"1","QML_DISABLE_DISK_CACHE":"1","PYTHONDONTWRITEBYTECODE":"1"},
+                  capture_output=True,text=True,timeout=60)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                self.assertNotIn(".qml:",result.stderr)
+
+    def test_bluetooth_retry_timer_reestablishes_subscription_without_read(self):
+        result=subprocess.run([sys.executable,"-c",BT_RETRY_SCRIPT],cwd=SHELL,
+          env={**os.environ,"PYTHONDONTWRITEBYTECODE":"1"},capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-        self.assertNotIn(".qml:",result.stderr)

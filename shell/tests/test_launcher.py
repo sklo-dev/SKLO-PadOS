@@ -26,6 +26,20 @@ def tree(*ids):
         {"id":n,"app_id":name,"nodes":[]} for n,name in ids]}]}
 
 
+def workspace(name, *windows):
+    return {"type": "workspace", "name": name, "floating_nodes": list(windows)}
+
+
+def workspace_tree(*workspaces):
+    return {"type": "root", "nodes": list(workspaces)}
+
+
+HOME = workspace("дім", {"id": 1, "app_id": "shell", "focused": True})
+TERMINAL = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"], "focused": True})
+SWITCH_HOME = 'workspace --no-auto-back-and-forth "дім"'
+SWITCH_TERMINAL = f'workspace --no-auto-back-and-forth {workspace_name(TERM["name"])}'
+
+
 class Fixture:
     def __init__(self, trees):
         self.trees=list(trees)
@@ -70,6 +84,94 @@ class Fixture:
 
 
 class LauncherTests(unittest.TestCase):
+    def test_power_menu_restores_workspace_and_previous_focus(self):
+        terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
+        terminal_other_focus = workspace(TERM["name"], *terminal_unfocused["floating_nodes"],
+                                         {"id": 43, "window": 101, "focused": True})
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME, terminal_unfocused),
+                     workspace_tree(terminal_other_focus)])
+        launcher = f.launcher
+        launcher.show_power_menu(True)
+        self.assertTrue(launcher.power_menu_active)
+        self.assertEqual(launcher.power_menu_return, (TERM["name"], 42))
+        launcher.show_power_menu(False)
+        self.assertFalse(launcher.power_menu_active)
+        self.assertIsNone(launcher.power_menu_return)
+        self.assertEqual(f.commands, [SWITCH_HOME, SWITCH_TERMINAL, "[con_id=42] focus"])
+
+    def test_power_menu_does_not_restore_missing_empty_or_unreadable_workspace(self):
+        for after in (workspace_tree(HOME), workspace_tree(HOME, workspace(TERM["name"])), {}):
+            with self.subTest(after=after):
+                f = Fixture([workspace_tree(TERMINAL), after])
+                f.launcher.show_power_menu(True)
+                f.launcher.show_power_menu(False)
+                self.assertEqual(f.commands, [SWITCH_HOME])
+                self.assertIsNone(f.launcher.power_menu_return)
+
+    def test_power_menu_restores_workspace_even_if_former_window_closed(self):
+        other_window = {"id": 43, "window": 101}
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME, workspace(TERM["name"], other_window)),
+                     workspace_tree(workspace(TERM["name"], {**other_window, "focused": True}))])
+        f.launcher.show_power_menu(True)
+        f.launcher.show_power_menu(False)
+        self.assertEqual(f.commands, [SWITCH_HOME, SWITCH_TERMINAL])
+
+    def test_power_menu_scratchpad_is_not_a_return_target(self):
+        scratch = workspace("__i3_scratch", {"id": 42, "focused": True, "pid": 231})
+        f = Fixture([workspace_tree(scratch)])
+        f.launcher.show_power_menu(True)
+        self.assertIsNone(f.launcher.power_menu_return)
+        f.launcher.show_power_menu(False)
+        self.assertEqual(f.commands, [SWITCH_HOME])
+
+    def test_power_menu_on_home_clears_foreground_intents(self):
+        f = Fixture([workspace_tree(HOME)])
+        f.launcher.foreground_until[TERM["app_id"]] = 8
+        f.launcher.show_power_menu(True)
+        self.assertTrue(f.launcher.power_menu_active)
+        self.assertFalse(f.launcher.foreground_until)
+        self.assertIsNone(f.launcher.power_menu_return)
+        f.launcher.show_power_menu(False)
+        self.assertEqual(f.commands, [])
+
+    def test_power_menu_reopen_returns_home_without_replacing_saved_focus(self):
+        files = workspace(FILES["name"], {"id": 51, "app_id": FILES["app_id"], "focused": True})
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(files)])
+        f.launcher.show_power_menu(True)
+        f.launcher.foreground_until[FILES["app_id"]] = 8
+        f.launcher.show_power_menu(True)
+        self.assertEqual(f.commands, [SWITCH_HOME, SWITCH_HOME])
+        self.assertEqual(f.launcher.power_menu_return, (TERM["name"], 42))
+        self.assertFalse(f.launcher.foreground_until)
+
+    def test_power_menu_rejects_launch_and_focus_queued_behind_open(self):
+        from main import LaunchRequests
+
+        f = Fixture([workspace_tree(HOME)])
+        launcher = f.launcher
+        launcher.pending[TERM["app_id"]] = (f.child, 60)
+        queued = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(queued.wait, 2)
+            try:
+                opened = executor.submit(launcher.show_power_menu, True)
+                requests = LaunchRequests(launcher, executor, {TERM["app_id"]: TERM})
+                requests.launch_requested(TERM["app_id"])
+                launch = requests.launch_future
+                requests.focus_requested(TERM["app_id"])
+                repeat = requests.launch_future
+                focus = executor.submit(launcher.focus_existing, TERM)
+                focus_window = executor.submit(launcher.focus_window, TERM, "42")
+                self.assertIsNot(launch, repeat)
+            finally:
+                queued.set()
+            opened.result(1)
+            for operation in (launch, repeat, focus, focus_window):
+                self.assertIs(operation.result(1), False)
+        self.assertEqual(f.calls, [["swaymsg", "-t", "get_tree"]])
+        self.assertFalse(launcher.foreground_until)
+        f.spawn.assert_not_called()
+
     def test_only_installed_configured_apps(self):
         actual=installed_settings(CONFIG,lambda name:"/bin/"+name if name=="qterminal" else None)
         self.assertEqual([a["app_id"] for a in actual["apps"]],["qterminal"])

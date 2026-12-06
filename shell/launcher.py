@@ -78,8 +78,12 @@ def empty_active_workspace(tree):
         return False
     if not isinstance(ws.get("name"), str) or ws["name"] in ("дім", "__i3_scratch"):
         return False
-    return not any(n.get("app_id") is not None or n.get("window") is not None
-                   or (type(n.get("pid")) is int and n["pid"] > 0) for n in nodes(ws))
+    return not workspace_has_windows(ws)
+
+
+def workspace_has_windows(workspace):
+    return any(n.get("app_id") is not None or n.get("window") is not None
+               or (type(n.get("pid")) is int and n["pid"] > 0) for n in nodes(workspace))
 
 
 def title_for(node, fallback):
@@ -234,29 +238,34 @@ class Launcher:
 
     def show_power_menu(self, opened):
         """Switch workspaces on the same worker that controls app focus."""
-        if self.stopping.is_set() or opened == self.power_menu_active:
+        if self.stopping.is_set():
             return
-        self.power_menu_active = opened
         if opened:
+            was_open = self.power_menu_active
+            self.power_menu_active = True
+            self.foreground_until.clear()
             tree = self.checked_tree()
             workspace = focused_workspace(tree)
-            if workspace is None or not isinstance(workspace.get("name"), str):
-                return
-            name = workspace["name"]
+            name = workspace.get("name") if workspace is not None else None
             if name == "дім":
                 return
-            focused = next((node["id"] for node in nodes(workspace)
-                            if node.get("focused") is True and node.get("type") != "workspace"
-                            and type(node.get("id")) is int and node["id"] > 0), None)
-            self.foreground_until.clear()
-            if self.command('workspace "дім"'):
+            if (self.command('workspace --no-auto-back-and-forth "дім"')
+                    and not was_open and isinstance(name, str) and name != "__i3_scratch"):
+                focused = next((node["id"] for node in nodes(workspace)
+                                if node.get("focused") is True and node.get("type") != "workspace"
+                                and type(node.get("id")) is int and node["id"] > 0), None)
                 self.power_menu_return = name, focused
             return
 
+        self.power_menu_active = False
         if self.power_menu_return is None:
             return
         name, focused = self.power_menu_return
         self.power_menu_return = None
+        tree = self.checked_tree()
+        if not any(node.get("type") == "workspace" and node.get("name") == name
+                   and workspace_has_windows(node) for node in nodes(tree)):
+            return
         if not self.command(f"workspace --no-auto-back-and-forth {workspace_name(name)}") or focused is None:
             return
         tree = self.checked_tree()
@@ -287,7 +296,9 @@ class Launcher:
         self.snapshot = {"windows": windows_by_app, "states": states}
 
     def focus_window(self, app, con_id):
-        if self.stopping.is_set() or not isinstance(con_id, str) or not con_id.isascii() or not con_id.isdecimal() or len(con_id) > 20:
+        if self.stopping.is_set() or self.power_menu_active:
+            return False
+        if not isinstance(con_id, str) or not con_id.isascii() or not con_id.isdecimal() or len(con_id) > 20:
             return False
         tree = self.checked_tree()
         if tree is None or int(con_id) not in set(windows(tree, app["app_id"])):
@@ -385,7 +396,7 @@ class Launcher:
         return self._launch(app, wait=False)
 
     def repeat_open(self, app):
-        if self.stopping.is_set():
+        if self.stopping.is_set() or self.power_menu_active:
             return False
         if app["app_id"] in self.pending:
             self.foreground_until[app["app_id"]] = self.clock() + self.opening_s
@@ -393,7 +404,7 @@ class Launcher:
 
     def focus_existing(self, app):
         """A running-only Dock tile must never launch after a stale snapshot."""
-        if self.stopping.is_set():
+        if self.stopping.is_set() or self.power_menu_active:
             return False
         self.expire_pending()
         ok, con_id = self.find(app["app_id"])
@@ -418,7 +429,7 @@ class Launcher:
         self.stopping.set()
 
     def launch(self, app):
-        if self.stopping.is_set():
+        if self.stopping.is_set() or self.power_menu_active:
             return False
         result = self._launch(app)
         if not result and not self.stopping.is_set():
@@ -426,6 +437,8 @@ class Launcher:
         return result
 
     def _launch(self, app, wait=True):
+        if self.power_menu_active:
+            return False
         self.reap()
         self.expire_pending()
         app_id = app["app_id"]

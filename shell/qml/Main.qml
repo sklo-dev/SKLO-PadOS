@@ -114,6 +114,7 @@ Item {
         }
         Dock {
             id: dock
+            enabled: !powerMenuLoader.active
             settings: root.settings
             model: root.dockModel
             requesting: root.requesting
