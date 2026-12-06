@@ -78,7 +78,7 @@ Item {
     id: scene
     property var theme: paletteTheme
     Theme { id: paletteTheme; sceneRoot: scene }
-    SvgArt { artwork: "calendar-card"; theme: paletteTheme; renderScale: 1; width: 352; height: 208 }
+    SvgArt { artwork: "status-sound"; theme: paletteTheme; renderScale: 1; width: 22; height: 20.24 }
 }
 ''' + "'''" + ''').replace('QMLDIR',qml).encode(),QUrl())
 root2=component2.create()

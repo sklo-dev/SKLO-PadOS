@@ -292,23 +292,13 @@ class ToneTests(unittest.TestCase):
 
 
 class ClockTests(unittest.TestCase):
-    def test_seven_days(self):
-        expected = ("Понеділок","Вівторок","Середа","Четвер","П’ятниця","Субота","Неділя")
-        monday=datetime(2026,1,5,7,3)
-        for i,day in enumerate(expected):
-            result=clock_data(monday+timedelta(days=i))
-            self.assertEqual(result["clock"],"07:03")
-            self.assertEqual(result["date"],f"{day}, {5+i} січня")
-
-    def test_twelve_months_genitive(self):
-        names=("січня","лютого","березня","квітня","травня","червня","липня",
-               "серпня","вересня","жовтня","листопада","грудня")
-        for i,name in enumerate(names,1):
-            self.assertTrue(clock_data(datetime(2026,i,1))["date"].endswith("1 "+name))
+    def test_only_clock_and_zero_padding(self):
+        for hour in range(24):
+            for minute in (0,1,9,10,59):
+                self.assertEqual(clock_data(datetime(2026,1,5,hour,minute)),{"clock":f"{hour:02}:{minute:02}"})
 
     def test_midnight_and_minute(self):
         self.assertEqual(clock_data(datetime(2026,12,1,23,59,59))["clock"],"23:59")
-        self.assertEqual(clock_data(datetime(2026,12,2,0,0))["date"],"Середа, 2 грудня")
         self.assertEqual(clock_data(datetime(2026,12,2,0,0))["clock"],"00:00")
 
 

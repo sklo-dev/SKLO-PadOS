@@ -23,7 +23,7 @@ FocusScope {
     readonly property bool busy: controller ? controller.busy : false
     readonly property var dialog: controller ? controller.dialog : ({})
     readonly property bool modal: !!dialog.source
-    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",shutdown:"Вимкнення"})
+    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",shutdown:"Вимкнення",volume:"Гучність",status:"Смуга стану"})
     function navigate(target) {
         if (!titles[target] || modal) return
         // Explicit deactivation destroys the old page, including delegates.
@@ -61,7 +61,8 @@ FocusScope {
     }
     function toggle(entry,value) {
         if (!controller) return
-        if (entry.id==="perm") controller.charge(value?"perm":"default")
+        if (panel.page==="status") controller.setIcon(entry.id,value)
+        else if (entry.id==="perm") controller.charge(value?"perm":"default")
         else if (entry.id==="adapter") controller.bluetoothPower(value)
         else controller.radioToggle(entry.id,value)
     }
@@ -81,7 +82,9 @@ FocusScope {
             group([radioRow("airplane","Авіарежим"),
                    radioRow("wifi","Wi-Fi",snapshot.radio.wifiHard?"Апаратно заблоковано":"","wifi"),
                    radioRow("bluetooth","Bluetooth",snapshot.radio.bluetoothHard?"Апаратно заблоковано":"","bluetooth")]),
-            group([{id:"power",label:"Живлення",action:"page",target:"power",chevron:true}])]
+            group([{id:"power",label:"Живлення",action:"page",target:"power",chevron:true}]),
+            group([{id:"volume",label:"Гучність",action:"page",target:"volume",chevron:true},
+                   {id:"status",label:"Смуга стану",action:"page",target:"status",chevron:true}])]
         if (page==="wifi") {
             let groups=[group([radioRow("wifi","Wi-Fi",snapshot.radio.wifiHard?"Апаратно заблоковано":""),
                        {id:"current",label:"Поточна мережа",detail:w.current+(w.ip?" · IP "+w.ip:"")}])]
@@ -112,6 +115,12 @@ FocusScope {
                 [{id:"other",label:"Немає знайдених пристроїв"}],"Інші пристрої"))
             return groups
         }
+        if (page==="status") {
+            const icons=controller ? controller.icons : ({volume:true,bluetooth:true,wifi:true,percent:true})
+            return [group([{id:"volume",label:"Гучність"},{id:"bluetooth",label:"Bluetooth"},
+                           {id:"wifi",label:"Wi-Fi"},{id:"percent",label:"Відсоток батареї"}].map(
+                n=>({id:n.id,label:n.label,toggle:icons[n.id],toggleEnabled:!!controller && !controller.iconsPending})))]
+        }
         if (page==="power") return [group([
             {id:"battery",label:"Акумулятор",action:"page",target:"battery",chevron:true},
             {id:"shutdown",label:"Вимкнення",action:"page",target:"shutdown",chevron:true},
@@ -136,6 +145,7 @@ FocusScope {
         if (JSON.stringify(visibleGroups) !== JSON.stringify(next)) visibleGroups = next
     }
     onSnapshotChanged: updateGroups()
+    Connections { target: panel.controller; function onDesktopChanged() { panel.updateGroups() } }
     onPageChanged: updateGroups()
     Component.onCompleted: {
         updateGroups()
@@ -171,7 +181,7 @@ FocusScope {
         x: 24; y: 142; width: 680; height: 44
         theme: panel.theme; typeface: panel.typeface
         metric: theme.typeScale.footnote; role: "muted"
-        text: panel.controller ? panel.controller.error : ""
+        text: panel.controller ? (panel.page==="volume" || panel.page==="status" ? panel.controller.desktopError : panel.controller.error) : ""
     }
     Loader {
         x: 712; y: 150; width: 24; height: 24
@@ -182,7 +192,21 @@ FocusScope {
         id: pageLoader
         objectName: "settingsPageLoader"
         x: 24; y: 190; width: 720; height: 814
-        sourceComponent: Component {
+        sourceComponent: panel.page==="volume" ? volumeComponent : listComponent
+    }
+    Component {
+        id: volumeComponent
+        Item {
+            VolumeSlider {
+                x: 16; y: 16; width: parent.width-32
+                theme: panel.theme; typeface: panel.typeface; level: panel.controller ? panel.controller.volume : -1
+                enabled: !!panel.controller && !panel.busy
+                onCommitted: function(value) { panel.controller.setVolume(value) }
+            }
+        }
+    }
+    Component {
+        id: listComponent
             SettingsList {
                 theme: panel.theme; typeface: panel.typeface
                 groups: panel.visibleGroups
@@ -191,7 +215,6 @@ FocusScope {
                 onToggled: function(entry,value) { panel.toggle(entry,value) }
                 onExtraActivated: function(entry) { panel.extra(entry) }
             }
-        }
     }
     Rectangle {
         objectName: "settingsDialog"

@@ -28,7 +28,7 @@ full=load_config(HERE/"tests/full-tiles.json")
 example=load_config(HERE/"config/shell.example.json")
 live={"clock":"12:34","date":"Субота, 5 грудня","today":{"day":"5","month":"Грудень","weekday":"Субота"},"tone":"night",
       "battery":{"state":"battery","percent":84,"severity":"normal"},
-      "wifi":{"state":"up","arcs":3},"bluetooth":"on"}
+      "wifi":{"state":"up","arcs":3},"bluetooth":"on","volume":11}
 view.setInitialProperties({"settings":full,"live":live,"screenName":"home","asyncAssets":False})
 warnings=[]
 view.engine().warnings.connect(lambda errors: warnings.extend(e.toString() for e in errors))
@@ -87,20 +87,11 @@ def near(a,b):
     return math.isclose(a,b,abs_tol=1e-6)
 
 assert root.width()==768 and root.height()==1024
-for name,expected in {
-    "weatherCard":(66,152,306,141),
-    "calendarCard":(396,152,306,141),
-    "homeCard":(66,317,636,141),
-    "projectsCard":(66,482,636,306)
-}.items():
-    card=named(name)[0]
-    assert rectangle(card)==expected,(name,rectangle(card))
-    assert card.property("radius")==26
-assert sorted(rectangle(o) for o in named("projectCard"))==sorted([
-    (82,534,289.5,107),(395.5,534,289.5,107),(82,665,289.5,107),(395.5,665,289.5,107)])
+for name in ("weatherCard","calendarCard","homeCard","projectsCard","projectCard","homeDate",
+             "statusBellTarget","statusMailTarget"):
+    assert not named(name),name
 assert named("homeClock")[0].property("logicalSize")==96
-assert named("homeDate")[0].property("logicalSize")==22
-for name in ("statusBellTarget","statusMailTarget","statusSoundTarget","statusBluetoothTarget","statusWifiTarget","statusBatteryTarget"):
+for name in ("statusSoundTarget","statusBluetoothTarget","statusWifiTarget","statusBatteryTarget","statusGestureTarget"):
     target=named(name)[0]
     assert target.width()>=44 and target.height()>=44,(name,rectangle(target))
 assert not named("settingsGear")
@@ -132,7 +123,7 @@ for value in ("11:11","00:00","12:34","20:08",""):
         ink.translate(0,item.property("baselineOffset"))
         placed_ink=item.mapRectToItem(root,ink)
         tops[value].append(placed_ink.top())
-        assert placed_ink.bottom()<named("homeDate")[0].y()
+        assert placed_ink.bottom()<120
 # Reference time: small and large share the optical top.
 assert abs(tops["00:00"][0]-tops["00:00"][1])<=0.5,tops
 # Other times: baselines are fixed (checked above); only natural glyph
@@ -196,18 +187,12 @@ for asset in items(root):
     artwork=asset.property("artwork")
     if isinstance(artwork,str) and artwork.startswith("status-"):
         status_assets[artwork]=asset
-assert len(status_assets)==17 and "status-gear" not in status_assets
+assert set(status_assets)=={"status-muted","status-sound","status-bt","status-bt-off","status-wifi-dot","status-wifi-1","status-wifi-2","status-wifi-3","status-wifi-off","status-battery-outline","status-battery-low","status-battery-critical","status-plug","status-bolt"}
 for suffix in ("","-day"):
     bounds={name:svg_ink_y(asset,suffix) for name,asset in status_assets.items()}
     for name,(top,bottom) in bounds.items():
         assert 1<=top<bottom<=23,(name,suffix,top,bottom)
-    bell_top,bell_bottom=bounds["status-bell"]
-    dot_top,dot_bottom=bounds["status-notification"]
-    top,bottom=min(bell_top,dot_top),max(bell_bottom,dot_bottom)
-    assert 16<=bell_bottom-bell_top<=17,(suffix,bell_top,bell_bottom)
-    assert 2<=top<bottom<=22 and abs((top+bottom)/2-12)<=.25,(suffix,top,bottom)
-    print(f"PASS status SVG ink {suffix or 'night'}: bell height {bell_bottom-bell_top:g} pt, "
-          f"bell with dot y={top:g}–{bottom:g} pt, all other icons within y=1–23 pt")
+    print(f"PASS remaining status SVG ink {suffix or 'night'} within y=1–23 pt")
 
 for n in (0,1,2,5):
     config=copy.deepcopy(full)
@@ -294,12 +279,6 @@ def long_label(data,key,prefix,left,right):
 
 long_label(long_config["apps"][0],"name","Програма",26,166)
 long_label(long_config,"search","Пошук",64,728)
-long_label(long_config["weather"],"description","Погода",82,356)
-long_label(long_config["today"],"description","Справи",430,686)
-long_label(long_config["home"]["indicators"][0],"label","Індикатор",84,230.75)
-long_label(long_config["home"]["indicators"][0],"value","Значення",84,230.75)
-long_label(long_config["projects"]["items"][0],"name","Проєкт",98,355.5)
-long_label(long_config["projects"]["items"][0],"status","Стан",98,355.5)
 set_config(long_config)
 checked=set()
 for page in ("apps","home"):
@@ -313,17 +292,11 @@ for page in ("apps","home"):
         assert label.property("truncated"),(label_text,label.width(),label.property("implicitWidth"))
         assert near(x,left) and near(x+label.width(),right),(label_text,x,label.width(),left,right)
         assert 0<label.property("contentWidth")<=label.width(),label_text
-        if label_text==long_config["home"]["indicators"][0]["value"]:
-            baseline=position(label.parentItem())[1]+label.property("baselineY")
-            descender=QFontMetricsF(label.property("font")).tightBoundingRect("групі").bottom()
-            card=named("homeCard")[0]
-            assert baseline+descender<=card.y()+card.height()-16,(baseline,descender)
         checked.add(label_text)
 assert checked==expected_labels.keys(),expected_labels.keys()-checked
 clock=named("homeClock")[0]
 assert not clock.property("truncated") and near(clock.width(),clock.property("implicitWidth"))
-print(f"PASS {len(checked)} long Ukrainian labels elide within grid/card bounds; "
-      "smart-home values clear the bottom inset; uncapped clock keeps natural width")
+print(f"PASS {len(checked)} long Ukrainian labels elide within grid/search bounds; uncapped clock keeps natural width")
 
 # No stretched original artwork or sub-11pt labels anywhere in the
 # actual item tree. Check aspect ratio even for hidden delegates.
@@ -359,7 +332,8 @@ tap(96,158,native=True)
 tap(240,158,native=True)
 assert requests==["qterminal","pcmanfm-qt","qterminal","pcmanfm-qt"],requests
 tap(451,23)
-assert root.property("screenName")=="apps"
+assert root.property("screenName")=="apps" and root.property("shadeOpen")
+root.setProperty("shadeOpen",False)
 tap(384,158,native=True)
 assert root.property("screenName")=="settings"
 close=named("settingsClose")[0]
@@ -384,7 +358,8 @@ set_config(example)
 tap(182,593)
 assert root.property("screenName")=="home"
 tap(451,23)
-assert root.property("screenName")=="home"
+assert root.property("screenName")=="home" and root.property("shadeOpen")
+root.setProperty("shadeOpen",False)
 assert len(requests)==4
 print("PASS Dock/menu launch signals, built-in settings, no old gear target, close restores apps")
 
@@ -408,8 +383,8 @@ set_config(example)
 print("PASS running dots, separator, extra focus-only")
 
 def check_rasters(tone):
-    count=0
-    for asset in named("svgAsset"):
+    active_names=[]
+    for asset in items(root):
         if not asset.property("themed"):
             continue
         night=asset.findChild(QObject,"nightRaster")
@@ -422,29 +397,21 @@ def check_rasters(tone):
         assert not active.property("source").isEmpty(),asset.property("artwork")
         assert inactive.property("source").isEmpty(),asset.property("artwork")
         assert asset.property("ready"),asset.property("artwork")
-        count+=1
-    assert count>10,count
+        active_names.append(asset.property("artwork"))
+    # BatteryFrame overrides SvgArt.objectName; include it in the checks.
+    expected={"status-sound","status-bt","status-wifi-dot","status-wifi-1","status-wifi-2","status-wifi-3","status-battery-outline"}
+    actual=set(active_names)
+    assert expected<=actual,(expected-actual,actual)
 
 check_rasters("night")
 assert len(named("backgroundLayer"))==1
 # Screenshots decode synchronously; live preparation uses asynchronous decoding.
 assert all(not o.property("asynchronous") for asset in named("svgAsset")
            for o in asset.findChildren(QObject) if o.objectName() in ("nightRaster","dayRaster"))
-# Render a two-digit calendar date and verify it ends before the month.
-root.setProperty("live",{**live,"today":{"day":"31","month":"Грудень","weekday":"Четвер"}})
-wait_ready()
-labels=[o for o in items(root) if o.property("text")=="31"]
-assert len(labels)==1 and labels[0].property("logicalSize")==34
-label=labels[0]
-bounds=QFontMetricsF(label.property("font")).tightBoundingRect("31")
-right=label.property("x")+bounds.right()*label.property("scale")
-month=next(o for o in items(root) if o.property("text")=="Грудень")
-assert right<month.property("x"),(right,month.property("x"))
+# Empty desktop is not a hidden set of former widget delegates.
+assert not any(named(n) for n in ("weatherCard","calendarCard","homeCard","projectsCard","projectCard","homeDate"))
 image=view.grabWindow()
 assert not image.isNull()
-# Calendar ink must actually be rendered in the two-digit day region.
-assert any(image.pixelColor(x,y).lightnessF()>.6 for x in range(412,478) for y in range(212,242))
-root.setProperty("live",live)
 assert not any(o.property("artwork")=="background" for o in named("svgAsset"))
 assert len(named("nativeBackground"))==1
 assert all(o.property("source").isEmpty() for item in named("appTile")

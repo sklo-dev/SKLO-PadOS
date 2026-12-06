@@ -6,21 +6,13 @@ import math
 from pathlib import Path
 import time
 
-DAYS = ("Понеділок", "Вівторок", "Середа", "Четвер", "П’ятниця", "Субота", "Неділя")
-MONTHS = ("січня", "лютого", "березня", "квітня", "травня", "червня",
-          "липня", "серпня", "вересня", "жовтня", "листопада", "грудня")
-MONTHS_NOM = ("Січень", "Лютий", "Березень", "Квітень", "Травень", "Червень",
-              "Липень", "Серпень", "Вересень", "Жовтень", "Листопад", "Грудень")
 STATUSES = {"Charging", "Discharging", "Not charging", "Full", "Unknown"}
 
 
 def clock_data(now=None):
     """The OS local time, not UTC or an assumed German locale."""
     now = datetime.now().astimezone() if now is None else now
-    return {"clock": f"{now.hour:02}:{now.minute:02}",
-            "date": f"{DAYS[now.weekday()]}, {now.day} {MONTHS[now.month-1]}",
-            "today": {"day": str(now.day), "month": MONTHS_NOM[now.month-1],
-                      "weekday": DAYS[now.weekday()]}}
+    return {"clock": f"{now.hour:02}:{now.minute:02}"}
 
 
 def text(path):

@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Real QFileSystemWatcher and queued signals with synthetic files/BlueZ."""
+import os,subprocess,sys,unittest
+from pathlib import Path
+SHELL=Path(__file__).resolve().parents[1]
+SCRIPT=r'''
+import json,os,threading,time,tempfile
+from pathlib import Path
+from PySide6.QtCore import QCoreApplication
+from PySide6.QtTest import QTest
+from desktop_runtime import DesktopRuntime
+from desktop_state import IconPreferences,DEFAULT_ICONS
+from dbus_adapter import BLUEZ
+app=QCoreApplication([])
+gui=threading.get_ident()
+class Bus:
+    callback=None
+    objects={"/a":{"org.bluez.Adapter1":{"Powered":True}}}
+    calls=[]
+    def watch(self,callback):self.callback=callback
+    def begin(self,seconds):pass
+    def managed(self,name):
+        assert name==BLUEZ
+        self.calls.append(threading.get_ident())
+        return self.objects
+    def stop(self):self.callback=None
+def wait(predicate,seconds=2):
+    end=time.monotonic()+seconds
+    while not predicate() and time.monotonic()<end:QTest.qWait(5)
+    assert predicate(),"deadline"
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp)
+    volume=root/"var/lib/sklo/volume"
+    event=root/"run/sklo-powerkey/power-menu"
+    rf=root/"sys/class/rfkill/rfkill0"
+    for p in (volume.parent,event.parent,rf):p.mkdir(parents=True)
+    for k,v in (("type","bluetooth"),("soft","0"),("hard","0")):(rf/k).write_text(v)
+    volume.write_text("11")
+    event.write_text('{"seq":1,"event":"open"}\n')
+    bus=Bus()
+    runtime=DesktopRuntime(root=root,preferences=IconPreferences(root/"config/status.json"),bus=bus)
+    samples=[];states=[];saved=[]
+    runtime.sample.connect(lambda obj:samples.append((obj,threading.get_ident())))
+    runtime.bluetooth.connect(states.append)
+    runtime.saved.connect(lambda icons,error:saved.append((icons,error)))
+    def replace(path,data):
+        t=path.with_name(".new")
+        t.write_text(data)
+        os.replace(t,path)
+    runtime.start()
+    try:
+        wait(lambda:samples and states and saved and bus.callback is not None)
+        assert samples[-1][0]["volume"]==11 and states[-1]=="on"
+        assert samples[-1][0]["event"]==dict(seq=1,event="open")
+        for value in (0,16,5):
+            replace(volume,str(value))
+            wait(lambda:samples[-1][0]["volume"]==value,.5)
+        for seq,kind in ((2,"up"),(3,"confirm"),(4,"close")):
+            replace(event,json.dumps(dict(seq=seq,event=kind))+"\n")
+            wait(lambda:samples[-1][0]["event"]==dict(seq=seq,event=kind),.5)
+        bus.objects={"/a":{"org.bluez.Adapter1":{"Powered":False}}}
+        bus.callback(BLUEZ)
+        wait(lambda:states[-1]=="off",.5)
+        bus.objects={"/a":{"org.bluez.Adapter1":{"Powered":True}}}
+        (rf/"soft").write_text("1")
+        bus.callback(BLUEZ)
+        wait(lambda:len(bus.calls)>=3)
+        assert states[-1]=="off"
+        (rf/"soft").write_text("0")
+        bus.callback(BLUEZ)
+        wait(lambda:states[-1]=="on",.5)
+        bus.objects={}
+        bus.callback(BLUEZ)
+        wait(lambda:states[-1]=="absent",.5)
+        changed=dict(DEFAULT_ICONS,volume=False)
+        runtime.saveRequested.emit(changed)
+        wait(lambda:saved[-1]==(changed,""))
+        assert IconPreferences(root/"config/status.json").load()==changed
+        assert all(t==gui for _,t in samples)
+        assert bus.calls and all(t!=gui for t in bus.calls)
+    finally:
+        runtime.stop()
+        assert not runtime.fileThread.isRunning() and not runtime.btThread.isRunning()
+print("PASS watcher atomic replacement <=0.5s, BlueZ signals, saved preferences, worker shutdown")
+'''
+
+class RuntimeTests(unittest.TestCase):
+    def test_real_watcher_and_signal_delivery(self):
+        result=subprocess.run([sys.executable,"-c",SCRIPT],cwd=SHELL,
+          env={**os.environ,"QT_QPA_PLATFORM":"offscreen","PYTHONDONTWRITEBYTECODE":"1"},
+          capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertNotIn("QObject::",result.stderr)

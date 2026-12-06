@@ -51,22 +51,9 @@ def _text(value, path):
     return value
 
 
-def _array(value, path, count):
-    if not isinstance(value, list) or len(value) != count:
-        raise ConfigError(f"{path}: потрібно рівно {count} елементів")
-    return value
-
-
 def _color(value, path):
     if not isinstance(value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
         raise ConfigError(f"{path}: колір має бути #RRGGBB")
-
-
-def _texts(value, path, keys):
-    obj = _object(value, path, keys)
-    for key in keys:
-        _text(obj[key], f"{path}.{key}")
-    return obj
 
 
 def _tile(value, path, allowed, application=False):
@@ -104,8 +91,8 @@ def _app_list(value, path, limit, icons):
 def validate_config(value):
     """Validate settings, accepting the legacy static fields for migration."""
     config = dict(_object(value, "config", (
-        "font", "weather", "today", "home", "projects", "search", "apps", "dock",
-    ), ("clock", "date", "batteryPercent", "tone", "day_lux", "night_lux", "hold_s", "status", "renderer")))
+        "font", "search", "apps", "dock",
+    ), ("clock", "date", "batteryPercent", "tone", "day_lux", "night_lux", "hold_s", "status", "renderer", "weather", "today", "home", "projects")))
     for key in ("font", "search"):
         _text(config[key], key)
     # Accept old configurations, but never use their time or charge data.
@@ -118,8 +105,7 @@ def validate_config(value):
         battery = config["batteryPercent"]
         if type(battery) is not int or not 0 <= battery <= 100:
             raise ConfigError("batteryPercent: ціле число від 0 до 100")
-    defaults = {"renderer": "software", "tone": "auto", "day_lux": 40, "night_lux": 10, "hold_s": 20,
-                "status": {"muted": True, "notification": True, "mail": True}}
+    defaults = {"renderer": "software", "tone": "auto", "day_lux": 40, "night_lux": 10, "hold_s": 20}
     for key, default in defaults.items():
         config.setdefault(key, default)
     if not isinstance(config["renderer"], str) or config["renderer"] not in ("software", "gpu"):
@@ -132,28 +118,10 @@ def validate_config(value):
             raise ConfigError(f"{key}: неприпустимий поріг")
     if config["night_lux"] >= config["day_lux"]:
         raise ConfigError("night_lux має бути меншим за day_lux")
-    _object(config["status"], "status", ("muted", "notification", "mail"))
-    if any(type(v) is not bool for v in config["status"].values()):
-        raise ConfigError("status: потрібні логічні значення true/false")
-    _texts(config["weather"], "weather", ("city", "temperature", "description"))
-    today = _object(config["today"], "today", ("heading", "description"), ("day", "month", "weekday"))
-    for key in ("heading", "description"):
-        _text(today[key], f"today.{key}")
-    if any(key in today for key in ("day", "month", "weekday")):
-        print("Налаштування: today.day/month/weekday ігноруються; використовується системна дата", file=sys.stderr)
-    config["today"] = {key: today[key] for key in ("heading", "description")}
-    home = _object(config["home"], "home", ("heading", "indicators"))
-    _text(home["heading"], "home.heading")
-    for i, indicator in enumerate(_array(home["indicators"], "home.indicators", 4)):
-        _texts(indicator, f"home.indicators[{i}]", ("label", "value"))
-    projects = _object(config["projects"], "projects", ("heading", "items"))
-    _text(projects["heading"], "projects.heading")
-    for i, project in enumerate(_array(projects["items"], "projects.items", 4)):
-        path = f"projects.items[{i}]"
-        _object(project, path, ("name", "status", "color"))
-        _text(project["name"], path + ".name")
-        _text(project["status"], path + ".status")
-        _color(project["color"], path + ".color")
+    # Obsolete widget/status fields remain accepted for Lab migration;
+    # neither their values nor their validation influence the new desktop.
+    for key in ("status", "weather", "today", "home", "projects"):
+        config.pop(key, None)
     _app_list(config["apps"], "apps", 12, APP_ICONS)
     dock = _object(config["dock"], "dock", ("menu", "apps"))
     _tile(dock["menu"], "dock.menu", {"grid"})
@@ -202,7 +170,7 @@ def parser():
     cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3г")
     cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
     cli.add_argument("--screen", choices=("home", "apps", "settings"), default="home")
-    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown"), default="root",
+    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown","volume","status"), default="root",
                      help="початкова сторінка лише для офлайн-знімка Налаштувань")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
     cli.add_argument("--fake-root", type=Path, help="корінь підроблених sys/proc для проб")
@@ -305,6 +273,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         from PySide6.QtQuick import QQuickView
         from polling import SourcePoller
         from settings_model import SettingsModel
+        from desktop_runtime import DesktopRuntime
     except ImportError as error:
         print(f"Помилка: потрібні PySide6 та Qt Quick: {error}", file=sys.stderr)
         return 1
@@ -323,7 +292,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     sources = Sources(fake_root if fake_root is not None else Path("/"))
     tone = Tone(tone_override or config["tone"], config["day_lux"], config["night_lux"], config["hold_s"])
     live = {**clock_data(), "battery": {"state": "unknown", "percent": -1, "severity": "normal"},
-            "wifi": {"state": "unknown", "arcs": 0}, "bluetooth": "unknown",
+            "wifi": {"state": "unknown", "arcs": 0}, "bluetooth": "absent",
             "tone": tone.mode if tone.mode != "auto" else "night"}
     view = QQuickView()
     view.setFlags(Qt.WindowType.FramelessWindowHint)
@@ -331,6 +300,13 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     settings_model = SettingsModel(view, fixture=not can_launch)
     app.aboutToQuit.connect(settings_model.stop)
+    runtime = DesktopRuntime(view) if can_launch else None
+    if runtime is not None:
+        runtime.sample.connect(settings_model.desktopSample)
+        runtime.saved.connect(settings_model.iconsSaved)
+        settings_model.saveIconsRequested.connect(runtime.saveRequested)
+        settings_model.radioChanged.connect(runtime.refreshBluetooth)
+        app.aboutToQuit.connect(runtime.stop)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
                                "settingsModel": settings_model, "settingsPage": settings_page,
                                "dockModel": decorated_dock(config, [], pin_count=len(config["dock"]["apps"]) if user_dock else None), "asyncAssets": screenshot is None})
@@ -373,8 +349,11 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
 
     poller.result.connect(received)
     poller.failed.connect(lambda message: print(f"Помилка джерела: {message}", file=sys.stderr))
-    initial_sources = ("battery", "wifi", "bluetooth") + (("lux",) if tone.mode == "auto" else ())
+    initial_sources = ("battery", "wifi") + (("bluetooth",) if not can_launch else ()) + (("lux",) if tone.mode == "auto" else ())
     poller.request(initial_sources)
+    if runtime is not None:
+        runtime.bluetooth.connect(lambda value: update({"bluetooth":value}))
+        runtime.start()
 
     if screenshot is None:
         timers = []
@@ -454,7 +433,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             timers.append(timer)
 
         poll(12000, lambda: poller.request(("battery", "wifi")))
-        poll(30000, lambda: poller.request(("bluetooth",)))
+        if not can_launch:
+            poll(30000, lambda: poller.request(("bluetooth",)))
         if tone.mode == "auto":
             poll(2000, lambda: poller.request(("lux",)))
         view.showFullScreen()
@@ -462,6 +442,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             return app.exec()
         finally:
             settings_model.stop()
+            if runtime is not None: runtime.stop()
             poller.stop()
             if executor is not None:
                 observer.stop()

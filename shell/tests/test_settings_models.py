@@ -158,7 +158,7 @@ class PowerTests(unittest.TestCase):
         script.write_text("#!/usr/bin/python3\nimport json,sys\nfrom pathlib import Path\n"
             "p=Path(__file__).with_name('calls')\n"
             "with p.open('a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\n"
-            "if sys.argv[1:]==['status']: print(json.dumps(dict(mode='default',kernel='6.12.118-sklocp1',kernels=[dict(id='cp1',label='SKLO CP1'),dict(id='debian',label='Debian')])))\n"
+            "if sys.argv[1:]==['status']: print(json.dumps(dict(mode='default',kernel='6.12.118-sklocp1',volume=11,kernels=[dict(id='cp1',label='SKLO CP1'),dict(id='debian',label='Debian')])))\n"
             "else: print('OK')\n")
         script.chmod(0o700)
         self.env=patch.dict(os.environ,PATH=str(self.root)+os.pathsep+os.environ.get("PATH",""))

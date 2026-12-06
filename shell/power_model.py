@@ -60,7 +60,8 @@ class PowerModel:
         self.status=None
         try:
             obj=json.loads(self._call("status"))
-            if (type(obj) is not dict or obj.keys()!={"mode","kernel","kernels"} or
+            if (type(obj) is not dict or obj.keys()!={"mode","kernel","kernels","volume"} or
+                type(obj["volume"]) is not int or not 0<=obj["volume"]<=16 or
                 obj["mode"] not in MODES or type(obj["kernel"]) is not str or
                 not 0<len(obj["kernel"])<=255 or not obj["kernel"].isprintable() or
                 type(obj["kernels"]) is not list or len(obj["kernels"])>16):
@@ -83,6 +84,10 @@ class PowerModel:
         if mode not in MODES:raise PowerError("Невідомий режим зарядки")
         self._ok("charge-mode",mode)
         return self.refresh()
+    def set_volume(self,level):
+        if type(level) is not int or not 0<=level<=16:
+            raise PowerError("Неприпустимий рівень гучності")
+        self._ok("volume",str(level))
     def prepare(self,action,ident=""):
         self.pending=None
         if action in ACTIONS:

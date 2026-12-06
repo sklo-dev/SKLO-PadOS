@@ -16,6 +16,8 @@ Item {
     property string screenName: "home"
     property string returnScreen: "home"
     property var settingsModel: null
+    property bool shadeOpen: false
+    onShadeOpenChanged: if (settingsModel) settingsModel.quickOpen(shadeOpen)
     property string settingsPage: "root"
     signal launchRequested(string appId)
     signal focusRequested(string appId)
@@ -28,7 +30,9 @@ Item {
     property alias dockMenuApp: dock.menuAppId
     focus: true
     function back() {
-        if (dock.menuAppId !== "") dock.dismissMenu()
+        if (settingsModel && settingsModel.menuOpen) settingsModel.closeMenu()
+        else if (shadeOpen) { shadeOpen=false; root.forceActiveFocus() }
+        else if (dock.menuAppId !== "") dock.dismissMenu()
         else if (screenName === "settings") {
             if (settingsLoader.item) settingsLoader.item.back()
             else screenName = returnScreen
@@ -79,6 +83,7 @@ Item {
             id: settingsLoader
             objectName: "settingsLoader"
             active: root.screenName === "settings"
+            enabled: !root.shadeOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             sourceComponent: Component {
                 SettingsPanel {
                     settings: root.settings; theme: shellTheme
@@ -94,6 +99,13 @@ Item {
         StatusBar {
             settings: root.settings; renderScale: root.rasterScale; theme: shellTheme
             live: root.live; isApps: root.screenName !== "home"
+            volume: root.settingsModel ? root.settingsModel.volume : (root.live.volume === undefined ? -1 : root.live.volume)
+            icons: root.settingsModel ? root.settingsModel.icons : ({volume:true,bluetooth:true,wifi:true,percent:true})
+            onShadeRequested: {
+                if (root.settingsModel && root.settingsModel.dialog.source) return
+                dock.dismissMenu()
+                root.shadeOpen=true
+            }
         }
         Dock {
             id: dock
@@ -111,6 +123,39 @@ Item {
             onForceRequested: function(appId) { root.forceRequested(appId) }
             onPinRequested: function(appId) { root.pinRequested(appId) }
             onToggleRequested: root.screenName = root.screenName === "home" ? "apps" : "home"
+        }
+        Loader {
+            active: root.shadeOpen
+            sourceComponent: Component {
+                QuickShade {
+                    theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel
+                    onCloseRequested: {root.shadeOpen=false;root.forceActiveFocus()}
+                }
+            }
+        }
+        Loader {
+            active: root.settingsModel ? root.settingsModel.menuOpen : false
+            sourceComponent: Component {
+                PowerMenu { theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel }
+            }
+        }
+        Loader {
+            objectName: "volumePopup"
+            enabled: false
+            x: 194; y: 760; width: 380; height: 116
+            active: root.settingsModel ? root.settingsModel.popup : false
+            visible: active
+            sourceComponent: Component {
+                Rectangle {
+                    radius: 26; color: shellTheme.colorFor("card")
+                    border.width: 1; border.color: shellTheme.colorFor("line")
+                    VolumeSlider {
+                        anchors.fill: parent; anchors.margins: 16
+                        theme: shellTheme; typeface: root.settings.font; level: root.settingsModel.volume
+                        readOnly: true
+                    }
+                }
+            }
         }
     }
 }
