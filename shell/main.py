@@ -271,7 +271,7 @@ def external_settings(config):
     from copy import deepcopy
     result = deepcopy(config)
     def external(item):
-        return (item["name"] != "Налаштування" and
+        return (item["name"].strip().casefold() != "налаштування" and
                 item["app_id"] not in ("sklo-settings", "design-Налаштування"))
     result["apps"] = [item for item in result["apps"] if external(item)]
     result["dock"]["apps"] = [item for item in result["dock"]["apps"] if external(item)]

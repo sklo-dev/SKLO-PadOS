@@ -54,15 +54,16 @@ Item {
     Battery { x: 656; y: 0; dataState: panel.live.battery; theme: panel.theme; typeface: panel.settings.font; renderScale: panel.renderScale }
     // One clock source and shared optical top. The two presentations are
     // mutually exclusive; no animation, and no separate clock in Home.
+    readonly property string clockReference: "00:00"
     TextMetrics {
         id: smallInk
         font: smallClock.font
-        text: panel.live.clock
+        text: panel.clockReference
     }
     TextMetrics {
         id: largeInk
         font: largeClock.font
-        text: panel.live.clock
+        text: panel.clockReference
     }
     readonly property real clockTop: 17 + smallInk.tightBoundingRect.y
     SvgLabel {
@@ -72,8 +73,12 @@ Item {
         weight: 600; centered: true
         color: panel.theme.colorFor("primary"); typeface: panel.settings.font
         text: panel.live.clock; shown: panel.isApps
-        readonly property real inkTop: baselineY + smallInk.tightBoundingRect.y
-        readonly property real inkBottom: baselineY + smallInk.tightBoundingRect.y + smallInk.tightBoundingRect.height
+        TextMetrics { id: smallTimeInk; font: smallClock.font; text: smallClock.text }
+        transform: Scale {
+            origin.y: smallClock.baselineOffset
+            yScale: smallTimeInk.tightBoundingRect.y < 0
+                    ? smallInk.tightBoundingRect.y / smallTimeInk.tightBoundingRect.y : 1
+        }
     }
     SvgLabel {
         id: largeClock
@@ -83,7 +88,13 @@ Item {
         logicalSize: 96; rowHeight: 116; weight: 800; tracking: -5.52
         centered: true; color: panel.theme.colorFor("primary")
         typeface: panel.settings.font; text: panel.live.clock; shown: !panel.isApps
-        readonly property real inkTop: baselineY + largeInk.tightBoundingRect.y
-        readonly property real inkBottom: baselineY + largeInk.tightBoundingRect.y + largeInk.tightBoundingRect.height
+        // Round digits overshoot flat ones. Match the reference ink height
+        // above the baseline while keeping the baseline itself fixed.
+        TextMetrics { id: largeTimeInk; font: largeClock.font; text: largeClock.text }
+        transform: Scale {
+            origin.y: largeClock.baselineOffset
+            yScale: largeTimeInk.tightBoundingRect.y < 0
+                    ? largeInk.tightBoundingRect.y / largeTimeInk.tightBoundingRect.y : 1
+        }
     }
 }

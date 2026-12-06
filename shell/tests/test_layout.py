@@ -14,7 +14,7 @@ import time
 import math
 import xml.etree.ElementTree as ET
 from PySide6.QtCore import QPointF,QPoint,QRectF,QUrl,QObject,Qt
-from PySide6.QtGui import QGuiApplication,QFontMetricsF,QImage,QPainter
+from PySide6.QtGui import QGuiApplication,QFontMetricsF,QImage,QPainter,QTextLayout
 from PySide6.QtQuick import QQuickView
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtTest import QTest
@@ -110,17 +110,60 @@ for name,x in (("statusSoundTarget",524),("statusBluetoothTarget",568),
     assert position(named(name)[0])==(x,0)
 small,large=named("statusClock")[0],named("homeClock")[0]
 assert not small.isVisible() and large.isVisible()
-assert near(small.property("inkTop"),large.property("inkTop"))
 assert near(small.property("anchorX"),384) and near(large.property("anchorX"),384)
-assert near(position(large)[0]+large.width()/2,384)
-assert large.property("inkBottom")<named("homeDate")[0].y()
-assert not large.property("truncated")
-# Every HH:MM, including the widest combinations, must clear all reserved
-# status icon bounds. QFontMetricsF uses the actual installed font.
-fm=QFontMetricsF(large.property("font"))
-width=max(fm.horizontalAdvance(f"{h:02d}:{m:02d}") for h in range(24) for m in range(60))
-assert width/2+384<=516,(width,"clock overlaps status targets")
-print("PASS shared clock: ink top",small.property("inkTop"),"max advance",width,"right clearance",524-384-width/2)
+clocks=(small,large)
+def baseline(item):
+    return item.mapToItem(root,QPointF(0,item.property("baselineOffset"))).y()
+
+reference_baselines=[baseline(item) for item in clocks]
+tops={}
+for value in ("11:11","00:00","12:34","20:08",""):
+    assert root.setProperty("live",{**live,"clock":value})
+    for item,expected_baseline in zip(clocks,reference_baselines):
+        assert item.property("text")==value
+        assert abs(baseline(item)-expected_baseline)<0.0001,(value,item.objectName(),baseline(item))
+    if not value:
+        continue
+    tops[value]=[]
+    for item in clocks:
+        assert near(position(item)[0]+item.width()/2,384)
+        assert not item.property("truncated")
+        ink=QFontMetricsF(item.property("font")).tightBoundingRect(item.property("text"))
+        ink.translate(0,item.property("baselineOffset"))
+        placed_ink=item.mapRectToItem(root,ink)
+        tops[value].append(placed_ink.top())
+        assert placed_ink.bottom()<named("homeDate")[0].y()
+all_tops=[top for pair in tops.values() for top in pair]
+assert max(all_tops)-min(all_tops)<=0.5,tops
+print("PASS fixed clock baselines",reference_baselines,"and shared ink tops",tops)
+
+# Shape every HH:MM with the label font. Glyph positions include tracking
+# and kerning, and individual bounds include ink past the final advance.
+font=large.property("font")
+clock_spans={}
+for hour in range(24):
+    for minute in range(60):
+        value=f"{hour:02d}:{minute:02d}"
+        assert root.setProperty("live",{**live,"clock":value})
+        layout=QTextLayout(large.property("text"),font)
+        layout.beginLayout()
+        line=layout.createLine()
+        layout.endLayout()
+        text_left=position(large)[0]+(large.width()-line.naturalTextWidth())/2
+        glyph_bounds=[]
+        for run in line.glyphRuns():
+            raw_font=run.rawFont()
+            for glyph,point in zip(run.glyphIndexes(),run.positions()):
+                glyph_bounds.append(raw_font.boundingRect(glyph).translated(text_left+point.x(),0))
+        left=min(rect.left() for rect in glyph_bounds)
+        right=max(rect.right() for rect in glyph_bounds)
+        assert 112<=left<=right<=516,(value,left,right)
+        clock_spans[value]=(left,right)
+widest=max(clock_spans,key=lambda value:clock_spans[value][1]-clock_spans[value][0])
+print("PASS clock ink clears status icons for all 1440 times; widest",widest,clock_spans[widest],
+      "extreme edges",min(left for left,right in clock_spans.values()),
+      max(right for left,right in clock_spans.values()))
+assert root.setProperty("live",live)
 screen("apps")
 assert small.isVisible() and not large.isVisible()
 screen("settings")
@@ -204,7 +247,18 @@ assert sum(o.isVisible() for o in named("runningDot"))==1
 print("PASS Dock layout 0/1/2/5, full geometry with 4 pinned + 1 extra, concentric radius and lower 20pt inset")
 
 screen("apps")
-for config,n in ((example,3),(full,11)):
+empty_apps=copy.deepcopy(full)
+empty_apps["apps"]=[]
+twelve_apps=copy.deepcopy(full)
+twelve_apps["apps"]=twelve_apps["apps"][:-1]
+twelve_apps["apps"].extend(dict(full["apps"][0],name=f"Програма {i}",app_id=f"extra-{i}") for i in range(2))
+legacy_middle=copy.deepcopy(twelve_apps)
+legacy_middle["apps"].insert(5,dict(full["apps"][-1],name=" налаштування ",app_id="legacy-settings"))
+for config,external_apps in ((example,example["apps"]),(full,full["apps"][:-1]),
+                             (empty_apps,[]),(twelve_apps,twelve_apps["apps"]),
+                             (legacy_middle,twelve_apps["apps"])):
+    expected_names=[app["name"] for app in external_apps]+["Налаштування"]
+    n=len(expected_names)
     set_config(config)
     tiles=sorted(named("appTile"),key=lambda t:(position(t)[1],position(t)[0]))
     labels=sorted(named("appLabel"),key=lambda t:(position(t.parentItem())[1],position(t.parentItem())[0]))
@@ -219,11 +273,11 @@ for config,n in ((example,3),(full,11)):
         assert label.property("logicalSize")==12 and label.property("weight")==400
         assert label.property("rowHeight")==16
         assert label.property("tracking")==0 and label.property("centered")
-        assert label.property("text")==("Налаштування" if i==n-1 else config["apps"][i]["name"])
+        assert label.property("text")==expected_names[i],(i,label.property("text"))
         assert not label.property("truncated")
         assert label.property("color").name().upper()=="#F2F6F5"
         assert label.property("typeface")=="Liberation Sans"
-print("PASS five-column Apps grid 3/11, caption metrics, search 36pt, side margins 24pt")
+print("PASS five-column Apps grid 1/3/11/13, normalized legacy tile in the middle, settings last")
 
 long_config=copy.deepcopy(full)
 long_text="Перевірка довгого українського підпису для віджета й програми " * 2

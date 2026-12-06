@@ -237,6 +237,7 @@ class DesignTests(unittest.TestCase):
             if name == "status-gear":
                 # Preserve the original vector comparison above; the old
                 # status artwork and its hit target must no longer be used.
+                self.assertEqual(geometry(artwork(name)), geometry(artwork(name+"-day")))
                 self.assertNotIn('artwork: "status-gear"', qml("StatusBar"))
                 self.assertNotIn('objectName: "settingsGear"', qml("StatusBar"))
                 self.assertNotIn("settingsRequested", qml("StatusBar"))

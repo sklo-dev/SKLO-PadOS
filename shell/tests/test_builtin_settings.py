@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Reserved settings identity cannot enter the external launcher or Dock."""
 import copy
+import json
 from pathlib import Path
+import tempfile
 import unittest
+from launcher import installed_settings
 from main import external_settings, load_config
+from user_dock import UserDock
 
 SHELL=Path(__file__).resolve().parents[1]
 
@@ -19,6 +23,29 @@ class BuiltinSettingsTests(unittest.TestCase):
         self.assertEqual(config,before)
         self.assertEqual(result["apps"],before["apps"][:-2])
         self.assertEqual(result["dock"]["apps"],[])
+
+    def test_normalized_name_removed_from_external_apps_and_dock(self):
+        config=load_config(SHELL/"config/shell.example.json")
+        legacy=dict(config["apps"][0], name=" нАлАшТуВаНнЯ ", app_id="legacy-settings")
+        config["apps"].insert(1,legacy)
+        config["dock"]["apps"].append(legacy)
+        result=external_settings(config)
+        self.assertEqual(result["apps"],[config["apps"][0],config["apps"][2]])
+        self.assertEqual(result["dock"]["apps"],config["dock"]["apps"][:-1])
+
+    def test_user_dock_discards_saved_settings_pins(self):
+        config=load_config(SHELL/"config/shell.example.json")
+        app=config["apps"][0]
+        reserved=["sklo-settings","design-Налаштування"]
+        config["apps"].extend(dict(app,app_id=app_id) for app_id in reserved)
+        installed=installed_settings(external_settings(config),which=lambda command: command)
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"user.json"
+            path.write_text(json.dumps({"pinned":[reserved[0],app["app_id"],reserved[1]]}))
+            path.chmod(0o600)
+            dock=UserDock(installed,path,log=self.fail)
+            self.assertEqual(dock.pins,[app["app_id"]])
+            self.assertEqual(dock.effective()["dock"]["apps"],[config["dock"]["apps"][0]])
 
     def test_normal_apps_and_gear_art_remain(self):
         config=load_config(SHELL/"config/shell.example.json")

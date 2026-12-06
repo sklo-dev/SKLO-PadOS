@@ -12,7 +12,7 @@ Item {
     // Legacy fixture/config entry is replaced, not executed. The built-in
     // tile exists even when no external commands are installed.
     readonly property var appTiles: settings.apps.filter(a =>
-        a.name !== "Налаштування" && a.app_id !== "sklo-settings" &&
+        a.name.trim().toLowerCase() !== "налаштування" && a.app_id !== "sklo-settings" &&
         a.app_id !== "design-Налаштування").concat([
             {name: "Налаштування", color: "#56636D", icon: "gear", app_id: "sklo-settings"}
         ])
