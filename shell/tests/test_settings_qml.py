@@ -131,6 +131,26 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
     def back():
         QTest.keyClick(view,Qt.Key.Key_Back)
         QTest.qWait(40)
+    def center_y(item):
+        return item.mapToItem(root,QPointF(0,item.height()/2)).y()
+    def check_root_alignment():
+        expectations={
+            "airplane": ("Авіарежим", True, False),
+            "wifi": ("Wi-Fi", True, True),
+            "bluetooth": ("Bluetooth", True, True),
+            "power": ("Живлення", False, True),
+            "volume": ("Гучність", False, True),
+            "status": ("Смуга стану", False, True),
+        }
+        for key,(title,has_switch,has_indicator) in expectations.items():
+            row=one("settingRow-"+key)
+            label=one("settingLabel-"+key)
+            indicator=one("settingIndicator-"+key)
+            assert row.height()>=44 and label.property("text")==title
+            assert indicator.property("text")==("›" if has_indicator else "")
+            assert bool(named("settingSwitch-"+key))==has_switch
+            for item in (label,indicator,*named("settingSwitch-"+key)):
+                assert abs(center_y(item)-center_y(row))<0.6,(key,item.objectName(),center_y(item),center_y(row))
     def commands():
         return [c for c in calls if c[0]=="fixture-power" and c[1] in ("power","reboot-kernel")]
     def abandon_queued_pair(button):
@@ -154,16 +174,30 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
     try:
         page("root")
         assert (bus.starts,bus.stops)==(1,0)
-        for key in ("airplane","wifi","bluetooth","power"):
-            row=one("settingRow-"+key)
-            assert row.height()>=44
+        check_root_alignment()
+        view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+        view.resize(1200,1100)
+        wait(lambda:root.width()==1200)
+        check_root_alignment()
+        view.resize(768,1024)
+        wait(lambda:root.width()==768)
         tap("settingToggle-airplane")
         ready()
         assert ("airplane",True) in calls
+        rows={key:one("settingRow-"+key) for key in ("airplane","wifi","bluetooth","power","volume","status")}
+        changes=[]
+        for key,row in rows.items():
+            row.specChanged.connect(lambda key=key: changes.append(key))
+        switch_colors={key:one("settingSwitch-"+key).property("color") for key in ("airplane","wifi","bluetooth")}
         tap("settingToggle-wifi")
         ready()
         assert ("radio","wlan",False) in calls
         assert one("settingsPanel").property("page")=="root"
+        assert changes==["wifi"],changes
+        assert all(one("settingRow-"+key) is row for key,row in rows.items())
+        for key,color in switch_colors.items():
+            assert (one("settingSwitch-"+key).property("color")!=color)==(key=="wifi")
+        check_root_alignment()
         tap("settingToggle-wifi")
         ready()
         assert ("radio","wlan",True) in calls

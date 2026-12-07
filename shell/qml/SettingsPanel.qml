@@ -19,7 +19,6 @@ FocusScope {
         power:{available:false,mode:"",kernel:"",kernels:[]}
     })
     readonly property var snapshot: controller ? controller.data : emptyData
-    property var visibleGroups: []
     readonly property bool busy: controller ? controller.busy : false
     readonly property var dialog: controller ? controller.dialog : ({})
     readonly property bool modal: !!dialog.source
@@ -129,7 +128,7 @@ FocusScope {
             const icons=controller ? controller.icons : ({volume:true,bluetooth:true,wifi:true,percent:true})
             return [group([{id:"volume",label:"Гучність"},{id:"bluetooth",label:"Bluetooth"},
                            {id:"wifi",label:"Wi-Fi"},{id:"percent",label:"Відсоток батареї"}].map(
-                n=>({id:n.id,label:n.label,toggle:icons[n.id],toggleEnabled:!!controller && !controller.iconsPending})))]
+                n=>({id:n.id,label:n.label,toggle:icons[n.id],toggleEnabled:!!controller})))]
         }
         if (page==="power") return [group([
             {id:"battery",label:"Акумулятор",action:"page",target:"battery",chevron:true},
@@ -150,15 +149,7 @@ FocusScope {
             group([{id:"currentKernel",label:"Зараз: "+(p.kernel||"Невідомо")}])]
         return []
     }
-    function updateGroups() {
-        const next = groupsForPage()
-        if (JSON.stringify(visibleGroups) !== JSON.stringify(next)) visibleGroups = next
-    }
-    onSnapshotChanged: updateGroups()
-    Connections { target: panel.controller; function onDesktopChanged() { panel.updateGroups() } }
-    onPageChanged: updateGroups()
     Component.onCompleted: {
-        updateGroups()
         if (controller) controller.openPage(page)
         panel.forceActiveFocus()
     }
@@ -219,8 +210,9 @@ FocusScope {
         id: listComponent
             SettingsList {
                 theme: panel.theme; typeface: panel.typeface
-                groups: panel.visibleGroups
-                busy: panel.busy || panel.modal
+                groups: panel.groupsForPage()
+                busy: panel.busy || panel.modal ||
+                      (panel.page === "status" && !!panel.controller && panel.controller.iconsPending)
                 onActivated: function(entry) { panel.action(entry) }
                 onToggled: function(entry,value) { panel.toggle(entry,value) }
                 onExtraActivated: function(entry) { panel.extra(entry) }
