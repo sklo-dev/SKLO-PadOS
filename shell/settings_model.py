@@ -334,7 +334,7 @@ class SettingsModel(QObject):
         error=""
         try:result["radio"]=self.radio.snapshot()
         except (OSError,RadioError):
-            result["radio"]=deepcopy(EMPTY["radio"])
+            result["radio"]=None
             error="Стан радіомодулів недоступний"
         try:
             if page=="wifi":
@@ -458,8 +458,12 @@ class SettingsModel(QObject):
             values,error=future.result()
             if "desktopVolume" in values:
                 self._volume_sample(values.pop("desktopVolume"),False)
+            radio_read="radio" in values
+            if radio_read and values["radio"] is None:
+                # A failed read cannot confirm that any radio turned off.
+                values.pop("radio")
             self._update_data(values)
-            if "radio" in values and kind=="action":self.radioChanged.emit()
+            if radio_read and kind=="action":self.radioChanged.emit()
         except (RadioError,PowerError,BusError) as exc:
             error=str(exc)
         except Exception:

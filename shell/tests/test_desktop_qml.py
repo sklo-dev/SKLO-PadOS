@@ -334,7 +334,7 @@ with tempfile.TemporaryDirectory() as tmp:
         check_power_backdrop()
         assert not dock.isEnabled()
         assert one("powerMenu").parentItem().z()>dock.z()
-        assert one("powerTitle").property("font").pixelSize()>34
+        assert one("powerTitle").property("font").pixelSize()==36
         power_colors={"poweroff":("#b4232d","#ffffff"),"reboot":("#1754aa","#ffffff"),
                       "cancel":("#ffffff","#111827")}
         for tone in ("night","day"):
@@ -343,8 +343,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 button=one("powerMenu-"+action)
                 assert button.property("color").name()==fill_color
                 assert button.property("textColor").name()==text_color
+                assert button.height()==94
                 assert any(item.property("text")==button.property("label") and
-                           item.property("font").pixelSize()==20 for item in items(button))
+                           item.property("font").pixelSize()==28 for item in items(button))
             check_power_backdrop()
         root.setProperty("live",live)
         assert controller.menuSelected==2

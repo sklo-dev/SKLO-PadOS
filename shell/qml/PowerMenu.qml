@@ -36,9 +36,9 @@ FocusScope {
                     required property var modelData
                     required property int index
                     objectName: "powerMenu-"+modelData.id
-                    width: parent.width; height: 82
+                    width: parent.width; height: 94
                     theme: menu.theme; typeface: menu.typeface; label: modelData.label
-                    metric: theme.typeScale.title3
+                    metric: theme.typeScale.title1
                     color: pressed ? Qt.darker(modelData.fill,1.18) : modelData.fill
                     textColor: modelData.ink
                     enabled: !menu.controller.menuRunning
@@ -54,7 +54,7 @@ FocusScope {
             }
         }
         SettingText {
-            x: 24; y: 420; width: 512; height: 52
+            x: 24; y: 448; width: 512; height: 44
             theme: menu.theme; typeface: menu.typeface; color: "#D1D5DB"
             horizontalAlignment: Text.AlignHCenter; text: menu.controller.menuError
         }
