@@ -151,11 +151,11 @@ class Launcher:
             return False, None
         return True, next(windows(tree, app_id), None)
 
-    def keyboard(self):
+    def keyboard(self, visible=True):
         try:
             result = self.run(["dbus-send", "--session", "--print-reply", "--reply-timeout=2000",
                                "--dest=sm.puri.OSK0", "/sm/puri/OSK0",
-                               "sm.puri.OSK0.SetVisible", "boolean:true"],
+                               "sm.puri.OSK0.SetVisible", "boolean:true" if visible else "boolean:false"],
                               capture_output=True, text=True, timeout=3, check=False)
             if result.returncode:
                 raise ValueError
@@ -244,6 +244,7 @@ class Launcher:
             was_open = self.power_menu_active
             self.power_menu_active = True
             self.foreground_until.clear()
+            self.keyboard(False)
             tree = self.checked_tree()
             workspace = focused_workspace(tree)
             name = workspace.get("name") if workspace is not None else None

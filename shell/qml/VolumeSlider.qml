@@ -7,6 +7,7 @@ Item {
     required property string typeface
     property int level: -1
     property bool readOnly: false
+    property bool animateLevel: false
     property int preview: 0
     readonly property int shownLevel: hit.pressed ? preview : Math.max(0,level)
     signal committed(int value)
@@ -27,15 +28,21 @@ Item {
             x: 14; y: 20; width: parent.width-28; height: 8; radius: 4
             color: control.theme.colorFor("line")
             Rectangle {
-                width: control.shownLevel/16*parent.width; height: parent.height; radius: 4
+                width: thumb.x; height: parent.height; radius: 4
                 color: control.theme.colorFor("accent")
             }
         }
         Rectangle {
+            id: thumb
+            objectName: "volumeThumb"
             x: control.shownLevel/16*(parent.width-width); y: 10
             width: 28; height: 28; radius: 14
             color: control.theme.colorFor("primary")
             border.width: 1; border.color: control.theme.colorFor("line")
+            Behavior on x {
+                enabled: control.animateLevel
+                NumberAnimation { duration: 120; easing.type: Easing.OutQuad }
+            }
         }
         MouseArea {
             id: hit

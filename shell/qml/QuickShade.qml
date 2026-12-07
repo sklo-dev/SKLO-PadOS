@@ -37,47 +37,42 @@ FocusScope {
             theme: shade.theme; typeface: shade.typeface
             label: "Закрити"; onClicked: shade.closeRequested()
         }
-        Rectangle {
-            x: 24; y: 90; width: 672; height: 168; radius: 16
-            color: shade.theme.colorFor("card")
-            Column {
-                anchors.fill: parent
-                Repeater {
-                    model: [{id:"wifi",label:"Wi-Fi"},{id:"bluetooth",label:"Bluetooth"},{id:"airplane",label:"Авіарежим"}]
-                    SettingRow {
-                        required property var modelData
-                        required property int index
-                        theme: shade.theme; typeface: shade.typeface
-                        busy: !shade.controller || shade.controller.busy || !!shade.controller.dialog.source
-                        spec: ({id:"quick-"+modelData.id,label:modelData.label,toggle:!!shade.radio[modelData.id],
-                            toggleEnabled:!!shade.radio[modelData.id+"Available"] && !shade.radio[modelData.id+"Hard"]})
-                        divider: index<2
-                        onToggled: function(entry,value) { if(shade.controller)shade.controller.radioToggle(modelData.id,value) }
-                    }
+        Row {
+            x: 24; y: 90; width: 672; spacing: 16
+            Repeater {
+                model: [{id:"wifi",label:"Wi-Fi"},{id:"bluetooth",label:"Bluetooth"}]
+                SettingButton {
+                    required property var modelData
+                    readonly property bool radioOn: !!shade.radio[modelData.id]
+                    objectName: "shadeTile-"+modelData.id
+                    width: (parent.width-parent.spacing)/2; height: 80; radius: 16
+                    theme: shade.theme; typeface: shade.typeface; label: modelData.label
+                    role: radioOn ? "backdrop" : "primary"
+                    color: theme.colorFor(radioOn ? "accent" : "card")
+                    border.width: 1; border.color: theme.colorFor(radioOn ? "accent" : "line")
+                    enabled: !!shade.controller && !shade.controller.busy && !shade.controller.dialog.source &&
+                             !!shade.radio[modelData.id+"Available"] && !shade.radio[modelData.id+"Hard"]
+                    Accessible.role: Accessible.CheckBox
+                    Accessible.checked: radioOn
+                    onClicked: shade.controller.radioToggle(modelData.id,!radioOn)
                 }
             }
         }
-        VolumeSlider {
-            x: 24; y: 278; width: 672
-            theme: shade.theme; typeface: shade.typeface
-            level: shade.controller ? shade.controller.volume : -1
-            enabled: !!shade.controller && !shade.controller.busy && !shade.controller.dialog.source
-            onCommitted: function(value) { shade.controller.setVolume(value) }
-        }
         SettingText {
-            x: 24; y: 376; width: 672; height: 54
+            x: 24; y: 176; width: 672; height: 44
             theme: shade.theme; typeface: shade.typeface; role: "muted"
-            text: shade.controller ? shade.controller.desktopError || shade.controller.error : ""
+            text: shade.controller ? shade.controller.error : ""
         }
         SettingText {
-            x: 24; y: 450; width: 672; height: 44
+            x: 24; y: 228; width: 672; height: 44
             theme: shade.theme; typeface: shade.typeface
             metric: theme.typeScale.title2; text: "Сповіщення"
         }
         // Model placeholder: no source/notifications invented.
         property var notifications: []
         SettingText {
-            x: 24; y: 520; width: 672; height: 88
+            x: 24; y: 288; width: 672; height: 88
+            objectName: "shadeNotifications"
             theme: shade.theme; typeface: shade.typeface; role: "muted"
             horizontalAlignment: Text.AlignHCenter; text: "Немає сповіщень"
         }

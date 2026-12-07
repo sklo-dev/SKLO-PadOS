@@ -165,8 +165,7 @@ class DesignTests(unittest.TestCase):
         self.assertIn('font.pixelSize: Math.round(logicalSize)',label)
         self.assertNotIn('text: panel.live.clock',qml("Home"))
         self.assertIn("panel.live.date",qml("Home"))
-        self.assertIn('text: panel.live.clock; shown: panel.isApps',qml("StatusBar"))
-        self.assertIn('text: panel.live.clock; shown: !panel.isApps',qml("StatusBar"))
+        self.assertEqual(qml("StatusBar").count('text: panel.live.clock'),2)
         self.assertNotIn('objectName: "settingsGear"',qml("StatusBar"))
         for key in ("weather","today","projects","home.heading"):
             self.assertNotIn("panel.settings."+key,qml("Home"))
@@ -217,17 +216,18 @@ class DesignTests(unittest.TestCase):
         self.assertIn('visible: root.screenName === "home"', qml("Main"))
         self.assertNotIn("panel.live.clock", qml("Home"))
         status = qml("StatusBar")
-        for name, condition in (("statusClock", "panel.isApps"),
-                                ("homeClock", "!panel.isApps")):
+        for name, condition in (("statusClock", "panel.compactClock && !(panel.animateClock && clockMotion.running)"),
+                                ("homeClock", "!panel.compactClock || (panel.animateClock && clockMotion.running)")):
             marker = f'objectName: "{name}"'
             self.assertEqual(status.count(marker), 1)
             block = status.split(marker, 1)[1].split("\n    }", 1)[0]
             self.assertIn("anchorX: 384;", block)
-            self.assertIn("text: panel.live.clock; shown: " + condition, block)
+            self.assertIn("text: panel.live.clock", block)
+            self.assertIn("shown: " + condition, block)
             self.assertIn("centered: true", block)
         self.assertIn("clockTop: 17 + smallInk.tightBoundingRect.y", status)
         self.assertIn("baselineY: panel.clockTop - largeInk.tightBoundingRect.y", status)
-        self.assertIn('isApps: root.screenName !== "home"', qml("Main"))
+        self.assertIn('compactClock: root.presentedScreen !== "home"', qml("Main"))
 
     def test_dynamic_status_original_geometry(self):
         original = artwork("status-symbols")

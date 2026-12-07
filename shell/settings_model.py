@@ -59,6 +59,7 @@ class SettingsModel(QObject):
         self._volume=11 if fixture else -1
         self._icons=dict(DEFAULT_ICONS)
         self._popup=False
+        self._popup_start_volume=-1
         self._quick=False
         self._icons_pending=not fixture
         self._menu=PowerMenuState()
@@ -132,6 +133,8 @@ class SettingsModel(QObject):
     def icons(self):return self._icons
     @Property(bool,notify=desktopChanged)
     def popup(self):return self._popup
+    @Property(int,notify=desktopChanged)
+    def popupStartVolume(self):return self._popup_start_volume
     @Property(bool,notify=desktopChanged)
     def iconsPending(self):return self._icons_pending
     @Property(str,notify=desktopChanged)
@@ -153,6 +156,8 @@ class SettingsModel(QObject):
         if value==self._volume:return
         old,self._volume=self._volume,value
         if external and not self._volume_job and old>=0 and value>=0:
+            if not self._popup:
+                self._popup_start_volume=old
             self._popup=True
             self._popup_timer.start()
         self.desktopChanged.emit()

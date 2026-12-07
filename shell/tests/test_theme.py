@@ -105,13 +105,22 @@ class ThemeTests(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('ресурс не готовий',result.stderr)
 
-    def test_no_qml_animations(self):
+    def test_only_bounded_desktop_animations_and_wait_indicator(self):
+        allowed = {"Apps.qml": [("opacity", 200), ("scale", 200)],
+                   "StatusBar.qml": [("scale", 200)], "VolumeSlider.qml": [("x", 150)]}
         for path in (SHELL/'qml').rglob('*.qml'):
-            matches = re.findall(r'\b(?:Behavior|\w*Animation|\w*Animator|Transition)\b', path.read_text())
-            if path == SHELL / "qml" / "WaitIndicator.qml":
+            source = path.read_text()
+            matches = re.findall(r'\b(?:Behavior|\w*Animation|\w*Animator|Transition)\b', source)
+            if path.name == "WaitIndicator.qml":
                 self.assertEqual(matches, ["RotationAnimation", "Animation"])
             else:
-                self.assertEqual(matches, [], str(path))
+                expected = allowed.get(path.name, [])
+                self.assertEqual(matches, ["Behavior", "NumberAnimation"] * len(expected), path.name)
+                actual = re.findall(r'Behavior on (\w+)\s*\{[^}]*NumberAnimation\s*\{[^}]*duration:\s*(\d+)', source)
+                self.assertEqual([name for name, _ in actual], [name for name, _ in expected], path.name)
+                for (_, duration), (_, maximum) in zip(actual, expected):
+                    self.assertLessEqual(int(duration), maximum, path.name)
+                self.assertNotRegex(source, r'layer\.enabled|ShaderEffect')
 
     def test_background_gradients_are_static_curve_shapes_without_msaa(self):
         self.assertNotIn('Date.now', (SHELL/'qml/Theme.qml').read_text())

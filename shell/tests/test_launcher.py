@@ -134,6 +134,18 @@ class LauncherTests(unittest.TestCase):
         f.launcher.show_power_menu(False)
         self.assertEqual(f.commands, [])
 
+    def test_power_open_hides_osk_before_switching_and_close_does_not_show_it(self):
+        terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME, terminal_unfocused),
+                     workspace_tree(TERMINAL)])
+        f.launcher.show_power_menu(True)
+        f.launcher.show_power_menu(False)
+        hide = ["dbus-send", "--session", "--print-reply", "--reply-timeout=2000",
+                "--dest=sm.puri.OSK0", "/sm/puri/OSK0", "sm.puri.OSK0.SetVisible", "boolean:false"]
+        self.assertEqual(f.calls[0], hide)
+        self.assertEqual([argv for argv in f.calls if argv[0] == "dbus-send"], [hide])
+        self.assertEqual(f.commands, [SWITCH_HOME, SWITCH_TERMINAL])
+
     def test_power_menu_reopen_returns_home_without_replacing_saved_focus(self):
         files = workspace(FILES["name"], {"id": 51, "app_id": FILES["app_id"], "focused": True})
         f = Fixture([workspace_tree(TERMINAL), workspace_tree(files)])
@@ -168,7 +180,8 @@ class LauncherTests(unittest.TestCase):
             opened.result(1)
             for operation in (launch, repeat, focus, focus_window):
                 self.assertIs(operation.result(1), False)
-        self.assertEqual(f.calls, [["swaymsg", "-t", "get_tree"]])
+        self.assertEqual([(a[0], a[-1]) for a in f.calls],
+                         [("dbus-send", "boolean:false"), ("swaymsg", "get_tree")])
         self.assertFalse(launcher.foreground_until)
         f.spawn.assert_not_called()
 

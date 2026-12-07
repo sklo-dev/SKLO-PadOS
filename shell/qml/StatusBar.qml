@@ -8,7 +8,8 @@ Item {
     required property var theme
     required property var live
     required property real renderScale
-    property bool isApps: false
+    property bool compactClock: false
+    property bool animateClock: false
     readonly property real targetSize: theme.touchTarget
 
     property int volume: -1
@@ -41,8 +42,8 @@ Item {
         SvgLabel { anchorX: 22; baselineY: 17; metric: panel.theme.typeScale.footnote; weight: 600; centered: true; color: panel.theme.colorFor("status"); typeface: panel.settings.font; text: "?"; visible: panel.live.wifi.state === "unknown" }
     }
     Battery { showPercent: panel.icons.percent; x: 656; y: 0; dataState: panel.live.battery; theme: panel.theme; typeface: panel.settings.font; renderScale: panel.renderScale }
-    // One clock source and shared optical top. The two presentations are
-    // mutually exclusive; no animation, and no separate clock in Home.
+    // Both endpoints share the optical top. Scale the large glyphs around
+    // that point during the transition, then use the native small face.
     readonly property string clockReference: "00:00"
     TextMetrics {
         id: smallInk
@@ -61,18 +62,34 @@ Item {
         anchorX: 384; baselineY: 17; metric: panel.theme.typeScale.subheadline
         weight: 600; centered: true
         color: panel.theme.colorFor("primary"); typeface: panel.settings.font
-        text: panel.live.clock; shown: panel.isApps
+        text: panel.live.clock
+        shown: panel.compactClock && !(panel.animateClock && clockMotion.running)
     }
-    SvgLabel {
-        id: largeClock
-        objectName: "homeClock"
-        anchorX: 384; baselineY: panel.clockTop - largeInk.tightBoundingRect.y
-        metric: panel.theme.typeScale.largeTitle
-        logicalSize: 96; rowHeight: 116; weight: 800; tracking: -5.52
-        centered: true; color: panel.theme.colorFor("primary")
-        typeface: panel.settings.font; text: panel.live.clock; shown: !panel.isApps
-        // Fixed baseline from the "00:00" reference: round digits may overshoot
-        // flat ones by about 1 pt (normal type overshoot); nothing is rescaled.
+    Item {
+        id: clockTransform
+        objectName: "clockTransform"
+        width: panel.width
+        y: panel.clockTop * (1 - scale)
+        transformOrigin: Item.Top
+        scale: panel.compactClock ? smallInk.tightBoundingRect.height /
+                                    Math.max(1, largeInk.tightBoundingRect.height) : 1
+        Behavior on scale {
+            enabled: panel.animateClock
+            NumberAnimation {
+                id: clockMotion
+                duration: 180; easing.type: Easing.InOutQuad
+            }
+        }
+        SvgLabel {
+            id: largeClock
+            objectName: "homeClock"
+            anchorX: 384; baselineY: panel.clockTop - largeInk.tightBoundingRect.y
+            metric: panel.theme.typeScale.largeTitle
+            logicalSize: 96; rowHeight: 116; weight: 800; tracking: -5.52
+            centered: true; color: panel.theme.colorFor("primary")
+            typeface: panel.settings.font; text: panel.live.clock
+            shown: !panel.compactClock || (panel.animateClock && clockMotion.running)
+        }
     }
     MouseArea {
         objectName: "statusGestureTarget"

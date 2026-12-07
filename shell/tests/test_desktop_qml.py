@@ -7,6 +7,7 @@ SCRIPT=r'''
 import json,os,sys,tempfile,threading,time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from PySide6.QtCore import QPointF,QPoint,QUrl,Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickView
@@ -92,8 +93,12 @@ with tempfile.TemporaryDirectory() as tmp:
     controller=SettingsModel(view,radio=radio,bus=bus,power=PowerModel(str(helper)),
                              read_volume=lambda:int(volume.read_text()))
     sway=Sway()
+    osk_calls=[]
+    def fake_run(argv,**kwargs):
+        osk_calls.append(argv)
+        return SimpleNamespace(returncode=0)
     launch_worker=ThreadPoolExecutor(max_workers=1)
-    observer=WindowObserver(Launcher(ipc_request=sway.request),launch_worker,None,None,view)
+    observer=WindowObserver(Launcher(run=fake_run,ipc_request=sway.request),launch_worker,None,None,view)
     controller.menuWorkspaceRequested.connect(observer.show_power_menu)
     controller.iconsSaved(DEFAULT_ICONS,"")
     def sample(level,seq=None,kind=None):
@@ -150,10 +155,20 @@ with tempfile.TemporaryDirectory() as tmp:
         sample(0)
         assert art("status-muted") and not art("status-sound")
         wait(lambda:bool(named("volumePopup")))
-        assert not one("volumePopup").isEnabled()
+        popup=one("volumePopup")
+        status=one("statusGestureTarget")
+        assert popup.x()>=one("statusSoundTarget").x() and popup.x()+popup.width()<root.width()
+        assert status.height()<popup.y()<status.height()+24
+        assert not popup.isEnabled()
+        thumb=one("volumeThumb")
+        assert thumb.x()>0,"the first change should animate from the previous level"
+        wait(lambda:thumb.x()==0)
         QTest.qWait(1000)
         sample(11)
-        QTest.qWait(800)
+        target_x=11/16*(thumb.parentItem().width()-thumb.width())
+        assert thumb.x()<target_x
+        wait(lambda:thumb.x()==target_x)
+        QTest.qWait(650)
         assert named("volumePopup"),"last change did not extend popup"
         wait(lambda:not named("volumePopup"),1.0)
         # Both opening gestures and all three closing routes.
@@ -161,16 +176,35 @@ with tempfile.TemporaryDirectory() as tmp:
         assert named("quickShade")
         wait(lambda:controller.data["radio"]["wifi"])
         shade_executor=controller._executor
-        for name in ("wifi","bluetooth","airplane"):
-            item=one("settingToggle-quick-"+name)
+        shade=one("quickShade")
+        assert not any(item.objectName().startswith("settingToggle-") or
+                       item.objectName() in ("volumeSlider","shadeTile-airplane") or
+                       item.property("text")=="Авіарежим" for item in items(shade))
+        assert one("shadeNotifications").property("text")=="Немає сповіщень"
+        for name in ("wifi","bluetooth"):
+            item=one("shadeTile-"+name)
             assert item.width()>=44 and item.height()>=44
-        tap("settingToggle-quick-wifi")
+            assert item.property("radioOn")
+        wifi_tile=one("shadeTile-wifi")
+        wifi_on_color=wifi_tile.property("color")
+        tap("shadeTile-wifi")
         wait(lambda:("wlan",False) in radio.calls and not controller.busy)
         assert not controller.data["radio"]["wifi"]
-        tap("settingToggle-quick-bluetooth")
+        assert not wifi_tile.property("radioOn") and wifi_tile.property("color")!=wifi_on_color
+        volume.write_text("8")
+        sample(8)
+        popup=one("volumePopup")
+        bt_tile=one("shadeTile-bluetooth")
+        center=bt_tile.mapToItem(root,QPointF(bt_tile.width()/2,bt_tile.height()/2))
+        local=popup.mapFromItem(root,center)
+        assert 0<local.x()<popup.width() and 0<local.y()<popup.height()
+        touch=QTest.createTouchDevice()
+        point=QPoint(round(center.x()),round(center.y()))
+        QTest.touchEvent(view,touch).press(0,point,view).commit()
+        QTest.qWait(20)
+        QTest.touchEvent(view,touch).release(0,point,view).commit()
         wait(lambda:("bluetooth",False) in radio.calls and not controller.busy)
-        tap("settingToggle-quick-airplane")
-        wait(lambda:("airplane",True) in radio.calls and not controller.busy)
+        assert not bt_tile.property("radioOn") and commands()==[]
         assert controller._executor is shade_executor
         for page in ("root","volume","root"):
             controller.openPage(page)
@@ -179,34 +213,13 @@ with tempfile.TemporaryDirectory() as tmp:
         wait(lambda:not controller.busy)
         assert controller._executor is shade_executor and bus.unwatched==0
         assert bus.callback is not None and controller._fallback.isActive()
-        slider=one("volumeSlider")
-        volume.write_text("8")
-        sample(8)
-        wait(lambda:slider.parentItem().property("level")==8)
-        assert commands()==[]
-        assert named("volumePopup")
-        touch=QTest.createTouchDevice()
-        QTest.touchEvent(view,touch).press(0,QPoint(380,830),view).commit()
-        QTest.qWait(20)
-        QTest.touchEvent(view,touch).release(0,QPoint(380,830),view).commit()
-        QTest.qWait(60)
-        assert not named("quickShade"),"volume popup intercepted the click outside the shade"
+        tap_point(760,850)
+        assert not named("quickShade")
         wait(lambda:controller._executor is None)
         assert bus.callback is None and not controller._fallback.isActive()
         wait(lambda:not named("volumePopup"))
         tap_point(700,20)
         wait(lambda:bool(named("quickShade")))
-        slider=one("volumeSlider")
-        assert slider.height()>=44
-        tap("volumeSlider",slider.width()-5)
-        wait(lambda:controller.volume==16 and not controller.busy)
-        assert commands()==[["volume","16"]]
-        fail.touch()
-        tap("volumeSlider",3)
-        wait(lambda:not controller.busy and bool(controller.desktopError))
-        assert controller.volume==16 and volume.read_text()=="16"
-        assert commands()[-1]==["volume","0"]
-        fail.unlink()
         swipe(384,740,384,600)
         assert not named("quickShade")
         swipe(700,20,700,160)
@@ -221,6 +234,17 @@ with tempfile.TemporaryDirectory() as tmp:
         tap("settingRow-volume",80)
         wait(lambda:named("volumeSlider") and not controller.busy)
         assert not controller.desktopError
+        slider=one("volumeSlider")
+        assert slider.height()>=44
+        tap("volumeSlider",slider.width()-5)
+        wait(lambda:controller.volume==16 and not controller.busy)
+        assert commands()==[["volume","16"]]
+        fail.touch()
+        tap("volumeSlider",3)
+        wait(lambda:not controller.busy and bool(controller.desktopError))
+        assert controller.volume==16 and volume.read_text()=="16"
+        assert commands()[-1]==["volume","0"]
+        fail.unlink()
         gesture=one("statusGestureTarget")
         for name in ("settingsBack","settingsClose"):
             button=one(name)
@@ -263,8 +287,16 @@ with tempfile.TemporaryDirectory() as tmp:
         sample(0,7,"open");assert not named("powerMenu")
         sample(0,11,"confirm");assert not named("powerMenu")
         sway.workspace,sway.focus="Термінал",42
+        launch_worker.submit(lambda:None).result(2)
+        osk_calls.clear()
         sample(0,12,"open");wait(lambda:bool(named("powerMenu")))
         wait(lambda:sway.workspace=="дім")
+        assert len(osk_calls)==1
+        assert osk_calls[0][-2:]==["sm.puri.OSK0.SetVisible","boolean:false"]
+        dock=one("shellDock")
+        dimmed_opacity=dock.opacity()
+        assert 0<dimmed_opacity<1 and not dock.isEnabled()
+        assert one("powerMenu").parentItem().z()>dock.z()
         assert controller.menuSelected==2
         sample(0,13,"up");assert controller.menuSelected==1
         sample(0,13,"up");assert controller.menuSelected==1
@@ -272,6 +304,7 @@ with tempfile.TemporaryDirectory() as tmp:
         sample(0,15,"close");assert not controller.menuOpen
         wait(lambda:sway.workspace=="Термінал" and sway.focus==42)
         assert commands()==before
+        assert len(osk_calls)==1 and dock.isEnabled() and dock.opacity()==1
         sample(0,16,"open");wait(lambda:bool(named("powerMenu")))
         wait(lambda:sway.workspace=="дім")
         tap("powerMenu-cancel")
@@ -281,6 +314,7 @@ with tempfile.TemporaryDirectory() as tmp:
             '[con_id=42] focus']*2
 
         root.setProperty("screenName","apps")
+        wait(lambda:bool(named("appTile")))
         apps_tiles=named("appTile")
         assert apps_tiles and all(tile.isEnabled() for tile in apps_tiles)
         tap_point(700,20)
@@ -290,6 +324,9 @@ with tempfile.TemporaryDirectory() as tmp:
         sample(0,17,"open")
         wait(lambda:sway.workspace=="дім")
         assert not one("dockMenuTile").isEnabled()
+        assert dock.opacity()==dimmed_opacity
+        tap("dockToggle")
+        assert root.property("screenName")=="apps" and controller.menuOpen
         assert all(not tile.isEnabled() for tile in apps_tiles)
         # Another workspace takes focus while the overlay is open.
         sway.workspace,sway.focus="Термінал",43
@@ -327,7 +364,7 @@ with tempfile.TemporaryDirectory() as tmp:
         wait(lambda:sway.focus==42)
         tap_point(700,20)
         radio.release=threading.Event()
-        tap("settingToggle-quick-wifi")
+        tap("shadeTile-wifi")
         wait(lambda:radio.entered.is_set() and controller.busy)
         sample(0,24,"open")
         original=one("powerMenu")

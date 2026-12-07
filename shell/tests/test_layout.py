@@ -67,6 +67,9 @@ def screen(name):
     for label in items(root):
         if label.metaObject().indexOfProperty("shown") >= 0:
             assert label.property("opacity")==int(label.property("shown"))
+    wait_until(lambda: named("appsPanel")[0].opacity()==(1 if name=="apps" else 0)
+               and named("homeClock")[0].isVisible()==(name=="home")
+               and named("statusClock")[0].isVisible()==(name!="home"))
     wait_ready()
 
 def wait_until(predicate):
@@ -163,10 +166,24 @@ print("PASS clock ink clears status icons for all 1440 times; widest",widest,clo
       "extreme edges",min(left for left,right in clock_spans.values()),
       max(right for left,right in clock_spans.values()))
 assert root.setProperty("live",live)
+apps=named("appsPanel")[0]
+clock_transform=named("clockTransform")[0]
+assert root.setProperty("screenName","apps")
+QTest.qWait(45)
+assert 0<apps.opacity()<1 and 0.98<apps.scale()<1
+assert 0<clock_transform.scale()<1 and large.isVisible() and not small.isVisible()
 screen("apps")
 assert small.isVisible() and not large.isVisible()
+small_scale=clock_transform.scale()
+assert root.setProperty("screenName","home")
+QTest.qWait(45)
+assert 0<apps.opacity()<1 and not apps.isEnabled()
+assert small_scale<clock_transform.scale()<1 and large.isVisible() and not small.isVisible()
+screen("home")
+screen("apps")
 screen("settings")
 assert small.isVisible() and not large.isVisible()
+assert apps.opacity()==0
 screen("home")
 assert not small.isVisible() and large.isVisible()
 

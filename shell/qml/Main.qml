@@ -15,6 +15,16 @@ Item {
     property var dockModel: ({items: settings.dock.apps, pinnedCount: settings.dock.apps.length, hasExtra: false})
     property string screenName: "home"
     property string returnScreen: "home"
+    property string presentedScreen: ""
+    property bool animateDesktop: false
+    onScreenNameChanged: presentScreen()
+    Component.onCompleted: presentScreen()
+    function presentScreen() {
+        if (presentedScreen === screenName) return
+        animateDesktop = (presentedScreen === "home" && screenName === "apps") ||
+                         (presentedScreen === "apps" && screenName === "home")
+        presentedScreen = screenName
+    }
     property var settingsModel: null
     property bool shadeOpen: false
     onShadeOpenChanged: if (settingsModel) settingsModel.quickOpen(shadeOpen)
@@ -80,8 +90,10 @@ Item {
             settings: root.settings
             theme: shellTheme
             renderScale: root.rasterScale
-            visible: root.screenName === "apps"
-            enabled: !root.shadeOpen && !powerMenuLoader.active
+            opened: root.presentedScreen === "apps"
+            animate: root.animateDesktop
+            visible: !settingsLoader.active && opacity > 0
+            enabled: opened && !root.shadeOpen && !powerMenuLoader.active
             onLaunchRequested: function(appId) { root.launchRequested(appId) }
             onSettingsRequested: root.showSettings()
         }
@@ -104,7 +116,9 @@ Item {
         }
         StatusBar {
             settings: root.settings; renderScale: root.rasterScale; theme: shellTheme
-            live: root.live; isApps: root.screenName !== "home"
+            live: root.live; compactClock: root.presentedScreen !== "home"
+            animateClock: root.animateDesktop
+            enabled: !powerMenuLoader.active
             volume: root.settingsModel ? root.settingsModel.volume : (root.live.volume === undefined ? -1 : root.live.volume)
             icons: root.settingsModel ? root.settingsModel.icons : ({volume:true,bluetooth:true,wifi:true,percent:true})
             onShadeRequested: {
@@ -115,7 +129,9 @@ Item {
         }
         Dock {
             id: dock
+            objectName: "shellDock"
             enabled: !powerMenuLoader.active
+            opacity: powerMenuLoader.active ? 0.35 : 1
             settings: root.settings
             model: root.dockModel
             requesting: root.requesting
@@ -157,17 +173,25 @@ Item {
         Loader {
             objectName: "volumePopup"
             enabled: false
-            x: 194; y: 760; width: 380; height: 116
+            anchors.right: parent.right
+            anchors.rightMargin: shellTheme.screenMargin
+            y: shellTheme.touchTarget + 8
+            width: 216; height: 104
             active: root.settingsModel ? root.settingsModel.popup : false
             visible: active
+            onLoaded: item.level = Qt.binding(() => root.settingsModel.volume)
             sourceComponent: Component {
                 Rectangle {
+                    property alias level: popupSlider.level
                     radius: 26; color: shellTheme.colorFor("card")
                     border.width: 1; border.color: shellTheme.colorFor("line")
                     VolumeSlider {
-                        anchors.fill: parent; anchors.margins: 16
-                        theme: shellTheme; typeface: root.settings.font; level: root.settingsModel.volume
+                        id: popupSlider
+                        anchors.fill: parent; anchors.margins: 12
+                        theme: shellTheme; typeface: root.settings.font
+                        level: root.settingsModel.popupStartVolume
                         readOnly: true
+                        animateLevel: true
                     }
                 }
             }

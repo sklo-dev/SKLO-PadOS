@@ -3,10 +3,23 @@ import QtQuick
 
 Item {
     id: panel
+    objectName: "appsPanel"
     width: 768; height: 1024
     required property var settings
     required property var theme
     required property real renderScale
+    property bool opened: false
+    property bool animate: false
+    opacity: opened ? 1 : 0
+    scale: opened ? 1 : 0.98
+    Behavior on opacity {
+        enabled: panel.animate
+        NumberAnimation { duration: 160; easing.type: Easing.OutQuad }
+    }
+    Behavior on scale {
+        enabled: panel.animate
+        NumberAnimation { duration: 160; easing.type: Easing.OutQuad }
+    }
     signal launchRequested(string appId)
     signal settingsRequested()
     // Legacy fixture/config entry is replaced, not executed. The built-in
