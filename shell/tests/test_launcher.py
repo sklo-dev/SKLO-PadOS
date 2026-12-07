@@ -133,8 +133,10 @@ class LauncherTests(unittest.TestCase):
         self.assertIsNone(f.launcher.power_menu_return)
         f.launcher.show_power_menu(False)
         self.assertEqual(f.commands, [])
+        self.assertEqual([(a[0], a[-1]) for a in f.calls],
+                         [("swaymsg", "get_tree"), ("dbus-send", "boolean:false")])
 
-    def test_power_open_hides_osk_before_switching_and_close_does_not_show_it(self):
+    def test_power_open_switches_home_before_hiding_osk_and_close_does_not_show_it(self):
         terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
         f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME, terminal_unfocused),
                      workspace_tree(TERMINAL)])
@@ -142,9 +144,32 @@ class LauncherTests(unittest.TestCase):
         f.launcher.show_power_menu(False)
         hide = ["dbus-send", "--session", "--print-reply", "--reply-timeout=2000",
                 "--dest=sm.puri.OSK0", "/sm/puri/OSK0", "sm.puri.OSK0.SetVisible", "boolean:false"]
-        self.assertEqual(f.calls[0], hide)
+        self.assertEqual(f.calls[:3], [["swaymsg", "-t", "get_tree"],
+                                       ["swaymsg", "--", SWITCH_HOME], hide])
         self.assertEqual([argv for argv in f.calls if argv[0] == "dbus-send"], [hide])
         self.assertEqual(f.commands, [SWITCH_HOME, SWITCH_TERMINAL])
+
+    def test_external_home_focus_hides_osk_once_and_ignores_stale_event(self):
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME)])
+        launcher = f.launcher
+        launcher.workspace_focus_changed("дім")  # Sway has already returned to the application.
+        self.assertEqual(f.calls, [["swaymsg", "-t", "get_tree"]])
+        launcher.workspace_focus_changed(TERM["name"])
+        launcher.workspace_focus_changed("дім")  # Four-finger swipe in the compositor.
+        launcher.workspace_focus_changed("дім")
+        launcher.return_home(workspace_tree(HOME))  # Regular observation of the same workspace.
+        self.assertEqual([(a[0], a[-1]) for a in f.calls],
+                         [("swaymsg", "get_tree"), ("swaymsg", "get_tree"), ("dbus-send", "boolean:false")])
+
+    def test_poll_hides_osk_when_sway_already_returned_home_after_close(self):
+        from dock_model import RunningOrder
+
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME)])
+        order = RunningOrder([TERM["app_id"]])
+        for _ in range(3):
+            f.launcher.observe(order)
+        self.assertFalse(f.commands)
+        self.assertEqual([a[-1] for a in f.calls if a[0] == "dbus-send"], ["boolean:false"])
 
     def test_power_menu_reopen_returns_home_without_replacing_saved_focus(self):
         files = workspace(FILES["name"], {"id": 51, "app_id": FILES["app_id"], "focused": True})
@@ -181,7 +206,7 @@ class LauncherTests(unittest.TestCase):
             for operation in (launch, repeat, focus, focus_window):
                 self.assertIs(operation.result(1), False)
         self.assertEqual([(a[0], a[-1]) for a in f.calls],
-                         [("dbus-send", "boolean:false"), ("swaymsg", "get_tree")])
+                         [("swaymsg", "get_tree"), ("dbus-send", "boolean:false")])
         self.assertFalse(launcher.foreground_until)
         f.spawn.assert_not_called()
 

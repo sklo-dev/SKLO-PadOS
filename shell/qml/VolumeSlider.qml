@@ -6,8 +6,6 @@ Item {
     required property var theme
     required property string typeface
     property int level: -1
-    property bool readOnly: false
-    property bool animateLevel: false
     property int preview: 0
     readonly property int shownLevel: hit.pressed ? preview : Math.max(0,level)
     signal committed(int value)
@@ -22,8 +20,8 @@ Item {
     Item {
         x: 0; y: 32; width: parent.width; height: 48
         objectName: "volumeSlider"
-        activeFocusOnTab: enabled && !control.readOnly
-        enabled: control.enabled && !control.readOnly && control.level >= 0
+        activeFocusOnTab: enabled
+        enabled: control.enabled && control.level >= 0
         Rectangle {
             x: 14; y: 20; width: parent.width-28; height: 8; radius: 4
             color: control.theme.colorFor("line")
@@ -34,15 +32,10 @@ Item {
         }
         Rectangle {
             id: thumb
-            objectName: "volumeThumb"
             x: control.shownLevel/16*(parent.width-width); y: 10
             width: 28; height: 28; radius: 14
             color: control.theme.colorFor("primary")
             border.width: 1; border.color: control.theme.colorFor("line")
-            Behavior on x {
-                enabled: control.animateLevel
-                NumberAnimation { duration: 120; easing.type: Easing.OutQuad }
-            }
         }
         MouseArea {
             id: hit

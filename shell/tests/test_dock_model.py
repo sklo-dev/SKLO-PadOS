@@ -90,9 +90,11 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(f.commands[-1],
             '[con_id=42] move container to workspace "Термінал"; [con_id=42] border none; [con_id=42] fullscreen enable')
         self.assertNotIn("qterminal",f.launcher.pending)
-        self.assertFalse(any(c[0]=="dbus-send" for c in f.calls))
+        # The timed-out launch returned home and hid the OSK. Late mapping
+        # must not show it until this input app is explicitly focused.
+        self.assertEqual([c[-1] for c in f.calls if c[0]=="dbus-send"],["boolean:false"])
         self.assertTrue(f.launcher.focus_existing(TERM))
-        self.assertEqual(f.calls[-1][0],"dbus-send")
+        self.assertEqual((f.calls[-1][0],f.calls[-1][-1]),("dbus-send","boolean:true"))
         f.spawn.assert_called_once()
 
     def test_late_focused_window_keeps_focus_and_keyboard(self):

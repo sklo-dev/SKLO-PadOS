@@ -95,7 +95,7 @@ with tempfile.TemporaryDirectory() as tmp:
     sway=Sway()
     osk_calls=[]
     def fake_run(argv,**kwargs):
-        osk_calls.append(argv)
+        osk_calls.append((argv,sway.workspace,threading.get_ident()))
         return SimpleNamespace(returncode=0)
     launch_worker=ThreadPoolExecutor(max_workers=1)
     observer=WindowObserver(Launcher(run=fake_run,ipc_request=sway.request),launch_worker,None,None,view)
@@ -117,6 +117,7 @@ with tempfile.TemporaryDirectory() as tmp:
     view.setSource(QUrl.fromLocalFile(str(HERE/"qml/Main.qml")))
     assert view.status()==QQuickView.Status.Ready,view.errors()
     root=view.rootObject()
+    root.hideKeyboardRequested.connect(observer.hide_keyboard)
     view.show();QTest.qWait(80)
     def items(parent):
         yield parent
@@ -159,21 +160,39 @@ with tempfile.TemporaryDirectory() as tmp:
         status=one("statusGestureTarget")
         assert popup.x()>=one("statusSoundTarget").x() and popup.x()+popup.width()<root.width()
         assert status.height()<popup.y()<status.height()+24
+        assert popup.height()>2*popup.width()
         assert not popup.isEnabled()
-        thumb=one("volumeThumb")
-        assert thumb.x()>0,"the first change should animate from the previous level"
-        wait(lambda:thumb.x()==0)
+        gauge=one("volumeGauge")
+        fill=one("volumeFill")
+        def fill_top():
+            return fill.mapToItem(gauge,QPointF(fill.width()/2,0)).y()
+        assert 0<fill_top()<gauge.height(),"the first decrease should animate downward"
+        assert one("volumePercent").property("text")=="0%"
+        wait(lambda:fill.scale()==0)
+        assert not fill.isVisible()
         QTest.qWait(1000)
         sample(11)
-        target_x=11/16*(thumb.parentItem().width()-thumb.width())
-        assert thumb.x()<target_x
-        wait(lambda:thumb.x()==target_x)
+        up_y=(1-11/16)*gauge.height()
+        assert fill_top()>up_y,"an increase should animate upward"
+        wait(lambda:fill_top()==up_y)
+        assert fill.mapToItem(gauge,QPointF(fill.width()/2,fill.height())).y()==gauge.height()
+        assert one("volumePercent").property("text")=="69%"
+        image=view.grabWindow()
+        def gauge_pixel(x,y):
+            p=gauge.mapToItem(root,QPointF(x,y))
+            return image.pixelColor(round(p.x()),round(p.y()))
+        assert gauge_pixel(28,20)!=gauge_pixel(28,120)
+        assert gauge_pixel(28,120)!=gauge_pixel(5,120)
         QTest.qWait(650)
         assert named("volumePopup"),"last change did not extend popup"
         wait(lambda:not named("volumePopup"),1.0)
         # Both opening gestures and all three closing routes.
         tap_point(700,20)
         assert named("quickShade")
+        wait(lambda:len(osk_calls)==1)
+        argv,workspace,worker_id=osk_calls[0]
+        assert argv[-2:]==["sm.puri.OSK0.SetVisible","boolean:false"]
+        assert workspace=="дім" and worker_id!=threading.get_ident()
         wait(lambda:controller.data["radio"]["wifi"])
         shade_executor=controller._executor
         shade=one("quickShade")
@@ -187,7 +206,12 @@ with tempfile.TemporaryDirectory() as tmp:
             assert item.property("radioOn")
         wifi_tile=one("shadeTile-wifi")
         wifi_on_color=wifi_tile.property("color")
-        tap("shadeTile-wifi")
+        wifi_center=wifi_tile.mapToItem(root,QPointF(wifi_tile.width()/2,wifi_tile.height()/2))
+        p=QPoint(round(wifi_center.x()),round(wifi_center.y()))
+        QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,p)
+        wait(lambda:wifi_tile.property("pressed"))
+        assert wifi_tile.property("color")!=wifi_on_color
+        QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,p)
         wait(lambda:("wlan",False) in radio.calls and not controller.busy)
         assert not controller.data["radio"]["wifi"]
         assert not wifi_tile.property("radioOn") and wifi_tile.property("color")!=wifi_on_color
@@ -195,7 +219,7 @@ with tempfile.TemporaryDirectory() as tmp:
         sample(8)
         popup=one("volumePopup")
         bt_tile=one("shadeTile-bluetooth")
-        center=bt_tile.mapToItem(root,QPointF(bt_tile.width()/2,bt_tile.height()/2))
+        center=bt_tile.mapToItem(root,QPointF(bt_tile.width()-18,bt_tile.height()/2))
         local=popup.mapFromItem(root,center)
         assert 0<local.x()<popup.width() and 0<local.y()<popup.height()
         touch=QTest.createTouchDevice()
@@ -217,6 +241,11 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not named("quickShade")
         wait(lambda:controller._executor is None)
         assert bus.callback is None and not controller._fallback.isActive()
+        assert named("volumePopup")
+        root.setProperty("settingsModel",None)
+        assert not named("volumePopup")
+        root.setProperty("settingsModel",controller)
+        assert named("volumePopup")
         wait(lambda:not named("volumePopup"))
         tap_point(700,20)
         wait(lambda:bool(named("quickShade")))
@@ -282,6 +311,8 @@ with tempfile.TemporaryDirectory() as tmp:
         back();wait(lambda:named("settingRow-status") and not controller.busy)
         tap("settingsClose",localy=2)
         wait(lambda:root.property("screenName")=="home")
+        launch_worker.submit(lambda:None).result(2)
+        assert osk_calls[-1][0][-1]=="boolean:false"
         # Power protocol: default cancel, wrap, duplicate, close, stale.
         before=commands()
         sample(0,7,"open");assert not named("powerMenu")
@@ -290,15 +321,36 @@ with tempfile.TemporaryDirectory() as tmp:
         launch_worker.submit(lambda:None).result(2)
         osk_calls.clear()
         sample(0,12,"open");wait(lambda:bool(named("powerMenu")))
-        wait(lambda:sway.workspace=="дім")
-        assert len(osk_calls)==1
-        assert osk_calls[0][-2:]==["sm.puri.OSK0.SetVisible","boolean:false"]
+        wait(lambda:len(osk_calls)==1)
+        argv,workspace,worker_id=osk_calls[0]
+        assert argv[-2:]==["sm.puri.OSK0.SetVisible","boolean:false"]
+        assert workspace==sway.workspace=="дім" and worker_id!=threading.get_ident()
         dock=one("shellDock")
-        dimmed_opacity=dock.opacity()
-        assert 0<dimmed_opacity<1 and not dock.isEnabled()
+        def check_power_backdrop():
+            QTest.qWait(20)
+            image=view.grabWindow()
+            assert image.pixelColor(20,20).name()=="#000000"
+            assert image.pixelColor(384,940).name()=="#000000", "Dock showed through the power menu"
+        check_power_backdrop()
+        assert not dock.isEnabled()
         assert one("powerMenu").parentItem().z()>dock.z()
+        assert one("powerTitle").property("font").pixelSize()>34
+        power_colors={"poweroff":("#b4232d","#ffffff"),"reboot":("#1754aa","#ffffff"),
+                      "cancel":("#ffffff","#111827")}
+        for tone in ("night","day"):
+            root.setProperty("live",{**live,"tone":tone})
+            for action,(fill_color,text_color) in power_colors.items():
+                button=one("powerMenu-"+action)
+                assert button.property("color").name()==fill_color
+                assert button.property("textColor").name()==text_color
+                assert any(item.property("text")==button.property("label") and
+                           item.property("font").pixelSize()==20 for item in items(button))
+            check_power_backdrop()
+        root.setProperty("live",live)
         assert controller.menuSelected==2
+        assert named("powerSelection-cancel")
         sample(0,13,"up");assert controller.menuSelected==1
+        assert named("powerSelection-reboot") and not named("powerSelection-cancel")
         sample(0,13,"up");assert controller.menuSelected==1
         sample(0,14,"down");assert controller.menuSelected==2
         sample(0,15,"close");assert not controller.menuOpen
@@ -324,7 +376,7 @@ with tempfile.TemporaryDirectory() as tmp:
         sample(0,17,"open")
         wait(lambda:sway.workspace=="дім")
         assert not one("dockMenuTile").isEnabled()
-        assert dock.opacity()==dimmed_opacity
+        check_power_backdrop()
         tap("dockToggle")
         assert root.property("screenName")=="apps" and controller.menuOpen
         assert all(not tile.isEnabled() for tile in apps_tiles)

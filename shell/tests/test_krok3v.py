@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 SHELL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SHELL))
 from dock_model import decorated_dock, menu_entries, RunningOrder
-from launcher import empty_active_workspace, title_for
+from launcher import title_for
 from user_dock import UserDock
 from test_launcher import Fixture, TERM, FILES, CONFIG, tree
 
@@ -166,12 +166,13 @@ class UserTests(unittest.TestCase):
 
 class LifecycleTests(unittest.TestCase):
     def test_empty_active_workspace_and_unknown_window(self):
-        self.assertTrue(empty_active_workspace(workspace("Термінал")))
-        self.assertFalse(empty_active_workspace(workspace("дім")))
-        self.assertFalse(empty_active_workspace(workspace("Термінал",(1,"unknown"))))
-        self.assertFalse(empty_active_workspace(workspace("Термінал",focused=False)))
-        t=workspace("Термінал",(1,None))
-        self.assertFalse(empty_active_workspace(t))
+        for tree_state in (workspace("дім"), workspace("Термінал",(1,"unknown")),
+                           workspace("Термінал",focused=False), workspace("Термінал",(1,None)),
+                           workspace("__i3_scratch")):
+            with self.subTest(tree_state=tree_state):
+                f=Fixture([])
+                self.assertFalse(f.launcher.return_home(tree_state))
+                self.assertFalse(f.commands)
         f=Fixture([workspace("Термінал")])
         self.assertEqual(f.launcher.observe(RunningOrder(["qterminal"])),[])
         self.assertEqual(f.commands,['workspace "дім"'])
@@ -184,6 +185,7 @@ class LifecycleTests(unittest.TestCase):
                    workspace("Термінал",(42,"qterminal")), workspace("Термінал")])
         self.assertTrue(f.launcher.quit_app(TERM))
         self.assertEqual(f.commands,['[con_id=42] kill; [con_id=43] kill','workspace "дім"'])
+        self.assertEqual((f.calls[-1][0],f.calls[-1][-1]),("dbus-send","boolean:false"))
         self.assertFalse(f.launcher.closing)
         self.assertAlmostEqual(f.now,.4)
         f=Fixture([workspace("Термінал",(42,"qterminal"),(43,"other")),

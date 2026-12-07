@@ -11,6 +11,50 @@ from dock_model import RunningOrder
 
 @unittest.skipUnless(importlib.util.find_spec('PySide6'), 'Потрібний PySide6')
 class ObserverTests(unittest.TestCase):
+    def test_workspace_notification_hides_osk_on_launch_worker_and_stops_watcher(self):
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtTest import QTest
+        from test_launcher import HOME, TERMINAL, workspace_tree
+        from window_observer import WindowObserver
+
+        app = QCoreApplication.instance() or QCoreApplication([])
+        f = Fixture([workspace_tree(TERMINAL)])
+        home_event = threading.Event()
+        hides = []
+        snapshots = []
+
+        def watch(stopped, changed):
+            if home_event.wait(2) and not stopped.is_set():
+                changed("дім")
+            stopped.wait(3)
+
+        def keyboard(visible=True):
+            hides.append((visible, threading.current_thread().name))
+
+        def until(predicate):
+            deadline = time.monotonic() + 1
+            while not predicate() and time.monotonic() < deadline:
+                QTest.qWait(5)
+            self.assertTrue(predicate())
+
+        f.launcher.keyboard = keyboard
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="fixture-launch") as executor:
+            observer = WindowObserver(f.launcher, executor, SimpleNamespace(launch_future=None),
+                                      RunningOrder(["qterminal"]), workspace_watch=watch)
+            observer.result.connect(snapshots.append)
+            try:
+                observer.start()
+                until(lambda: bool(snapshots))
+                observer.timer.stop()  # Only the notification may trigger this hide.
+                f.trees = [workspace_tree(HOME)]
+                home_event.set()
+                until(lambda: bool(hides))
+                self.assertEqual(hides, [(False, "fixture-launch_0")])
+            finally:
+                home_event.set()
+                observer.stop()
+            self.assertFalse(observer.workspace_thread.is_alive())
+
     def test_real_background_loop_immediate_gui_delivery_and_stop(self):
         from PySide6.QtCore import QCoreApplication, QThread
         from PySide6.QtTest import QTest

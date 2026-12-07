@@ -23,11 +23,15 @@ Item {
         if (presentedScreen === screenName) return
         animateDesktop = (presentedScreen === "home" && screenName === "apps") ||
                          (presentedScreen === "apps" && screenName === "home")
+        if (presentedScreen !== "" && screenName === "home") hideKeyboardRequested()
         presentedScreen = screenName
     }
     property var settingsModel: null
     property bool shadeOpen: false
-    onShadeOpenChanged: if (settingsModel) settingsModel.quickOpen(shadeOpen)
+    onShadeOpenChanged: {
+        if (settingsModel) settingsModel.quickOpen(shadeOpen)
+        if (shadeOpen) hideKeyboardRequested()
+    }
     property string settingsPage: "root"
     signal launchRequested(string appId)
     signal focusRequested(string appId)
@@ -35,6 +39,7 @@ Item {
     signal quitRequested(string appId)
     signal forceRequested(string appId)
     signal pinRequested(string appId)
+    signal hideKeyboardRequested()
     property string requesting: ""
     property string requestKind: ""
     property alias dockMenuApp: dock.menuAppId
@@ -72,7 +77,10 @@ Item {
     // SVG sourceSize uses the physical scale, while the QML tree uses logical scale.
     readonly property real rasterScale: designScale * Screen.devicePixelRatio
 
-    Rectangle { anchors.fill: parent; color: shellTheme.colorFor("backdrop") }
+    Rectangle {
+        anchors.fill: parent
+        color: settingsModel && settingsModel.menuOpen ? "#000000" : shellTheme.colorFor("backdrop")
+    }
     Item {
         id: scene
         width: 768
@@ -131,7 +139,6 @@ Item {
             id: dock
             objectName: "shellDock"
             enabled: !powerMenuLoader.active
-            opacity: powerMenuLoader.active ? 0.35 : 1
             settings: root.settings
             model: root.dockModel
             requesting: root.requesting
@@ -174,25 +181,16 @@ Item {
             objectName: "volumePopup"
             enabled: false
             anchors.right: parent.right
-            anchors.rightMargin: shellTheme.screenMargin
+            anchors.rightMargin: 12
             y: shellTheme.touchTarget + 8
-            width: 216; height: 104
+            width: 82; height: 216
             active: root.settingsModel ? root.settingsModel.popup : false
             visible: active
-            onLoaded: item.level = Qt.binding(() => root.settingsModel.volume)
+            onLoaded: item.level = Qt.binding(() => root.settingsModel ? root.settingsModel.volume : -1)
             sourceComponent: Component {
-                Rectangle {
-                    property alias level: popupSlider.level
-                    radius: 26; color: shellTheme.colorFor("card")
-                    border.width: 1; border.color: shellTheme.colorFor("line")
-                    VolumeSlider {
-                        id: popupSlider
-                        anchors.fill: parent; anchors.margins: 12
-                        theme: shellTheme; typeface: root.settings.font
-                        level: root.settingsModel.popupStartVolume
-                        readOnly: true
-                        animateLevel: true
-                    }
+                VolumePopup {
+                    theme: shellTheme; typeface: root.settings.font
+                    level: root.settingsModel ? root.settingsModel.popupStartVolume : -1
                 }
             }
         }

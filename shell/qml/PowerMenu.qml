@@ -11,39 +11,51 @@ FocusScope {
     Keys.onPressed: function(e) {
         if (e.key===Qt.Key_Back || e.key===Qt.Key_Escape) { controller.closeMenu();e.accepted=true }
     }
-    Rectangle { anchors.fill: parent; color: "#E0000000" }
+    Rectangle { objectName: "powerBackdrop"; anchors.fill: parent; color: "#000000" }
     MouseArea { anchors.fill: parent }
-    Rectangle {
-        x: 104; y: 266; width: 560; height: 492; radius: 26
-        color: menu.theme.colorFor("backdrop")
+    Item {
+        anchors.centerIn: parent
+        width: 560; height: 492
         SettingText {
+            objectName: "powerTitle"
             x: 24; y: 32; width: 512; height: 60
-            theme: menu.theme; typeface: menu.typeface; metric: theme.typeScale.largeTitle
+            theme: menu.theme; typeface: menu.typeface
+            metric: ({size: 36, line: 44, tracking: theme.typeScale.title1.tracking, weight: 600})
+            color: "#FFFFFF"
             horizontalAlignment: Text.AlignHCenter
             text: menu.controller.menuRunning ? "Вимикаю…" : "Живлення"
         }
         Column {
             x: 24; y: 116; width: 512; spacing: 16
             Repeater {
-                model: [{id:"poweroff",label:"Вимкнути"},{id:"reboot",label:"Перезапустити"},{id:"cancel",label:"Скасувати"}]
+                model: [{id:"poweroff",label:"Вимкнути",fill:"#B4232D",ink:"#FFFFFF"},
+                        {id:"reboot",label:"Перезапустити",fill:"#1754AA",ink:"#FFFFFF"},
+                        {id:"cancel",label:"Скасувати",fill:"#FFFFFF",ink:"#111827"}]
                 SettingButton {
+                    id: button
                     required property var modelData
                     required property int index
                     objectName: "powerMenu-"+modelData.id
                     width: parent.width; height: 82
                     theme: menu.theme; typeface: menu.typeface; label: modelData.label
-                    filled: menu.controller.menuSelected===index
-                    role: index===0 ? "criticalFill" : "primary"
+                    metric: theme.typeScale.title3
+                    color: pressed ? Qt.darker(modelData.fill,1.18) : modelData.fill
+                    textColor: modelData.ink
                     enabled: !menu.controller.menuRunning
-                    border.width: filled ? 2 : 1
-                    border.color: filled ? theme.colorFor("accent") : theme.colorFor("line")
+                    Rectangle {
+                        objectName: "powerSelection-"+button.modelData.id
+                        anchors.fill: parent; anchors.margins: 6
+                        radius: 8; color: "transparent"
+                        border.width: 3; border.color: button.textColor
+                        visible: menu.controller.menuSelected===button.index
+                    }
                     onClicked: menu.controller.menuAction(modelData.id)
                 }
             }
         }
         SettingText {
             x: 24; y: 420; width: 512; height: 52
-            theme: menu.theme; typeface: menu.typeface; role: "muted"
+            theme: menu.theme; typeface: menu.typeface; color: "#D1D5DB"
             horizontalAlignment: Text.AlignHCenter; text: menu.controller.menuError
         }
     }

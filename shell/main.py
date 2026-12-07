@@ -375,6 +375,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             root.forceRequested.connect(requests.force_requested)
             order = RunningOrder(programs)
             from window_observer import WindowObserver
+            from sway_ipc import watch_workspace_focus
             previous_ids = []
             previous_snapshot = {}
             previous_model = None
@@ -407,8 +408,10 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
 
             pin_writer.result.connect(pins_saved)
             root.pinRequested.connect(pin_writer.toggle)
-            observer = WindowObserver(launcher, executor, requests, order, view)
+            observer = WindowObserver(launcher, executor, requests, order, view,
+                                      workspace_watch=watch_workspace_focus)
             settings_model.menuWorkspaceRequested.connect(observer.show_power_menu)
+            root.hideKeyboardRequested.connect(observer.hide_keyboard)
             requests.completed = observer.operation_completed.emit
             observer.result.connect(received_windows)
             app.aboutToQuit.connect(observer.stop)

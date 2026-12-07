@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """GUI-owned polling gate; snapshots share the serialized launch executor."""
 import sys
+from threading import Thread
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
 
 
@@ -8,22 +9,29 @@ class WindowObserver(QObject):
     result = Signal(object)
     _completed = Signal(object)
     operation_completed = Signal(object)
+    _workspace_changed = Signal(str)
 
-    def __init__(self, launcher, executor, requests, order, parent=None):
+    def __init__(self, launcher, executor, requests, order, parent=None, *, workspace_watch=None):
         super().__init__(parent)
         self.launcher, self.executor = launcher, executor
         self.requests, self.order = requests, order
         self.busy = False
         self.stopped = False
         self.refresh_pending = False
+        self.workspace_thread = (Thread(target=workspace_watch,
+                                        args=(launcher.stopping, self._workspace_changed.emit),
+                                        name="sklo-workspace") if workspace_watch else None)
         self.timer = QTimer(self)
         self.timer.setInterval(2000)
         self.timer.timeout.connect(self.collect)
         self._completed.connect(self.complete, Qt.ConnectionType.QueuedConnection)
         self.operation_completed.connect(self.operation_done, Qt.ConnectionType.QueuedConnection)
+        self._workspace_changed.connect(self.workspace_changed, Qt.ConnectionType.QueuedConnection)
 
     def start(self):
         if not self.stopped:
+            if self.workspace_thread is not None and self.workspace_thread.ident is None:
+                self.workspace_thread.start()
             self.timer.start()
             self.collect()
 
@@ -31,6 +39,16 @@ class WindowObserver(QObject):
     def show_power_menu(self, opened):
         if not self.stopped:
             self.executor.submit(self.launcher.show_power_menu, opened)
+
+    @Slot()
+    def hide_keyboard(self):
+        if not self.stopped:
+            self.executor.submit(self.launcher.keyboard, False)
+
+    @Slot(str)
+    def workspace_changed(self, name):
+        if not self.stopped:
+            self.executor.submit(self.launcher.workspace_focus_changed, name)
 
     @Slot(object)
     def operation_done(self, future):
@@ -73,6 +91,8 @@ class WindowObserver(QObject):
         self.stopped = True
         self.timer.stop()
         self.launcher.stop()
+        if self.workspace_thread is not None and self.workspace_thread.ident is not None:
+            self.workspace_thread.join()
 
 
 class PinWriter(QObject):

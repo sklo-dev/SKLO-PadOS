@@ -72,8 +72,8 @@ def screen(name):
                and named("statusClock")[0].isVisible()==(name!="home"))
     wait_ready()
 
-def wait_until(predicate):
-    deadline=time.monotonic()+8
+def wait_until(predicate,seconds=8):
+    deadline=time.monotonic()+seconds
     while not predicate() and time.monotonic()<deadline:
         QTest.qWait(10)
     assert predicate(), "deadline expired"
@@ -169,16 +169,14 @@ assert root.setProperty("live",live)
 apps=named("appsPanel")[0]
 clock_transform=named("clockTransform")[0]
 assert root.setProperty("screenName","apps")
-QTest.qWait(45)
-assert 0<apps.opacity()<1 and 0.98<apps.scale()<1
-assert 0<clock_transform.scale()<1 and large.isVisible() and not small.isVisible()
+wait_until(lambda:0<apps.opacity()<1 and 0.98<apps.scale()<1 and 0<clock_transform.scale()<1,1)
+assert large.isVisible() and not small.isVisible()
 screen("apps")
 assert small.isVisible() and not large.isVisible()
 small_scale=clock_transform.scale()
 assert root.setProperty("screenName","home")
-QTest.qWait(45)
-assert 0<apps.opacity()<1 and not apps.isEnabled()
-assert small_scale<clock_transform.scale()<1 and large.isVisible() and not small.isVisible()
+wait_until(lambda:0<apps.opacity()<1 and small_scale<clock_transform.scale()<1,1)
+assert not apps.isEnabled() and large.isVisible() and not small.isVisible()
 screen("home")
 screen("apps")
 screen("settings")

@@ -7,7 +7,7 @@ import struct
 import threading
 import unittest
 from unittest.mock import patch
-from sway_ipc import request, GET_TREE, RUN_COMMAND
+from sway_ipc import request, watch_workspace_focus, GET_TREE, RUN_COMMAND, SUBSCRIBE, WORKSPACE_EVENT
 
 
 class IpcTests(unittest.TestCase):
@@ -55,6 +55,49 @@ class IpcTests(unittest.TestCase):
         self.assertEqual(self.exchange(GET_TREE,'',tree),tree)
         result=[{'success':True}]
         self.assertEqual(self.exchange(RUN_COMMAND,'workspace "дім"',result),result)
+
+    def test_workspace_subscription_delivers_focus_from_local_socket(self):
+        client, server = socket.socketpair()
+        server.settimeout(3)
+        stopped = threading.Event()
+        events = []
+
+        class Connected:
+            def __enter__(self): return self
+            def __exit__(self, *args): client.close()
+            def connect(self, path): pass
+            def __getattr__(self, name): return getattr(client, name)
+
+        def focused(name):
+            events.append(name)
+            stopped.set()
+
+        with patch.dict(os.environ, SWAYSOCK="/fixture/sway.sock"), \
+                patch("sway_ipc.socket.socket", return_value=Connected()):
+            watcher = threading.Thread(target=watch_workspace_focus, args=(stopped, focused))
+            watcher.start()
+            try:
+                with server.makefile("rb") as stream:
+                    magic, size, kind = struct.unpack("<6sII", stream.read(14))
+                    self.assertEqual((magic, kind), (b"i3-ipc", SUBSCRIBE))
+                    self.assertEqual(json.loads(stream.read(size)), ["workspace"])
+                for kind, body in (
+                    (SUBSCRIBE, {"success": True}),
+                    (WORKSPACE_EVENT, {"change": "init", "current": {"name": "дім"}}),
+                    (WORKSPACE_EVENT, {"change": "focus", "current": None}),
+                    (WORKSPACE_EVENT, {"change": "focus", "current": {"name": "дім"}}),
+                ):
+                    payload = json.dumps(body, ensure_ascii=False).encode()
+                    packet = struct.pack("<6sII", b"i3-ipc", len(payload), kind) + payload
+                    server.sendall(packet[:7])
+                    server.sendall(packet[7:])
+                self.assertTrue(stopped.wait(2))
+                self.assertEqual(events, ["дім"])
+            finally:
+                stopped.set()
+                server.close()
+                watcher.join(3)
+            self.assertFalse(watcher.is_alive())
 
     def test_invalid_magic_type_size_and_json(self):
         for magic,size,kind in ((b'badipc',2,4),(b'i3-ipc',2,0),(b'i3-ipc',33*1024*1024,4)):

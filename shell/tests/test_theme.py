@@ -107,7 +107,7 @@ class ThemeTests(unittest.TestCase):
 
     def test_only_bounded_desktop_animations_and_wait_indicator(self):
         allowed = {"Apps.qml": [("opacity", 200), ("scale", 200)],
-                   "StatusBar.qml": [("scale", 200)], "VolumeSlider.qml": [("x", 150)]}
+                   "StatusBar.qml": [("scale", 200)], "VolumePopup.qml": [("scale", 150)]}
         for path in (SHELL/'qml').rglob('*.qml'):
             source = path.read_text()
             matches = re.findall(r'\b(?:Behavior|\w*Animation|\w*Animator|Transition)\b', source)

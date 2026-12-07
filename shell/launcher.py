@@ -72,15 +72,6 @@ def focused_workspace(tree):
     return workspaces[0] if len(workspaces) == 1 else None
 
 
-def empty_active_workspace(tree):
-    ws = focused_workspace(tree)
-    if ws is None:
-        return False
-    if not isinstance(ws.get("name"), str) or ws["name"] in ("дім", "__i3_scratch"):
-        return False
-    return not workspace_has_windows(ws)
-
-
 def workspace_has_windows(workspace):
     return any(n.get("app_id") is not None or n.get("window") is not None
                or (type(n.get("pid")) is int and n["pid"] > 0) for n in nodes(workspace))
@@ -110,6 +101,7 @@ class Launcher:
         self.foreground_until = {}
         self.power_menu_active = False
         self.power_menu_return = None
+        self.home_focused = False
         self.snapshot = {"windows": {}, "states": {}}
         # A slow-starting application must not be spawned again just because
         # its window has not yet appeared. A crash permits immediate retry;
@@ -232,9 +224,42 @@ class Launcher:
                           self.foreground_until.items() if app_id in self.pending) else 2000
 
     def return_home(self, tree):
-        if not self.stopping.is_set() and empty_active_workspace(tree):
-            return self.command('workspace "дім"')
+        if self.stopping.is_set():
+            return False
+        workspace = focused_workspace(tree)
+        if workspace is None or not isinstance(workspace.get("name"), str):
+            return False
+        name = workspace["name"]
+        if name == "дім":
+            if not self.home_focused:
+                self.hide_home_keyboard()
+        else:
+            self.home_focused = False
+            if name != "__i3_scratch" and not workspace_has_windows(workspace):
+                return self.switch_home()
         return False
+
+    def hide_home_keyboard(self):
+        self.home_focused = True
+        self.keyboard(False)
+
+    def switch_home(self, *, no_auto_back_and_forth=False):
+        flag = " --no-auto-back-and-forth" if no_auto_back_and_forth else ""
+        if not self.command(f'workspace{flag} "дім"'):
+            return False
+        self.hide_home_keyboard()
+        return True
+
+    def workspace_focus_changed(self, name):
+        if self.stopping.is_set():
+            return
+        if name != "дім":
+            self.home_focused = False
+        elif not self.home_focused:
+            # The notification may have waited behind a launch on this worker.
+            workspace = focused_workspace(self.checked_tree())
+            if workspace is not None and workspace.get("name") == "дім":
+                self.hide_home_keyboard()
 
     def show_power_menu(self, opened):
         """Switch workspaces on the same worker that controls app focus."""
@@ -244,13 +269,13 @@ class Launcher:
             was_open = self.power_menu_active
             self.power_menu_active = True
             self.foreground_until.clear()
-            self.keyboard(False)
             tree = self.checked_tree()
             workspace = focused_workspace(tree)
             name = workspace.get("name") if workspace is not None else None
             if name == "дім":
+                self.hide_home_keyboard()
                 return
-            if (self.command('workspace --no-auto-back-and-forth "дім"')
+            if (self.switch_home(no_auto_back_and_forth=True)
                     and not was_open and isinstance(name, str) and name != "__i3_scratch"):
                 focused = next((node["id"] for node in nodes(workspace)
                                 if node.get("focused") is True and node.get("type") != "workspace"
@@ -267,7 +292,10 @@ class Launcher:
         if not any(node.get("type") == "workspace" and node.get("name") == name
                    and workspace_has_windows(node) for node in nodes(tree)):
             return
-        if not self.command(f"workspace --no-auto-back-and-forth {workspace_name(name)}") or focused is None:
+        if not self.command(f"workspace --no-auto-back-and-forth {workspace_name(name)}"):
+            return
+        self.home_focused = False
+        if focused is None:
             return
         tree = self.checked_tree()
         workspace = focused_workspace(tree)
@@ -434,7 +462,7 @@ class Launcher:
             return False
         result = self._launch(app)
         if not result and not self.stopping.is_set():
-            self.command('workspace "дім"')
+            self.switch_home()
         return result
 
     def _launch(self, app, wait=True):
