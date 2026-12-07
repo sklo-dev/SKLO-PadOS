@@ -77,7 +77,7 @@ Item {
             enabled: panel.animateClock
             NumberAnimation {
                 id: clockMotion
-                duration: 180; easing.type: Easing.InOutQuad
+                duration: 120; easing.type: Easing.InOutQuad
             }
         }
         SvgLabel {

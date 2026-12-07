@@ -2,6 +2,7 @@
 """Local sway IPC and argv-only application launching; no Qt dependency."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -145,14 +146,33 @@ class Launcher:
 
     def keyboard(self, visible=True):
         try:
-            result = self.run(["dbus-send", "--session", "--print-reply", "--reply-timeout=2000",
-                               "--dest=sm.puri.OSK0", "/sm/puri/OSK0",
-                               "sm.puri.OSK0.SetVisible", "boolean:true" if visible else "boolean:false"],
-                              capture_output=True, text=True, timeout=3, check=False)
-            if result.returncode:
-                raise ValueError
+            self._osk_call("sm.puri.OSK0.SetVisible", "boolean:true" if visible else "boolean:false")
         except (OSError, ValueError, subprocess.SubprocessError):
             self.log("Помилка запуску: екранна клавіатура недоступна")
+
+    def _osk_call(self, method, *args):
+        result = self.run(["dbus-send", "--session", "--print-reply", "--reply-timeout=2000",
+                           "--dest=sm.puri.OSK0", "/sm/puri/OSK0", method, *args],
+                          capture_output=True, text=True, timeout=3, check=False)
+        if result.returncode:
+            raise ValueError
+        return result.stdout
+
+    def toggle_keyboard(self):
+        if self.stopping.is_set() or self.power_menu_active:
+            return
+        workspace = focused_workspace(self.checked_tree())
+        if workspace is None or workspace.get("name") in ("дім", "__i3_scratch") or not workspace_has_windows(workspace):
+            return
+        try:
+            reply = self._osk_call("org.freedesktop.DBus.Properties.Get", "string:sm.puri.OSK0", "string:Visible")
+            visible = re.search(r"^\s*variant\s+boolean (true|false)\s*$", reply, re.MULTILINE)
+            if visible is None:
+                raise ValueError
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.log("Помилка запуску: стан екранної клавіатури недоступний")
+        else:
+            self.keyboard(visible[1] == "false")
 
     def reap(self):
         self.children[:] = [child for child in self.children if child.poll() is None]
@@ -237,6 +257,7 @@ class Launcher:
             return False
         name = workspace["name"]
         if name == "дім":
+            self.restore_home_window(workspace)
             if not self.home_focused:
                 self.hide_home_keyboard()
         else:
@@ -249,12 +270,40 @@ class Launcher:
         self.home_focused = True
         self.keyboard(False)
 
-    def hide_keyboard_if_home(self):
-        if self.stopping.is_set():
-            return
+    def confirmed_home(self):
         workspace = focused_workspace(self.checked_tree())
         if workspace is not None and workspace.get("name") == "дім":
+            self.restore_home_window(workspace)
+            return True
+        return False
+
+    def restore_home_window(self, workspace):
+        shell_windows = [node for node in nodes(workspace) if node.get("pid") == os.getpid()
+                         and (node.get("app_id") or node.get("window"))
+                         and type(node.get("id")) is int and node["id"] > 0]
+        if len(shell_windows) != 1:
+            return
+        window, = shell_windows
+        criteria = f"[con_id={window['id']}]"
+        commands = []
+        if window.get("border") in ("normal", "pixel", "csd"):
+            commands.append(f"{criteria} border none")
+        if window.get("fullscreen_mode") == 0:
+            commands.append(f"{criteria} fullscreen enable")
+        if commands:
+            self.command("; ".join(commands))
+
+    def hide_keyboard_if_home(self):
+        if not self.stopping.is_set() and self.confirmed_home():
             self.hide_home_keyboard()
+
+    def go_home(self):
+        if self.stopping.is_set() or self.power_menu_active:
+            return False
+        self.foreground_until.clear()
+        if self.confirmed_home():
+            return True
+        return self.switch_home(no_auto_back_and_forth=True)
 
     def switch_home(self, *, no_auto_back_and_forth=False):
         flag = " --no-auto-back-and-forth" if no_auto_back_and_forth else ""
@@ -268,9 +317,13 @@ class Launcher:
             return
         if name != "дім":
             self.home_focused = False
-        elif not self.home_focused:
-            # The notification may have waited behind a launch on this worker.
-            self.hide_keyboard_if_home()
+        # The notification may have waited behind a launch on this worker.
+        elif self.confirmed_home():
+            self.foreground_until.clear()
+            if not self.home_focused:
+                self.hide_home_keyboard()
+            return not self.power_menu_active
+        return False
 
     def show_power_menu(self, opened):
         """Switch workspaces on the same worker that controls app focus."""
@@ -284,6 +337,7 @@ class Launcher:
             workspace = focused_workspace(tree)
             name = workspace.get("name") if workspace is not None else None
             if name == "дім":
+                self.restore_home_window(workspace)
                 self.hide_home_keyboard()
                 return
             if (self.switch_home(no_auto_back_and_forth=True)

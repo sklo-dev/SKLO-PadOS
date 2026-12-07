@@ -106,8 +106,8 @@ class ThemeTests(unittest.TestCase):
         self.assertIn('ресурс не готовий',result.stderr)
 
     def test_only_bounded_desktop_animations_and_wait_indicator(self):
-        allowed = {"Apps.qml": [("opacity", 200), ("scale", 200)],
-                   "StatusBar.qml": [("scale", 200)], "VolumePopup.qml": [("scale", 150)]}
+        allowed = {"Apps.qml": [("opacity", 100)],
+                   "StatusBar.qml": [("scale", 120)], "VolumePopup.qml": [("scale", 150)]}
         for path in (SHELL/'qml').rglob('*.qml'):
             source = path.read_text()
             matches = re.findall(r'\b(?:Behavior|\w*Animation|\w*Animator|Transition)\b', source)
@@ -128,7 +128,9 @@ class ThemeTests(unittest.TestCase):
         self.assertNotIn('colorFor',source)
         self.assertNotIn('blend',source)
         self.assertEqual(source.count('Shape {'),source.count('preferredRendererType: Shape.CurveRenderer'))
-        self.assertEqual(source.count('PathArc {'),4)
+        self.assertEqual(source.count('PathArc {'),2)
+        self.assertIn('startX: 0; startY: 0',source)
+        self.assertIn('GraphicsInfo.api === GraphicsInfo.Software', (SHELL/'qml'/'Background.qml').read_text())
         for path in (SHELL/'qml').glob('*.qml'):
             self.assertNotIn('layer.enabled',path.read_text())
             self.assertNotIn('layer.samples',path.read_text())

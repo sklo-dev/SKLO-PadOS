@@ -43,6 +43,7 @@ Item {
     property string requesting: ""
     property string requestKind: ""
     property alias dockMenuApp: dock.menuAppId
+    property bool homeKeyPressed: false
     focus: true
     function restoreFocus() {
         if (powerMenuLoader.item) powerMenuLoader.item.forceActiveFocus()
@@ -60,9 +61,28 @@ Item {
         }
         else if (screenName === "apps") screenName = "home"
     }
+    function goHome() {
+        if (powerMenuLoader.active) return
+        shadeOpen = false
+        if (dock.menuAppId !== "") dock.dismissMenu()
+        returnScreen = "home"
+        screenName = "home"
+        root.forceActiveFocus()
+    }
+    function isHomeKey(key) {
+        return key === Qt.Key_Super_L || key === Qt.Key_Meta || key === Qt.Key_HomePage
+    }
     Keys.onPressed: function(event) {
+        if (!event.isAutoRepeat) homeKeyPressed = isHomeKey(event.key)
         if (event.key === Qt.Key_Back) {
             root.back()
+            event.accepted = true
+        }
+    }
+    Keys.onReleased: function(event) {
+        if (!event.isAutoRepeat && isHomeKey(event.key) && homeKeyPressed) {
+            homeKeyPressed = false
+            root.goHome()
             event.accepted = true
         }
     }
@@ -100,7 +120,7 @@ Item {
             renderScale: root.rasterScale
             opened: root.presentedScreen === "apps"
             animate: root.animateDesktop
-            visible: !settingsLoader.active && opacity > 0
+            visible: !settingsLoader.active && (opened || searchOpacity > 0)
             enabled: opened && !root.shadeOpen && !powerMenuLoader.active
             onLaunchRequested: function(appId) { root.launchRequested(appId) }
             onSettingsRequested: root.showSettings()

@@ -15,7 +15,7 @@
       <stop offset="1" stop-color="#FAFCFC" stop-opacity=".90" />
     </linearGradient>
   </defs>
-  <rect x="0" y="0" width="480" height="640" rx="8" fill="url(#home-sky4)" />
+  <path d="M0 0 H480 V632 A8 8 0 0 1 472 640 H8 A8 8 0 0 1 0 632 Z" fill="url(#home-sky4)" />
   <rect x="0" y="0" width="480" height="640" rx="0" fill="url(#home-glow4)" />
   <path d="M0 400 Q140 340 270 420 T480 380 V640 H0Z" fill="#86ADB3" opacity=".35" />
   </svg>

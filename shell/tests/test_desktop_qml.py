@@ -17,7 +17,7 @@ from desktop_state import DEFAULT_ICONS
 from settings_model import SettingsModel,fixture_state
 from power_model import PowerModel
 from launcher import Launcher
-from sway_ipc import GET_TREE,RUN_COMMAND
+from sway_ipc import GET_TREE,RUN_COMMAND,HOME_TICK,OSK_TICK
 from window_observer import WindowObserver
 power_action=sys.argv[1]
 app=QGuiApplication([])
@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory() as tmp:
     osk_calls=[]
     def fake_run(argv,**kwargs):
         osk_calls.append((argv,sway.workspace,threading.get_ident()))
-        return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0,stdout="   variant boolean false\n" if argv[-1]=="string:Visible" else "")
     launch_worker=ThreadPoolExecutor(max_workers=1)
     observer=WindowObserver(Launcher(run=fake_run,ipc_request=sway.request),launch_worker,None,None,view)
     controller.menuWorkspaceRequested.connect(observer.show_power_menu)
@@ -118,6 +118,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert view.status()==QQuickView.Status.Ready,view.errors()
     root=view.rootObject()
     root.hideKeyboardRequested.connect(observer.hide_keyboard)
+    observer.home_arrived.connect(root.goHome,Qt.ConnectionType.QueuedConnection)
     view.show();QTest.qWait(80)
     def items(parent):
         yield parent
@@ -288,6 +289,29 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not named("quickShade")
         tap_point(700,20);assert named("quickShade")
         back();assert not named("quickShade")
+        # A local Home key during opening is distinct from Back navigation.
+        root.setProperty("screenName","apps")
+        QTest.keyClick(view,Qt.Key.Key_Super_L)
+        assert root.property("screenName")=="home"
+        root.setProperty("screenName","settings")
+        wait(lambda:bool(named("settingsPanel")))
+        tap_point(700,20)
+        assert named("quickShade")
+        QTest.keyClick(view,Qt.Key.Key_Super_L)
+        assert root.property("screenName")=="home" and not named("quickShade") and not named("settingsPanel")
+        # Sway reports Home from a gesture or compositor shortcut.
+        root.setProperty("screenName","apps")
+        observer.workspace_changed("дім")
+        wait(lambda:root.property("screenName")=="home")
+        # A compositor tick is delivered even if the workspace stays on «дім».
+        root.setProperty("screenName","apps")
+        observer.shortcut_requested(HOME_TICK)
+        wait(lambda:root.property("screenName")=="home")
+        sway.workspace,sway.focus="Термінал",42
+        observer.shortcut_requested(OSK_TICK)
+        wait(lambda:osk_calls[-1][0][-1]=="boolean:true")
+        assert osk_calls[-1][1]=="Термінал"
+        sway.workspace,sway.focus="дім",1
         # Use the actual Settings navigation.
         root.setProperty("screenName","settings")
         wait(lambda:named("settingRow-volume") and not controller.busy)

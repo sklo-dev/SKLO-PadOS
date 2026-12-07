@@ -2,6 +2,7 @@
 """Local launcher tests; all subprocess calls are fakes."""
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -152,14 +153,49 @@ class LauncherTests(unittest.TestCase):
     def test_external_home_focus_hides_osk_once_and_ignores_stale_event(self):
         f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME)])
         launcher = f.launcher
-        launcher.workspace_focus_changed("дім")  # Sway has already returned to the application.
+        self.assertFalse(launcher.workspace_focus_changed("дім"))  # Stale focus notification.
         self.assertEqual(f.calls, [["swaymsg", "-t", "get_tree"]])
         launcher.workspace_focus_changed(TERM["name"])
-        launcher.workspace_focus_changed("дім")  # Four-finger swipe in the compositor.
+        self.assertTrue(launcher.workspace_focus_changed("дім"))  # Four-finger swipe in the compositor.
         launcher.workspace_focus_changed("дім")
         launcher.return_home(workspace_tree(HOME))  # Regular observation of the same workspace.
         self.assertEqual([(a[0], a[-1]) for a in f.calls],
-                         [("swaymsg", "get_tree"), ("swaymsg", "get_tree"), ("dbus-send", "boolean:false")])
+                         [("swaymsg", "get_tree"), ("swaymsg", "get_tree"), ("dbus-send", "boolean:false"),
+                          ("swaymsg", "get_tree")])
+
+    def test_home_navigation_switches_even_while_terminal_has_a_window(self):
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME)])
+        self.assertTrue(f.launcher.go_home())
+        self.assertEqual(f.commands, [SWITCH_HOME])
+        self.assertTrue(f.launcher.go_home())
+        self.assertEqual(f.commands, [SWITCH_HOME])
+
+    def test_home_restores_only_the_shell_surface_border_and_fullscreen(self):
+        own = {"id": 14, "app_id": "python3", "pid": os.getpid(),
+               "border": "normal", "fullscreen_mode": 0, "focused": True}
+        foreign = {**own, "id": 22, "pid": os.getpid() + 1, "focused": False}
+        f = Fixture([workspace_tree(workspace("дім", own, foreign))])
+        self.assertTrue(f.launcher.workspace_focus_changed("дім"))
+        self.assertEqual(f.commands, ["[con_id=14] border none; [con_id=14] fullscreen enable"])
+        f.launcher.return_home(workspace_tree(workspace(
+            "дім", {**own, "border": "none", "fullscreen_mode": 1}, foreign)))
+        self.assertEqual(len(f.commands), 1)
+
+    def test_manual_osk_toggle_in_terminal_reads_its_real_state_and_ignores_home(self):
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(TERMINAL), workspace_tree(HOME)])
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            state = "false" if len(calls) == 1 else "true"
+            return SimpleNamespace(returncode=0, stdout=f"method return\n   variant       boolean {state}\n")
+
+        f.launcher.run = run
+        f.launcher.toggle_keyboard()
+        f.launcher.toggle_keyboard()
+        f.launcher.toggle_keyboard()
+        self.assertEqual([argv[-1] for argv in calls],
+                         ["string:Visible", "boolean:true", "string:Visible", "boolean:false"])
 
     def test_poll_hides_osk_when_sway_already_returned_home_after_close(self):
         from dock_model import RunningOrder

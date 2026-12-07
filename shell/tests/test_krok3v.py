@@ -435,7 +435,7 @@ root.setProperty("screenName","apps")
 back()
 assert root.property("screenName")=="home"
 root.setProperty("screenName","apps")
-until(lambda:named("appsPanel")[0].opacity()==1)
+until(lambda:named("appsPanel")[0].property("searchOpacity")==1)
 tap(QPoint(384,158))
 assert root.property("screenName")=="settings"
 back()

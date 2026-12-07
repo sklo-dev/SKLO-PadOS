@@ -3,6 +3,7 @@
 import sys
 from threading import Thread
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
+from sway_ipc import HOME_TICK, OSK_TICK
 
 
 class WindowObserver(QObject):
@@ -10,6 +11,8 @@ class WindowObserver(QObject):
     _completed = Signal(object)
     operation_completed = Signal(object)
     _workspace_changed = Signal(str)
+    _shortcut_requested = Signal(str)
+    home_arrived = Signal()
 
     def __init__(self, launcher, executor, requests, order, parent=None, *, workspace_watch=None):
         super().__init__(parent)
@@ -19,7 +22,7 @@ class WindowObserver(QObject):
         self.stopped = False
         self.refresh_pending = False
         self.workspace_thread = (Thread(target=workspace_watch,
-                                        args=(launcher.stopping, self._workspace_changed.emit),
+                                        args=(launcher.stopping, self._workspace_changed.emit, self._shortcut_requested.emit),
                                         name="sklo-workspace") if workspace_watch else None)
         self.timer = QTimer(self)
         self.timer.setInterval(2000)
@@ -27,6 +30,7 @@ class WindowObserver(QObject):
         self._completed.connect(self.complete, Qt.ConnectionType.QueuedConnection)
         self.operation_completed.connect(self.operation_done, Qt.ConnectionType.QueuedConnection)
         self._workspace_changed.connect(self.workspace_changed, Qt.ConnectionType.QueuedConnection)
+        self._shortcut_requested.connect(self.shortcut_requested, Qt.ConnectionType.QueuedConnection)
 
     def start(self):
         if not self.stopped:
@@ -48,7 +52,22 @@ class WindowObserver(QObject):
     @Slot(str)
     def workspace_changed(self, name):
         if not self.stopped:
-            self.executor.submit(self.launcher.workspace_focus_changed, name)
+            def focus_changed():
+                if self.launcher.workspace_focus_changed(name):
+                    self.home_arrived.emit()
+            self.executor.submit(focus_changed)
+
+    @Slot(str)
+    def shortcut_requested(self, action):
+        if self.stopped:
+            return
+        if action == HOME_TICK:
+            def go_home():
+                if self.launcher.go_home():
+                    self.home_arrived.emit()
+            self.executor.submit(go_home)
+        elif action == OSK_TICK:
+            self.executor.submit(self.launcher.toggle_keyboard)
 
     @Slot(object)
     def operation_done(self, future):

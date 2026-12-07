@@ -412,6 +412,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                                       workspace_watch=watch_workspace_focus)
             settings_model.menuWorkspaceRequested.connect(observer.show_power_menu)
             root.hideKeyboardRequested.connect(observer.hide_keyboard)
+            observer.home_arrived.connect(root.goHome, Qt.ConnectionType.QueuedConnection)
             requests.completed = observer.operation_completed.emit
             observer.result.connect(received_windows)
             app.aboutToQuit.connect(observer.stop)

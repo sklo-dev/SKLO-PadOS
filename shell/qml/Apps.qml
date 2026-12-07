@@ -10,16 +10,7 @@ Item {
     required property real renderScale
     property bool opened: false
     property bool animate: false
-    opacity: opened ? 1 : 0
-    scale: opened ? 1 : 0.98
-    Behavior on opacity {
-        enabled: panel.animate
-        NumberAnimation { duration: 160; easing.type: Easing.OutQuad }
-    }
-    Behavior on scale {
-        enabled: panel.animate
-        NumberAnimation { duration: 160; easing.type: Easing.OutQuad }
-    }
+    readonly property alias searchOpacity: searchField.opacity
     signal launchRequested(string appId)
     signal settingsRequested()
     // Legacy fixture/config entry is replaced, not executed. The built-in
@@ -30,11 +21,22 @@ Item {
             {name: "Налаштування", color: "#56636D", icon: "gear", app_id: "sklo-settings"}
         ])
     readonly property real cellWidth: (width-2*theme.screenMargin)/5
-    Rectangle { x: 0; y: panel.theme.statusHeight; width: 768; height: 864; color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity }
+    Rectangle {
+        x: 0; y: panel.theme.statusHeight; width: 768; height: 864
+        visible: panel.opened
+        color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity
+    }
     Rectangle {
         id: searchField
         objectName: "searchField"
         x: panel.theme.screenMargin; y: 56; width: panel.width-2*x; height: 36
+        opacity: panel.opened ? 1 : 0
+        visible: opacity > 0
+        // Keep the large scrim and SVG tile grid out of the animated region.
+        Behavior on opacity {
+            enabled: panel.animate
+            NumberAnimation { duration: 100; easing.type: Easing.OutQuad }
+        }
         radius: 18; color: panel.theme.searchFill; border.width: 1; border.color: panel.theme.searchLine
         SvgArt { x: 12; y: 9; width: 18; height: 18; artwork: "search-glyph"; renderScale: panel.renderScale; theme: panel.theme }
         SvgLabel { anchorX: 40; baselineY: 24; maxWidth: searchField.width - anchorX - 16; metric: panel.theme.typeScale.body; centered: false; color: panel.theme.colorFor("search"); typeface: panel.settings.font; text: panel.settings.search }
@@ -48,6 +50,7 @@ Item {
             x: panel.theme.screenMargin + (index%5)*panel.cellWidth
             y: 120 + Math.floor(index/5)*130
             width: panel.cellWidth; height: 112
+            visible: panel.opened
             AppTile {
                 objectName: "appTile"
                 x: (entry.width-76)/2; y: 0; tileSize: 76; corner: tileSize*panel.theme.iconCornerFraction
@@ -66,5 +69,5 @@ Item {
             }
         }
     }
-    SvgArt { x: 379; y: 858; width: 10; height: 10; artwork: "page-indicator"; renderScale: panel.renderScale; theme: panel.theme }
+    SvgArt { x: 379; y: 858; width: 10; height: 10; visible: panel.opened; artwork: "page-indicator"; renderScale: panel.renderScale; theme: panel.theme }
 }

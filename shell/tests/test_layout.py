@@ -67,7 +67,7 @@ def screen(name):
     for label in items(root):
         if label.metaObject().indexOfProperty("shown") >= 0:
             assert label.property("opacity")==int(label.property("shown"))
-    wait_until(lambda: named("appsPanel")[0].opacity()==(1 if name=="apps" else 0)
+    wait_until(lambda: named("appsPanel")[0].property("searchOpacity")==(1 if name=="apps" else 0)
                and named("homeClock")[0].isVisible()==(name=="home")
                and named("statusClock")[0].isVisible()==(name!="home"))
     wait_ready()
@@ -169,19 +169,22 @@ assert root.setProperty("live",live)
 apps=named("appsPanel")[0]
 clock_transform=named("clockTransform")[0]
 assert root.setProperty("screenName","apps")
-wait_until(lambda:0<apps.opacity()<1 and 0.98<apps.scale()<1 and 0<clock_transform.scale()<1,1)
+wait_until(lambda:0<apps.property("searchOpacity")<1 and 0<clock_transform.scale()<1,1)
+assert apps.opacity()==1 and apps.scale()==1
+assert all(tile.isVisible() for tile in named("appTile"))
 assert large.isVisible() and not small.isVisible()
 screen("apps")
 assert small.isVisible() and not large.isVisible()
 small_scale=clock_transform.scale()
 assert root.setProperty("screenName","home")
-wait_until(lambda:0<apps.opacity()<1 and small_scale<clock_transform.scale()<1,1)
+wait_until(lambda:0<apps.property("searchOpacity")<1 and small_scale<clock_transform.scale()<1,1)
+assert all(not tile.isVisible() for tile in named("appTile"))
 assert not apps.isEnabled() and large.isVisible() and not small.isVisible()
 screen("home")
 screen("apps")
 screen("settings")
 assert small.isVisible() and not large.isVisible()
-assert apps.opacity()==0
+assert apps.property("searchOpacity")==0
 screen("home")
 assert not small.isVisible() and large.isVisible()
 
@@ -423,7 +426,9 @@ def check_rasters(tone):
     assert expected<=actual,(expected-actual,actual)
 
 check_rasters("night")
-assert len(named("backgroundLayer"))==1
+background=next(o for o in named("svgAsset") if o.property("artwork")=="background")
+assert not named("backgroundLayer")
+assert (background.property("rasterSize").width(),background.property("rasterSize").height())==(768,1024)
 # Screenshots decode synchronously; live preparation uses asynchronous decoding.
 assert all(not o.property("asynchronous") for asset in named("svgAsset")
            for o in asset.findChildren(QObject) if o.objectName() in ("nightRaster","dayRaster"))
@@ -431,7 +436,7 @@ assert all(not o.property("asynchronous") for asset in named("svgAsset")
 assert not any(named(n) for n in ("weatherCard","calendarCard","homeCard","projectsCard","projectCard"))
 image=view.grabWindow()
 assert not image.isNull()
-assert not any(o.property("artwork")=="background" for o in named("svgAsset"))
+assert background.property("ready")
 assert len(named("nativeBackground"))==1
 assert all(o.property("source").isEmpty() for item in named("appTile")
            for o in item.findChildren(QObject) if o.objectName() in ("nightRaster","dayRaster"))
@@ -448,7 +453,7 @@ def wait_blend(predicate):
         QTest.qWait(10)
     assert predicate(theme.property("blend")),theme.property("blend")
 assert theme.property("blend")==0 and theme.property("preparing")
-assert len(named("backgroundLayer"))==2
+assert all(not child.property("source").isEmpty() for child in background.childItems())
 changes=[]
 readiness=[]
 def switched():
@@ -460,7 +465,7 @@ wait_ready()
 wait_until(lambda: not theme.property("preparing"))
 assert theme.property("blend")==1
 assert changes==[1],changes
-assert len(named("backgroundLayer"))==1
+assert background.childItems()[0].property("source").isEmpty()
 check_rasters("day")
 screen("apps")
 check_rasters("day")
@@ -470,7 +475,7 @@ wait_ready()
 assert theme.property("blend")==0
 assert changes==[1,0],changes
 assert readiness==[True,True],readiness
-assert len(named("backgroundLayer"))==1
+assert background.childItems()[1].property("source").isEmpty()
 check_rasters("night")
 screen("home")
 check_rasters("night")

@@ -60,7 +60,7 @@ class ObserverTests(unittest.TestCase):
         hides = []
         snapshots = []
 
-        def watch(stopped, changed):
+        def watch(stopped, changed, requested):
             if home_event.wait(2) and not stopped.is_set():
                 changed("дім")
             stopped.wait(3)

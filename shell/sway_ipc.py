@@ -11,6 +11,9 @@ RUN_COMMAND = 0
 SUBSCRIBE = 2
 GET_TREE = 4
 WORKSPACE_EVENT = 1 << 31
+TICK_EVENT = WORKSPACE_EVENT | 7
+HOME_TICK = "sklo-home"
+OSK_TICK = "sklo-osk-toggle"
 _HEADER = struct.Struct("<6sII")
 _MAX_REPLY = 32 * 1024 * 1024
 
@@ -41,11 +44,15 @@ def _send(sock, message_type, payload, deadline):
     sock.sendall(_HEADER.pack(b"i3-ipc", len(data), message_type) + data)
 
 
-def _reply(sock, message_type, deadline):
+def _message(sock, message_types, deadline):
     magic, size, reply_type = _HEADER.unpack(_receive(sock, _HEADER.size, deadline))
-    if magic != b"i3-ipc" or reply_type != message_type or size > _MAX_REPLY:
+    if magic != b"i3-ipc" or reply_type not in message_types or size > _MAX_REPLY:
         raise ValueError("Invalid sway IPC reply")
-    return json.loads(_receive(sock, size, deadline).decode("utf-8"))
+    return reply_type, json.loads(_receive(sock, size, deadline).decode("utf-8"))
+
+
+def _reply(sock, message_type, deadline):
+    return _message(sock, (message_type,), deadline)[1]
 
 
 def request(message_type, payload=""):
@@ -58,8 +65,10 @@ def request(message_type, payload=""):
         return _reply(sock, message_type, deadline)
 
 
-def watch_workspace_focus(stopped, changed):
-    """Deliver focus changes on a separate socket and reconnect after failure."""
+def watch_workspace_focus(stopped, changed, requested=None):
+    """Deliver workspace changes and known shortcut ticks, reconnecting on failure."""
+    events = '["workspace"]' if requested is None else '["workspace","tick"]'
+    event_types = (WORKSPACE_EVENT,) if requested is None else (WORKSPACE_EVENT, TICK_EVENT)
     while not stopped.is_set():
         try:
             path = _socket_path()
@@ -67,15 +76,21 @@ def watch_workspace_focus(stopped, changed):
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(2)
                 sock.connect(path)
-                _send(sock, SUBSCRIBE, '["workspace"]', deadline)
+                _send(sock, SUBSCRIBE, events, deadline)
                 reply = _reply(sock, SUBSCRIBE, deadline)
                 if not isinstance(reply, dict) or reply.get("success") is not True:
                     raise ValueError("Workspace subscription rejected")
                 while not stopped.is_set():
                     if not select.select([sock], [], [], .5)[0]:
                         continue
-                    event = _reply(sock, WORKSPACE_EVENT, time.monotonic() + 2)
-                    if not isinstance(event, dict) or event.get("change") != "focus":
+                    kind, event = _message(sock, event_types, time.monotonic() + 2)
+                    if not isinstance(event, dict) or stopped.is_set():
+                        continue
+                    if kind == TICK_EVENT:
+                        if event.get("first") is False and event.get("payload") in (HOME_TICK, OSK_TICK):
+                            requested(event["payload"])
+                        continue
+                    if event.get("change") != "focus":
                         continue
                     current = event.get("current")
                     name = current.get("name") if isinstance(current, dict) else None

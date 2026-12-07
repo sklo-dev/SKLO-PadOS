@@ -82,7 +82,11 @@ class DesignTests(unittest.TestCase):
         self.assertEqual([tree(x) for x in artwork(name)], [tree(x) for x in expected], name)
 
     def test_background_and_status(self):
-        self.assert_art("background", H[1:4], H[0])
+        background=artwork("background")
+        self.assertEqual(tree(background[0]),tree(H[0]))
+        self.assertEqual(background[1].get("fill"),H[1].get("fill"))
+        self.assertEqual(background[1].get("d"),"M0 0 H480 V632 A8 8 0 0 1 472 640 H8 A8 8 0 0 1 0 632 Z")
+        self.assertEqual([tree(x) for x in background[2:]], [tree(x) for x in H[2:4]])
         # The shell's status-symbols SVG owns the revised Wi-Fi, battery
         # terminal and fill. The rest still matches the archived concept.
         original_group = copy.deepcopy(H[4])
@@ -341,7 +345,8 @@ class DesignTests(unittest.TestCase):
         self.assertIn("iconCornerFraction: 0.224",qml("Theme"))
 
     def test_overlay_and_toggle(self):
-        self.assertIn('x: 0; y: panel.theme.statusHeight; width: 768; height: 864; color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity',qml("Apps"))
+        self.assertIn('x: 0; y: panel.theme.statusHeight; width: 768; height: 864',qml("Apps"))
+        self.assertIn('color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity',qml("Apps"))
         self.assertEqual(palette("night")["overlay"],"#0B1722")
         self.assertIn("overlayOpacity: .78 * (1-blend) + .68 * blend",qml("Theme"))
         self.assertIn("width: 83.2; height: 89.6",qml("Dock"))
