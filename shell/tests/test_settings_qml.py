@@ -29,9 +29,14 @@ view.resize(768,1024)
 state=fixture_state()
 calls=[]
 class Radio:
+    hold=None
+    entered=Event()
     def snapshot(self):return dict(state["radio"])
     def airplane(self,value):state["radio"]["airplane"]=value;calls.append(("airplane",value))
     def set_radio(self,kind,value):
+        if self.hold is not None:
+            self.entered.set()
+            assert self.hold.wait(4)
         state["radio"]["wifi" if kind=="wlan" else kind]=value
         calls.append(("radio",kind,value))
 class Bus:
@@ -151,6 +156,12 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
             assert bool(named("settingSwitch-"+key))==has_switch
             for item in (label,indicator,*named("settingSwitch-"+key)):
                 assert abs(center_y(item)-center_y(row))<0.6,(key,item.objectName(),center_y(item),center_y(row))
+    def check_detail_alignment(key,control):
+        row=one("settingRow-"+key)
+        assert row.property("spec").toVariant()["detail"]
+        assert row.height()>56
+        item=one("setting"+control+"-"+key)
+        assert abs(center_y(item)-center_y(row))<0.6,(key,control,center_y(item),center_y(row))
     def commands():
         return [c for c in calls if c[0]=="fixture-power" and c[1] in ("power","reboot-kernel")]
     def abandon_queued_pair(button):
@@ -189,8 +200,20 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         for key,row in rows.items():
             row.specChanged.connect(lambda key=key: changes.append(key))
         switch_colors={key:one("settingSwitch-"+key).property("color") for key in ("airplane","wifi","bluetooth")}
-        tap("settingToggle-wifi")
+        controller.radio.hold=Event()
+        try:
+            tap("settingToggle-wifi")
+            wait(controller.radio.entered.is_set)
+            assert controller.busy
+            for key in ("airplane","bluetooth"):
+                toggle=one("settingToggle-"+key)
+                assert not toggle.isEnabled() and toggle.opacity()==1
+                assert one("settingSwitch-"+key).property("color")==switch_colors[key]
+                assert one("settingRow-"+key) is rows[key]
+        finally:
+            controller.radio.hold.set()
         ready()
+        controller.radio.hold=None
         assert ("radio","wlan",False) in calls
         assert one("settingsPanel").property("page")=="root"
         assert changes==["wifi"],changes
@@ -203,6 +226,15 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         assert ("radio","wlan",True) in calls
         tap("settingRow-wifi",70)
         page("wifi")
+        check_detail_alignment("/fixture/ap2","Indicator")
+        state["radio"]["wifiHard"]=True
+        controller.refresh()
+        wait(lambda:controller.data["radio"]["wifiHard"])
+        check_detail_alignment("wifi","Switch")
+        state["radio"]["wifiHard"]=False
+        controller.refresh()
+        wait(lambda:not controller.data["radio"]["wifiHard"])
+        wait(lambda:controller._future is None)
         assert not named("settingRow-airplane")
         assert controller._fallback.interval()>=30000
         delegate=one("settingRow-/fixture/ap2")
@@ -278,6 +310,8 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         tap("settingRow-bluetooth",70)
         page("bluetooth")
         assert one("settingRow-/fixture/device1")
+        check_detail_alignment("/fixture/device1","Extra")
+        check_detail_alignment("/fixture/device3","Indicator")
         tap("settingRow-/fixture/device1",50)
         ready()
         assert ("bluetooth","disconnect","/fixture/device1") in calls

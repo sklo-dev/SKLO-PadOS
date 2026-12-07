@@ -44,14 +44,18 @@ FocusScope {
                 SettingButton {
                     required property var modelData
                     readonly property bool radioOn: !!shade.radio[modelData.id]
+                    readonly property bool available: !!shade.radio[modelData.id+"Available"] &&
+                                                      !shade.radio[modelData.id+"Hard"]
+                    readonly property color tileColor: theme.colorFor(radioOn ? "accent" : "card")
                     objectName: "shadeTile-"+modelData.id
                     width: (parent.width-parent.spacing)/2; height: 80; radius: 16
                     theme: shade.theme; typeface: shade.typeface; label: modelData.label
                     role: radioOn ? "backdrop" : "primary"
-                    color: theme.colorFor(radioOn ? "accent" : "card")
+                    color: pressed ? Qt.darker(tileColor,1.18) : tileColor
                     border.width: 1; border.color: theme.colorFor(radioOn ? "accent" : "line")
-                    enabled: !!shade.controller && !shade.controller.busy && !shade.controller.dialog.source &&
-                             !!shade.radio[modelData.id+"Available"] && !shade.radio[modelData.id+"Hard"]
+                    enabled: available && !!shade.controller &&
+                             !shade.controller.busy && !shade.controller.dialog.source
+                    opacity: available ? 1 : .45
                     Accessible.role: Accessible.CheckBox
                     Accessible.checked: radioOn
                     onClicked: shade.controller.radioToggle(modelData.id,!radioOn)

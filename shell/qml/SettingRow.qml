@@ -12,7 +12,6 @@ Item {
     readonly property bool actionable: !!spec.action
     readonly property bool available: spec.enabled !== false
     readonly property bool usable: !busy && available
-    readonly property real labelCenter: caption.y + primary.height / 2
     signal activated(var entry)
     signal toggled(var entry,bool value)
     signal extraActivated(var entry)
@@ -64,7 +63,8 @@ Item {
         SettingText {
             objectName: "settingIndicator-"+row.spec.id
             x: parent.width-28; width: 20
-            y: row.labelCenter - height / 2; height: primary.height
+            anchors.verticalCenter: parent.verticalCenter
+            height: primary.height
             theme: row.theme; typeface: row.typeface
             text: row.spec.selected ? "✓" : row.spec.chevron ? "›" : ""
             horizontalAlignment: Text.AlignHCenter; role: "accent"
@@ -82,8 +82,7 @@ Item {
         activeFocusOnTab: enabled && visible
         Rectangle {
             objectName: "settingSwitch-"+row.spec.id
-            anchors.horizontalCenter: parent.horizontalCenter
-            y: row.labelCenter - height / 2
+            anchors.centerIn: parent
             width: 54; height: 32; radius: 16
             color: row.spec.toggle ? row.theme.colorFor("accent") : row.theme.colorFor("line")
             Rectangle {
@@ -103,6 +102,7 @@ Item {
     }
     SettingButton {
         id: extra
+        objectName: "settingExtra-"+row.spec.id
         anchors.right: parent.right; anchors.rightMargin: 8
         anchors.verticalCenter: parent.verticalCenter
         theme: row.theme; typeface: row.typeface
