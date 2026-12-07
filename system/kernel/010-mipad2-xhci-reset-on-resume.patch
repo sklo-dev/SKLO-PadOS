@@ -1,0 +1,33 @@
+Subject: [EXPERIMENT] xhci: pci: reset Cherryview on resume on Xiaomi Mi Pad 2
+
+Test whether reinitializing the controller after suspend avoids the later
+reboot/poweroff hang while retaining the PCI and SSIC suspend callbacks.
+For the trial, keep xhci_hcd bound throughout s2idle. Check the two DMI
+strings on the target. The same quirk can be trialled first on stock CP1
+with xhci_hcd.quirks=0x80 (global to xHCI controllers for that boot).
+
+--- a/drivers/usb/host/xhci-pci.c
++++ b/drivers/usb/host/xhci-pci.c
+@@ -12,6 +12,7 @@
+ #include <linux/slab.h>
+ #include <linux/module.h>
+ #include <linux/acpi.h>
++#include <linux/dmi.h>
+ #include <linux/reset.h>
+ #include <linux/suspend.h>
+ 
+@@ -384,8 +385,13 @@
+ 		xhci->quirks |= XHCI_PME_STUCK_QUIRK;
+ 	}
+ 	if (pdev->vendor == PCI_VENDOR_ID_INTEL &&
+-	    pdev->device == PCI_DEVICE_ID_INTEL_CHERRYVIEW_XHCI)
++	    pdev->device == PCI_DEVICE_ID_INTEL_CHERRYVIEW_XHCI) {
+ 		xhci->quirks |= XHCI_SSIC_PORT_UNUSED;
++		/* Reinitialize both root hubs after sleep on the Mi Pad 2. */
++		if (dmi_match(DMI_SYS_VENDOR, "Xiaomi Inc") &&
++		    dmi_match(DMI_PRODUCT_NAME, "Mipad2"))
++			xhci->quirks |= XHCI_RESET_ON_RESUME;
++	}
+ 	if (pdev->vendor == PCI_VENDOR_ID_INTEL &&
+ 	    (pdev->device == PCI_DEVICE_ID_INTEL_CHERRYVIEW_XHCI ||
+ 	     pdev->device == PCI_DEVICE_ID_INTEL_SUNRISEPOINT_LP_XHCI ||
