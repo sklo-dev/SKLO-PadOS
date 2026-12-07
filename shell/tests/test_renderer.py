@@ -39,23 +39,31 @@ class RendererTests(unittest.TestCase):
         return observed, log.getvalue()
 
     def test_live_selection_before_import(self):
-        for renderer in ('software', 'gpu'):
+        for renderer in ('software', 'gpu', 'opengl'):
             with self.subTest(renderer=renderer):
                 env, log = self.at_qt_import(renderer, {})
                 self.assertEqual(env.get('QT_QUICK_BACKEND'),
                                  'software' if renderer == 'software' else None)
                 self.assertEqual(log, f'Рендер: {renderer}\n')
+                self.assertEqual(env.get('QSG_RHI_BACKEND'),
+                                 'opengl' if renderer == 'opengl' else None)
+
+    def test_explicit_opengl_pins_rhi_while_gpu_allows_environment(self):
+        for renderer, expected in [('opengl', 'opengl'), ('gpu', 'vulkan')]:
+            env, _ = self.at_qt_import(renderer, {'QSG_RHI_BACKEND': 'vulkan'})
+            self.assertEqual(env['QSG_RHI_BACKEND'], expected)
 
     def test_existing_environment_wins(self):
-        for renderer in ('software', 'gpu'):
+        for renderer in ('software', 'gpu', 'opengl'):
             for backend in ('software', 'opengl', ''):
                 with self.subTest(renderer=renderer, backend=backend):
                     env, log = self.at_qt_import(renderer, {'QT_QUICK_BACKEND': backend})
                     self.assertEqual(env['QT_QUICK_BACKEND'], backend)
+                    self.assertNotIn('QSG_RHI_BACKEND', env)
                     self.assertEqual(log, f'Рендер: QT_QUICK_BACKEND={backend} (з оточення)\n')
 
     def test_screenshot_still_forces_software_and_scale(self):
-        for renderer in ('software', 'gpu'):
+        for renderer in ('software', 'gpu', 'opengl'):
             with self.subTest(renderer=renderer):
                 env, log = self.at_qt_import(renderer, {
                     'QT_QUICK_BACKEND': 'opengl', 'QT_QPA_PLATFORM': 'wayland',

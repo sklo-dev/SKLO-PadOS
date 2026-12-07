@@ -40,9 +40,9 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(result[key], self.example[key])
 
     def test_renderer_values_and_errors(self):
-        for renderer in ("software", "gpu"):
+        for renderer in ("software", "gpu", "opengl"):
             self.assertEqual(validate_config(dict(self.example, renderer=renderer))["renderer"], renderer)
-        for renderer in ("opengl", "", None, True, 1, [], {}):
+        for renderer in ("vulkan", "", None, True, 1, [], {}):
             with self.subTest(renderer=renderer):
                 self.invalid(lambda c: c.update(renderer=renderer), "renderer:")
                 with tempfile.TemporaryDirectory() as tmp:

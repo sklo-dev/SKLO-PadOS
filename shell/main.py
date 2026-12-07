@@ -108,8 +108,8 @@ def validate_config(value):
     defaults = {"renderer": "software", "tone": "auto", "day_lux": 40, "night_lux": 10, "hold_s": 20}
     for key, default in defaults.items():
         config.setdefault(key, default)
-    if not isinstance(config["renderer"], str) or config["renderer"] not in ("software", "gpu"):
-        raise ConfigError("renderer: очікується software або gpu")
+    if not isinstance(config["renderer"], str) or config["renderer"] not in ("software", "gpu", "opengl"):
+        raise ConfigError("renderer: очікується software, gpu або opengl")
     if config["tone"] not in ("auto", "day", "night"):
         raise ConfigError("tone: очікується auto, day або night")
     for key, minimum, maximum in (("day_lux", 0, 1000000), ("night_lux", 0, 1000000), ("hold_s", 1, 3600)):
@@ -265,6 +265,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         else:
             if config["renderer"] == "software":
                 os.environ["QT_QUICK_BACKEND"] = "software"
+            elif config["renderer"] == "opengl":
+                os.environ["QSG_RHI_BACKEND"] = "opengl"
             print(f"Рендер: {config['renderer']}", file=sys.stderr)
 
     try:

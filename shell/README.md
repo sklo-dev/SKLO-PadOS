@@ -138,6 +138,14 @@ software задає `QT_QUICK_BACKEND=software` до імпорту Qt; gpu за
 й позначається одним рядком у журналі. `--screenshot` і `--validate-only`
 зберігають попередню поведінку.
 
+Для контрольованої проби Mesa у сеансі Wayland виберіть `"renderer": "opengl"`
+і приберіть `QT_QUICK_BACKEND` з оточення процесу. Тоді оболонка явно задає
+`QSG_RHI_BACKEND=opengl`, навіть якщо успадкувала інший RHI. Додайте
+`QSG_INFO=1` до одного діагностичного запуску й перевірте API та GL_RENDERER
+у stderr оболонки. Очікується Intel CHV. llvmpipe означає обчислення на CPU.
+Для відкату поверніть `"renderer": "software"` і перезапустіть оболонку
+зі звичайним оточенням.
+
 Підстава — заміри на планшеті 06.12.2026 (Atom x5, Intel HD CHV, Mesa 25.0.7):
 PSS 205–206 МБ з GPU проти 157 МБ із software, без libLLVM/libgallium у процесі;
 MemAvailable системи зріс на 150–190 МБ. Андрій перевірив меню, Термінал і
