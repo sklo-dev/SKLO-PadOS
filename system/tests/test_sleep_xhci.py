@@ -21,7 +21,7 @@ A, B, C = "0000:00:14.0", "0000:03:00.0", "0001:02:01.1"
 
 # Regular files cannot model the kernel changing a device's driver symlink.
 # Wrap timeout only in the fixture: execute the real bounded shell write,
-# log each attempted operation, and emulate kernel side effects on success.
+# log each attempted operation, and emulate driver and power state changes.
 # The explicit root/path assertions prevent touching real sysfs even if
 # a test or the hook passes the wrong argument.
 KERNEL = r'''
@@ -33,13 +33,57 @@ import sys
 import time
 
 args = sys.argv[1:]
-assert args[:5] == ["-k", "1s", "5s", "sh", "-c"], args
-assert len(args) == 9 and args[6] == "sh", args
-assert args[5] == 'printf "%s\\n" "$1" > "$2"', args
+assert args[:3] == ["-k", "1s", "5s"], args
 root = Path(os.environ["SKLO_SLEEP_ROOT"]).resolve()
 assert root != Path("/")
 pci = root / "sys/bus/pci"
 driver = pci / "drivers/xhci_hcd"
+real_timeout = os.environ["TEST_REAL_TIMEOUT"]
+failures = json.loads(os.environ.get("TEST_FAILURES", "{}"))
+
+def record(operation, bdf):
+    with (root / "actions.jsonl").open("a") as out:
+        out.write(json.dumps([operation, bdf]) + "\n")
+
+if args[3] in ("od", "dd", "cat"):
+    tool = args[3]
+    path = Path(args[4].removeprefix("of=") if tool == "dd" else args[-1])
+    assert path.resolve() == path and path.parent.parent == pci / "devices", path
+    device = path.parent
+    if tool == "od":
+        assert path.name == "config", path
+        os.execv(real_timeout, [real_timeout, *args])
+    if tool == "cat":
+        assert path.name == "power_state", path
+        record("verify:" + path.read_text().strip(), device.name)
+        os.execv(real_timeout, [real_timeout, *args])
+
+    assert path.name == "config", path
+    assert args[5:7] == ["bs=1", "count=1"], args
+    offset = int(args[7].removeprefix("seek="))
+    assert args[8:] == ["conv=nocreat,notrunc", "oflag=nofollow", "status=none"], args
+    assert (device / "class").read_text().strip() == "0x0c0330"
+    assert not (device / "driver").is_symlink()
+    assert not (device / "driver").exists()
+    assert device.name in (root / "run/sklo-sleep-xhci/unbound").read_text().splitlines()
+    assert offset == int((device / "expected_pmcsr_offset").read_text())
+    data = sys.stdin.buffer.read()
+    assert len(data) == 1, data
+    expected = {0: "D0", 3: "D3hot"}[data[0] & 3]
+    record("write:" + expected, device.name)
+    failure = failures.get(expected + ":" + device.name)
+    if failure == "error":
+        sys.exit(1)
+    if failure == "no_change":
+        sys.exit(0)
+    subprocess.run([real_timeout, *args], input=data, check=True)
+    if failure != "stale":
+        (device / "power_state").write_text(expected + "\n")
+    sys.exit(0)
+
+assert args[:5] == ["-k", "1s", "5s", "sh", "-c"], args
+assert len(args) == 9 and args[6] == "sh", args
+assert args[5] == 'printf "%s\\n" "$1" > "$2"', args
 bdf, target = args[-2], Path(args[-1])
 assert target in (driver / "unbind", driver / "bind"), target
 device = pci / "devices" / bdf
@@ -55,22 +99,19 @@ except OSError:
 with (root / "write-fds.jsonl").open("a") as out:
     out.write(json.dumps([operation, lock_closed,
                           os.readlink("/proc/self/fd/0") == "/dev/null"]) + "\n")
-with (root / "actions.jsonl").open("a") as out:
-    out.write(json.dumps([operation, bdf]) + "\n")
+record(operation, bdf)
 if os.environ.get("TEST_PAUSE_OPERATION") == operation:
     (root / "writer-ready").touch()
     deadline = time.monotonic() + 8
     while not (root / "writer-release").exists():
         assert time.monotonic() < deadline, "writer release timed out"
         time.sleep(0.01)
-failures = json.loads(os.environ.get("TEST_FAILURES", "{}"))
 failure = failures.get(operation + ":" + bdf)
 if failure == "error":
     sys.exit(1)
 if failure == "timeout":
     sys.exit(124)
-result = subprocess.run([os.environ["TEST_REAL_TIMEOUT"], *args], check=False,
-                        close_fds=False)
+result = subprocess.run([real_timeout, *args], check=False, close_fds=False)
 if result.returncode:
     sys.exit(result.returncode)
 assert target.read_text() == bdf + "\n"
@@ -139,6 +180,22 @@ class SleepXhciTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=16)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stderr
+
+    def power_config(self, device, cap=0x70, power_state="D0"):
+        config = bytearray(256)
+        config[0x06] = 0x10  # Status: Capability List
+        config[0x34] = 0x40
+        config[0x40:0x42] = bytes([0x05, 0x60])
+        config[0x60:0x62] = bytes([0x09, cap])
+        config[cap:cap + 4] = bytes([0x01, 0, 0x02, 0])
+        offset = cap + 4
+        config[offset:offset + 2] = bytes([0xAC, 0xDB])  # PME_Status and PME_Enable set
+        if power_state == "D3hot":
+            config[offset] |= 3
+        (device / "config").write_bytes(config)
+        (device / "power_state").write_text(power_state + "\n")
+        (device / "expected_pmcsr_offset").write_text(str(offset))
+        return config
 
     def actions(self):
         if not self.actions_log.exists():
@@ -232,6 +289,112 @@ class SleepXhciTests(unittest.TestCase):
                                           ("bind", A), ("bind", B)])
         self.assertTrue(self.bound(A) and self.bound(B))
         self.assertFalse(self.state.exists())
+
+    def test_pci_power_cycle_follows_capability_chain(self):
+        device = self.device(A)
+        self.env["TEST_REAL_SLEEP"] = shutil.which("sleep")
+        self.tool("sleep", '''
+            import json
+            import os
+            from pathlib import Path
+            import sys
+            assert len(sys.argv) == 2 and float(sys.argv[1]) >= 0.01, sys.argv
+            root = Path(os.environ["SKLO_SLEEP_ROOT"])
+            with (root / "actions.jsonl").open("a") as out:
+                out.write(json.dumps(["settle", sys.argv[1]]) + "\\n")
+            os.execv(os.environ["TEST_REAL_SLEEP"], ["sleep", *sys.argv[1:]])
+        ''')
+        for cap in (0x70, 0x90):
+            with self.subTest(cap=cap):
+                before = self.power_config(device, cap)
+                first_action = len(self.actions())
+                d3hot = before.copy()
+                d3hot[cap + 4] |= 3
+                self.assertIn("D3hot verified", self.call())
+                self.assertEqual((device / "config").read_bytes(), d3hot)
+                self.assertEqual(self.recorded(), [A])
+                self.assertIn("D0 verified", self.call("post"))
+                self.assertEqual((device / "config").read_bytes(), before)
+                self.assertEqual(self.actions()[first_action:], [
+                    ("unbind", A), ("write:D3hot", A), ("settle", "0.01"),
+                    ("verify:D3hot", A), ("write:D0", A), ("settle", "0.01"),
+                    ("verify:D0", A), ("bind", A),
+                ])
+                self.assertTrue(self.bound(A))
+                self.assertFalse(self.state.exists())
+
+    def test_d3hot_write_error_and_no_readback_change_do_not_veto_sleep(self):
+        a = self.device(A)
+        b = self.device(B)
+        before_a = self.power_config(a)
+        before_b = self.power_config(b)
+        stderr = self.call(failures={"D3hot:" + A: "error", "D3hot:" + B: "no_change"})
+        self.assertIn(A + ": PMCSR write for D3hot failed", stderr)
+        self.assertIn(B + ": PMCSR verification for D3hot failed", stderr)
+        self.assertEqual((a / "config").read_bytes(), before_a)
+        self.assertEqual((b / "config").read_bytes(), before_b)
+        self.assertEqual(self.recorded(), [A, B])
+        self.call("post")
+        self.assertEqual(self.actions(), [("unbind", A), ("write:D3hot", A),
+                                          ("unbind", B), ("write:D3hot", B),
+                                          ("bind", A), ("bind", B)])
+        self.assertTrue(self.bound(A) and self.bound(B))
+
+    def test_stale_sysfs_d0_does_not_skip_d0_write_on_post(self):
+        device = self.device(A)
+        before = self.power_config(device)
+        stderr = self.call(failures={"D3hot:" + A: "stale"})
+        self.assertIn("PMCSR verified D3hot; power_state verification failed (D0)", stderr)
+        self.assertEqual((device / "config").read_bytes()[0x74] & 3, 3)
+        self.assertIn("D0 verified", self.call("post"))
+        self.assertEqual((device / "config").read_bytes(), before)
+        self.assertEqual(self.actions(), [("unbind", A), ("write:D3hot", A),
+                                          ("verify:D0", A), ("write:D0", A),
+                                          ("verify:D0", A), ("bind", A)])
+
+    def test_d0_write_and_sysfs_verification_failures_still_bind(self):
+        for bdf in (A, B):
+            self.power_config(self.device(bdf, driver=None), power_state="D3hot")
+        self.seed_state(A + "\n" + B + "\n")
+        stderr = self.call("post", failures={"D0:" + A: "error", "D0:" + B: "stale"})
+        self.assertIn(A + ": PMCSR write for D0 failed", stderr)
+        self.assertIn(B + ": PMCSR verified D0; power_state verification failed (D3hot)", stderr)
+        self.assertEqual(self.actions(), [("write:D0", A), ("bind", A),
+                                          ("write:D0", B), ("verify:D3hot", B), ("bind", B)])
+        self.assertTrue(self.bound(A) and self.bound(B))
+        self.assertFalse(self.state.exists())
+
+    def test_power_config_is_untouched_without_recorded_detachment(self):
+        a = self.device(A)
+        b = self.device(B, driver=None)
+        before_a = self.power_config(a)
+        before_b = self.power_config(b, power_state="D3hot")
+        self.call(failures={"unbind:" + A: "no_change"})
+        self.assertFalse(self.state.exists())
+        self.call("post")
+        self.assertEqual(self.actions(), [("unbind", A)])
+        self.assertEqual((a / "config").read_bytes(), before_a)
+        self.assertEqual((b / "config").read_bytes(), before_b)
+
+    def test_power_config_is_untouched_on_state_save_failure(self):
+        device = self.device(A)
+        before = self.power_config(device)
+        self.tool("mv", "import sys\nsys.exit(1)\n")
+        self.assertIn("attempting rollback", self.call())
+        self.assertEqual(self.actions(), [("unbind", A), ("bind", A)])
+        self.assertEqual((device / "config").read_bytes(), before)
+        self.assertTrue(self.bound(A))
+
+    def test_cyclic_capability_chain_does_not_write_config(self):
+        device = self.device(A)
+        config = self.power_config(device)
+        config[0x61] = 0x40
+        (device / "config").write_bytes(config)
+        self.assertIn("cannot locate PCI PM capability for D3hot", self.call())
+        self.assertIn("cannot locate PCI PM capability for D0", self.call("post"))
+        self.assertEqual(self.actions(), [("unbind", A), ("bind", A)])
+        self.assertEqual((device / "config").read_bytes(), config)
+        self.assertTrue(self.bound(A))
 
     def test_unbind_failure(self):
         self.device(A)

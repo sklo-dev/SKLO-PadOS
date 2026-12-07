@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Mi Pad 2: workaround for restart hanging after s2idle (task 004, part 3).
+# Keep the detached controller in D3hot so it can stop blocking S0I3.
 # Called by systemd-sleep; failures are diagnostic, never a veto on sleep.
 umask 077
 LC_ALL=C
@@ -72,6 +73,88 @@ write_device() {
     timeout -k 1s 5s sh -c 'printf "%s\n" "$1" > "$2"' sh "$1" "$2" 9<&- </dev/null
 }
 
+config_word() (
+    bytes=$(timeout -k 1s 5s od -An -tu1 -j "$2" -N 2 -- "$1" 9<&- </dev/null) || exit 1
+    read -r low high <<EOF
+$bytes
+EOF
+    [ -n "$high" ] || exit 1
+    printf '%s\n' "$((low | (high << 8)))"
+)
+
+pmcsr_offset() (
+    # PCI Status at 0x06 advertises the conventional capability list.
+    status=$(config_word "$1" 6) || exit 1
+    [ "$((status & 0x10))" -ne 0 ] || exit 1
+    head=$(config_word "$1" 52) || exit 1  # 0x34 for PCI endpoints
+    offset=$((head & 0xff))
+    seen=' '
+    while [ "$offset" -ge 64 ] && [ "$offset" -le 252 ] && [ "$((offset & 3))" -eq 0 ]; do
+        case "$seen" in
+            *" $offset "*) exit 1 ;;
+        esac
+        seen="$seen$offset "
+        cap=$(config_word "$1" "$offset") || exit 1
+        if [ "$((cap & 0xff))" -eq 1 ]; then
+            # A PM capability needs room for its PMCSR at cap + 4.
+            [ "$offset" -le 248 ] || exit 1
+            printf '%s\n' "$((offset + 4))"
+            exit 0
+        fi
+        offset=$((cap >> 8))
+    done
+    exit 1
+)
+
+set_pci_power() (
+    address=$1
+    expected=$2
+    case "$expected" in
+        D0) target=0 ;;
+        D3hot) target=3 ;;
+        *) exit 1 ;;
+    esac
+    config="$pci/devices/$address/config"
+    if [ ! -f "$config" ] || [ -L "$config" ] || ! offset=$(pmcsr_offset "$config"); then
+        log "$address: cannot locate PCI PM capability for $expected"
+        exit 1
+    fi
+    if ! pmcsr=$(config_word "$config" "$offset") || [ "$pmcsr" -eq 65535 ]; then
+        log "$address: cannot read PMCSR for $expected"
+        exit 1
+    fi
+    current=$((pmcsr & 3))
+    [ "$current" -ne 0 ] || [ "$target" -ne 0 ] || exit 0
+    if [ "$current" -ne "$target" ]; then
+        if ! is_xhci "$address" || has_driver "$address"; then
+            log "$address: xHCI detachment lost before $expected; skipping PMCSR write"
+            exit 1
+        fi
+        # Write only the low byte. PME_Status is write-one-to-clear in
+        # the high byte, which also holds PME_Enable and the data bits.
+        byte=$(printf '%03o' "$(((pmcsr & 0xfc) | target))")
+        if ! printf '%b' "\\0$byte" |
+            timeout -k 1s 5s dd of="$config" bs=1 count=1 seek="$offset" \
+                conv=nocreat,notrunc oflag=nofollow status=none 9<&-; then
+            log "$address: PMCSR write for $expected failed or timed out"
+        fi
+        sleep 0.01 || { log "$address: PCI power transition wait failed"; exit 1; }
+        if ! pmcsr=$(config_word "$config" "$offset") || [ "$pmcsr" -eq 65535 ] ||
+            [ "$((pmcsr & 3))" -ne "$target" ]; then
+            log "$address: PMCSR verification for $expected failed"
+            exit 1
+        fi
+    fi
+    # Linux power_state exposes the PCI core's cached current_state. A
+    # raw config write can leave it stale; check it and report disagreement.
+    observed=$(timeout -k 1s 5s cat -- "$pci/devices/$address/power_state" 9<&- </dev/null) || observed=
+    if [ "$observed" != "$expected" ]; then
+        log "$address: PMCSR verified $expected; power_state verification failed (${observed:-unavailable})"
+        exit 1
+    fi
+    log "$address: $expected verified (PMCSR and power_state)"
+)
+
 new_temp() {
     cleanup
     tmp=$(mktemp "$state_dir/.unbound.XXXXXX") || {
@@ -142,6 +225,9 @@ restore_one() {
         log "$bdf: other driver present; keeping state"
         return 1
     fi
+    if [ "$phase" = post ]; then
+        set_pci_power "$bdf" D0 || :
+    fi
     if ! write_device "$bdf" "$driver/bind"; then
         log "$bdf: bind failed or timed out"
     fi
@@ -186,6 +272,7 @@ pre() {
         fi
         if save_temp; then
             log "$bdf: unbound"
+            set_pci_power "$bdf" D3hot || :
         else
             # Best-effort immediate recovery if persistence unexpectedly
             # fails after the kernel has already detached the controller.
