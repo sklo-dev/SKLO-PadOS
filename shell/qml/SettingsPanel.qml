@@ -179,10 +179,16 @@ FocusScope {
         metric: theme.typeScale.largeTitle; text: panel.titles[panel.page]
     }
     SettingText {
+        objectName: "settingsError"
         x: 24; y: 142; width: 680; height: 44
         theme: panel.theme; typeface: panel.typeface
         metric: theme.typeScale.footnote; role: "muted"
-        text: panel.controller ? (panel.page==="volume" || panel.page==="status" ? panel.controller.desktopError : panel.controller.error) : ""
+        text: {
+            if (!panel.controller) return ""
+            if (panel.page==="volume" || panel.page==="status") return panel.controller.desktopError
+            const radioError = ["root","wifi","bluetooth"].includes(panel.page) ? panel.controller.radioError : ""
+            return [radioError,panel.controller.error].filter(Boolean).join("\n")
+        }
     }
     Loader {
         x: 712; y: 150; width: 24; height: 24

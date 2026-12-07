@@ -37,10 +37,13 @@ class Radio:
         self.release_write = Event()
         self.fail_next_read = False
         self.fail_after_write = False
+        self.fail_every_read = False
         self.failed_reads = 0
+        self.read_times = []
 
     def snapshot(self):
-        if self.fail_next_read:
+        self.read_times.append(time.monotonic())
+        if self.fail_next_read or self.fail_every_read:
             self.fail_next_read = False
             self.failed_reads += 1
             raise RadioError("synthetic read failure")
@@ -167,10 +170,12 @@ def exercise(target_key, value, fail):
         wait(lambda: not controller.busy)
         render_frame()
         if fail:
-            assert radio.failed_reads == failed_before + 1 and controller.error
+            assert radio.failed_reads == failed_before + 1 and not controller.radioError
+            assert controller._radio_retry.isActive() and controller._radio_retry.interval() == 400
             unconfirmed_state = sample(parts(target_key))[0]
-            controller.refresh()
-            wait(lambda: controller._future is None)
+            wait(lambda: controller.data["radio"][target_key] == value)
+            assert radio.read_times[-1] - radio.read_times[-2] >= .3
+            assert not controller._radio_retry.isActive()
             render_frame()
     finally:
         radio.release_write.set()
@@ -196,12 +201,36 @@ def exercise(target_key, value, fail):
         assert unconfirmed_state == (not value)
 
 
+def exercise_persistent_failure():
+    keys = ("airplane", "wifi", "bluetooth")
+    error_label = named(root, "shadeError" if surface == "shade" else "settingsError")
+    available = controller.data["radio"]
+    failure_count = radio.failed_reads
+    radio.fail_every_read = True
+    controller.refresh()
+    wait(controller._radio_retry.isActive)
+    assert controller.data["radio"] == available and not error_label.property("text")
+    wait(lambda: bool(controller.radioError))
+    assert radio.failed_reads == failure_count + 2
+    assert all(not controller.data["radio"][key+"Available"] for key in keys)
+    assert error_label.isVisible() and error_label.property("text") == controller.radioError
+    for key in (keys[1:] if surface == "shade" else keys):
+        assert not parts(key)[1].isEnabled()
+    assert not controller._radio_retry.isActive()
+    radio.fail_every_read = False
+    controller.refresh()
+    wait(lambda: not controller.radioError)
+    assert controller.data["radio"] == available
+    assert not error_label.property("text")
+
+
 try:
     wait(lambda: controller._future is None and controller.data["radio"]["wifi"])
     for target in (("wifi", "bluetooth") if surface == "shade" else ("bluetooth",)):
         for fail in (False, True):
             for enabled in (False, True):
                 exercise(target, enabled, fail)
+    exercise_persistent_failure()
     assert not warnings, warnings
 finally:
     radio.release_write.set()

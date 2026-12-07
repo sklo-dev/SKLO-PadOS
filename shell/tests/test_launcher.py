@@ -232,10 +232,12 @@ class LauncherTests(unittest.TestCase):
 
     def test_new_terminal_argv_workspace_fullscreen_and_keyboard(self):
         f=Fixture([tree(),tree((42,"qterminal"))])
+        f.launcher.home_focused=True
         app=copy.deepcopy(TERM)
         args=["a b","; touch /forbidden", "$(literal)", "'\"\\|&"]
         app["command"]=["qterminal",*args]
         self.assertTrue(f.launcher.launch(app))
+        self.assertFalse(f.launcher.home_focused)
         self.assertEqual(f.spawn.call_args.args[0],["/fixture/qterminal",*args])
         self.assertIs(f.spawn.call_args.kwargs["shell"],False)
         self.assertEqual(f.commands,[

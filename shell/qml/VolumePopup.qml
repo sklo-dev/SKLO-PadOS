@@ -9,6 +9,7 @@ Rectangle {
     required property real renderScale
     property int level: -1
     readonly property real fraction: Math.max(0, Math.min(16, level)) / 16
+    visible: level >= 0
     radius: 20
     color: theme.colorFor("card")
     border.width: 1
@@ -72,6 +73,6 @@ Rectangle {
         horizontalAlignment: Text.AlignHCenter
         style: Text.Outline
         styleColor: theme.colorFor("backdrop")
-        text: Math.round(popup.fraction * 100) + " %"
+        text: popup.level >= 0 ? Math.round(popup.fraction * 100) + " %" : ""
     }
 }

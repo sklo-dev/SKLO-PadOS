@@ -213,6 +213,9 @@ with tempfile.TemporaryDirectory() as tmp:
         assert gauge_pixel(gauge.width()/2,145)!=gauge_pixel(5,145)
         QTest.qWait(650)
         assert named("volumePopup"),"last change did not extend popup"
+        sample(-1)
+        assert not named("volumePercent") and not named("volumeMuted")
+        sample(11)
         wait(lambda:not named("volumePopup"),1.0)
         # Both opening gestures and all three closing routes.
         tap_point(700,20)

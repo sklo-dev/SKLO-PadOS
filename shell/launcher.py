@@ -163,9 +163,15 @@ class Launcher:
 
     def place(self, con_id, target):
         criteria = f"[con_id={con_id}]"
-        return self.command(f"{criteria} move container to workspace {target}; "
-                            f"{criteria} border none; "
-                            f"{criteria} fullscreen enable; {criteria} focus")
+        return self._focus_app(f"{criteria} move container to workspace {target}; "
+                               f"{criteria} border none; "
+                               f"{criteria} fullscreen enable; {criteria} focus")
+
+    def _focus_app(self, command):
+        if not self.command(command):
+            return False
+        self.home_focused = False
+        return True
 
     def expire_pending(self):
         for app_id, (child, until) in list(self.pending.items()):
@@ -243,6 +249,13 @@ class Launcher:
         self.home_focused = True
         self.keyboard(False)
 
+    def hide_keyboard_if_home(self):
+        if self.stopping.is_set():
+            return
+        workspace = focused_workspace(self.checked_tree())
+        if workspace is not None and workspace.get("name") == "дім":
+            self.hide_home_keyboard()
+
     def switch_home(self, *, no_auto_back_and_forth=False):
         flag = " --no-auto-back-and-forth" if no_auto_back_and_forth else ""
         if not self.command(f'workspace{flag} "дім"'):
@@ -257,9 +270,7 @@ class Launcher:
             self.home_focused = False
         elif not self.home_focused:
             # The notification may have waited behind a launch on this worker.
-            workspace = focused_workspace(self.checked_tree())
-            if workspace is not None and workspace.get("name") == "дім":
-                self.hide_home_keyboard()
+            self.hide_keyboard_if_home()
 
     def show_power_menu(self, opened):
         """Switch workspaces on the same worker that controls app focus."""
@@ -332,7 +343,7 @@ class Launcher:
         tree = self.checked_tree()
         if tree is None or int(con_id) not in set(windows(tree, app["app_id"])):
             return False
-        if not self.command(f"[con_id={int(con_id)}] focus"):
+        if not self._focus_app(f"[con_id={int(con_id)}] focus"):
             return False
         if app.get("keyboard", False):
             self.keyboard()
@@ -446,7 +457,7 @@ class Launcher:
             self.pending.pop(app_id, None)
             self.pending_apps.pop(app_id, None)
             self.foreground_until.pop(app_id, None)
-        elif not self.command(f"[con_id={con_id}] focus"):
+        elif not self._focus_app(f"[con_id={con_id}] focus"):
             return False
         self.closing.pop(app_id, None)
         self.forcing.pop(app_id, None)
@@ -484,7 +495,7 @@ class Launcher:
                 self.pending.pop(app_id, None)
                 self.pending_apps.pop(app_id, None)
                 self.foreground_until.pop(app_id, None)
-            elif not self.command(f"[con_id={con_id}] focus"):
+            elif not self._focus_app(f"[con_id={con_id}] focus"):
                 return False
             if app.get("keyboard", False):
                 self.keyboard()

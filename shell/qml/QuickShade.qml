@@ -63,9 +63,10 @@ FocusScope {
             }
         }
         SettingText {
+            objectName: "shadeError"
             x: 24; y: 176; width: 672; height: 44
             theme: shade.theme; typeface: shade.typeface; role: "muted"
-            text: shade.controller ? shade.controller.error : ""
+            text: shade.controller ? [shade.controller.radioError, shade.controller.error].filter(Boolean).join("\n") : ""
         }
         SettingText {
             x: 24; y: 228; width: 672; height: 44

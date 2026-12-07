@@ -11,6 +11,43 @@ from dock_model import RunningOrder
 
 @unittest.skipUnless(importlib.util.find_spec('PySide6'), 'Потрібний PySide6')
 class ObserverTests(unittest.TestCase):
+    def test_ui_hide_queued_behind_launch_keeps_osk_on_application_workspace(self):
+        from PySide6.QtCore import QCoreApplication
+        from main import LaunchRequests
+        from test_launcher import HOME, TERM, TERMINAL, workspace, workspace_tree
+        from window_observer import WindowObserver
+
+        app = QCoreApplication.instance() or QCoreApplication([])
+        terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
+        f = Fixture([workspace_tree(HOME, terminal_unfocused), workspace_tree(TERMINAL)])
+        f.launcher.home_focused = True
+        queued = threading.Event()
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="fixture-launch") as executor:
+            requests = LaunchRequests(f.launcher, executor, {TERM["app_id"]: TERM}, lambda *args: None)
+            observer = WindowObserver(f.launcher, executor, requests, RunningOrder([TERM["app_id"]]))
+            executor.submit(queued.wait, 2)
+            try:
+                requests.launch_requested(TERM["app_id"])
+                observer.hide_keyboard()
+                observer.hide_keyboard()
+            finally:
+                queued.set()
+            self.assertTrue(requests.launch_future.result(2))
+            executor.submit(lambda: None).result(2)
+            self.assertEqual([argv[-1] for argv in f.calls if argv[0] == "dbus-send"], ["boolean:true"])
+            self.assertFalse(f.launcher.home_focused)
+            f.trees = [{}]
+            observer.hide_keyboard()
+            executor.submit(lambda: None).result(2)
+            self.assertEqual([argv[-1] for argv in f.calls if argv[0] == "dbus-send"], ["boolean:true"])
+            f.trees = [workspace_tree(HOME)]
+            observer.hide_keyboard()
+            executor.submit(lambda: None).result(2)
+            self.assertEqual([argv[-1] for argv in f.calls if argv[0] == "dbus-send"],
+                             ["boolean:true", "boolean:false"])
+            self.assertTrue(f.launcher.home_focused)
+            observer.stop()
+
     def test_workspace_notification_hides_osk_on_launch_worker_and_stops_watcher(self):
         from PySide6.QtCore import QCoreApplication
         from PySide6.QtTest import QTest

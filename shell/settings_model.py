@@ -14,6 +14,7 @@ from desktop_state import DEFAULT_ICONS, PowerMenuState, volume_level
 RADIO_PAGES=("root","wifi","bluetooth")
 POWER_PAGES=("power","battery","shutdown")
 PAGES=RADIO_PAGES+POWER_PAGES+("volume","status")
+RADIO_READ_ERROR="Стан радіомодулів недоступний"
 EMPTY={
     "radio":{"airplane":False,"airplaneAvailable":False,"wifi":False,"wifiAvailable":False,
              "wifiHard":False,"bluetooth":False,"bluetoothAvailable":False,"bluetoothHard":False},
@@ -44,6 +45,7 @@ class SettingsModel(QObject):
     dataChanged=Signal()
     busyChanged=Signal()
     errorChanged=Signal()
+    radioErrorChanged=Signal()
     dialogChanged=Signal()
     _busChanged=Signal(str)
     _menu_done=Signal(object)
@@ -91,6 +93,8 @@ class SettingsModel(QObject):
         self.nm=nm or NmModel(self.bus,lambda:fallback_network(live=True))
         self._data=fixture_state() if fixture else deepcopy(EMPTY)
         self._error=""
+        self._radio_error=""
+        self._radio_read_failures=0
         self._page=""
         self._generation=0
         self._future=None
@@ -110,6 +114,11 @@ class SettingsModel(QObject):
         self._fallback=QTimer(self)
         self._fallback.setInterval(30000)
         self._fallback.timeout.connect(self.refresh)
+        self._radio_retry=QTimer(self)
+        self._radio_retry.setSingleShot(True)
+        self._radio_retry.setTimerType(Qt.TimerType.PreciseTimer)
+        self._radio_retry.setInterval(400)
+        self._radio_retry.timeout.connect(self.refresh)
         self._debounce=QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(200)
@@ -122,6 +131,8 @@ class SettingsModel(QObject):
     def modes(self):return MODE_ROWS
     @Property(str,notify=errorChanged)
     def error(self):return self._error
+    @Property(str,notify=radioErrorChanged)
+    def radioError(self):return self._radio_error
     @Property(bool,notify=busyChanged)
     def busy(self):return self._busy
     @Property("QVariantMap",notify=dialogChanged)
@@ -335,7 +346,6 @@ class SettingsModel(QObject):
         try:result["radio"]=self.radio.snapshot()
         except (OSError,RadioError):
             result["radio"]=None
-            error="Стан радіомодулів недоступний"
         try:
             if page=="wifi":
                 result["wifi"]=self.nm.refresh()
@@ -406,6 +416,8 @@ class SettingsModel(QObject):
     def _kick(self):
         if self.fixture or self._closed:
             return
+        if not (self._quick or self._page in RADIO_PAGES):
+            self._radio_retry.stop()
         if self._future is None:
             if self._queued_action is not None:
                 fn,generation=self._queued_action
@@ -441,6 +453,29 @@ class SettingsModel(QObject):
             self._pending_refresh="background"
             self._kick()
 
+    def _apply_readings(self,values):
+        if "radio" not in values:
+            self._update_data(values)
+            return
+        self._radio_retry.stop()
+        error=""
+        if values["radio"] is None:
+            self._radio_read_failures=min(self._radio_read_failures+1,2)
+            if self._radio_read_failures==1:
+                # Preserve the last snapshot for one failed read only.
+                values.pop("radio")
+                if self._quick or self._page in RADIO_PAGES:
+                    self._radio_retry.start()
+            else:
+                values["radio"]=EMPTY["radio"]
+                error=RADIO_READ_ERROR
+        else:
+            self._radio_read_failures=0
+        self._update_data(values)
+        if error!=self._radio_error:
+            self._radio_error=error
+            self.radioErrorChanged.emit()
+
     def _tick(self):
         if self._pair is not None:
             prompt=self._pair.snapshot()
@@ -459,10 +494,7 @@ class SettingsModel(QObject):
             if "desktopVolume" in values:
                 self._volume_sample(values.pop("desktopVolume"),False)
             radio_read="radio" in values
-            if radio_read and values["radio"] is None:
-                # A failed read cannot confirm that any radio turned off.
-                values.pop("radio")
-            self._update_data(values)
+            self._apply_readings(values)
             if radio_read and kind=="action":self.radioChanged.emit()
         except (RadioError,PowerError,BusError) as exc:
             error=str(exc)
@@ -588,6 +620,7 @@ class SettingsModel(QObject):
             return
         self._closed=True
         self._fallback.stop()
+        self._radio_retry.stop()
         self._debounce.stop()
         self._timer.stop()
         self._popup_timer.stop()

@@ -43,7 +43,7 @@ class WindowObserver(QObject):
     @Slot()
     def hide_keyboard(self):
         if not self.stopped:
-            self.executor.submit(self.launcher.keyboard, False)
+            self.executor.submit(self.launcher.hide_keyboard_if_home)
 
     @Slot(str)
     def workspace_changed(self, name):
