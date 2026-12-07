@@ -164,25 +164,53 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not popup.isEnabled()
         gauge=one("volumeGauge")
         fill=one("volumeFill")
+        assert gauge.width()<56 and gauge.height()>156
+        assert gauge.parentItem().property("color").isValid()
+        def check_percent(text):
+            percent=one("volumePercent")
+            center=percent.mapToItem(popup,QPointF(percent.width()/2,percent.height()/2))
+            assert center==QPointF(popup.width()/2,popup.height()/2)
+            assert percent.parentItem() is gauge.parentItem() and percent.z()>gauge.z()
+            assert percent.property("text")==text
+            assert abs(percent.property("color").lightness()-percent.property("styleColor").lightness())>150
         def fill_top():
             return fill.mapToItem(gauge,QPointF(fill.width()/2,0)).y()
         assert 0<fill_top()<gauge.height(),"the first decrease should animate downward"
-        assert one("volumePercent").property("text")=="0%"
-        wait(lambda:fill.scale()==0)
-        assert not fill.isVisible()
+        check_percent("0 %")
+        wait(lambda:bool(named("volumeMuted")))
+        assert fill.scale()==0 and not named("volumeGauge") and not fill.isVisible()
+        muted=one("volumeMuted")
+        assert muted.parentItem() is gauge.parentItem() and muted.z()==gauge.z()
+        assert muted.width()==gauge.width()
+        mute_art=next(item for item in items(muted) if item.property("artwork")=="status-muted")
+        for tone in ("night","day"):
+            root.setProperty("live",{**live,"tone":tone})
+            filename=f"status-muted{'-day' if tone=='day' else ''}.svg"
+            wait(lambda:mute_art.property("ready") and any(
+                item.isVisible() and item.property("source").path().endswith(filename)
+                for item in items(mute_art) if item.objectName() in ("dayRaster","nightRaster")))
+            check_percent("0 %")
+        root.setProperty("live",live)
+        for level,text in ((1,"6 %"),(8,"50 %"),(16,"100 %")):
+            sample(level)
+            wait(lambda:fill.scale()==level/16)
+            assert one("volumeGauge") is gauge and not named("volumeMuted")
+            check_percent(text)
+        sample(0)
+        wait(lambda:bool(named("volumeMuted")))
         QTest.qWait(1000)
         sample(11)
         up_y=(1-11/16)*gauge.height()
         assert fill_top()>up_y,"an increase should animate upward"
         wait(lambda:fill_top()==up_y)
         assert fill.mapToItem(gauge,QPointF(fill.width()/2,fill.height())).y()==gauge.height()
-        assert one("volumePercent").property("text")=="69%"
+        check_percent("69 %")
         image=view.grabWindow()
         def gauge_pixel(x,y):
             p=gauge.mapToItem(root,QPointF(x,y))
             return image.pixelColor(round(p.x()),round(p.y()))
-        assert gauge_pixel(28,20)!=gauge_pixel(28,120)
-        assert gauge_pixel(28,120)!=gauge_pixel(5,120)
+        assert gauge_pixel(gauge.width()/2,20)!=gauge_pixel(gauge.width()/2,145)
+        assert gauge_pixel(gauge.width()/2,145)!=gauge_pixel(5,145)
         QTest.qWait(650)
         assert named("volumePopup"),"last change did not extend popup"
         wait(lambda:not named("volumePopup"),1.0)
@@ -335,23 +363,32 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not dock.isEnabled()
         assert one("powerMenu").parentItem().z()>dock.z()
         assert one("powerTitle").property("font").pixelSize()==36
-        power_colors={"poweroff":("#b4232d","#ffffff"),"reboot":("#1754aa","#ffffff"),
-                      "cancel":("#ffffff","#111827")}
+        power_colors={"poweroff":"#b4232d","reboot":"#1754aa","cancel":"#111827"}
+        def button_pixel(image, button, x):
+            point=button.mapToItem(root,QPointF(x,button.height()/2))
+            return image.pixelColor(round(point.x()),round(point.y())).name()
         for tone in ("night","day"):
             root.setProperty("live",{**live,"tone":tone})
-            for action,(fill_color,text_color) in power_colors.items():
+            image=view.grabWindow()
+            for action,text_color in power_colors.items():
                 button=one("powerMenu-"+action)
-                assert button.property("color").name()==fill_color
+                assert button.property("color").name()=="#ffffff"
+                assert button_pixel(image,button,0)=="#cbd5e1"
                 assert button.property("textColor").name()==text_color
                 assert button.height()==94
                 assert any(item.property("text")==button.property("label") and
-                           item.property("font").pixelSize()==28 for item in items(button))
+                           item.property("font").pixelSize()==32 for item in items(button))
             check_power_backdrop()
         root.setProperty("live",live)
         assert controller.menuSelected==2
-        assert named("powerSelection-cancel")
+        selection=one("powerSelection-cancel")
+        assert selection.property("color").alpha()==0
+        assert button_pixel(view.grabWindow(),one("powerMenu-cancel"),7)=="#111827"
         sample(0,13,"up");assert controller.menuSelected==1
-        assert named("powerSelection-reboot") and not named("powerSelection-cancel")
+        selection=one("powerSelection-reboot")
+        assert selection.property("color").alpha()==0
+        assert button_pixel(view.grabWindow(),one("powerMenu-reboot"),7)=="#111827"
+        assert not named("powerSelection-cancel")
         sample(0,13,"up");assert controller.menuSelected==1
         sample(0,14,"down");assert controller.menuSelected==2
         sample(0,15,"close");assert not controller.menuOpen

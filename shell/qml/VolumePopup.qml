@@ -6,6 +6,7 @@ Rectangle {
     id: popup
     required property var theme
     required property string typeface
+    required property real renderScale
     property int level: -1
     readonly property real fraction: Math.max(0, Math.min(16, level)) / 16
     radius: 20
@@ -29,9 +30,9 @@ Rectangle {
     Item {
         id: gauge
         objectName: "volumeGauge"
-        y: 16
-        anchors.horizontalCenter: parent.horizontalCenter
-        width: 56; height: 156
+        anchors.centerIn: parent
+        width: 44; height: 188
+        visible: popup.fraction > 0 || fill.scale > 0
         Cone { anchors.fill: parent; ink: popup.theme.colorFor("line") }
         Cone {
             id: fill
@@ -47,13 +48,30 @@ Rectangle {
             }
         }
     }
+    Item {
+        objectName: "volumeMuted"
+        anchors.centerIn: parent
+        anchors.verticalCenterOffset: -34
+        width: gauge.width
+        height: width * 23 / 25
+        visible: popup.level === 0 && !gauge.visible
+        SvgArt {
+            anchors.fill: parent
+            artwork: "status-muted"
+            theme: popup.theme
+            renderScale: popup.renderScale
+        }
+    }
     SettingText {
         objectName: "volumePercent"
+        z: 1
         anchors.left: parent.left; anchors.right: parent.right
-        anchors.top: gauge.bottom
+        anchors.verticalCenter: parent.verticalCenter
         height: 32
         theme: popup.theme; typeface: popup.typeface; metric: theme.typeScale.headline
         horizontalAlignment: Text.AlignHCenter
-        text: Math.round(popup.fraction * 100) + "%"
+        style: Text.Outline
+        styleColor: theme.colorFor("backdrop")
+        text: Math.round(popup.fraction * 100) + " %"
     }
 }

@@ -28,9 +28,9 @@ FocusScope {
         Column {
             x: 24; y: 116; width: 512; spacing: 16
             Repeater {
-                model: [{id:"poweroff",label:"Вимкнути",fill:"#B4232D",ink:"#FFFFFF"},
-                        {id:"reboot",label:"Перезапустити",fill:"#1754AA",ink:"#FFFFFF"},
-                        {id:"cancel",label:"Скасувати",fill:"#FFFFFF",ink:"#111827"}]
+                model: [{id:"poweroff",label:"Вимкнути",ink:"#B4232D"},
+                        {id:"reboot",label:"Перезапустити",ink:"#1754AA"},
+                        {id:"cancel",label:"Скасувати",ink:"#111827"}]
                 SettingButton {
                     id: button
                     required property var modelData
@@ -38,15 +38,18 @@ FocusScope {
                     objectName: "powerMenu-"+modelData.id
                     width: parent.width; height: 94
                     theme: menu.theme; typeface: menu.typeface; label: modelData.label
-                    metric: theme.typeScale.title1
-                    color: pressed ? Qt.darker(modelData.fill,1.18) : modelData.fill
+                    metric: ({size: 32, line: 39, tracking: theme.typeScale.title1.tracking, weight: 600})
+                    color: "#FFFFFF"
+                    border.width: pressed ? 2 : 1
+                    border.color: "#CBD5E1"
+                    opacity: 1
                     textColor: modelData.ink
                     enabled: !menu.controller.menuRunning
                     Rectangle {
                         objectName: "powerSelection-"+button.modelData.id
                         anchors.fill: parent; anchors.margins: 6
                         radius: 8; color: "transparent"
-                        border.width: 3; border.color: button.textColor
+                        border.width: 4; border.color: "#111827"
                         visible: menu.controller.menuSelected===button.index
                     }
                     onClicked: menu.controller.menuAction(modelData.id)

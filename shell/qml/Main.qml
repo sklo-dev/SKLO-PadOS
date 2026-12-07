@@ -183,13 +183,14 @@ Item {
             anchors.right: parent.right
             anchors.rightMargin: 12
             y: shellTheme.touchTarget + 8
-            width: 82; height: 216
+            width: 82; height: 228
             active: root.settingsModel ? root.settingsModel.popup : false
             visible: active
             onLoaded: item.level = Qt.binding(() => root.settingsModel ? root.settingsModel.volume : -1)
             sourceComponent: Component {
                 VolumePopup {
                     theme: shellTheme; typeface: root.settings.font
+                    renderScale: root.rasterScale
                     level: root.settingsModel ? root.settingsModel.popupStartVolume : -1
                 }
             }
