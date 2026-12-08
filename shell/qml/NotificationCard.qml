@@ -8,7 +8,12 @@ Rectangle {
     required property var controller
     required property var record
     property bool banner: false
-    signal defaultActivated()
+    signal activated()
+    function activate(ident, revision, key) {
+        if (!ident || !controller) return
+        controller.activate(ident, revision, key)
+        activated()
+    }
     readonly property var actions: record && record.actions ? record.actions : []
     width: 672
     height: banner || actions.length === 0 ? 144 : 196
@@ -72,10 +77,8 @@ Rectangle {
             if (card.banner && m.y - startY < -30)
                 card.controller.dismiss(pressedId, revision)
             else if (m.x >= 0 && m.x < width && m.y >= 0 && m.y < height &&
-                     Math.abs(m.x-startX)<20 && Math.abs(m.y-startY)<20) {
-                card.controller.activate(pressedId, revision, "default")
-                card.defaultActivated()
-            }
+                     Math.abs(m.x-startX)<20 && Math.abs(m.y-startY)<20)
+                card.activate(pressedId, revision, "default")
             pressedId = 0
         }
         onCanceled: pressedId = 0
@@ -135,7 +138,7 @@ Rectangle {
                         revision = card.record ? card.record.revision || "" : ""
                         key=modelData.key
                     }
-                    onClicked: if (pressedId && card.controller) card.controller.activate(pressedId, revision, key)
+                    onClicked: card.activate(pressedId, revision, key)
                 }
                 Accessible.role: Accessible.Button
                 Accessible.name: modelData.label

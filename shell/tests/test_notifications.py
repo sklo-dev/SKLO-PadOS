@@ -85,6 +85,24 @@ class Notifications(unittest.TestCase):
         self.assertNotEqual(self.send(replaces=999), 999)
         self.assertEqual(self.signals, [(":1.10", "NotificationClosed", a, 3)])
 
+    def test_replace_retained_entry_after_banner_disappears(self):
+        ident = self.send()
+        original = self.store.snapshot()[1]
+        self.advance(6)
+        self.assertEqual(self.store.snapshot(), ([original], {}))
+
+        self.assertEqual(self.send(replaces=ident, title="New", timeout=1000), ident)
+        rows, banner = self.store.snapshot()
+        self.assertEqual(rows, [banner])
+        self.assertEqual(banner["id"], ident)
+        self.assertEqual(banner["summary"], "New")
+        self.assertNotEqual(banner["revision"], original["revision"])
+        self.assertFalse(self.store.ui("dismiss", ident, original["revision"]))
+        self.assertEqual(self.signals, [])
+        self.advance(1)
+        self.assertEqual(self.store.snapshot(), ([], {}))
+        self.assertEqual(self.signals, [(":1.10", "NotificationClosed", ident, 1)])
+
     def test_close_queued_and_unknown(self):
         a, b = self.send(), self.send()
         self.assertTrue(self.store.close(b))

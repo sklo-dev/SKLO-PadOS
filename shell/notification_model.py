@@ -21,6 +21,7 @@ class NotificationModel(QObject):
         self.bus.start()
 
     def stop(self):
+        self.bus.on_snapshot = None
         self.bus.stop()
 
     def _queue_refresh(self):

@@ -58,6 +58,7 @@ class NotificationBus:
 
     def run(self):
         context = connection = registration = timer = None
+        owns_name = False
         try:
             if not self.address:
                 self.log("Сповіщення: немає адреси сесійної шини")
@@ -99,7 +100,8 @@ class NotificationBus:
             reply = connection.call_sync(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName",
                 GLib.Variant("(su)", (NAME, 4)), GLib.VariantType.new("(u)"),
                 Gio.DBusCallFlags.NO_AUTO_START, 2000, self.cancel)
-            if reply.unpack()[0] != 1:
+            owns_name = reply.unpack()[0] == 1
+            if not owns_name:
                 self.log("Сповіщення: ім'я вже зайняте; власний сервер вимкнено")
                 return
 
@@ -107,6 +109,12 @@ class NotificationBus:
             self.log("Сповіщення: сервер сесійної шини готовий")
             published = store.version
             deadline = None
+
+            def deadline_reached(*_):
+                nonlocal deadline, timer
+                deadline = timer = None
+                return False
+
             while not self.stopping.is_set() and not connection.is_closed():
                 # Bound each drain so incoming D-Bus calls get a turn as well.
                 for _ in range(self.commands.maxsize):
@@ -131,9 +139,13 @@ class NotificationBus:
                         timer = None
                     deadline = next_deadline
                     if deadline is not None:
+                        ready = ceil(deadline * 1_000_000)
+                        # Round up even if the multiplication rounded down.
+                        if ready / 1_000_000 < deadline:
+                            ready += 1
                         timer = GLib.timeout_source_new(0)
-                        timer.set_ready_time(ceil(deadline * 1_000_000))
-                        timer.set_callback(lambda *_: False)
+                        timer.set_ready_time(ready)
+                        timer.set_callback(deadline_reached)
                         timer.attach(context)
 
                 # submit() and stop() wake this wait even when no source is ready.
@@ -154,6 +166,13 @@ class NotificationBus:
                     if registration:
                         connection.unregister_object(registration)
                     if not connection.is_closed():
+                        if owns_name:
+                            try:
+                                connection.call_sync(DBUS, "/org/freedesktop/DBus", DBUS, "ReleaseName",
+                                    GLib.Variant("(s)", (NAME,)), GLib.VariantType.new("(u)"),
+                                    Gio.DBusCallFlags.NO_AUTO_START, 200, None)
+                            except GLib.Error:
+                                pass
                         connection.close_sync(None)
             except Exception:
                 pass

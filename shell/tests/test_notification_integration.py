@@ -30,6 +30,13 @@ def wait(predicate, timeout=5):
         time.sleep(.025)
     raise AssertionError("timed out")
 
+def connect():
+    connection=Gio.DBusConnection.new_for_address_sync(os.environ["DBUS_SESSION_BUS_ADDRESS"],
+        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT|Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+        None,None)
+    connection.set_exit_on_close(False)
+    return connection
+
 client=replacement=None
 try:
     wait(lambda: server.active)
@@ -37,21 +44,18 @@ try:
     wait(other.finished.is_set)
     assert not other.active and server.active
     assert any("вже зайняте" in log for log in logs)
-    client=Gio.DBusConnection.new_for_address_sync(os.environ["DBUS_SESSION_BUS_ADDRESS"],
-        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT|Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
-        None,None)
-    client.set_exit_on_close(False)
+    client=connect()
     signals=[]
     client.signal_subscribe(None,NAME,None,PATH,None,Gio.DBusSignalFlags.NONE,
         lambda c,s,p,i,m,v:signals.append((m,*v.unpack())))
-    def call(method,signature=None,args=()):
+    def call(method,signature=None,args=(),*,connection=None):
         p=GLib.Variant(signature,args) if signature else None
-        return client.call_sync(NAME,PATH,NAME,method,p,None,
+        return (connection or client).call_sync(NAME,PATH,NAME,method,p,None,
             Gio.DBusCallFlags.NO_AUTO_START,2000,None).unpack()
-    def notify(replace=0, title="Literal <b>title</b>", timeout=0, hints=None):
+    def notify(replace=0, title="Literal <b>title</b>", timeout=0, hints=None, *, connection=None):
         return call("Notify","(susssasa{sv}i)",
             ("Test",replace,"file:///never-read",title,"<img src='private'>",
-             ["default","Open","reply","Reply"],hints or {},timeout))[0]
+             ["default","Open","reply","Reply"],hints or {},timeout),connection=connection)[0]
     assert set(call("GetCapabilities")[0])=={"body","actions"}
     assert call("GetServerInformation")[-1]=="1.2"
     image=GLib.Variant("(iiibiiay)",(256,256,1024,True,8,4,bytes(256*256*4)))
@@ -79,6 +83,26 @@ try:
     assert server.submit(("activate",d,rows[0]["revision"],"reply"))
     wait(lambda:("NotificationClosed",d,2) in signals)
     assert signals[-2:]==[("ActionInvoked",d,"reply"),("NotificationClosed",d,2)], signals
+    sender=connect()
+    try:
+        sender_name=sender.get_unique_name()
+        orphan=notify(connection=sender)
+        wait(lambda:server.snapshot[1].get("id")==orphan)
+    finally:
+        sender.close_sync(None)
+    def sender_gone():
+        return client.call_sync(DBUS,"/org/freedesktop/DBus",DBUS,"NameHasOwner",
+            GLib.Variant("(s)",(sender_name,)),None,
+            Gio.DBusCallFlags.NO_AUTO_START,2000,None).unpack()==(False,)
+    wait(sender_gone)
+    assert [row["id"] for row in server.snapshot[0]]==[orphan]
+    revision=server.snapshot[0][0]["revision"]
+    assert server.submit(("activate",orphan,revision,"default"))
+    wait(lambda:server.snapshot==([],{}))
+    assert server.active and set(call("GetCapabilities")[0])=={"body","actions"}
+    while context.pending():
+        context.iteration(False)
+    assert not any(signal[1]==orphan for signal in signals)
     # External client smoke when installed, in this isolated test bus only.
     if shutil.which("notify-send"):
         subprocess.run(["notify-send","--expire-time=0","017 external smoke","test"],
@@ -95,7 +119,7 @@ try:
     replacement.start()
     wait(lambda: replacement.active)
     assert set(call("GetCapabilities")[0])=={"body","actions"}
-    print("PASS isolated Gio session, large image hint, signals, expiry, and name reacquisition")
+    print("PASS isolated Gio session, image hint, signals, expiry, disconnected sender and name reacquisition")
 finally:
     if replacement is not None: replacement.stop()
     other.stop()
@@ -105,6 +129,8 @@ assert server.finished.wait(2)
 '''
 
 QT_SCRIPT = r'''
+from threading import Thread, get_ident
+
 from PySide6.QtCore import QUrl, Qt, QPoint, QPointF, QCoreApplication, QEvent
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlExpression, qmlContext
@@ -125,14 +151,16 @@ events=[]
 store=Store(lambda *args:events.append(args))
 class Fake:
     snapshot=store.snapshot()
-    def publish(self):
-        self.snapshot=store.snapshot()
+    def publish(self,snapshot):
+        self.snapshot=snapshot
         self.on_snapshot()
+    def stop(self):
+        assert self.on_snapshot is None
     def submit(self,cmd):
         if cmd[0]=="clear":
             for ident,rev in cmd[1]:store.ui("dismiss",ident,rev)
         else:store.ui(*cmd)
-        self.publish()
+        self.publish(store.snapshot())
         return True
 bus=Fake()
 model=NotificationModel(bus,view)
@@ -149,9 +177,11 @@ view.show()
 def check():
     QTest.qWait(70)
     assert not warnings,warnings
+def notify(title="Notice",replaces=0):
+    return store.notify(":1.1",replaces,"Chrome",title,"<b>literal</b>",["reply","Reply"],0)
 def add(title="Notice"):
-    ident=store.notify(":1.1",0,"Chrome",title,"<b>literal</b>",["reply","Reply"],0)
-    bus.publish()
+    ident=notify(title)
+    bus.publish(store.snapshot())
     check()
     return ident
 def items(parent):
@@ -167,7 +197,30 @@ layers=None
 try:
     check()
     assert not named(root,"notificationBanner")
-    a=add("<b>Title</b>")
+    a=notify("Earlier title")
+    first=store.snapshot()
+    assert notify("<b>Title</b>",replaces=a)==a
+    latest=store.snapshot()
+    requests=[]
+    updates=[]
+    def on_request():
+        requests.append(get_ident())
+    def on_update():
+        updates.append((get_ident(),model.banner["summary"]))
+    model._refresh_requested.connect(on_request,Qt.ConnectionType.DirectConnection)
+    model.changed.connect(on_update,Qt.ConnectionType.DirectConnection)
+    def publish_burst():
+        bus.publish(first)
+        bus.publish(latest)
+    thread=Thread(target=publish_burst)
+    thread.start()
+    thread.join(2)
+    assert not thread.is_alive() and thread.ident!=get_ident()
+    assert requests==[thread.ident] and updates==[] and model.items==[]
+    check()
+    assert updates==[(get_ident(),"<b>Title</b>")]
+    model._refresh_requested.disconnect(on_request)
+    model.changed.disconnect(on_update)
     assert named(root,"notificationBanner")
     body=named(root,"notificationBody")[0]
     assert body.property("text")=="<b>literal</b>"
@@ -193,7 +246,10 @@ try:
     check()
     click(named(root,"notificationAction-reply")[0])
     assert events[-2:]==[(":1.1","ActionInvoked",a,"reply"),(":1.1","NotificationClosed",a,2)]
+    assert not root.property("shadeOpen")
     c=add("Clear me")
+    root.setProperty("shadeOpen",True)
+    check()
     click(named(root,"notificationClear")[0])
     assert events[-1]==(":1.1","NotificationClosed",c,2)
     assert model.items==[]
@@ -229,8 +285,9 @@ try:
     check()
     QCoreApplication.sendPostedEvents(None,QEvent.Type.DeferredDelete)
     assert set(layers.windows)=={"status"} and not isValid(window)
-    print("PASS plain text, tap, swipe, shade, clear and lazy banner surface")
+    print("PASS cross-thread coalescing, plain text, tap, swipe, shade, clear and lazy banner surface")
 finally:
+    model.stop()
     if layers:layers.close()
     controller.stop()
     view.close()

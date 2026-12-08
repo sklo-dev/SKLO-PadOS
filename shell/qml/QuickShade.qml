@@ -92,7 +92,7 @@ FocusScope {
                 required property var modelData
                 theme: shade.theme; typeface: shade.typeface
                 controller: shade.notifications; record: modelData
-                onDefaultActivated: shade.closeRequested()
+                onActivated: shade.closeRequested()
             }
             reuseItems: true
         }
