@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Use real Unix sockets, isolated files and a fake power command runner."""
 import contextlib
+import fcntl
 from concurrent.futures import ThreadPoolExecutor
 import importlib.machinery
 import importlib.util
@@ -11,6 +12,7 @@ from pathlib import Path
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -18,6 +20,11 @@ from unittest.mock import Mock, call, mock_open, patch
 
 
 SYSTEM = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SYSTEM / "usr/local/lib/sklo"))
+import sklo_volume
+
+if Path(sklo_volume.__file__).resolve() != SYSTEM / "usr/local/lib/sklo/sklo_volume.py":
+    raise ImportError(f"expected repository sklo_volume, got {sklo_volume.__file__}")
 
 
 def load(name, path):
@@ -50,6 +57,7 @@ GRUB_CLEAR = ("/usr/bin/grub-editenv", "/boot/grub/grubenv", "unset", "next_entr
 SYSTEMD_BOOT_STAGE = ("/usr/bin/bootctl", "set-oneshot", "debian_13.conf")
 SYSTEMD_BOOT_CLEAR = ("/usr/bin/bootctl", "set-oneshot", "")
 ONESHOTS = ((GRUB, GRUB_STAGE, GRUB_CLEAR), (SYSTEMD_BOOT, SYSTEMD_BOOT_STAGE, SYSTEMD_BOOT_CLEAR))
+STORE = ("/usr/sbin/alsactl", "store", "chtbswrt5659")
 
 
 class UnitTests(unittest.TestCase):
@@ -61,6 +69,48 @@ class UnitTests(unittest.TestCase):
         self.assertIn("ReadWritePaths=-/boot/grub", unit)
         self.assertNotIn("ReadWritePaths=-/boot/grub/grubenv", unit)
 
+    def test_alsa_sandbox_is_narrow(self):
+        unit = (SYSTEM / "etc/systemd/system/sklo-power@.service").read_text().splitlines()
+        for value in ("PrivateDevices=no", "DevicePolicy=closed", "DeviceAllow=char-alsa rw",
+                      "SystemCallFilter=~@raw-io", "StateDirectory=sklo", "StateDirectoryMode=0755",
+                      "User=root", "Group=root", "ReadOnlyPaths=/dev", "NoExecPaths=/dev",
+                      "InaccessiblePaths=-/dev/shm",
+                      "ProtectSystem=strict", "CapabilityBoundingSet=", "UMask=0077"):
+            self.assertIn(value, unit)
+        self.assertNotIn("PrivateDevices=yes", unit)
+        self.assertNotIn("ReadWritePaths=-/var/lib/sklo", unit)
+        self.assertFalse(any(line.startswith("BindPaths=") for line in unit))
+        self.assertEqual([x for x in unit if x.startswith("DeviceAllow=")], ["DeviceAllow=char-alsa rw"])
+
+    def test_alsa_write_paths_are_optional(self):
+        unit = (SYSTEM / "etc/systemd/system/sklo-power@.service").read_text().splitlines()
+        alsa_paths = [path for line in unit if line.startswith("ReadWritePaths=")
+                      for path in line.split("=", 1)[1].split()
+                      if path.lstrip("-") in ("/var/lib/alsa", "/run/lock")]
+        self.assertCountEqual(alsa_paths, ["-/var/lib/alsa", "-/run/lock"])
+
+    def test_alsa_store_child_writes_readable_state_with_restrictive_parent_umask(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "asound.state"
+            command = (
+                sys.executable, "-c",
+                "import os, sys; p = sys.argv[1]; open(p + '.new', 'w').close(); os.replace(p + '.new', p)",
+                str(path),
+            )
+            previous = os.umask(0o077)
+            try:
+                with patch.object(sklo_volume, "STORE_COMMAND", command):
+                    helper.execute(command)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+                other = path.with_name("other-command")
+                helper.execute((*command[:-1], str(other)))
+                self.assertEqual(stat.S_IMODE(other.stat().st_mode), 0o600)
+                parent = path.with_name("parent")
+                parent.touch(mode=0o666)
+                self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o600)
+            finally:
+                os.umask(previous)
+
 
 class HelperTests(unittest.TestCase):
     def setUp(self):
@@ -68,7 +118,7 @@ class HelperTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         for path, mode in (("etc", 0o755), ("etc/sklo", 0o755), ("run", 0o755),
-                           ("run/sklo-charge", 0o755), ("run/sklo-power", 0o700)):
+                           ("run/sklo-charge", 0o755), ("run/sklo-power", 0o700), ("volume", 0o755)):
             directory = root / path
             directory.mkdir()
             directory.chmod(mode)
@@ -77,8 +127,11 @@ class HelperTests(unittest.TestCase):
         self.mode.chmod(0o644)
         self.config = root / "etc/sklo/power.conf"
         self.write_config(KERNELS)
+        self.volume = root / "volume/volume"
+        self.volume.write_bytes(b"11")
+        self.volume.chmod(0o644)
         self.store = helper.Store(etc=root / "etc", run=root / "run",
-                                  owner=os.geteuid(), group=os.getegid())
+                                  owner=os.geteuid(), group=os.getegid(), volume_path=self.volume)
         self.log = Mock()
         self.authorize = Mock(return_value=True)
         self.runner = Mock()
@@ -171,9 +224,118 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(json.loads(self.exchange(STATUS + b"\n")), {
             "mode": "default",
             "kernel": "6.12.118-fixture",
+            "volume": 11,
             "kernels": [{"id": "cp1", "label": "SKLO CP1"}, {"id": "debian", "label": "Debian"}],
         })
         self.runner.assert_not_called()
+
+    def test_volume_strict_type_range_and_keys(self):
+        for obj in ({"op":"volume","level":True},{"op":"volume","level":False},
+                    {"op":"volume","level":1.0},{"op":"volume","level":"8"},
+                    {"op":"volume","level":None},{"op":"volume"},
+                    {"op":"volume","level":8,"extra":0}):
+            with self.subTest(obj=obj):
+                self.assertEqual(self.exchange(json.dumps(obj).encode()+b"\n"),b"ERR json\n")
+        for level in (-1,17,10000000):
+            self.assertEqual(self.exchange(json.dumps(dict(op="volume",level=level)).encode()+b"\n"),b"ERR range\n")
+        self.assertEqual(self.exchange(b'{"op":"volume","level":1,"level":2}\n'),b"ERR json\n")
+        self.runner.assert_not_called()
+        self.assertEqual(self.volume.read_bytes(),b"11")
+
+    def test_volume_all_levels_mixer_formula_and_atomic_file(self):
+        previous=b"11"
+        real_replace=os.replace
+        def replace(src,dst,**kwargs):
+            self.assertEqual(dst,"volume")
+            self.assertEqual(self.volume.read_bytes(),previous)
+            self.assertEqual(stat.S_IMODE(os.stat(src,dir_fd=kwargs["src_dir_fd"]).st_mode),0o644)
+            return real_replace(src,dst,**kwargs)
+        with patch.object(helper.os,"replace",side_effect=replace) as replace_mock:
+            for level in range(17):
+                expected=-1440 if level==0 else -450+30*(level-1)
+                mixer=("/usr/bin/amixer","-q","-c","chtbswrt5659","--","cset",
+                       "name=codec_out0 Gain 0 Volume",f"{expected},{expected}")
+                def runner(argv):
+                    self.assertIn(argv,(mixer,STORE))
+                    self.assertEqual(self.volume.read_bytes(),previous if argv==mixer else str(level).encode())
+                self.runner.reset_mock()
+                self.runner.side_effect=runner
+                self.assertEqual(self.exchange(json.dumps(dict(op="volume",level=level)).encode()+b"\n"),b"OK\n")
+                self.assertEqual(self.runner.call_args_list,[call(mixer),call(STORE)])
+                self.assertEqual(self.volume.read_bytes(),str(level).encode())
+                info=self.volume.stat()
+                self.assertEqual((stat.S_IMODE(info.st_mode),info.st_uid,info.st_gid),(0o644,os.geteuid(),os.getegid()))
+                self.assertEqual(json.loads(self.exchange(STATUS+b"\n"))["volume"],level)
+                previous=self.volume.read_bytes()
+            self.assertEqual(replace_mock.call_count,17)
+        self.assertEqual({p.name for p in self.volume.parent.iterdir()},{"volume","volume.lock"})
+
+    def test_volume_mixer_failure_keeps_old_level_and_store_failure_reports_partial(self):
+        req=b'{"op":"volume","level":8}\n'
+        self.runner.side_effect=subprocess.CalledProcessError(1,["fixture"])
+        self.assertEqual(self.exchange(req),b"ERR command\n")
+        self.assertEqual(self.volume.read_bytes(),b"11")
+        self.assertEqual(self.runner.call_count,1)
+        self.runner.reset_mock()
+        self.runner.side_effect=[None,subprocess.CalledProcessError(2,["fixture"])]
+        self.assertEqual(self.exchange(req),b"ERR command\n")
+        self.assertEqual(self.volume.read_bytes(),b"8")
+        self.assertEqual(self.runner.call_count,2)
+        self.assertEqual({p.name for p in self.volume.parent.iterdir()},{"volume","volume.lock"})
+
+    def test_volume_replace_failure_and_unsafe_targets(self):
+        req=b'{"op":"volume","level":8}\n'
+        with patch.object(helper.os,"replace",side_effect=OSError("failure")):
+            self.assertEqual(self.exchange(req),b"ERR io\n")
+        self.assertEqual(self.volume.read_bytes(),b"11")
+        self.assertEqual(self.runner.call_count,1)
+        self.runner.reset_mock()
+        target=self.volume.with_name("victim")
+        target.write_bytes(b"untouched")
+        self.volume.unlink()
+        self.volume.symlink_to(target)
+        self.assertEqual(self.exchange(req),b"ERR io\n")
+        self.assertEqual(self.exchange(STATUS+b"\n"),b"ERR io\n")
+        self.assertEqual(target.read_bytes(),b"untouched")
+        self.volume.unlink()
+        os.mkfifo(self.volume)
+        self.assertEqual(self.exchange(req),b"ERR io\n")
+        self.assertEqual(self.exchange(STATUS+b"\n"),b"ERR io\n")
+        self.runner.assert_not_called()
+        self.assertFalse(list(self.volume.parent.glob(".sklo-volume-*")))
+
+    def test_volume_lock_shared_with_physical_writer(self):
+        req=b'{"op":"volume","level":8}\n'
+        fd=os.open(self.volume.parent/"volume.lock",os.O_RDWR|os.O_CREAT,0o600)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            self.assertEqual(self.exchange(req),b"ERR busy\n")
+            self.runner.assert_not_called()
+            self.assertEqual(self.volume.read_bytes(),b"11")
+        finally:os.close(fd)
+        self.assertEqual(self.exchange(req),b"OK\n")
+
+    def test_shared_relative_volume_steps_clamp_and_use_same_lock(self):
+        volume=self.store.volume
+        for start,delta,expected in ((0,-1,0),(0,1,1),(15,1,16),(16,1,16),(16,-1,15)):
+            volume.set(start,self.runner)
+            self.runner.reset_mock()
+            self.assertEqual(volume.step(delta,self.runner),expected)
+            raw=-1440 if expected==0 else -450+30*(expected-1)
+            self.assertEqual(self.runner.call_args_list,[
+                call(("/usr/bin/amixer","-q","-c","chtbswrt5659","--","cset",
+                      "name=codec_out0 Gain 0 Volume",f"{raw},{raw}")),
+                call(STORE)])
+            self.assertEqual(volume.get(),expected)
+        fd=os.open(self.volume.parent/"volume.lock",os.O_RDWR)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            self.runner.reset_mock()
+            with self.assertRaises(helper.VolumeError) as error:volume.step(1,self.runner)
+            self.assertEqual(error.exception.args,("busy",))
+            self.runner.assert_not_called()
+            self.assertEqual(volume.get(),15)
+        finally:os.close(fd)
 
     @patch.object(helper, "has_linux_immutable", return_value=True)
     def test_power_commands_and_kernel_staging_order(self, _capability):
@@ -465,10 +627,21 @@ class CliTests(unittest.TestCase):
         return result
 
     def test_cli_status_and_ok(self):
-        payload = {"mode": "fast", "kernel": "6.12.118", "kernels": [{"id": "cp1", "label": "Ядро"}]}
+        payload = {"mode": "fast", "kernel": "6.12.118", "volume": 11, "kernels": [{"id": "cp1", "label": "Ядро"}]}
         code, stdout, stderr = self.exchange(["status"], json.dumps(payload).encode() + b"\n", STATUS)
         self.assertEqual((code, json.loads(stdout), stderr), (0, payload, ""))
         self.assertEqual(self.exchange(["charge-mode", "perm"], b"OK\n", MODE), (0, "OK\n", ""))
+
+    def test_cli_volume_values_and_local_rejection(self):
+        for level in (0,8,16):
+            expected=json.dumps(dict(op="volume",level=level),separators=(",",":")).encode()
+            self.assertEqual(self.exchange(["volume",str(level)],b"OK\n",expected),(0,"OK\n",""))
+        with patch.object(cli.socket,"socket") as connect:
+            for value in ("-1","17","true","1.5","bad"):
+                code,out,err=self.run_cli(["volume",value])
+                self.assertEqual((code,out),(1,""))
+                self.assertTrue(err.endswith("ERR arguments\n"))
+        connect.assert_not_called()
 
     def test_cli_refusal_arguments_and_unavailable_socket(self):
         request = b'{"op":"reboot-kernel","id":"unknown"}'
@@ -487,9 +660,11 @@ class CliTests(unittest.TestCase):
         connect.assert_not_called()
 
     def test_cli_rejects_malformed_status(self):
-        base = {"mode": "fast", "kernel": "6.12.118", "kernels": [{"id": "cp1", "label": "CP1"}]}
+        base = {"mode": "fast", "kernel": "6.12.118", "volume": 11, "kernels": [{"id": "cp1", "label": "CP1"}]}
         for value in (
-            [], dict(base, mode=False), dict(base, mode="unknown"), dict(base, kernel=1),
+            [], {k: v for k, v in base.items() if k != "volume"},
+            dict(base, volume=False), dict(base, volume=1.0), dict(base, volume=-1), dict(base, volume=17),
+            dict(base, mode=False), dict(base, mode="unknown"), dict(base, kernel=1),
             dict(base, kernel="bad\nrelease"), dict(base, kernels={}), dict(base, extra=True),
             dict(base, kernels=[{"id": 1, "label": "CP1"}]),
             dict(base, kernels=[{"id": "cp1", "label": 1}]),

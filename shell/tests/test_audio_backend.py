@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -128,8 +129,24 @@ class AudioTests(unittest.TestCase):
             self.assertNotIn('stderr', run.call_args.kwargs)
 
     def test_batches_keys_once_and_preserves_clamping_order(self):
+        source = Path(__file__).resolve().parents[2] / 'system/usr/local/sbin/sklo_audio_keys.py'
+        spec = importlib.util.spec_from_file_location('sklo_audio_keys', source)
+        key_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(key_module)
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            directory.chmod(0o755)
+            seq = iter((1, 2, 3))
+            journal = key_module.VolumeEvents(directory, lambda: next(seq), os.getuid())
+            for direction in ('up', 'up', 'down'):
+                journal.publish(direction)
+            path = directory / 'events.json'
+            cursor, batch = read_keys(0, 3, path, os.getuid())
+            self.assertEqual((cursor, batch), (3, [command('up'), command('up'), command('down')]))
+            self.assertEqual(read_keys(cursor, 3, path, os.getuid()), (cursor, []))
+
         self.fake.volumes[SPEAKER] = [1, True]
-        self.model.apply_keys([command('up'), command('up'), command('down')])
+        self.model.apply_keys(batch)
         self.assertEqual(self.model.sample()['volume'], 15)
         self.assertFalse(self.model.sample()['muted'])
         self.assertEqual([cmd[1] for cmd in self.fake.calls if cmd[0] == 'wpctl'].count('set-volume'), 1)

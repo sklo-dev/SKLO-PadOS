@@ -24,7 +24,8 @@ def unique_pairs(pairs):
 
 
 def valid_status(obj):
-    if (type(obj) is not dict or obj.keys() != {"mode", "kernel", "kernels"} or
+    if (type(obj) is not dict or obj.keys() != {"mode", "kernel", "kernels", "volume"} or
+            type(obj["volume"]) is not int or not 0 <= obj["volume"] <= 16 or
             obj["mode"] not in MODES or type(obj["kernel"]) is not str or
             not 0 < len(obj["kernel"]) <= 255 or not obj["kernel"].isprintable() or
             type(obj["kernels"]) is not list or len(obj["kernels"]) > 16):
@@ -96,6 +97,7 @@ def main(argv=None):
     parser = Parser(description="SKLO Pad OS — живлення")
     sub = parser.add_subparsers(dest="op", required=True)
     sub.add_parser("status")
+    sub.add_parser("volume").add_argument("level", type=int, choices=range(17))
     sub.add_parser("charge-mode").add_argument("mode", choices=MODES)
     sub.add_parser("power").add_argument("action", choices=("poweroff", "reboot", "firmware"))
     sub.add_parser("reboot-kernel").add_argument("id")

@@ -2,11 +2,15 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # SKLO Pad OS: кнопка живлення.
 # Коротке натискання: гасить/вмикає екран (система працює далі).
-# Довге (>=1.5 с): меню на окремій консолі; гучність +/- — вибір, коротке живлення — підтвердити.
-import os, struct, select, time, glob, subprocess, syslog, fcntl, re, stat
+# Довге (>=1.5 с): меню оболонки або аварійне текстове меню; +/- — вибір, живлення — підтвердити.
+import os, struct, select, time, glob, subprocess, syslog, fcntl, re, stat, json, secrets, signal, sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 
 from sklo_power_state import PowerConfig, PowerState, WakeRequest
-from sklo_audio_keys import VolumeEvents
+
+sys.path.insert(0, '/usr/local/lib/sklo')
+from sklo_volume import STORE_COMMAND, Volume, VolumeError, VOL_FILE, VOL_MAX, VOL_DEFAULT, execute, vol_db
 
 KEY_POWER, KEY_VOLDOWN, KEY_VOLUP = 116, 114, 115
 LONG = 1.5
@@ -334,37 +338,33 @@ class Screen:
 
 # Гучність: поза меню кнопки +/- змінюють загальну гучність (SST codec_out0, діє на динаміки й навушники).
 # Рівні 0..16: 0 = тиша (-144 дБ), 1..16 = від -45 до 0 дБ кроком 3 дБ. Рівень зберігається.
-VOL_CARD, VOL_CTL = 'chtbswrt5659', "name=codec_out0 Gain 0 Volume"
-VOL_FILE, VOL_MAX, VOL_DEFAULT = '/var/lib/sklo/volume', 16, 11
-
-def vol_db(level): return -144.0 if level <= 0 else -45.0 + 3 * (level - 1)
-
 def vol_get():
-    try: return max(0, min(VOL_MAX, int(rd(VOL_FILE, str(VOL_DEFAULT)))))
-    except ValueError: return VOL_DEFAULT
+    try:
+        return Volume(VOL_FILE).get()
+    except (OSError, VolumeError) as error:
+        log(f'volume get failed: {volume_error_code(error)}')
+        return VOL_DEFAULT
+
+def volume_error_code(error):
+    return error.args[0] if isinstance(error, VolumeError) else type(error).__name__
+
+def run_volume_command(argv):
+    execute(argv, timeout=5 if argv == STORE_COMMAND else 1)
 
 def vol_set(level):
     level = max(0, min(VOL_MAX, level))
-    raw = int(round(vol_db(level) * 10))
-    r = subprocess.run(['amixer', '-q', '-c', VOL_CARD, '--', 'cset', VOL_CTL, f'{raw},{raw}'],
-                       capture_output=True, text=True)
-    if r.returncode != 0: log(f'volume: {r.stderr.strip()}'); return
-    os.makedirs(os.path.dirname(VOL_FILE), exist_ok=True); wr(VOL_FILE, level)
-    subprocess.Popen(['alsactl', 'store', VOL_CARD], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    log(f'volume level {level} ({vol_db(level):.0f} dB)')
+    try:
+        Volume(VOL_FILE).set(level, run_volume_command)
+        log(f'volume level {level} ({vol_db(level):.0f} dB)')
+    except (OSError, VolumeError, subprocess.SubprocessError) as error:
+        log(f'volume set failed: {volume_error_code(error)}')
 
-_volume_events = VolumeEvents()
-
-
-def volume_step(direction):
-    if os.environ.get('SKLO_AUDIO_PIPEWIRE') == '1':
-        try:
-            _volume_events.publish(direction)
-        except (OSError, ValueError) as error:
-            log(f'audio key: {error}')
-        return
-    vol_set(vol_get() + (1 if direction == 'up' else -1))
-
+def vol_step(delta, *, next_delta=None):
+    try:
+        level = Volume(VOL_FILE).step(delta, run_volume_command, next_delta=next_delta)
+        log(f'volume level {level} ({vol_db(level):.0f} dB)')
+    except (OSError, VolumeError, subprocess.SubprocessError) as error:
+        log(f'volume step failed: {volume_error_code(error)}')
 
 def airplane_state():
     softs = [rd(p) for p in glob.glob('/sys/class/rfkill/rfkill*/soft')]
@@ -465,6 +465,78 @@ def clear_shell_charge_requests():
         except OSError as error: log(f'shell request cleanup {kind}: {error}')
 
 
+POWER_MENU_EVENTS = frozenset(('open', 'up', 'down', 'confirm', 'close'))
+_power_menu_seq = 0
+
+
+def power_menu_directory():
+    fd = os.open(REQUEST_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        os.close(fd)
+        raise OSError('unsafe power-menu directory')
+    return fd
+
+
+def publish_power_menu(event):
+    """Single latest-event file; only the root service writes it."""
+    global _power_menu_seq
+    if event not in POWER_MENU_EVENTS:
+        raise ValueError('invalid power-menu event')
+    directory = None
+    temporary = None
+    try:
+        directory = power_menu_directory()
+        # Microseconds since boot: monotonic across normal service restarts,
+        # exact even in the shell's JavaScript Number for realistic uptimes.
+        seq = max(_power_menu_seq + 1, time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000)
+        data = (json.dumps(dict(seq=seq, event=event), separators=(',', ':')) + '\n').encode('ascii')
+        name = '.power-menu-' + secrets.token_hex(16)
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=directory)
+        temporary = name
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
+            os.fsync(stream.fileno())
+        os.replace(temporary, 'power-menu', src_dir_fd=directory, dst_dir_fd=directory)
+        temporary = None
+        _power_menu_seq = seq
+        return True
+    except OSError as error:
+        log(f'power-menu publication {event}: {error}')
+        return False
+    finally:
+        if directory is not None:
+            try:
+                if temporary is not None:
+                    os.unlink(temporary, dir_fd=directory)
+            except OSError as error:
+                log(f'power-menu temporary cleanup: {error}')
+            finally:
+                os.close(directory)
+
+
+def clear_power_menu():
+    """Only the old power-menu event, not wake or charging state."""
+    try:
+        directory = power_menu_directory()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        log(f'power-menu directory: {error}')
+        return
+    try:
+        os.unlink('power-menu', dir_fd=directory)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        log(f'power-menu cleanup: {error}')
+    finally:
+        os.close(directory)
+
+
 def handle_charge_request(menu, state, now, down_at, sync_screen, permanent=False):
     """Route an existing charge-service request without stealing graphics VT."""
     path = CHARGE_RUN + ('/ask_perm' if permanent else '/ask')
@@ -511,13 +583,14 @@ class Menu:
         self.notice = None
     def tty(self): return f'/dev/tty{MENU_TTY}'
     def draw(self):
+        if self.prev_graphics:
+            return  # graphics never writes a console
         bat = subprocess.run(['/usr/local/bin/sklo-battery'], capture_output=True, text=True).stdout.strip()
         lines = ['\033[2J\033[H', '\n   SKLO Pad\n', f'   {bat}\n']
-        if not self.prev_graphics:
-            air = 'увімкнено' if airplane_state() else 'вимкнено'
-            lines.append(f'   Авіарежим: {air}\n')
-            if rd(CHG_ONLINE, '0') == '1':
-                lines.append(f'   Режим зарядки: {CHARGE_NAMES.get(rd(CHARGE_RUN + "/mode", "default"), "За замовчуванням")}\n')
+        air = 'увімкнено' if airplane_state() else 'вимкнено'
+        lines.append(f'   Авіарежим: {air}\n')
+        if rd(CHG_ONLINE, '0') == '1':
+            lines.append(f'   Режим зарядки: {CHARGE_NAMES.get(rd(CHARGE_RUN + "/mode", "default"), "За замовчуванням")}\n')
         lines.append('\n')
         if self.items is MORE_ITEMS: lines.append('   Перезавантаження: інші варіанти\n\n')
         if self.items is CHARGE_ITEMS: lines.append('   Зарядку підключено. Режим зарядки:\n\n')
@@ -542,12 +615,19 @@ class Menu:
                 wr(CHARGE_RUN + '/perm_answer', 'none')
             log('automatic charge menu suppressed (graphics)')
             return
+        if graphics:
+            if publish_power_menu('open'):
+                self.prev_vt, self.prev_graphics = previous or '1', True
+                self.notice = None
+                self.active, self.sel, self.t0, self.items = True, 0, time.monotonic(), GRAPHICS_ITEMS
+                log('graphical power menu open')
+            return  # never fall back to VT8 after a publication error
         if previous == str(MENU_TTY):
             log(f'previous VT is menu VT {MENU_TTY}; fallback to VT 1')
             previous = '1'
         self.prev_vt, self.prev_graphics = previous or '1', graphics
         self.notice = None
-        self.active, self.sel, self.t0, self.items = True, 0, time.time(), (GRAPHICS_ITEMS if graphics else (items or ITEMS))
+        self.active, self.sel, self.t0, self.items = True, 0, time.monotonic(), (items or ITEMS)
         try:
             with open(self.tty(), 'w') as f: f.write('\033%G')
         except Exception as e: log(f'utf8: {e}')
@@ -563,6 +643,12 @@ class Menu:
     def close(self):
         if not self.active:
             return
+        if self.prev_graphics:
+            if not publish_power_menu('close'):
+                clear_power_menu()
+            self.active, self.prev_vt, self.prev_graphics = False, None, False
+            log('graphical power menu close')
+            return
         if self.items is PERM_ITEMS and not getattr(self, 'answered', False):
             wr(CHARGE_RUN + '/perm_answer', 'none')  # не відповів — sklo-charge нагадає пізніше
         self.answered = False
@@ -571,22 +657,29 @@ class Menu:
             log(f'previous VT {target} unavailable; fallback to VT 1')
             target = '1'
         self.active = False
-        switched = switch_vt(target)
-        if switched and self.prev_graphics:
-            wait_vt(target)
+        switch_vt(target)
         self.prev_vt, self.prev_graphics = None, False
         log('menu close')
-    def move(self, d): self.sel = (self.sel + d) % len(self.items); self.t0 = time.time(); self.draw()
-    def confirm(self):
-        act = self.items[self.sel][0]; log(f'menu action {act}')
-        if self.prev_graphics and act not in ('cancel', 'poweroff', 'reboot'):
-            log('text-only menu action refused in graphics')
+    def move(self, d):
+        if self.prev_graphics:
+            if self.active and publish_power_menu('up' if d < 0 else 'down'):
+                self.t0 = time.monotonic()
             return
-        if act == 'airplane': airplane_toggle(); self.t0 = time.time(); self.draw(); return
-        if act == 'more': self.items, self.sel, self.t0 = MORE_ITEMS, 0, time.time(); self.draw(); return
-        if act == 'back': self.items, self.sel, self.t0 = ITEMS, 0, time.time(); self.draw(); return
+        self.sel = (self.sel + d) % len(self.items); self.t0 = time.monotonic(); self.draw()
+    def confirm(self):
+        if self.prev_graphics:
+            if self.active and self.items is GRAPHICS_ITEMS and publish_power_menu('confirm'):
+                # Terminal event: the shell decides the selected action.
+                # Do not immediately overwrite confirm with close.
+                self.active, self.prev_vt, self.prev_graphics = False, None, False
+                log('graphical power menu confirm')
+            return
+        act = self.items[self.sel][0]; log(f'menu action {act}')
+        if act == 'airplane': airplane_toggle(); self.t0 = time.monotonic(); self.draw(); return
+        if act == 'more': self.items, self.sel, self.t0 = MORE_ITEMS, 0, time.monotonic(); self.draw(); return
+        if act == 'back': self.items, self.sel, self.t0 = ITEMS, 0, time.monotonic(); self.draw(); return
         if act == 'charge':
-            self.items, self.sel, self.t0 = CHARGE_ITEMS, 0, time.time(); self.draw(); return
+            self.items, self.sel, self.t0 = CHARGE_ITEMS, 0, time.monotonic(); self.draw(); return
         if act.startswith('perm_'):
             self.answered = True; wr(CHARGE_RUN + '/perm_answer', act[5:]); log(f'perm answer {act[5:]}')
             self.close(); return
@@ -601,7 +694,81 @@ class Menu:
             subprocess.run(['grub-editenv', '/boot/grub/grubenv', 'set', 'sklo_menu=1'])
             subprocess.run(['systemctl', 'reboot'])
 
+class VolumeWorker:
+    def __init__(self):
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.lock = Lock()
+        self.pending_delta = 0
+        self.scheduled = False
+
+    def queue(self, delta):
+        with self.lock:
+            self.pending_delta += delta
+            if not self.scheduled:
+                self.scheduled = True
+                self.executor.submit(self.run)
+
+    def busy(self):
+        with self.lock:
+            return self.scheduled
+
+    def _take_pending(self):
+        delta = self.pending_delta
+        self.pending_delta = 0
+        return delta
+
+    def next_delta(self):
+        with self.lock:
+            return self._take_pending()
+
+    def run(self):
+        while True:
+            with self.lock:
+                delta = self._take_pending()
+                if not delta:
+                    self.scheduled = False
+                    return
+            try:
+                vol_step(delta, next_delta=self.next_delta)
+            except Exception as error:
+                log(f'volume step failed: {type(error).__name__}')
+
+    def shutdown(self):
+        with self.lock:
+            self.pending_delta = 0
+        self.executor.shutdown(cancel_futures=True)
+
+
+def run_pipewire_keys():
+    from sklo_audio_keys import VolumeEvents
+
+    events = VolumeEvents()
+
+    def publish_step(delta):
+        try:
+            events.publish('up' if delta > 0 else 'down')
+        except (OSError, ValueError) as error:
+            log(f'audio key: {error}')
+
+    run_loop(publish_step, lambda: False)
+
+
 def main():
+    clear_power_menu()
+    try:
+        if os.environ.get('SKLO_AUDIO_PIPEWIRE') == '1':
+            run_pipewire_keys()
+        else:
+            volume_worker = VolumeWorker()
+            try:
+                run_loop(volume_worker.queue, volume_worker.busy)
+            finally:
+                volume_worker.shutdown()
+    finally:
+        clear_power_menu()
+
+
+def run_loop(queue_volume_step, volume_busy):
     now = time.monotonic()
     config = PowerConfig(log=log)
     config.reload(now)
@@ -748,7 +915,7 @@ def main():
                 elif code in (KEY_VOLUP, KEY_VOLDOWN) and val == 1 and was_on and menu.active:
                     menu.move(-1 if code == KEY_VOLUP else 1)
                 elif code in (KEY_VOLUP, KEY_VOLDOWN) and val == 1 and was_on and down_at is None:
-                    volume_step('up' if code == KEY_VOLUP else 'down')
+                    queue_volume_step(1 if code == KEY_VOLUP else -1)
         if wake_request.poll(now):
             state.wake(now)
             sync_screen(now)
@@ -764,18 +931,18 @@ def main():
             state.wake(now)
             sync_screen(now)
             if not menu.active: menu.open()
-        if menu.active and time.time() - menu.t0 > 20: menu.close()
+        if menu.active and time.monotonic() - menu.t0 > 20: menu.close()
         if now >= next_ask_check:
             next_ask_check = now + 1
             handle_charge_request(menu, state, now, down_at, sync_screen)
             handle_charge_request(menu, state, now, down_at, sync_screen, permanent=True)
         contacts = any(d['touch'] and d['touch'].touching()
                        for d in inputs.devices.values())
-        # A pending plug/unknown reading must block suspend immediately,
-        # without turning it into an early wake or resetting off_since.
+        # A pending plug, unknown charger status or active volume work blocks
+        # suspend without waking a dark screen or resetting off_since.
         busy = menu.active or down_at is not None or (state.on and contacts)
         action = None
-        if state.on or busy or charger_raw is False:
+        if state.on or busy or (charger_raw is False and not volume_busy()):
             action = state.tick(now, config.values, busy=busy)
         sync_screen(now)
         if action == 'suspend':
@@ -787,5 +954,10 @@ def main():
             log('screen off on battery -> suspend')
             subprocess.run(['systemctl', 'suspend'])
 
+def terminate(signum, frame):
+    raise SystemExit(0)
+
+
 if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, terminate)
     main()

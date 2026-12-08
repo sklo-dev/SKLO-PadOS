@@ -374,11 +374,12 @@ class Session:
             self.sampled(state, ui=ui)
 
     def keys(self):
+        """Apply the pending journal entries in one volume update."""
         now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-        self.key_cursor, events = read_keys(self.key_cursor, now, self.key_path)
-        if events and self.audio_running():
+        self.key_cursor, batch = read_keys(self.key_cursor, now, self.key_path)
+        if batch and self.audio_running():
             try:
-                self.controller.apply_keys(events)
+                self.controller.apply_keys(batch)
             except AudioError as error:
                 self.publish_error(error)
             self.sample()

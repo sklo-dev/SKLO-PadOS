@@ -108,7 +108,7 @@ def decode_request(data, uid, owner):
 
 
 def read_keys(since, now, path=KEY_EVENTS, owner=0):
-    """Root publishes a bounded, ordered ring. Never replay keys after a restart/sleep."""
+    """Return one ordered batch of fresh, individual key presses from the root journal."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         with os.fdopen(fd, 'rb') as stream:
