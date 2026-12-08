@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Opt-in-by-dependency isolated D-Bus and Qt/offscreen checks."""
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import unittest
+
+SHELL = Path(__file__).resolve().parents[1]
+BUS_SCRIPT = r'''
+import os, shutil, subprocess, time
+import gi
+gi.require_version("Gio","2.0")
+from gi.repository import Gio, GLib
+from notification_bus import NotificationBus, NAME, PATH, DBUS
+
+logs=[]
+server=NotificationBus(log=logs.append)
+other=NotificationBus(log=logs.append)
+server.start()
+context=GLib.MainContext.default()
+def wait(predicate):
+    end=time.monotonic()+5
+    while time.monotonic()<end:
+        while context.pending():
+            context.iteration(False)
+        if predicate(): return
+        time.sleep(.025)
+    raise AssertionError("timed out")
+
+client=None
+try:
+    wait(lambda: server.active)
+    other.start()
+    wait(other.finished.is_set)
+    assert not other.active and server.active
+    assert any("вже зайняте" in log for log in logs)
+    client=Gio.DBusConnection.new_for_address_sync(os.environ["DBUS_SESSION_BUS_ADDRESS"],
+        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT|Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+        None,None)
+    client.set_exit_on_close(False)
+    signals=[]
+    client.signal_subscribe(None,NAME,None,PATH,None,Gio.DBusSignalFlags.NONE,
+        lambda c,s,p,i,m,v:signals.append((m,*v.unpack())))
+    def call(method,signature=None,args=()):
+        p=GLib.Variant(signature,args) if signature else None
+        return client.call_sync(NAME,PATH,NAME,method,p,None,
+            Gio.DBusCallFlags.NO_AUTO_START,2000,None).unpack()
+    def notify(replace=0, title="Literal <b>title</b>", timeout=0):
+        return call("Notify","(susssasa{sv}i)",
+            ("Test",replace,"file:///never-read",title,"<img src='private'>",
+             ["default","Open","reply","Reply"],{"image-data":GLib.Variant("ay",[1,2,3])},timeout))[0]
+    assert set(call("GetCapabilities")[0])=={"body","actions"}
+    assert call("GetServerInformation")[-1]=="1.2"
+    a=notify()
+    wait(lambda:server.snapshot[1].get("id")==a)
+    old=server.snapshot[1]["revision"]
+    assert notify(a,"replacement")==a
+    wait(lambda:server.snapshot[1].get("summary")=="replacement")
+    row=server.snapshot[1]
+    assert server.submit(("activate",a,old,"default"))
+    assert server.submit(("activate",a,row["revision"],"default"))
+    wait(lambda:("NotificationClosed",a,2) in signals)
+    assert signals[:2]==[("ActionInvoked",a,"default"),("NotificationClosed",a,2)], signals
+    b=notify()
+    assert call("CloseNotification","(u)",(b,))==()
+    wait(lambda:("NotificationClosed",b,3) in signals)
+    c=notify(timeout=100)
+    wait(lambda:("NotificationClosed",c,1) in signals and not server.snapshot[0])
+    # External client smoke when installed, in this isolated test bus only.
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send","--expire-time=0","017 external smoke","test"],
+                       check=True,capture_output=True,timeout=5)
+        wait(lambda:any(r["summary"]=="017 external smoke" for r in server.snapshot[0]))
+    elif shutil.which("gdbus"):
+        result=subprocess.run(["gdbus","call","--session","--dest",NAME,"--object-path",PATH,
+                               "--method",NAME+".GetCapabilities"],capture_output=True,text=True,
+                              check=True,timeout=5)
+        assert "body" in result.stdout and "actions" in result.stdout
+    print("PASS isolated Gio session, ownership, methods, signals and expiry")
+finally:
+    other.stop()
+    server.stop()
+    if client is not None: client.close_sync(None)
+assert server.finished.wait(2)
+'''
+
+QT_SCRIPT = r'''
+import threading
+from PySide6.QtCore import QUrl, Qt, QPoint, QPointF, QCoreApplication, QEvent
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQuick import QQuickView
+from PySide6.QtTest import QTest
+from shiboken6 import isValid
+from main import HERE, load_config
+from settings_model import SettingsModel
+from notification_store import Store
+from notification_model import NotificationModel
+from layer_surfaces import LayerSurfaces
+
+app=QGuiApplication([])
+view=QQuickView()
+view.resize(768,1024)
+controller=SettingsModel(view,fixture=True)
+events=[]
+store=Store(lambda *args:events.append(args))
+class Fake:
+    finished=threading.Event()
+    snapshot=store.snapshot()
+    def submit(self,cmd):
+        if cmd[0]=="clear":
+            for ident,rev in cmd[1]:store.ui("dismiss",ident,rev)
+        else:store.ui(*cmd)
+        self.snapshot=store.snapshot()
+        return True
+bus=Fake()
+model=NotificationModel(bus,view)
+live={"clock":"12:34","tone":"night","battery":{"state":"battery","percent":84,"severity":"normal"},
+      "wifi":{"state":"up","arcs":3},"bluetooth":"on"}
+view.setInitialProperties({"settings":load_config(HERE/"config/shell.example.json"),"live":live,
+    "settingsModel":controller,"notificationModel":model,"asyncAssets":False})
+warnings=[]
+view.engine().warnings.connect(lambda errors:warnings.extend(e.toString() for e in errors))
+view.setSource(QUrl.fromLocalFile(str(HERE/"qml/Main.qml")))
+assert view.status()==QQuickView.Status.Ready, view.errors()
+root=view.rootObject()
+view.show()
+def check():
+    model.refresh()
+    QTest.qWait(70)
+    assert not warnings,warnings
+def add(title="Notice"):
+    ident=store.notify(":1.1",0,"Chrome",title,"<b>literal</b>",["reply","Reply"],0)
+    bus.snapshot=store.snapshot()
+    check()
+    return ident
+def items(parent):
+    yield parent
+    for child in parent.childItems():yield from items(child)
+def named(parent,name):
+    return [v for v in items(parent) if v.objectName()==name and v.isVisible()]
+def click(item):
+    p=item.mapToItem(root,QPointF(item.width()/2,item.height()/2))
+    QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(round(p.x()),round(p.y())))
+    check()
+layers=None
+try:
+    check()
+    assert not named(root,"notificationBanner")
+    a=add("<b>Title</b>")
+    assert named(root,"notificationBanner")
+    body=named(root,"notificationBody")[0]
+    assert body.property("text")=="<b>literal</b>"
+    fmt=body.property("textFormat")
+    assert getattr(fmt,"value",fmt)==0  # Qt Quick Text.PlainText
+    click(named(root,"notificationBanner")[0])
+    assert events[-2:]==[(":1.1","ActionInvoked",a,"default"),(":1.1","NotificationClosed",a,2)]
+    a=add()
+    b=add("Second")
+    assert model.banner["id"]==a
+    root.setProperty("shadeOpen",True)
+    check()
+    assert not named(root,"notificationBanner")
+    assert len(named(root,"notificationCard"))>=1
+    assert model.items[0]["id"]==b
+    click(named(root,"notificationDismiss")[0])
+    assert events[-1]==(":1.1","NotificationClosed",b,2)
+    click(named(root,"notificationCard")[0])
+    assert events[-2:]==[(":1.1","ActionInvoked",a,"default"),(":1.1","NotificationClosed",a,2)]
+    c=add("Clear me")
+    click(named(root,"notificationClear")[0])
+    assert events[-1]==(":1.1","NotificationClosed",c,2)
+    assert model.items==[]
+    assert named(root,"shadeNotifications")
+    root.setProperty("shadeOpen",False)
+    check()
+    a=add()
+    banner=named(root,"notificationBanner")[0]
+    p=banner.mapToItem(root,QPointF(300,100))
+    start=QPoint(round(p.x()),round(p.y()))
+    end=QPoint(start.x(),start.y()-60)
+    QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,start)
+    QTest.mouseMove(view,end)
+    QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,end)
+    check()
+    assert events[-1]==(":1.1","NotificationClosed",a,2)
+    assert not model.items
+    layers=LayerSurfaces(view,component_path=HERE/"qml/Surface.qml")
+    check()
+    assert set(layers.windows)=={"status"}
+    a=add()
+    check()
+    assert set(layers.windows)=={"status","banner"}
+    window=layers.windows["banner"]
+    assert window.isVisible() and window.flags() & Qt.WindowType.WindowDoesNotAcceptFocus
+    assert window.property("reservedHeight")==-1
+    assert window.mask().boundingRect().top()==window.property("bannerTop")
+    assert named(window.contentItem(),"notificationBanner")
+    assert not named(root,"notificationBanner")
+    model.dismiss(a,model.banner["revision"])
+    check()
+    QCoreApplication.sendPostedEvents(None,QEvent.Type.DeferredDelete)
+    assert set(layers.windows)=={"status"} and not isValid(window)
+    print("PASS plain text, tap, swipe, shade, clear and lazy banner surface")
+finally:
+    if layers:layers.close()
+    controller.stop()
+    view.close()
+'''
+
+
+class Integration(unittest.TestCase):
+    def test_isolated_session_bus(self):
+        if not (shutil.which("dbus-run-session") and shutil.which("dbus-daemon")):
+            self.skipTest("Потрібні dbus-daemon і dbus-run-session")
+        if not importlib.util.find_spec("gi"):
+            self.skipTest("Потрібний PyGObject/Gio")
+        try:
+            import gi
+            gi.require_version("Gio","2.0")
+            from gi.repository import Gio
+        except (ImportError, ValueError):
+            self.skipTest("Потрібний Gio typelib")
+        result=subprocess.run(["dbus-run-session","--",sys.executable,"-B","-c",BUS_SCRIPT],
+            cwd=SHELL,capture_output=True,text=True,timeout=40)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+    @unittest.skipUnless(importlib.util.find_spec("PySide6"),"Потрібний PySide6")
+    def test_offscreen_qml_and_lazy_banner(self):
+        result=subprocess.run([sys.executable,"-B","-c",QT_SCRIPT],cwd=SHELL,
+            env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software",
+                 "QT_SCALE_FACTOR":"1","QML_DISABLE_DISK_CACHE":"1","PYTHONDONTWRITEBYTECODE":"1"},
+            capture_output=True,text=True,timeout=40)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertNotIn(".qml:",result.stderr)

@@ -12,15 +12,17 @@ Window {
     readonly property bool statusSurface: kind === "status"
     readonly property bool popupSurface: kind === "volume"
     readonly property bool modalSurface: kind === "modal"
+    readonly property bool bannerSurface: kind === "banner"
+    readonly property int bannerTop: Math.round(52 * unit)
     readonly property real unit: screen ? screen.width / 768 : 1
     readonly property int reservedHeight: statusSurface ? Math.round(44 * unit) : -1
     readonly property bool powerOpen: !!host.settingsModel && host.settingsModel.menuOpen
     readonly property bool shadeOpen: host.shadeOpen && !powerOpen
     readonly property bool wanted: statusSurface ? !host.homeWorkspace :
                                     popupSurface ? !!host.settingsModel && host.settingsModel.popup && !powerOpen :
-                                    powerOpen || shadeOpen
-    width: popupSurface ? Math.round(94 * unit) : screen.width
-    height: statusSurface ? reservedHeight : popupSurface ? Math.round(280 * unit) : screen.height
+                                    bannerSurface ? host.bannerWanted : powerOpen || shadeOpen
+    width: bannerSurface ? Math.round(672 * unit) : popupSurface ? Math.round(94 * unit) : screen.width
+    height: bannerSurface ? bannerTop + Math.round(144 * unit) : statusSurface ? reservedHeight : popupSurface ? Math.round(280 * unit) : screen.height
     color: "transparent"
     flags: Qt.FramelessWindowHint | (modalSurface ? 0 : Qt.WindowDoesNotAcceptFocus) |
            (popupSurface ? Qt.WindowTransparentForInput : 0)
@@ -36,8 +38,8 @@ Window {
 
     Item {
         id: scene
-        width: surface.popupSurface ? 94 : 768
-        height: surface.statusSurface ? 44 : surface.popupSurface ? 280 : 1024
+        width: surface.bannerSurface ? 672 : surface.popupSurface ? 94 : 768
+        height: surface.bannerSurface ? 196 : surface.statusSurface ? 44 : surface.popupSurface ? 280 : 1024
         scale: surface.unit
         transformOrigin: Item.TopLeft
         Loader {
@@ -76,7 +78,19 @@ Window {
             QuickShade {
                 theme: surfaceTheme; typeface: surface.host.settings.font
                 controller: surface.host.settingsModel
+                notifications: surface.host.notificationModel
                 onCloseRequested: surface.host.shadeOpen = false
+            }
+        }
+        Loader {
+            x: 0; y: 52; width: 672; height: 144
+            active: surface.bannerSurface && surface.armed && surface.wanted
+            sourceComponent: Component {
+                NotificationCard {
+                    banner: true; theme: surfaceTheme; typeface: surface.host.settings.font
+                    controller: surface.host.notificationModel
+                    record: surface.host.notificationModel ? surface.host.notificationModel.banner : ({})
+                }
             }
         }
         Loader {

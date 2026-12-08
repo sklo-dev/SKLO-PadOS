@@ -312,7 +312,15 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         settings_model.saveGesturesRequested.connect(runtime.saveGesturesRequested)
         settings_model.radioChanged.connect(runtime.refreshBluetooth)
         app.aboutToQuit.connect(runtime.stop)
+    notifications = None
+    if (can_launch and app.platformName().startswith("wayland") and
+            os.environ.get("SKLO_NOTIFICATIONS") != "0"):
+        from notification_bus import NotificationBus
+        from notification_model import NotificationModel
+        notifications = NotificationModel(NotificationBus(log=lambda msg: print(msg, file=sys.stderr)), view)
+        app.aboutToQuit.connect(notifications.stop)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
+                               "notificationModel": notifications,
                                "settingsModel": settings_model, "settingsPage": settings_page,
                                "dockModel": decorated_dock(config, [], pin_count=len(config["dock"]["apps"]) if user_dock else None), "asyncAssets": screenshot is None})
     warnings = []
@@ -336,6 +344,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         return 1
 
     root = view.rootObject()
+    if notifications is not None:
+        notifications.start()
     layers = None
     if can_launch and app.platformName().startswith("wayland"):
         try:
@@ -468,6 +478,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             if layers is not None:
                 root.layeredChanged.disconnect(layer_mode_changed)
                 layers.close()
+            if notifications is not None:
+                notifications.stop()
             settings_model.stop()
             if runtime is not None: runtime.stop()
             poller.stop()

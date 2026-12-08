@@ -8,6 +8,7 @@ FocusScope {
     required property var theme
     required property string typeface
     property var controller: null
+    property var notifications: null
     signal closeRequested()
     readonly property var radio: controller ? controller.data.radio : ({})
     Keys.onPressed: function(e) {
@@ -69,16 +70,36 @@ FocusScope {
             text: shade.controller ? [shade.controller.radioError, shade.controller.error].filter(Boolean).join("\n") : ""
         }
         SettingText {
-            x: 24; y: 228; width: 672; height: 44
+            x: 24; y: 228; width: 420; height: 44
             theme: shade.theme; typeface: shade.typeface
             metric: theme.typeScale.title2; text: "Сповіщення"
         }
-        // Model placeholder: no source/notifications invented.
-        property var notifications: []
+        SettingButton {
+            x: 520; y: 228; width: 176
+            objectName: "notificationClear"
+            theme: shade.theme; typeface: shade.typeface; label: "Очистити все"
+            visible: !!shade.notifications && shade.notifications.items.length > 0
+            onClicked: shade.notifications.clear()
+        }
+        ListView {
+            id: notificationList
+            objectName: "notificationList"
+            x: 24; y: 280; width: 672; height: 392
+            clip: true; spacing: 10
+            visible: count > 0
+            model: shade.notifications ? shade.notifications.items : []
+            delegate: NotificationCard {
+                required property var modelData
+                theme: shade.theme; typeface: shade.typeface
+                controller: shade.notifications; record: modelData
+            }
+            reuseItems: true
+        }
         SettingText {
             x: 24; y: 288; width: 672; height: 88
             objectName: "shadeNotifications"
             theme: shade.theme; typeface: shade.typeface; role: "muted"
+            visible: notificationList.count === 0
             horizontalAlignment: Text.AlignHCenter; text: "Немає сповіщень"
         }
         MouseArea {

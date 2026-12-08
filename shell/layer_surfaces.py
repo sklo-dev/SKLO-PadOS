@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from PySide6.QtCore import QTimer, QUrl
+from PySide6.QtGui import QRegion
 from PySide6.QtQml import QQmlComponent
 
 
@@ -30,7 +31,8 @@ class LayerSurfaces:
         self.controller = self.host.property("settingsModel")
         try:
             self.open_window("status")
-            for signal in (self.host.shadeOpenChanged, self.controller.desktopChanged):
+            for signal in (self.host.shadeOpenChanged, self.controller.desktopChanged,
+                           self.host.bannerWantedChanged):
                 signal.connect(self.schedule)
                 self.signals.append(signal)
             self.host.setProperty("layered", True)
@@ -55,6 +57,7 @@ class LayerSurfaces:
             for kind, wanted in (
                 ("modal", power_open or self.host.property("shadeOpen")),
                 ("volume", self.controller.popup and not power_open),
+                ("banner", self.host.property("bannerWanted")),
             ):
                 if wanted and kind not in self.windows:
                     self.open_window(kind)
@@ -70,6 +73,15 @@ class LayerSurfaces:
         if window is None:
             raise RuntimeError(f"Layer-shell: {kind}")
         self.windows[kind] = window
+        if kind == "banner":
+            # Top-anchored layer surface ignores exclusive zones. Its transparent
+            # 52pt spacer is excluded from input by the QWindow mask. No focus.
+            def mask(*_):
+                top = window.property("bannerTop")
+                window.setMask(QRegion(0, top, window.width(), max(1, window.height()-top)))
+            window.widthChanged.connect(mask)
+            window.heightChanged.connect(mask)
+            mask()
         window.setProperty("armed", True)
 
     def close_window(self, kind):

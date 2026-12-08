@@ -9,6 +9,7 @@ Surface {
     LayerShell.Window.layer: statusSurface ? LayerShell.Window.LayerTop : LayerShell.Window.LayerOverlay
     LayerShell.Window.anchors: statusSurface ?
         LayerShell.Window.AnchorTop | LayerShell.Window.AnchorLeft | LayerShell.Window.AnchorRight :
+        bannerSurface ? LayerShell.Window.AnchorTop :
         popupSurface ? LayerShell.Window.AnchorTop | LayerShell.Window.AnchorRight :
         LayerShell.Window.AnchorTop | LayerShell.Window.AnchorBottom |
         LayerShell.Window.AnchorLeft | LayerShell.Window.AnchorRight

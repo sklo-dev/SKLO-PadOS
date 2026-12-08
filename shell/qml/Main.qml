@@ -27,6 +27,9 @@ Item {
         presentedScreen = screenName
     }
     property var settingsModel: null
+    property var notificationModel: null
+    readonly property bool bannerWanted: !!notificationModel && !!notificationModel.banner.id &&
+                                          !shadeOpen && !(settingsModel && settingsModel.menuOpen)
     property bool layered: false
     property bool homeWorkspace: true
     property bool shadeOpen: false
@@ -187,6 +190,7 @@ Item {
             sourceComponent: Component {
                 QuickShade {
                     theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel
+                    notifications: root.notificationModel
                     onCloseRequested: root.shadeOpen = false
                 }
             }
@@ -199,6 +203,18 @@ Item {
             onActiveChanged: if (!active) Qt.callLater(root.restoreFocus)
             sourceComponent: Component {
                 PowerMenu { theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel }
+            }
+        }
+        Loader {
+            x: 48; y: 52; width: 672; height: 144
+            z: 2
+            active: !root.layered && root.bannerWanted
+            sourceComponent: Component {
+                NotificationCard {
+                    banner: true; theme: shellTheme; typeface: root.settings.font
+                    controller: root.notificationModel
+                    record: root.notificationModel ? root.notificationModel.banner : ({})
+                }
             }
         }
         Loader {
