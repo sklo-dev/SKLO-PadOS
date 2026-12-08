@@ -679,7 +679,8 @@ class VolumeWorkerTests(unittest.TestCase):
             previous = signal.signal(signal.SIGTERM, powerkey.terminate)
             other.start()
             try:
-                with patch.object(powerkey, 'ThreadPoolExecutor', return_value=executor), \
+                with patch.dict(os.environ, SKLO_AUDIO_PIPEWIRE='0'), \
+                     patch.object(powerkey, 'ThreadPoolExecutor', return_value=executor), \
                      patch.object(executor, 'shutdown', side_effect=watch_shutdown), \
                      patch.object(powerkey, 'Volume', return_value=volume), \
                      patch.object(powerkey, 'execute', side_effect=execute), \
