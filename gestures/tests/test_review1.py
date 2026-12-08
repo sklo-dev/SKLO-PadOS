@@ -6,7 +6,6 @@ import io
 import json
 import random
 import struct
-import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
@@ -245,34 +244,35 @@ class ProtocolTests(unittest.TestCase):
 
 
 class IPCAndConfigTests(unittest.TestCase):
-    def test_timeout_and_invalid_json_are_private_and_recoverable(self):
-        for failure in (subprocess.TimeoutExpired(["sensitive"],1.5,output="private"), "{private"):
+    def test_transport_failure_is_private_and_recoverable(self):
+        for sent in (False,True):
             for stage in ("geometry", "set", "press"):
-                with self.subTest(failure=type(failure).__name__, stage=stage):
+                with self.subTest(sent=sent,stage=stage):
                     f = Fixture()
-                    normal = f.sway.runner
-                    def run(args, **kwargs):
-                        failing = ((stage == "geometry" and "-t" in args)
-                                   or (stage != "geometry" and f"cursor {stage}" in args[-1]))
+                    normal = f.request
+                    def request(kind,value=""):
+                        failing = ((stage == "geometry" and kind == g.GET_OUTPUTS)
+                                   or (stage != "geometry" and f"cursor {stage}" in value))
                         if failing:
-                            f.calls.append(args)
-                            if isinstance(failure, Exception):
-                                raise failure
-                            return subprocess.CompletedProcess(args,0,failure,"")
-                        return normal(args, **kwargs)
-                    f.sway.runner = run
+                            f.calls.append((kind,value))
+                            raise g.IPCError(sent)
+                        return normal(kind,value)
+                    f.request = request
                     f.tap()
                     if stage == "geometry":
                         self.assertEqual(f.commands, [])
+                        self.assertEqual(len(f.calls),2)
                     elif stage == "set":
-                        self.assertEqual(len(f.commands), 1)
+                        self.assertEqual(len(f.commands),1 if sent else 2)
                     else:
                         self.assertEqual(f.commands[-1], "seat seat0 cursor release button3")
-                    self.assertIn("помилка swaymsg; служба продовжує роботу", f.logs)
-                    self.assertNotIn("private", " ".join(f.logs))
+                        self.assertEqual(sum("cursor press" in c for c in f.commands),1 if sent else 2)
+                    expected = ("результат команди sway невідомий; без повтору"
+                                if sent and stage!="geometry" else "помилка IPC sway; служба продовжує роботу")
+                    self.assertIn(expected,f.logs)
                     self.assertNotIn("sensitive", " ".join(f.logs))
                     f.calls.clear()
-                    f.sway.runner = normal
+                    f.request = normal
                     f.down(200, [(384,512), (768,1024)])
                     f.up(350, [0,1])
                     self.assertEqual(len(f.commands), 3)
