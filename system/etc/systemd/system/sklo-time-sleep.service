@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 [Unit]
 Description=SKLO Pad OS RTC alarm before and after sleep
-After=sklo-time-deadline.socket
 Before=sleep.target
 StopWhenUnneeded=yes
 
@@ -9,8 +8,8 @@ StopWhenUnneeded=yes
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=-/usr/bin/python3 -IB /usr/local/sbin/sklo-time-helper --reconcile
-ExecStop=/usr/bin/python3 -IB /usr/local/sbin/sklo-time-helper --reconcile
-TimeoutStartSec=15
+ExecStop=/usr/bin/python3 -IB /usr/local/sbin/sklo-time-helper --resume
+TimeoutStartSec=25
 User=root
 Group=root
 UMask=0077
@@ -19,7 +18,7 @@ StateDirectoryMode=0700
 NoNewPrivileges=yes
 PrivateNetwork=yes
 ProtectSystem=strict
-ReadWritePaths=-/sys/class/rtc/rtc0/wakealarm -/run/sklo-time-deadline
+ReadWritePaths=-/sys/class/rtc/rtc0/wakealarm
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -33,12 +32,13 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
-RestrictAddressFamilies=none
+RestrictAddressFamilies=AF_UNIX
 CapabilityBoundingSet=
 SystemCallFilter=@system-service
 SystemCallFilter=~@resources @keyring @ipc @setuid
+SystemCallFilter=pipe pipe2
 MemoryMax=64M
-TimeoutStopSec=15
+TimeoutStopSec=25
 StandardOutput=null
 StandardError=journal
 

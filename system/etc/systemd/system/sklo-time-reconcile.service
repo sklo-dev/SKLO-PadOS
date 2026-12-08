@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 [Unit]
 Description=SKLO Pad OS RTC alarm reconciliation
-After=sklo-time-deadline.socket
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -IB /usr/local/sbin/sklo-time-helper --reconcile
-TimeoutStartSec=15
+ExecStart=/usr/bin/python3 -IB /usr/local/sbin/sklo-time-helper --reconcile --retry
+TimeoutStartSec=40
 User=root
 Group=root
 UMask=0077
@@ -15,7 +14,7 @@ StateDirectoryMode=0700
 NoNewPrivileges=yes
 PrivateNetwork=yes
 ProtectSystem=strict
-ReadWritePaths=-/sys/class/rtc/rtc0/wakealarm -/run/sklo-time-deadline
+ReadWritePaths=-/sys/class/rtc/rtc0/wakealarm
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -29,10 +28,12 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
-RestrictAddressFamilies=none
+# systemd-run and systemctl talk to the system manager over a Unix socket.
+RestrictAddressFamilies=AF_UNIX
 CapabilityBoundingSet=
 SystemCallFilter=@system-service
 SystemCallFilter=~@resources @keyring @ipc @setuid
+SystemCallFilter=pipe pipe2
 MemoryMax=64M
 TimeoutStopSec=15
 StandardOutput=null

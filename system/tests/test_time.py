@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Temporary roots and Unix sockets; no live timedated, RTC or network."""
 import contextlib
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import importlib.machinery
@@ -75,12 +76,12 @@ class Fixture(unittest.TestCase):
         self.clock = FakeClock()
         self.now = NOW
         self.logs = []
-        self.notify = Mock()
+        self.schedule = Mock()
         self.helper = self.new_helper()
 
     def new_helper(self):
         return h.Helper(h.Store(self.state, os.getuid()), self.clock, h.Wake(self.rtc),
-                        lambda: self.now, self.zones, self.location, self.adjtime, self.notify)
+                        lambda: self.now, self.zones, self.location, self.adjtime, self.schedule)
 
     def ask(self, obj=None, *, raw=None, check=lambda c: True, timeout=.05):
         client, server = socket.socketpair()
@@ -205,24 +206,35 @@ class Fixture(unittest.TestCase):
         self.assertEqual(self.set_alarms(('last',NOW+h.HORIZON)),b'OK\n')
 
     def test_rtc_month_boundary_and_checkpoint_rollover(self):
-        checkpoint = NOW + h.RTC_HORIZON
-        eventual = checkpoint + 120
-        self.assertEqual(self.set_alarms(('later', eventual)), b'OK\n')
+        self.now = int(datetime(2027, 1, 31, tzinfo=timezone.utc).timestamp())
+        self.rtc_clock.write_text(f'{self.now}\n')
+        checkpoint = int(datetime(2027, 2, 27, tzinfo=timezone.utc).timestamp())
+        month_limit = int(datetime(2027, 2, 28, tzinfo=timezone.utc).timestamp()) - 1
+        eventual = int(datetime(2027, 3, 5, tzinfo=timezone.utc).timestamp())
+        write = self.helper.wake.write
+
+        def enforce_month_limit(value):
+            if value > month_limit:
+                h.fail('rtc')
+            write(value)
+
+        with patch.object(self.helper.wake, 'write', side_effect=enforce_month_limit):
+            self.assertEqual(self.set_alarms(('later', eventual)), b'OK\n')
         self.assertEqual(self.status()['next_wake_utc'], eventual)
         self.assertEqual(self.status()['rtc_wake_utc'], checkpoint)
-        self.assertEqual(self.helper.deadline(), checkpoint + h.DEADLINE_DELAY)
+        self.schedule.assert_called_once_with(checkpoint + h.DEADLINE_DELAY)
         self.now = checkpoint + h.DEADLINE_DELAY
         self.rtc_clock.write_text(f'{self.now}\n')
         self.rtc.write_text('')  # the checkpoint fired
         self.assertEqual(self.new_helper().refresh(), eventual)
-        self.assertEqual(self.helper.deadline(), eventual + h.DEADLINE_DELAY)
+        self.schedule.assert_called_with(eventual + h.DEADLINE_DELAY)
 
     def test_rtc_skew_skips_unarmable_alarm_and_preserves_list(self):
         self.assertEqual(self.set_alarms(('early', NOW + 5), ('later', NOW + 30)), b'OK\n')
         self.rtc_clock.write_text(f'{NOW + 5}\n')
         self.assertEqual(self.helper.refresh(), NOW + 30)
         self.assertEqual(self.status()['next_wake_utc'], NOW + 5)
-        self.assertEqual(self.helper.deadline(), NOW + 5 + h.DEADLINE_DELAY)
+        self.schedule.assert_called_with(NOW + 5 + h.DEADLINE_DELAY)
         self.rtc_clock.write_text(f'{NOW + 31}\n')
         with patch.object(self.helper.wake, 'write') as write:
             with self.assertRaisesRegex(h.Error, 'rtc'):
@@ -230,6 +242,36 @@ class Fixture(unittest.TestCase):
             write.assert_not_called()
         self.assertEqual(self.status()['rtc_wake_utc'], NOW + 30)
         self.assertEqual(len(self.status()['alarms']), 2)
+
+    def test_resume_counts_own_fired_alarm_within_two_seconds(self):
+        for offset, later in ((1, None), (2, NOW + 40)):
+            with self.subTest(offset=offset):
+                self.now = NOW
+                self.rtc_clock.write_text(f'{NOW}\n')
+                pending = [('early', NOW + 20)]
+                if later:
+                    pending.append(('later', later))
+                self.assertEqual(self.set_alarms(*pending), b'OK\n')
+                self.now = NOW + 20 - offset
+                self.rtc_clock.write_text(f'{NOW + 20}\n')
+                # The same skew before sleep must leave the still-armed slot intact.
+                if later is None:
+                    with self.assertRaisesRegex(h.Error, 'rtc'):
+                        self.helper.refresh()
+                    self.assertEqual(self.status()['rtc_wake_utc'], NOW + 20)
+                self.rtc.write_text('')
+                self.assertEqual(self.helper.refresh(resumed=True), later)
+                self.assertEqual(self.status()['next_wake_utc'], later)
+                self.schedule.assert_called_with(later + h.DEADLINE_DELAY if later else None)
+
+    def test_resume_does_not_consume_alarm_with_larger_clock_skew(self):
+        self.assertEqual(self.set_alarms(('a', NOW + 20)), b'OK\n')
+        self.now = NOW + 17
+        self.rtc_clock.write_text(f'{NOW + 20}\n')
+        self.rtc.write_text('')
+        with self.assertRaisesRegex(h.Error, 'rtc'):
+            self.helper.refresh(resumed=True)
+        self.assertEqual(self.status()['next_wake_utc'], NOW + 20)
 
     def test_clock_jump_and_local_rtc(self):
         self.clock.values['LocalRTC']='yes'
@@ -312,11 +354,26 @@ class Fixture(unittest.TestCase):
         with patch.object(self.helper.wake, 'write', wraps=self.helper.wake.write) as write:
             self.helper.wake.arm(NOW + 20, NOW + 10)
             self.assertEqual(write.call_args_list, [call(0), call(NOW + 20)])
-        with patch.object(self.helper.wake, 'read', side_effect=[NOW + 20, NOW + 19, NOW + 19]):
-            with patch.object(self.helper.wake, 'write') as write:
-                with self.assertRaisesRegex(h.Error, 'rtc'):
-                    self.helper.wake.arm(NOW + 30, NOW + 20)
-                self.assertEqual(write.call_args_list, [call(0), call(NOW + 30)])
+        write = self.helper.wake.write
+
+        def truncate(utc):
+            write(NOW + 19 if utc == NOW + 30 else utc)
+
+        with patch.object(self.helper.wake, 'write', side_effect=truncate) as change:
+            with self.assertRaisesRegex(h.Error, 'rtc'):
+                self.helper.wake.arm(NOW + 30, NOW + 20)
+            self.assertEqual(change.call_args_list, [call(0), call(NOW + 30), call(0), call(NOW + 20)])
+        self.assertEqual(self.helper.wake.read(), NOW + 20)
+
+    def test_readback_restore_leaves_a_concurrently_changed_value(self):
+        wake = self.helper.wake
+        with (patch.object(wake, 'read', side_effect=[NOW + 20, NOW + 19, NOW + 40]),
+              patch.object(wake, 'write') as write,
+              contextlib.redirect_stderr(io.StringIO()) as err):
+            with self.assertRaisesRegex(h.Error, 'rtc'):
+                wake.arm(NOW + 30, NOW + 20)
+            self.assertEqual(write.call_args_list, [call(0), call(NOW + 30)])
+            self.assertEqual(err.getvalue(), 'time rtc restore failed\n')
 
     def test_changed_slot_is_not_cleared_blindly(self):
         with patch.object(self.helper.wake, 'write') as write:
@@ -346,6 +403,49 @@ class Fixture(unittest.TestCase):
             self.assertEqual(self.set_alarms(('b', NOW + 30)), b'ERR io\n')
         self.assertEqual(self.status()['next_wake_utc'], NOW + 20)
         self.assertEqual(self.status()['rtc_wake_utc'], NOW + 20)
+
+    def test_directory_fsync_error_after_rename_schedules_committed_state(self):
+        self.assertEqual(self.set_alarms(('a', NOW + 20)), b'OK\n')
+        fsync = os.fsync
+
+        def fail_directory(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError('fixture')
+            fsync(fd)
+
+        with patch.object(h.os, 'fsync', side_effect=fail_directory):
+            self.assertEqual(self.set_alarms(('b', NOW + 30)), b'ERR io\n')
+        self.assertEqual(self.status()['next_wake_utc'], NOW + 30)
+        self.assertEqual(self.status()['rtc_wake_utc'], NOW + 30)
+        self.schedule.assert_called_with(NOW + 30 + h.DEADLINE_DELAY)
+
+    def test_last_alarm_clear_rolls_back_if_timer_stop_fails(self):
+        self.assertEqual(self.set_alarms(('a', NOW + 20)), b'OK\n')
+        self.schedule.side_effect = h.Error('command')
+        self.assert_error('command', {'op': 'alarms-clear'})
+        self.assertEqual(self.status()['next_wake_utc'], NOW + 20)
+        self.assertEqual(self.status()['rtc_wake_utc'], NOW + 20)
+
+    def test_failed_empty_save_restores_cancelled_timer(self):
+        self.assertEqual(self.set_alarms(('a', NOW + 20)), b'OK\n')
+        self.schedule.reset_mock()
+        with patch.object(self.helper.store, 'save', side_effect=OSError):
+            self.assert_error('io', {'op': 'alarms-clear'})
+        self.assertEqual(self.status()['next_wake_utc'], NOW + 20)
+        self.assertEqual(self.status()['rtc_wake_utc'], NOW + 20)
+        self.assertEqual(self.schedule.call_args_list, [call(None), call(NOW + 20 + h.DEADLINE_DELAY)])
+
+    def test_empty_unchanged_state_skips_systemd(self):
+        self.assertEqual(self.ask({'op': 'alarms-clear'}), b'OK\n')
+        self.schedule.assert_not_called()
+        self.assertIsNone(self.helper.refresh())
+        self.schedule.assert_not_called()
+        self.assertEqual(self.set_alarms(('a', NOW + 20)), b'OK\n')
+        self.schedule.reset_mock()
+        self.assertEqual(self.ask({'op': 'alarms-clear'}), b'OK\n')
+        self.schedule.assert_called_once_with(None)
+        self.assertIsNone(self.helper.refresh())
+        self.schedule.assert_called_once_with(None)
 
     def test_permissions_lock_and_unsafe_paths(self):
         self.assertEqual(self.set_alarms(('a',NOW+20)),b'OK\n')
@@ -492,7 +592,7 @@ class Fixture(unittest.TestCase):
         self.assertEqual(self.set_alarms(('a', NOW + 20), ('b', NOW + 40)), b'OK\n')
         unit = (SYSTEM / 'etc/systemd/system/sklo-time-sleep.service').read_text().splitlines()
         self.assertIn('ExecStart=-/usr/bin/python3 -IB /usr/local/sbin/sklo-time-helper --reconcile', unit)
-        self.assertIn('ExecStop=/usr/bin/python3 -IB /usr/local/sbin/sklo-time-helper --reconcile', unit)
+        self.assertIn('ExecStop=/usr/bin/python3 -IB /usr/local/sbin/sklo-time-helper --resume', unit)
         self.assertIn('RemainAfterExit=yes', unit)
         helper = self.new_helper()
         with (patch.object(h.os, 'geteuid', return_value=0),
@@ -502,50 +602,41 @@ class Fixture(unittest.TestCase):
             self.now = NOW + 21
             with patch.object(h.Wake, 'write', side_effect=h.Error('rtc')):
                 self.assertEqual(h.main(), 1)
-            self.assertEqual(h.main(), 0)
+            with patch.object(h.sys, 'argv', ['helper', '--resume']):
+                self.assertEqual(h.main(), 0)
             self.assertEqual(err.getvalue(), 'time reconcile error=rtc\n')
         self.assertEqual(self.status()['rtc_wake_utc'], NOW + 40)
 
-    def test_deadline_main_dispatches_to_activation_fd(self):
+    def test_event_reconcile_retries_a_transient_failure_once(self):
         with (patch.object(h.os, 'geteuid', return_value=0),
-              patch.object(h.sys, 'argv', ['helper', '--deadline']),
-              patch.object(h, 'Helper') as helper):
+              patch.object(h.sys, 'argv', ['helper', '--reconcile', '--retry']),
+              patch.object(h, 'Helper') as helper,
+              patch.object(h.time, 'sleep') as sleep,
+              contextlib.redirect_stderr(io.StringIO()) as err):
+            refresh = helper.return_value.refresh
+            refresh.side_effect = [h.Error('command'), None]
             self.assertEqual(h.main(), 0)
-            helper.return_value.watch_deadline.assert_called_once_with(3)
-
-    def test_deadline_uses_absolute_one_shot(self):
-        fifo = self.root / 'deadline'
-        os.mkfifo(fifo, 0o600)
-        fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
-        try:
-            with patch.object(h, 'DEADLINE', fifo):
-                h.notify_deadline()
-            deadline = int(h.time.time()) - 1
-            with (patch.object(self.helper, 'deadline', side_effect=[deadline, None]),
-                  patch.object(self.helper, 'refresh') as refresh,
-                  patch.object(h.os, 'timerfd_settime', wraps=h.os.timerfd_settime) as arm):
-                self.helper.watch_deadline(fd)
-                refresh.assert_called_once_with(notify=False)
-            self.assertEqual(arm.call_count, 1)
-            self.assertEqual(arm.call_args.kwargs, {'flags': os.TFD_TIMER_ABSTIME, 'initial': deadline})
-        finally:
-            os.close(fd)
+            self.assertEqual(refresh.call_count, 2)
+            sleep.assert_called_once()
+            self.assertEqual(err.getvalue(), 'time reconcile retry=command\n')
+            refresh.reset_mock()
+            refresh.side_effect = h.Error('rtc')
+            self.assertEqual(h.main(), 1)
+            self.assertEqual(refresh.call_count, 2)
 
     def test_units_scope_and_limits(self):
         units=SYSTEM/'etc/systemd/system'
         socket_text=(units/'sklo-time.socket').read_text()
         for line in ('Accept=yes','SocketMode=0660','SocketGroup=sklo-time','MaxConnections=4','PollLimitBurst=8'):
             self.assertIn(line,socket_text)
-        for name in ('sklo-time@.service', 'sklo-time-sleep.service', 'sklo-time-reconcile.service',
-                     'sklo-time-deadline.service'):
+        for name in ('sklo-time@.service', 'sklo-time-sleep.service', 'sklo-time-reconcile.service'):
             text=(units/name).read_text()
             for line in ('UMask=0077','StateDirectoryMode=0700','NoNewPrivileges=yes','ProtectSystem=strict',
                          'ProtectClock=yes','CapabilityBoundingSet=\n','ReadWritePaths=-/sys/class/rtc/rtc0/wakealarm'):
                 self.assertIn(line,text)
             self.assertNotIn('ReadWritePaths=/etc',text)
-            if name != 'sklo-time@.service':
-                self.assertIn('RestrictAddressFamilies=none', text)
-                self.assertNotIn('SystemCallFilter=pipe pipe2', text)
+            self.assertIn('RestrictAddressFamilies=AF_UNIX', text)
+            self.assertIn('SystemCallFilter=pipe pipe2', text)
         sleep=(units/'sklo-time-sleep.service').read_text()
         for line in ('Before=sleep.target','StopWhenUnneeded=yes','RemainAfterExit=yes','ExecStop='):
             self.assertIn(line,sleep)
@@ -553,9 +644,70 @@ class Fixture(unittest.TestCase):
         for line in ('WakeSystem=no', 'OnActiveSec=1s', 'OnClockChange=yes', 'OnTimezoneChange=yes'):
             self.assertIn(line, timer)
         self.assertNotIn('OnUnitInactiveSec=', timer)
-        deadline = (units / 'sklo-time-deadline.socket').read_text()
-        self.assertIn('ListenFIFO=/run/sklo-time-deadline', deadline)
-        self.assertIn('SocketMode=0600', deadline)
+        self.assertIn('Wants=sklo-time-reconcile.service', (units / 'sklo-time-next@.service').read_text())
+        self.assertIn('--reconcile --retry', (units / 'sklo-time-reconcile.service').read_text())
+        self.assertFalse((units / 'sklo-time-deadline.socket').exists())
+        self.assertFalse((units / 'sklo-time-deadline.service').exists())
+
+
+class ScheduleTests(unittest.TestCase):
+    OLD = f'sklo-time-next@{NOW + 20}-0123456789abcdef.timer'
+    NEW = f'sklo-time-next@{NOW + 40}-fedcba9876543210'
+
+    def setUp(self):
+        self.schedule = h.Schedule()
+
+    def test_schedule_replaces_previous_waiting_timer(self):
+        with (patch.object(self.schedule, 'call', side_effect=[f'{self.OLD} loaded active waiting\n', '', '']) as run,
+              patch.object(h.time, 'time', return_value=NOW),
+              patch.object(h.secrets, 'token_hex', return_value='fedcba9876543210')):
+            self.schedule(NOW + 40)
+        self.assertEqual(run.call_args_list, [
+            call('systemctl', 'list-units', '--all', '--type=timer', '--plain', '--no-legend',
+                 '--full', '--no-pager', 'sklo-time-next@*.timer'),
+            call('systemd-run', '--quiet', '--collect', '--unit=' + self.NEW + '.service',
+                 f'--on-calendar=@{NOW + 40}', '--timer-property=AccuracySec=1s',
+                 '--timer-property=RemainAfterElapse=no', '--timer-property=WakeSystem=no'),
+            call('systemctl', 'stop', '--', self.OLD),
+        ])
+
+    def test_unchanged_waiting_timer_is_kept_and_failure_keeps_previous(self):
+        listing = f'{self.OLD} loaded active waiting\n'
+        with patch.object(self.schedule, 'call', return_value=listing) as run:
+            self.schedule(NOW + 20)
+            run.assert_called_once()
+        with patch.object(self.schedule, 'call', side_effect=[listing, h.Error('command')]) as run:
+            with self.assertRaisesRegex(h.Error, 'command'):
+                self.schedule(NOW + 40)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args.args[0], 'systemd-run')
+
+    def test_cancel_stops_only_active_sklo_transient_timers(self):
+        listing = (f'{self.OLD} loaded active running\n'
+                   f'{self.NEW}.timer loaded inactive dead\n'
+                   'sklo-time-reconcile.timer loaded active waiting\n'
+                   'sklo-time-next@extra.timer loaded active waiting\n')
+        with patch.object(self.schedule, 'call', side_effect=[listing, '']) as run:
+            self.schedule(None)
+        self.assertEqual(run.call_args, call('systemctl', 'stop', '--', self.OLD))
+
+    def test_missed_deadline_is_scheduled_soon_in_the_future(self):
+        with (patch.object(self.schedule, 'call', side_effect=['', '']) as run,
+              patch.object(h.time, 'time', return_value=NOW)):
+            self.schedule(NOW - 1)
+        self.assertIn(f'--on-calendar=@{NOW + 2}', run.call_args.args)
+
+    def test_manager_command_uses_system_bus_and_maps_errors(self):
+        with patch.object(h.subprocess, 'run', return_value=SimpleNamespace(stdout='output')) as run:
+            self.assertEqual(self.schedule.call('systemctl', 'list-units'), 'output')
+            self.assertEqual(run.call_args.args[0],
+                             ['/usr/bin/systemctl', '--system', '--no-ask-password', 'list-units'])
+            self.assertEqual(run.call_args.kwargs['timeout'], 2)
+        for error, code in ((subprocess.TimeoutExpired('fixture', 2), 'timeout'),
+                            (subprocess.CalledProcessError(1, 'fixture'), 'command')):
+            with patch.object(h.subprocess, 'run', side_effect=error):
+                with self.assertRaisesRegex(h.Error, code):
+                    self.schedule.call('systemctl', 'list-units')
 
 
 if __name__ == '__main__':

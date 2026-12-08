@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 [Unit]
 Description=SKLO Pad OS time request
-After=sklo-time-deadline.socket
 CollectMode=inactive-or-failed
 
 [Service]
@@ -17,8 +16,8 @@ StateDirectoryMode=0700
 NoNewPrivileges=yes
 PrivateNetwork=yes
 ProtectSystem=strict
-# Only RTC alarm is writable in sysfs; timedated changes time over D-Bus.
-ReadWritePaths=-/sys/class/rtc/rtc0/wakealarm -/run/sklo-time-deadline
+# The RTC alarm is writable in sysfs. timedated and systemd use AF_UNIX.
+ReadWritePaths=-/sys/class/rtc/rtc0/wakealarm
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

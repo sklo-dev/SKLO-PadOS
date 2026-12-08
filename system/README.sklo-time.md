@@ -1,7 +1,7 @@
 # sklo-time — дата, час і RTC-пробудження (023)
 
-Помічник запускається від root на запит через Unix-сокет, за подіями
-systemd і для очікування найближчого RTC-спрацювання. Оболонка працює від
+Помічник короткочасно запускається від root на запит через Unix-сокет,
+за подіями systemd і у визначений таймером момент. Оболонка працює від
 `andriy` без sudo та пароля.
 `0660 root:sklo-time` і `SO_PEERCRED` обмежують доступ UID `andriy`, його
 основною групою/групою `sklo-time` та членством у групі за NSS. Це межа
@@ -99,10 +99,13 @@ RTC в UTC. `timedatectl --no-ask-password set-time @<utc>` делегує зм�
 короткого читання списку та RTC. Файли відкриваються відносно
 перевіреного дескриптора каталогу.
 
-Mi Pad 2 повідомляє межу RTC приблизно в місяць. Помічник читає
-`rtc0/since_epoch` і ставить найраніший придатний UTC зі списку або
-проміжне пробудження за 28 днів, якщо він далі. Межа 28 днів
-відраховується від ранішого з двох годинників. При проміжному
+Mi Pad 2 повідомляє межу RTC «до місяця». Для `rtc_cmos` із полем дня
+без поля місяця межа `max_date - 1` у невисокосному лютому може
+становити 28 днів мінус 1 с, зокрема для відліку від 31 січня.
+Помічник читає `rtc0/since_epoch` і ставить найраніший придатний UTC
+зі списку або проміжне пробудження за 27 днів. Цей запас залишає
+майже добу до найкоротшої межі драйвера. Відлік починається від
+ранішого з двох годинників. При проміжному
 пробудженні помічник пересуває цей термін або ставить час самого
 будильника. У `status` порівнюйте бажаний `next_wake_utc` із
 фактичним `rtc_wake_utc`. Проміжне пробудження не є сигналом для 022.
@@ -114,10 +117,16 @@ Mi Pad 2 повідомляє межу RTC приблизно в місяць. �
 `/sys/class/rtc/rtc0/wakealarm` і зчитує результат. Після успіху
 помічник атомарно зберігає список через тимчасовий файл, rename та
 fsync файла й каталогу. При помилці RTC попередній список зберігається.
-Якщо після невдалого запису слот порожній, помічник пробує відновити
-попередній ще майбутній RTC. Reconcile прибирає прострочені моменти
-після успішної звірки, зокрема після стрибка часу вперед. Спрацювання,
-звук, повторення й обчислення локального часу належать задачі 022.
+Після невдалого запису помічник пробує відновити попередній ще
+майбутній RTC. Це охоплює порожній слот і хибне непорожнє значення,
+якщо повторне читання підтверджує те саме значення. Reconcile
+прибирає прострочені моменти після успішної звірки, зокрема після
+стрибка часу вперед. Після сну `--resume` також враховує випередження
+RTC на 1–2 с. Якщо помічник очікував найближчий будильник, слот
+спорожнів і RTC уже досяг цього моменту, будильники до поточного
+значення RTC вважаються спрацьованими. Це дозволяє одразу поставити
+наступний RTC після раннього апаратного пробудження. Звук,
+повторення й обчислення локального часу належать задачі 022.
 
 Як і systemd-timedated, помічник відхиляє `LOCAL` у третьому рядку
 `/etc/adjtime` з `ERR rtc_mode`. Відсутній файл або інший третій
@@ -126,12 +135,23 @@ fsync файла й каталогу. При помилці RTC попередн
 Переставляння RTC запускають зміна списку, старт
 `sklo-time-reconcile.timer`, стрибки системного часу та зміни поясу
 (`OnClockChange`, `OnTimezoneChange`), початок і кінець сну.
-Для спрацювання в неспанні `sklo-time-deadline.service` ставить один
-абсолютний `CLOCK_REALTIME` timerfd на три секунди після найближчого
-будильника або проміжного RTC-терміну. При зміні терміну помічник
-надсилає сигнал через FIFO `/run/sklo-time-deadline` з правами `0600 root`.
-Процес очікує в ядрі, а з порожнім списком завершується. Це усуває
-періодичні запуски Python. Планшет будить апаратний RTC.
+Для спрацювання в неспанні помічник через `systemd-run --on-calendar`
+створює одноразовий таймер `sklo-time-next@….timer` на три секунди
+після найближчого будильника або проміжного RTC-терміну. Таймер має
+`AccuracySec=1s` і `WakeSystem=no`. Однойменний екземпляр
+`sklo-time-next@.service` підтягує чинний `sklo-time-reconcile.service`
+через `Wants=`. При зміні терміну помічник спершу ставить новий
+таймер, потім зупиняє попередній. Очищення списку зупиняє таймер,
+а незмінний порожній список не потребує викликів systemd-run або
+systemctl. Між подіями пам'ять займає лише запис у менеджері
+systemd. Планшет будить апаратний RTC.
+
+Помічник запускає лише фіксовані команди systemd через локальний
+`AF_UNIX` системного менеджера. `PrivateNetwork=yes` залишає
+доступ до сокета за файловим шляхом, а `ProtectSystem=strict`
+дозволяє підключитися до нього. Кожен виклик обмежено двома
+секундами. За тимчасової помилки подієва служба повторює reconcile
+один раз. У разі повторної відмови її код видно в журналі.
 
 `sklo-time-sleep.service` виконує reconcile перед `sleep.target`.
 Префікс `-` в `ExecStart` дозволяє юніту залишатися активним
@@ -147,9 +167,19 @@ reconcile. Перед автосном оболонка або `sklo-powerkey` �
 
 З репозиторію в потрібній версії, від root; перед зміною зафіксувати
 наявний RTC alarm, налаштування часу/поясу/NTP, групи та резервні копії
-наявних однойменних файлів. Потрібні Python 3.13 або новіший
-для timerfd, `rtc0/wakealarm`, `rtc0/since_epoch` і RTC в UTC, відведений
+наявних однойменних файлів. Потрібні Python 3, `systemd-run`,
+`rtc0/wakealarm`, `rtc0/since_epoch` і RTC в UTC, відведений
 помічнику. Команди виконуються з кореня репозиторію.
+
+Для оновлення з версії після першої рецензії зупинити попередній
+помічник очікування перед заміною файлів. Старий сокет видалить FIFO
+при зупинці. Каталог стану й список будильників зберігаються.
+
+```sh
+systemctl disable --now sklo-time-reconcile.timer sklo-time-sleep.service sklo-time.socket sklo-time-deadline.socket
+systemctl stop sklo-time-reconcile.service sklo-time-deadline.service
+rm -f -- /etc/systemd/system/sklo-time-deadline.socket /etc/systemd/system/sklo-time-deadline.service
+```
 
 ```sh
 install -o root -g root -m 0755 system/usr/local/sbin/sklo-time-helper /usr/local/sbin/
@@ -161,14 +191,13 @@ install -o root -g root -m 0644 \
   system/etc/systemd/system/sklo-time-reconcile.timer \
   system/etc/systemd/system/sklo-time-reconcile.service \
   system/etc/systemd/system/sklo-time-sleep.service \
-  system/etc/systemd/system/sklo-time-deadline.socket \
-  system/etc/systemd/system/sklo-time-deadline.service \
+  system/etc/systemd/system/sklo-time-next@.service \
   /etc/systemd/system/
 systemd-sysusers /usr/lib/sysusers.d/sklo-time.conf
 usermod -aG sklo-time andriy
 systemctl daemon-reload
 systemctl enable sklo-time-sleep.service
-systemctl enable --now sklo-time.socket sklo-time-deadline.socket sklo-time-reconcile.timer
+systemctl enable --now sklo-time.socket sklo-time-reconcile.timer
 ```
 
 Перезапустити сеанс `andriy`, щоб отримати групу. Перевірити `id`,
@@ -183,7 +212,7 @@ systemctl enable --now sklo-time.socket sklo-time-deadline.socket sklo-time-reco
 `s2idle`, перевірити фізичне пробудження в перший момент, після нього
 другий RTC alarm; повторити сон і перевірити друге пробудження. Окремо
 перевірити перезавантаження з майбутнім будильником, сценарій спрацювання
-під час неспання, RTC-термін для будильника далі ніж за 28 днів,
+під час неспання, RTC-термін для будильника далі ніж за 27 днів,
 ручний стрибок часу й NTP. Після тесту очистити список,
 перевірити порожній RTC. Не перевірено ці сценарії на реальному планшеті.
 
@@ -200,14 +229,18 @@ runuser -u andriy -- sklo-time alarms-clear
 cat /sys/class/rtc/rtc0/wakealarm
 ```
 
-Потім зупинити сокети, службу таймера й окремі клієнтські екземпляри.
+Потім зупинити сокет, окремі клієнтські екземпляри й наявні
+одноразові таймери та їхні служби.
 
 ```sh
-systemctl disable --now sklo-time.socket sklo-time-deadline.socket
-systemctl stop sklo-time-deadline.service
-systemctl list-units --all --type=service --plain --no-legend |
+systemctl disable --now sklo-time.socket
+systemctl list-units --all --type=service --plain --no-legend --full |
   awk '$1 ~ /^sklo-time@.+\.service$/ { print $1 }' |
   while IFS= read -r unit; do systemctl stop "$unit"; done
+systemctl list-units --all --type=timer,service --plain --no-legend --full |
+  awk '$1 ~ /^sklo-time-next@[0-9]+-[0-9a-f]+\.(timer|service)$/ { print $1 }' |
+  while IFS= read -r unit; do systemctl stop "$unit"; done
+systemctl stop sklo-time-reconcile.service
 ```
 
 Якщо клієнт не зміг очистити RTC і підтверджено, що слот належить
@@ -233,8 +266,7 @@ rm -f -- /usr/local/sbin/sklo-time-helper /usr/local/bin/sklo-time \
   /etc/systemd/system/sklo-time-reconcile.timer \
   /etc/systemd/system/sklo-time-reconcile.service \
   /etc/systemd/system/sklo-time-sleep.service \
-  /etc/systemd/system/sklo-time-deadline.socket \
-  /etc/systemd/system/sklo-time-deadline.service
+  /etc/systemd/system/sklo-time-next@.service
 gpasswd -d andriy sklo-time
 groupdel sklo-time
 systemctl daemon-reload

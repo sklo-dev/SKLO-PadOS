@@ -12,7 +12,6 @@ from pathlib import Path
 import pwd
 import re
 import secrets
-import select
 import socket
 import stat
 import struct
@@ -25,12 +24,13 @@ MAX_ALARMS = 64
 MIN_TIME = 1577836800  # 2020-01-01 UTC
 MAX_TIME = 4102444799  # 2099-12-31 UTC
 HORIZON = 366 * 86400
-RTC_HORIZON = 28 * 86400
+RTC_HORIZON = 27 * 86400
+RTC_RESUME_TOLERANCE = 2
 DEADLINE_DELAY = 3
 TIMEOUT = 4
 STATE = '/var/lib/sklo/time'
 RTC = '/sys/class/rtc/rtc0/wakealarm'
-DEADLINE = '/run/sklo-time-deadline'
+NEXT_TIMER = re.compile(r'sklo-time-next@([0-9]+)-[a-f0-9]{16}\.timer')
 PROPS = ('NTP', 'NTPSynchronized', 'Timezone', 'LocalRTC')
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z')
 ZONE = re.compile(r'[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*\Z')
@@ -322,48 +322,89 @@ class Wake:
         if overwrite:
             print('time rtc overwrite', file=sys.stderr)
         self.write(0)
+        observed = None
         try:
             if utc is not None:
                 self.write(utc)
-            if self.read() != utc:
+            observed = self.read()
+            if observed != utc:
                 fail('rtc')
         except Error:
-            # Recover our previous slot only if it is still usable and empty.
-            if current is not None:
-                try:
-                    if self.read() is None and current > self.now():
-                        self.write(current)
-                        if self.read() != current:
-                            fail('rtc')
-                except Error:
-                    print('time rtc restore failed', file=sys.stderr)
+            self.restore(current, observed)
             raise
 
-
-def notify_deadline():
-    try:
-        fd = os.open(DEADLINE, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    def restore(self, previous, observed):
         try:
-            if not stat.S_ISFIFO(os.fstat(fd).st_mode):
-                fail('io')
-            os.write(fd, b'1')
-        finally:
-            os.close(fd)
-    except BlockingIOError:
-        pass  # The FIFO already contains a notification.
-    except (OSError, Error):
-        print('time deadline notify failed', file=sys.stderr)
+            # Only replace the same value seen immediately after our write.
+            if self.read() != observed:
+                fail('rtc_conflict')
+            if previous is not None and previous <= self.now():
+                previous = None
+            if previous == observed:
+                return
+            if observed is not None:
+                self.write(0)
+            if previous is not None:
+                self.write(previous)
+            if self.read() != previous:
+                fail('rtc')
+        except Error:
+            print('time rtc restore failed', file=sys.stderr)
+
+
+class Schedule:
+    def call(self, tool, *args):
+        try:
+            result = subprocess.run(
+                ['/usr/bin/' + tool, '--system', '--no-ask-password', *args],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=2, check=True, text=True, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'},
+            )
+            return result.stdout
+        except subprocess.TimeoutExpired:
+            fail('timeout')
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            fail('command')
+
+    def __call__(self, deadline):
+        listing = self.call('systemctl', 'list-units', '--all', '--type=timer',
+                            '--plain', '--no-legend', '--full', '--no-pager', 'sklo-time-next@*.timer')
+        timers = []
+        keep = None
+        for line in listing.splitlines():
+            fields = line.split()
+            if len(fields) < 4:
+                continue
+            unit, _, active, sub = fields[:4]
+            match = NEXT_TIMER.fullmatch(unit)
+            if match and active in ('active', 'activating'):
+                timers.append(unit)
+                if keep is None and sub == 'waiting' and int(match[1]) == deadline:
+                    keep = unit
+
+        if deadline is not None and keep is None:
+            # A clock change or IPC delay may have passed the original deadline.
+            deadline = max(deadline, int(time.time()) + 2)
+            service = f'sklo-time-next@{deadline}-{secrets.token_hex(8)}'
+            self.call('systemd-run', '--quiet', '--collect', '--unit=' + service + '.service',
+                      f'--on-calendar=@{deadline}', '--timer-property=AccuracySec=1s',
+                      '--timer-property=RemainAfterElapse=no', '--timer-property=WakeSystem=no')
+
+        # A fresh instance is independent of the old timer's stop job and GC.
+        obsolete = [unit for unit in timers if unit != keep]
+        if obsolete:
+            self.call('systemctl', 'stop', '--', *obsolete)
 
 
 class Helper:
     def __init__(self, store=None, clock=None, wake=None, now=time.time,
                  zones='/usr/share/zoneinfo', location='/etc/geolocation', adjtime='/etc/adjtime',
-                 notify=notify_deadline):
+                 schedule=None):
         self.store = store if store is not None else Store()
         self.clock = clock if clock is not None else Clock()
         self.wake = wake if wake is not None else Wake()
         self.now, self.zones, self.location, self.adjtime = now, zones, location, Path(adjtime)
-        self.notify = notify
+        self.schedule = schedule if schedule is not None else Schedule()
 
     def location_hash(self):
         try:
@@ -380,7 +421,7 @@ class Helper:
         except (OSError, Error, ValueError, UnicodeError):
             return None
 
-    def reconcile(self, directory, state, requested=None, notify=True):
+    def reconcile(self, directory, state, requested=None, resumed=False):
         pending = state['alarms'] if requested is None else requested
         if pending is None:
             return None  # not yet an RTC owner
@@ -405,6 +446,11 @@ class Helper:
             future = [alarm for alarm in pending if alarm['utc'] > now]
             if future:
                 rtc_now = self.wake.now()
+                if (resumed and current is None and 0 < rtc_now - now <= RTC_RESUME_TOLERANCE
+                        and state['rtc_target'] == future[0]['utc'] <= rtc_now):
+                    # The expected hardware alarm fired and woke us early.
+                    future = [alarm for alarm in future if alarm['utc'] > rtc_now]
+            if future:
                 next_utc = next((alarm['utc'] for alarm in future if alarm['utc'] > rtc_now), None)
                 if next_utc is None or (requested is not None and next_utc != pending[0]['utc']):
                     fail('rtc')
@@ -417,25 +463,41 @@ class Helper:
         overwrite = current is not None and current != state['rtc_target']
         self.wake.arm(target, current, overwrite)
         updated = dict(state, alarms=future, rtc_target=target)
+        cancelled = False
         if updated != state:
             try:
+                if not future and state['alarms']:
+                    # Commit an empty list only after the previous timer stops.
+                    self.schedule(None)
+                    cancelled = True
                 self.store.save(directory, updated)
-            except OSError:
-                self.restore_after_save_error(directory, state, target, current)
+            except (Error, OSError):
+                self.restore_after_save_error(directory, state, target, current, cancelled)
                 raise
-        if notify:
-            self.notify()
+        if future:
+            self.schedule(self.deadline(updated))
         return target
 
-    def restore_after_save_error(self, directory, state, target, previous):
+    @staticmethod
+    def deadline(state):
+        if state['alarms']:
+            first = state['alarms'][0]['utc']
+            target = state['rtc_target']
+            return (min(first, target) if target is not None else first) + DEADLINE_DELAY
+        return None
+
+    def restore_after_save_error(self, directory, state, target, previous, cancelled):
         try:
-            if self.store.load(directory) != state:
+            actual = self.store.load(directory)
+            if actual != state:
                 # The rename may have completed before directory fsync failed.
-                self.notify()
-            elif previous != target:
-                if previous is not None and previous <= self.wake.now():
-                    previous = None
-                self.wake.arm(previous, target)
+                if actual['alarms']:
+                    self.schedule(self.deadline(actual))
+            else:
+                if previous != target:
+                    self.wake.restore(previous, target)
+                if cancelled:
+                    self.schedule(self.deadline(state))
         except (Error, OSError):
             print('time rtc restore failed', file=sys.stderr)
 
@@ -503,41 +565,9 @@ class Helper:
             self.reconcile(directory, state)
             return None
 
-    def refresh(self, wait=12, notify=True):
+    def refresh(self, wait=12, resumed=False):
         with self.store.directory() as directory, self.store.lock(directory, wait):
-            return self.reconcile(directory, self.store.load(directory), notify=notify)
-
-    def deadline(self):
-        with self.store.directory() as directory, self.store.lock(directory, wait=12, shared=True):
-            state = self.store.load(directory)
-        if state['alarms']:
-            utc = state['alarms'][0]['utc']
-            if state['rtc_target'] is not None:
-                utc = min(utc, state['rtc_target'])
-            return utc + DEADLINE_DELAY
-
-    def watch_deadline(self, source):
-        if not stat.S_ISFIFO(os.fstat(source).st_mode):
-            fail('io')
-        timer = os.timerfd_create(time.CLOCK_REALTIME)
-        try:
-            ready = [source]
-            while True:
-                if source in ready:
-                    try:
-                        os.read(source, 4096)
-                    except BlockingIOError:
-                        pass
-                else:
-                    os.read(timer, 8)
-                    self.refresh(notify=False)
-                deadline = self.deadline()
-                if deadline is None:
-                    return
-                os.timerfd_settime(timer, flags=os.TFD_TIMER_ABSTIME, initial=deadline)
-                ready, _, _ = select.select([source, timer], [], [])
-        finally:
-            os.close(timer)
+            return self.reconcile(directory, self.store.load(directory), resumed=resumed)
 
 
 def serve(conn, helper=None, check=authorized, log=lambda s: print(s, file=sys.stderr), timeout=TIMEOUT):
@@ -563,13 +593,19 @@ def serve(conn, helper=None, check=authorized, log=lambda s: print(s, file=sys.s
 def main():
     if os.geteuid() != 0:
         return 1
-    if sys.argv[1:] in (['--reconcile'], ['--deadline']):
+    args = sys.argv[1:]
+    if args in (['--reconcile'], ['--reconcile', '--retry'], ['--resume']):
         try:
             helper = Helper()
-            if sys.argv[1] == '--reconcile':
+            try:
+                helper.refresh(resumed=args == ['--resume'])
+            except Error as error:
+                if args != ['--reconcile', '--retry'] or error.args[0] not in (
+                        'busy', 'rtc', 'rtc_conflict', 'command', 'timeout'):
+                    raise
+                print('time reconcile retry=' + error.args[0], file=sys.stderr)
+                time.sleep(0.25)
                 helper.refresh()
-            else:
-                helper.watch_deadline(3)  # sole systemd activation descriptor
             return 0
         except Error as error:
             print('time reconcile error=' + error.args[0], file=sys.stderr)

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS RTC deadline dispatch
+Wants=sklo-time-reconcile.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/true
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=none
