@@ -1,817 +1,282 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Run the actual shell hook with a synthetic PCI tree, never live sysfs."""
-from contextlib import ExitStack
-import fcntl
-import json
+"""Run the sleep hook with synthetic sysfs, run state and link operations."""
 import os
 from pathlib import Path
-import select
 import shutil
-import stat
 import subprocess
-import sys
 import tempfile
-import textwrap
-import time
 import unittest
 
 SYSTEM = Path(__file__).resolve().parents[1]
 HOOK = SYSTEM / "usr/lib/systemd/system-sleep/sklo-sleep-xhci"
-A, B, C = "0000:00:14.0", "0000:03:00.0", "0001:02:01.1"
+IFACE = "wifi-test.2"
+BDF = "0000:01:00.0"
+XHCI = "0000:00:14.0"
 
-# Regular files cannot model the kernel changing a device's driver symlink.
-# Wrap timeout only in the fixture: execute the real bounded shell write,
-# log each attempted operation, and emulate kernel side effects on success.
-# The explicit root/path assertions prevent touching real sysfs even if
-# a test or the hook passes the wrong argument.
-KERNEL = r'''
-import json
-import os
-from pathlib import Path
-import subprocess
-import sys
-import time
+FAKE_IP = """
+[ "$#" -eq 5 ] && [ "$1 $2 $3" = 'link set dev' ] &&
+    [ "$4" = wifi-test.2 ] || exit 99
+flags="$TEST_ROOT/sys/class/net/$4/flags"
+printf 'ip %s %s\n' "$4" "$5" >> "$TEST_ROOT/events"
+case "$5" in
+    down)
+        printf '0x1002\n' > "$flags" || exit 99
+        [ "${TEST_IP_FAILURE-}" != down ]
+        ;;
+    up)
+        [ "${TEST_IP_FAILURE-}" != up ] || exit 1
+        printf '0x1003\n' > "$flags"
+        ;;
+    *) exit 99 ;;
+esac
+"""
 
-args = sys.argv[1:]
-assert args[:5] == ["-k", "1s", "5s", "sh", "-c"], args
-assert len(args) == 9 and args[6] == "sh", args
-assert args[5] == 'printf "%s\\n" "$1" > "$2"', args
-root = Path(os.environ["SKLO_SLEEP_ROOT"]).resolve()
-assert root != Path("/")
-pci = root / "sys/bus/pci"
-driver = pci / "drivers/xhci_hcd"
-bdf, target = args[-2], Path(args[-1])
-assert target in (driver / "unbind", driver / "bind"), target
-device = pci / "devices" / bdf
-assert device.parent == pci / "devices" and device.exists()
-assert (device / "class").read_text().strip() == "0x0c0330"
-link = device / "driver"
-operation = target.name
-try:
-    os.fstat(9)
-    lock_closed = False
-except OSError:
-    lock_closed = True
-with (root / "write-fds.jsonl").open("a") as out:
-    out.write(json.dumps([operation, lock_closed,
-                          os.readlink("/proc/self/fd/0") == "/dev/null"]) + "\n")
-with (root / "actions.jsonl").open("a") as out:
-    out.write(json.dumps([operation, bdf]) + "\n")
-if os.environ.get("TEST_PAUSE_OPERATION") == operation:
-    (root / "writer-ready").touch()
-    deadline = time.monotonic() + 8
-    while not (root / "writer-release").exists():
-        assert time.monotonic() < deadline, "writer release timed out"
-        time.sleep(0.01)
-failures = json.loads(os.environ.get("TEST_FAILURES", "{}"))
-failure = failures.get(operation + ":" + bdf)
-if failure == "error":
-    sys.exit(1)
-if failure == "timeout":
-    sys.exit(124)
-result = subprocess.run([os.environ["TEST_REAL_TIMEOUT"], *args], check=False,
-                        close_fds=False)
-if result.returncode:
-    sys.exit(result.returncode)
-assert target.read_text() == bdf + "\n"
-if failure == "no_change":
-    sys.exit(0)
-if operation == "unbind":
-    assert link.resolve() == driver.resolve()
-    link.unlink()
-else:
-    assert not link.is_symlink() and not link.exists()
-    link.symlink_to(driver, target_is_directory=True)
-# Simulate a sysfs operation that completed but whose caller got an error.
-sys.exit(1 if failure == "changed_error" else 0)
-'''
+FAKE_SLEEP = """
+[ "$#" -eq 1 ] || exit 99
+printf 'sleep %s\n' "$1" >> "$TEST_ROOT/events"
+case "$1:${TEST_ON_SLEEP-}" in
+    1:register)
+        if [ -L "$TEST_ROOT/pending-netdev" ]; then
+            mv "$TEST_ROOT/pending-netdev" "$TEST_ROOT/sys/class/net/wifi-test.2"
+        fi
+        ;;
+    1:nm-ready|2:nm-up)
+        printf '0x1003\n' > "$TEST_ROOT/sys/class/net/wifi-test.2/flags"
+        ;;
+    2:new-index)
+        printf '9\n' > "$TEST_ROOT/sys/class/net/wifi-test.2/ifindex"
+        ;;
+    2:rfkill)
+        printf '1\n' > "$TEST_ROOT/sys/class/rfkill/rfkill0/soft"
+        ;;
+esac
+"""
+
+FAKE_TIMEOUT = """
+[ "$#" -eq 9 ] && [ "$1 $2 $3" = '-k 1s 3s' ] &&
+    [ "$4" = "$TEST_ROOT/bin/ip" ] && [ /dev/null -ef /proc/self/fd/0 ] || exit 99
+exec "$TEST_REAL_TIMEOUT" "$@"
+"""
 
 
-class SleepXhciTests(unittest.TestCase):
+class SleepWifiTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.pci = self.root / "sys/bus/pci"
-        self.devices = self.pci / "devices"
-        self.driver = self.pci / "drivers/xhci_hcd"
-        self.driver.mkdir(parents=True)
-        self.devices.mkdir()
-        (self.driver / "unbind").touch()
-        (self.driver / "bind").touch()
-        self.other = self.pci / "drivers/other"
-        self.other.mkdir()
-        (self.other / "unbind").touch()
-        (self.other / "bind").touch()
-        (self.root / "run").mkdir()
-        self.state_dir = self.root / "run/sklo-sleep-xhci"
-        self.state = self.state_dir / "unbound"
-        self.actions_log = self.root / "actions.jsonl"
-        self.bin = self.root / "bin"
-        self.bin.mkdir()
-        self.real_timeout = shutil.which("timeout")
-        self.assertIsNotNone(self.real_timeout)
-        wrapper = self.bin / "timeout"
-        wrapper.write_text("#!" + sys.executable + "\n" + textwrap.dedent(KERNEL))
-        wrapper.chmod(0o755)
-        self.env = dict(os.environ, SKLO_SLEEP_ROOT=str(self.root),
-                        TEST_REAL_TIMEOUT=self.real_timeout,
-                        PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
-                        PYTHONDONTWRITEBYTECODE="1")
-        self.env.pop("TEST_FAILURES", None)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        pci = self.root / "sys/bus/pci"
+        self.brcmfmac = pci / "drivers/brcmfmac"
+        self.wifi = self.root / "sys/devices/pci0000:00" / BDF
+        self.xhci_driver = pci / "drivers/xhci_hcd"
+        self.xhci = pci / "devices" / XHCI
+        self.net_class = self.root / "sys/class/net"
+        self.state = self.root / "run/sklo-sleep-xhci/unbound"
+        for directory in (self.brcmfmac, self.wifi, self.xhci_driver, self.xhci,
+                          self.net_class, self.root / "bin", self.root / "path"):
+            directory.mkdir(parents=True)
+        (pci / "devices" / BDF).symlink_to(self.wifi)
+        (self.wifi / "driver").symlink_to(self.brcmfmac)
+        (self.xhci / "driver").symlink_to(self.xhci_driver)
+        (self.xhci / "class").write_text("0x0c0330\n")
+        for attribute in ("unbind", "bind"):
+            (self.xhci_driver / attribute).write_text("unchanged\n")
 
-    def device(self, bdf, class_code="0x0c0330", driver="xhci"):
-        p = self.devices / bdf
-        p.mkdir()
-        (p / "class").write_text(class_code + "\n")
-        if driver is not None:
-            (p / "driver").symlink_to(self.driver if driver == "xhci" else self.other,
-                                      target_is_directory=True)
-        return p
+        self.script("bin/ip", FAKE_IP)
+        self.script("path/sleep", FAKE_SLEEP)
+        self.script("path/timeout", FAKE_TIMEOUT)
+        self.script("path/ip", 'printf "unexpected ip\\n" >> "$TEST_ROOT/events"\nexit 99\n')
+        for command in ("readlink", "cat", "mv"):
+            executable = shutil.which(command)
+            self.assertIsNotNone(executable, command)
+            (self.root / "path" / command).symlink_to(executable)
+        real_timeout = shutil.which("timeout")
+        self.assertIsNotNone(real_timeout)
+        self.env = {
+            "PATH": str(self.root / "path"),
+            "SKLO_SLEEP_ROOT": str(self.root),
+            "TEST_ROOT": str(self.root),
+            "TEST_REAL_TIMEOUT": real_timeout,
+        }
 
-    def call(self, phase="pre", action="suspend", failures=None, extra_env=None):
-        env = self.env.copy()
-        if failures:
-            env["TEST_FAILURES"] = json.dumps(failures)
-        if extra_env:
-            env.update(extra_env)
-        result = subprocess.run([str(HOOK), phase, action], env=env,
-                                capture_output=True, text=True, timeout=16)
+    def script(self, path, body):
+        script = self.root / path
+        script.write_text("#!/bin/sh\n" + body)
+        script.chmod(0o755)
+
+    def netdev(self, name=IFACE, index=7, flags="0x1003", visible=True):
+        device = self.wifi / "net" / name
+        device.mkdir(parents=True)
+        (device / "device").symlink_to(self.wifi)
+        phy = self.wifi / "ieee80211/phy0"
+        phy.mkdir(parents=True, exist_ok=True)
+        (device / "phy80211").symlink_to(phy)
+        (device / "ifindex").write_text(f"{index}\n")
+        (device / "flags").write_text(f"{flags}\n")
+        link = self.net_class / name if visible else self.root / "pending-netdev"
+        link.symlink_to(device)
+        return device
+
+    def rfkill(self, soft=0, hard=0):
+        radio = self.wifi / "ieee80211/phy0/rfkill0"
+        radio.mkdir(parents=True)
+        (radio / "type").write_text("wlan\n")
+        (radio / "soft").write_text(f"{soft}\n")
+        (radio / "hard").write_text(f"{hard}\n")
+        rfkill_class = self.root / "sys/class/rfkill"
+        rfkill_class.mkdir()
+        (rfkill_class / "rfkill0").symlink_to(radio)
+
+    def call(self, phase="post", action="suspend", **env):
+        result = subprocess.run([str(HOOK), phase, action], env=self.env | env,
+                                capture_output=True, text=True, timeout=12)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual((self.xhci / "driver").resolve(), self.xhci_driver)
+        for attribute in ("unbind", "bind"):
+            self.assertEqual((self.xhci_driver / attribute).read_text(), "unchanged\n")
         return result.stderr
 
-    def actions(self):
-        if not self.actions_log.exists():
-            return []
-        return [tuple(json.loads(line)) for line in self.actions_log.read_text().splitlines()]
+    def events(self):
+        log = self.root / "events"
+        return log.read_text().splitlines() if log.exists() else []
 
-    def recorded(self):
-        return self.state.read_text().splitlines() if self.state.exists() else []
+    def assert_cycle(self, *before):
+        self.assertEqual(self.events(), [*before, f"ip {IFACE} down", "sleep 2",
+                                         f"ip {IFACE} up"])
 
-    def bound(self, bdf):
-        link = self.devices / bdf / "driver"
-        return link.is_symlink() and link.resolve() == self.driver.resolve()
+    def assert_skipped_after_wait(self):
+        self.assertEqual(self.events(), ["sleep 1"] * 8)
 
-    def seed_state(self, lines):
-        self.state_dir.mkdir(mode=0o700, exist_ok=True)
-        self.state.write_text(lines)
-        self.state.chmod(0o600)
+    def test_pre_is_noop(self):
+        netdev = self.netdev()
+        for action in ("suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate"):
+            with self.subTest(action=action):
+                self.assertEqual(self.call("pre", action), "")
+                self.assertEqual(self.events(), [])
+                self.assertFalse(self.state.parent.exists())
+                self.assertEqual((netdev / "flags").read_text(), "0x1003\n")
 
-    def tool(self, name, body):
-        path = self.bin / name
-        path.write_text("#!" + sys.executable + "\n" + textwrap.dedent(body))
-        path.chmod(0o755)
+    def test_post_cycles_renamed_wifi(self):
+        netdev = self.netdev()
+        self.rfkill()
+        self.assertIn("Wi-Fi administrative up confirmed", self.call())
+        self.assert_cycle()
+        self.assertEqual((netdev / "flags").read_text(), "0x1003\n")
+        self.assertFalse(self.state.parent.exists())
 
-    def start(self, phase="pre", extra_env=None):
-        env = dict(self.env, **(extra_env or {}))
-        process = subprocess.Popen([str(HOOK), phase, "suspend"], env=env,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True)
-        def finish():
-            if process.poll() is None:
-                process.kill()
-            process.communicate(timeout=16)
-        self.addCleanup(finish)
-        return process
+    def test_delayed_registration(self):
+        self.netdev(visible=False)
+        self.call(TEST_ON_SLEEP="register")
+        self.assert_cycle("sleep 1")
 
-    def completed(self, process):
-        _, stderr = process.communicate(timeout=16)
-        self.assertEqual(process.returncode, 0, stderr)
-        return stderr
+    def test_waits_until_networkmanager_raises_link(self):
+        self.netdev(flags="0x1002")
+        self.call(TEST_ON_SLEEP="nm-ready")
+        self.assert_cycle("sleep 1")
 
-    def wait_for(self, marker):
-        deadline = time.monotonic() + 8
-        while not marker.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertTrue(marker.exists(), str(marker))
+    def test_absent_interface(self):
+        self.assertIn("cycle skipped", self.call())
+        self.assert_skipped_after_wait()
 
-    def test_pre_one(self):
-        self.device(A)
-        stderr = self.call()
-        self.assertEqual(self.actions(), [("unbind", A)])
-        self.assertFalse(self.bound(A))
-        self.assertEqual(self.recorded(), [A])
-        self.assertEqual(stat.S_IMODE(self.state_dir.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o600)
-        self.assertIn(A + ": unbound", stderr)
-        self.assertEqual(list(self.state_dir.iterdir()), [self.state])
+    def test_wrong_driver(self):
+        self.netdev()
+        binding = self.wifi / "driver"
+        binding.unlink()
+        binding.symlink_to(self.xhci_driver)
+        self.assertIn("cycle skipped", self.call())
+        self.assert_skipped_after_wait()
 
-    def test_pre_two_filters_class_and_driver(self):
-        self.device(A)
-        self.device(B)
-        wrong = self.device("0000:04:00.0", "0x020000")
-        absent = self.device("0000:05:00.0", driver=None)
-        other = self.device("0000:06:00.0", driver="other")
-        self.call()
-        self.assertEqual(self.actions(), [("unbind", A), ("unbind", B)])
-        self.assertEqual(self.recorded(), [A, B])
-        self.assertTrue((wrong / "driver").is_symlink())
-        self.assertFalse((absent / "driver").is_symlink())
-        self.assertEqual((other / "driver").resolve(), self.other.resolve())
-        self.assertEqual((self.other / "unbind").read_text(), "")
+    def test_mismatched_network_device(self):
+        netdev = self.netdev()
+        (netdev / "device").unlink()
+        (netdev / "device").symlink_to(self.xhci)
+        self.assertIn("cycle skipped", self.call())
+        self.assert_skipped_after_wait()
 
-    def test_post_exact_list_and_already_bound(self):
-        self.device(A, driver=None)
-        self.device(B)
-        self.device(C, driver=None)
-        self.seed_state(A + "\n" + B + "\n")
-        self.call("post")
-        self.assertEqual(self.actions(), [("bind", A)])
-        self.assertTrue(self.bound(A))
-        self.assertTrue(self.bound(B))
-        self.assertFalse(self.bound(C))
-        self.assertFalse(self.state.exists())
-        self.assertEqual(list(self.state_dir.iterdir()), [])
+    def test_ambiguous_even_if_one_ifindex_is_unavailable(self):
+        self.netdev()
+        other = self.netdev(name="other-wifi", index=8)
+        self.assertIn("not uniquely identified", self.call())
+        self.assert_skipped_after_wait()
+        (self.root / "events").unlink()
+        (other / "ifindex").unlink()
+        self.assertIn("not uniquely identified", self.call())
+        self.assert_skipped_after_wait()
 
-    def test_complete_cycle(self):
-        self.device(A)
-        self.device(B)
-        self.call()
-        self.call("post")
-        self.assertEqual(self.actions(), [("unbind", A), ("unbind", B),
-                                          ("bind", A), ("bind", B)])
-        self.assertTrue(self.bound(A) and self.bound(B))
-        self.assertFalse(self.state.exists())
+    def test_administratively_down_is_left_down(self):
+        netdev = self.netdev(flags="0x1002")
+        self.assertIn("cycle skipped", self.call())
+        self.assert_skipped_after_wait()
+        self.assertEqual((netdev / "flags").read_text(), "0x1002\n")
 
-    def test_unbind_failure(self):
-        self.device(A)
-        self.device(B)
-        stderr = self.call(failures={"unbind:" + A: "error"})
-        self.assertEqual(self.actions(), [("unbind", A), ("unbind", B)])
-        self.assertTrue(self.bound(A))
-        self.assertFalse(self.bound(B))
-        self.assertEqual(self.recorded(), [B])
-        self.assertIn("unbind failed", stderr)
+    def test_rfkill_blocks_cycle_even_with_iff_up(self):
+        self.netdev()
+        self.rfkill(hard=1)
+        self.assertIn("rfkill blocked", self.call())
+        self.assertEqual(self.events(), [])
 
-    def test_actual_write_failure(self):
-        self.device(A)
-        attr = self.driver / "unbind"
-        attr.unlink()
-        attr.mkdir()  # redirection in the real subprocess fails
-        stderr = self.call()
-        self.assertTrue(self.bound(A))
-        self.assertFalse(self.state.exists())
-        self.assertIn("unbind failed", stderr)
+    def test_rfkill_changes_during_pause(self):
+        self.netdev()
+        self.rfkill()
+        self.assertIn("up skipped", self.call(TEST_ON_SLEEP="rfkill"))
+        self.assertEqual(self.events(), [f"ip {IFACE} down", "sleep 2"])
 
-    def test_bind_failure_and_retry(self):
-        self.device(A)
-        self.device(B)
-        self.call()
-        stderr = self.call("post", failures={"bind:" + A: "error"})
-        self.assertIn("bind failed", stderr)
-        self.assertEqual(self.recorded(), [A])
-        self.assertTrue(self.bound(B))
-        self.assertFalse(self.bound(A))
-        self.call("post")
-        self.assertTrue(self.bound(A))
-        self.assertFalse(self.state.exists())
-        self.assertEqual(self.actions(), [("unbind", A), ("unbind", B),
-                                          ("bind", A), ("bind", B), ("bind", A)])
+    def test_new_interface_index_during_pause(self):
+        self.netdev()
+        self.assertIn("changed identity", self.call(TEST_ON_SLEEP="new-index"))
+        self.assertEqual(self.events(), [f"ip {IFACE} down", "sleep 2"])
 
-    def test_actual_bind_write_failure(self):
-        self.device(A)
-        self.call()
-        attr = self.driver / "bind"
-        attr.unlink()
-        attr.mkdir()
-        self.assertIn("bind failed", self.call("post"))
-        self.assertEqual(self.recorded(), [A])
-        self.assertFalse(self.bound(A))
+    def test_networkmanager_already_raised_link_during_pause(self):
+        self.netdev()
+        self.assertIn("already up", self.call(TEST_ON_SLEEP="nm-up"))
+        self.assertEqual(self.events(), [f"ip {IFACE} down", "sleep 2"])
 
-    def test_post_no_state(self):
-        self.device(A, driver=None)
-        self.assertEqual(self.call("post"), "")
-        self.assertEqual(self.actions(), [])
-        self.assertFalse(self.state_dir.exists())
+    def test_down_error_after_state_changed_still_restores_link(self):
+        self.netdev()
+        self.assertIn("down failed", self.call(TEST_IP_FAILURE="down"))
+        self.assert_cycle()
 
-    def test_repeated_pre_adds_and_does_not_duplicate(self):
-        a = self.device(A)
-        self.call()
-        # A previous incomplete cycle left A in the list. A has since
-        # been rebound, and another controller appeared.
-        (a / "driver").symlink_to(self.driver, target_is_directory=True)
-        self.device(B)
-        self.call()
-        self.call()
-        self.assertEqual(self.recorded(), [A, B])
-        self.assertEqual(self.actions(), [("unbind", A), ("unbind", A), ("unbind", B)])
-        self.call("post")
-        self.assertFalse(self.state.exists())
-        self.assertTrue(self.bound(A) and self.bound(B))
+    def test_up_error_is_reported(self):
+        self.netdev()
+        diagnostic = self.call(TEST_IP_FAILURE="up")
+        self.assertIn("up failed", diagnostic)
+        self.assertIn("Wi-Fi up not confirmed", diagnostic)
+        self.assert_cycle()
+
+    def test_legacy_state_is_ignored_and_preserved(self):
+        self.netdev()
+        self.state.parent.mkdir(parents=True)
+        payload = f"{XHCI}\ninvalid legacy entry\n"
+        self.state.write_text(payload)
+        os.utime(self.state, (0, 0))
+        before = self.state.stat()
+        self.assertEqual(self.call("pre"), "")
+        self.assertIn("legacy xHCI state ignored", self.call())
+        self.assert_cycle()
+        self.assertEqual(self.state.stat().st_ino, before.st_ino)
+        self.assertEqual(self.state.stat().st_atime_ns, before.st_atime_ns)
+        self.assertEqual(self.state.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(self.state.read_text(), payload)
 
     def test_unknown_phase_and_action(self):
-        self.device(A)
-        self.assertIn("unknown phase", self.call("wrong"))
-        self.assertIn("unknown sleep action", self.call("pre", "wrong"))
-        self.assertEqual(self.actions(), [])
-        self.assertFalse(self.state_dir.exists())
+        self.netdev()
+        self.assertEqual(self.call("other"), "sklo-sleep-xhci: unknown phase; skipped\n")
+        self.assertEqual(self.call(action="other"),
+                         "sklo-sleep-xhci: unknown sleep action; skipped\n")
+        self.assertEqual(self.events(), [])
 
-    def test_hibernate_and_other_sleep_actions(self):
-        self.device(A)
-        for action in ("hibernate", "hybrid-sleep", "suspend-then-hibernate"):
-            with self.subTest(action=action):
-                self.call("pre", action)
-                self.assertEqual(self.recorded(), [A])
-                self.call("post", action)
-                self.assertTrue(self.bound(A))
-                self.assertFalse(self.state.exists())
-        self.assertEqual(self.actions(), [("unbind", A), ("bind", A)] * 3)
+    def test_unsafe_synthetic_roots_are_refused(self):
+        # A regression into the production path must still stop before sysfs.
+        (self.root / "path/timeout").unlink()
+        alias = self.root / "root-alias"
+        alias.symlink_to("/")
+        for root in ("", "relative", "/", "///", str(alias)):
+            with self.subTest(root=root):
+                self.assertIn("invalid", self.call(SKLO_SLEEP_ROOT=root))
+                self.assertEqual(self.events(), [])
 
-    def test_timeout_and_completed_with_error(self):
-        self.device(A)
-        self.device(B)
-        stderr = self.call(failures={"unbind:" + A: "timeout",
-                                    "unbind:" + B: "changed_error"})
-        self.assertEqual(self.recorded(), [B])
-        self.assertTrue(self.bound(A))
-        self.assertFalse(self.bound(B))
-        self.assertIn("timed out", stderr)
-        self.call("post", failures={"bind:" + B: "changed_error"})
-        self.assertTrue(self.bound(B))
-        self.assertFalse(self.state.exists())
-
-    def test_timeout_includes_blocking_open(self):
-        self.device(A)
-        attr = self.driver / "unbind"
-        attr.unlink()
-        os.mkfifo(attr)  # no reader: open itself blocks
-        started = time.monotonic()
-        stderr = self.call()
-        self.assertLess(time.monotonic() - started, 12)
-        self.assertIn("timed out", stderr)
-        self.assertTrue(self.bound(A))
-        self.assertFalse(self.state.exists())
-
-    def test_success_without_driver_change_is_not_recorded(self):
-        self.device(A)
-        stderr = self.call(failures={"unbind:" + A: "no_change"})
-        self.assertIn("detachment not confirmed", stderr)
-        self.assertFalse(self.state.exists())
-        self.assertTrue(self.bound(A))
-
-    def test_missing_or_changed_class_keeps_pending_state(self):
-        self.device(A, class_code="0x020000", driver=None)
-        self.seed_state(A + "\n" + B + "\n")
-        stderr = self.call("post")
-        self.assertEqual(self.actions(), [])
-        self.assertEqual(self.recorded(), [A, B])
-        self.assertIn("class changed", stderr)
-
-    def test_post_other_driver_never_unbinds_it(self):
-        self.device(A, driver="other")
-        self.seed_state(A + "\n")
-        self.assertIn("other driver present", self.call("post"))
-        self.assertEqual(self.actions(), [])
-        self.assertEqual(self.recorded(), [A])
-
-    def test_invalid_state_stops_before_sysfs(self):
-        self.device(A)
-        self.seed_state(A + "\n../../bad\n")
-        for phase in ("pre", "post"):
-            self.assertIn("invalid device address", self.call(phase))
-        self.assertEqual(self.actions(), [])
-        self.assertEqual(self.state.read_text(), A + "\n../../bad\n")
-
-    def test_state_symlink_and_insecure_directory(self):
-        self.device(A)
-        self.state_dir.mkdir(mode=0o700)
-        target = self.root / "other-file"
-        target.write_text(A + "\n")
-        self.state.symlink_to(target)
-        self.assertIn("unsafe state", self.call())
-        self.assertEqual(target.read_text(), A + "\n")
-        self.state.unlink()
-        self.state_dir.chmod(0o755)
-        self.assertIn("0700", self.call())
-        self.assertEqual(self.actions(), [])
-
-    def test_lock_wait_is_bounded(self):
-        self.device(A)
-        self.state_dir.mkdir(mode=0o700)
-        fd = os.open(self.state_dir, os.O_RDONLY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            started = time.monotonic()
-            self.assertIn("another hook", self.call())
-            self.assertGreaterEqual(time.monotonic() - started, 4.5)
-            self.assertLess(time.monotonic() - started, 9)
-            self.assertEqual(self.actions(), [])
-        finally:
-            os.close(fd)
-
-    def test_atomic_state_failure_rolls_back(self):
-        self.device(A)
-        # Simulate mv failing only for the atomic state replacement.
-        # This must not leave the newly detached controller unrecorded.
-        mv = self.bin / "mv"
-        mv.write_text("#!/bin/sh\nexit 1\n")
-        mv.chmod(0o755)
-        stderr = self.call()
-        self.assertIn("attempting rollback", stderr)
-        self.assertTrue(self.bound(A))
-        self.assertEqual(self.actions(), [("unbind", A), ("bind", A)])
-        self.assertFalse(self.state.exists())
-        self.assertEqual(list(self.state_dir.iterdir()), [])
-
-    def test_state_prepare_failure_never_unbinds(self):
-        self.device(A)
-        mktemp = self.bin / "mktemp"
-        mktemp.write_text("#!/bin/sh\nexit 1\n")
-        mktemp.chmod(0o755)
-        self.assertIn("not unbinding", self.call())
-        self.assertTrue(self.bound(A))
-        self.assertEqual(self.actions(), [])
-
-    def test_nonterminated_state_preserved_on_pre(self):
-        self.device(A, driver=None)
-        self.device(B)
-        self.seed_state(A)
-        self.call()
-        self.assertEqual(self.state.read_text(), A + "\n" + B + "\n")
-        self.call("post")
-        self.assertTrue(self.bound(A) and self.bound(B))
-        self.assertFalse(self.state.exists())
-
-    def test_post_waits_for_pre_before_first_state_save(self):
-        self.device(A)
-        # Announce entry into flock, so post is known to have reached the
-        # lock while pre has not yet published any state.
-        self.env["TEST_REAL_FLOCK"] = shutil.which("flock")
-        self.tool("flock", '''
-            import os
-            from pathlib import Path
-            import sys
-            assert sys.argv[1:] == ["-w", "5", "9"], sys.argv
-            if os.environ.get("TEST_NOTIFY_FLOCK"):
-                (Path(os.environ["SKLO_SLEEP_ROOT"]) / "post-lock-ready").touch()
-            os.execv(os.environ["TEST_REAL_FLOCK"], ["flock", *sys.argv[1:]])
-        ''')
-        pre = self.start(extra_env={"TEST_PAUSE_OPERATION": "unbind"})
-        self.wait_for(self.root / "writer-ready")
-        self.assertFalse(self.state.exists())
-        post = self.start("post", {"TEST_NOTIFY_FLOCK": "1"})
-        self.wait_for(self.root / "post-lock-ready")
-        self.assertFalse(self.state.exists())
-        (self.root / "writer-release").touch()
-        self.assertIn("unbound", self.completed(pre))
-        self.assertIn("bound", self.completed(post))
-        self.assertEqual(self.actions(), [("unbind", A), ("bind", A)])
-        self.assertTrue(self.bound(A))
-        self.assertFalse(self.state.exists())
-
-    def test_post_state_disappears_while_waiting_for_lock(self):
-        self.device(A, driver=None)
-        self.seed_state(A + "\n")
-        self.env["TEST_REAL_FLOCK"] = shutil.which("flock")
-        self.tool("flock", '''
-            import os
-            from pathlib import Path
-            import sys
-            (Path(os.environ["SKLO_SLEEP_ROOT"]) / "post-lock-ready").touch()
-            os.execv(os.environ["TEST_REAL_FLOCK"], ["flock", *sys.argv[1:]])
-        ''')
-        fd = os.open(self.state_dir, os.O_RDONLY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            post = self.start("post")
-            self.wait_for(self.root / "post-lock-ready")
-            self.state.unlink()
-        finally:
-            os.close(fd)
-        self.assertEqual(self.completed(post), "")
-        self.assertEqual(self.actions(), [])
-
-    def test_parallel_first_pre_tolerates_mkdir_eexist(self):
-        self.device(A)
-        self.env["TEST_REAL_MKDIR"] = shutil.which("mkdir")
-        self.tool("mkdir", '''
-            import os
-            from pathlib import Path
-            import select
-            import subprocess
-            import sys
-            root = Path(os.environ["SKLO_SLEEP_ROOT"])
-            assert root.is_absolute() and root != Path("/")
-            assert sys.argv[1:] == ["-m", "700", "--", str(root / "run/sklo-sleep-xhci")]
-            role = os.environ["TEST_MKDIR_ROLE"]
-            with (root / (role + "-gate")).open("rb", buffering=0) as gate, \
-                    (root / (role + "-reply")).open("wb", buffering=0) as reply:
-                reply.write(b"R")
-                assert select.select([gate], [], [], 8)[0], "mkdir release timed out"
-                assert gate.read(1) == b"M", "mkdir not released"
-                result = subprocess.run([os.environ["TEST_REAL_MKDIR"], *sys.argv[1:]])
-                (root / ("mkdir-result-" + str(os.getpid()))).write_text(str(result.returncode))
-                reply.write(str(result.returncode).encode("ascii"))
-                assert select.select([gate], [], [], 8)[0], "hook release timed out"
-                assert gate.read(1) == b"X", "hook not released"
-            sys.exit(result.returncode)
-        ''')
-
-        def receive(reply):
-            self.assertTrue(select.select([reply], [], [], 8)[0], "mkdir barrier timed out")
-            return reply.read(1)
-
-        with ExitStack() as stack:
-            channels = {}
-            for role in ("creator", "contender"):
-                for channel in ("gate", "reply"):
-                    path = self.root / (role + "-" + channel)
-                    os.mkfifo(path, mode=0o600)
-                    channels[role, channel] = stack.enter_context(
-                        os.fdopen(os.open(path, os.O_RDWR), "r+b", buffering=0))
-            first = self.start(extra_env={"TEST_MKDIR_ROLE": "creator"})
-            second = self.start(extra_env={"TEST_MKDIR_ROLE": "contender"})
-            for role in ("creator", "contender"):
-                self.assertEqual(receive(channels[role, "reply"]), b"R")
-            self.assertFalse(self.state_dir.exists())
-            # Both hooks passed the absent-directory check. Order the real
-            # utility calls: uutils mkdir can return 0 for both if its own
-            # existence checks race, even when one mkdir syscall got EEXIST.
-            # Hold both wrappers here until the 0/1 results are observed.
-            for role, expected in (("creator", b"0"), ("contender", b"1")):
-                channels[role, "gate"].write(b"M")
-                self.assertEqual(receive(channels[role, "reply"]), expected)
-            for role in ("creator", "contender"):
-                channels[role, "gate"].write(b"X")
-        for process in (first, second):
-            stderr = self.completed(process)
-            self.assertNotIn("cannot create runtime directory", stderr)
-            self.assertNotIn("another hook", stderr)
-        self.assertEqual(sorted(p.read_text() for p in self.root.glob("mkdir-result-*")),
-                         ["0", "1"])
-        self.assertEqual(self.actions(), [("unbind", A)])
-        self.assertEqual(self.recorded(), [A])
-        self.assertEqual(stat.S_IMODE(self.state_dir.stat().st_mode), 0o700)
-        self.assertEqual(self.state_dir.stat().st_uid, os.getuid())
-
-    def test_sysfs_writer_does_not_inherit_lock_fd(self):
-        self.device(A)
-        # Also inspect the shell launched by the real timeout, beyond the
-        # fixture wrapper. Preserve inherited descriptors in that fixture.
-        self.tool("sh", '''
-            import json
-            import os
-            from pathlib import Path
-            import sys
-            try:
-                os.fstat(9)
-                lock_closed = False
-            except OSError:
-                lock_closed = True
-            with (Path(os.environ["SKLO_SLEEP_ROOT"]) / "child-fds.jsonl").open("a") as out:
-                out.write(json.dumps([lock_closed,
-                                      os.readlink("/proc/self/fd/0") == "/dev/null"]) + "\\n")
-            os.execv("/bin/sh", ["sh", *sys.argv[1:]])
-        ''')
-        self.call()
-        self.call("post")
-        records = [json.loads(line) for line in
-                   (self.root / "write-fds.jsonl").read_text().splitlines()]
-        self.assertEqual(records, [["unbind", True, True], ["bind", True, True]])
-        records = [json.loads(line) for line in
-                   (self.root / "child-fds.jsonl").read_text().splitlines()]
-        self.assertEqual(records, [[True, True], [True, True]])
-        self.assertTrue(self.bound(A))
-        self.assertFalse(self.state.exists())
-
-    def test_missing_flock_has_distinct_message(self):
-        self.device(A)
-        for command in ("mkdir", "stat", "id"):
-            (self.bin / command).symlink_to(shutil.which(command))
-        stderr = self.call(extra_env={"PATH": str(self.bin)})
-        self.assertIn("flock unavailable", stderr)
-        self.assertNotIn("another hook", stderr)
-        self.assertNotIn("state retained", stderr)
-        self.assertEqual(self.actions(), [])
-        self.assertTrue(self.bound(A))
-
-    def test_runtime_directory_symlink_or_file_is_rejected(self):
-        self.device(A)
-        target = self.root / "outside"
-        target.mkdir(mode=0o700)
-        sentinel = target / "unbound"
-        sentinel.write_text(A + "\n")
-        for kind in ("symlink", "dangling_symlink", "file"):
-            with self.subTest(kind=kind):
-                if kind == "file":
-                    self.state_dir.write_text("untouched")
-                else:
-                    self.state_dir.symlink_to(target if kind == "symlink" else target / "absent")
-                for phase in ("pre", "post"):
-                    self.assertIn("unsafe runtime directory", self.call(phase))
-                if kind == "file":
-                    self.assertEqual(self.state_dir.read_text(), "untouched")
-                self.state_dir.unlink()
-        self.assertEqual(sentinel.read_text(), A + "\n")
-        self.assertEqual(self.actions(), [])
-
-    def test_dangling_symlink_or_fifo_state_is_rejected(self):
-        self.device(A)
-        self.state_dir.mkdir(mode=0o700)
-        for kind in ("dangling_symlink", "fifo", "directory"):
-            with self.subTest(kind=kind):
-                if kind == "dangling_symlink":
-                    self.state.symlink_to(self.root / "absent")
-                elif kind == "fifo":
-                    os.mkfifo(self.state)
-                else:
-                    self.state.mkdir()
-                for phase in ("pre", "post"):
-                    stderr = self.call(phase)
-                    self.assertIn("unsafe state file", stderr)
-                    self.assertNotIn("state retained", stderr)
-                if kind == "directory":
-                    self.state.rmdir()
-                else:
-                    self.state.unlink()
-        self.assertEqual(self.actions(), [])
-
-    def test_runtime_mode_allows_setgid_but_no_group_or_other_access(self):
-        self.device(A)
-        # Reproduce inherited setgid on the first mkdir, not just on a
-        # directory manually created before invoking the hook.
-        (self.root / "run").chmod(0o2700)
-        self.call()
-        self.assertEqual(stat.S_IMODE(self.state_dir.stat().st_mode), 0o2700)
-        self.assertEqual(self.recorded(), [A])
-        self.call("post")
-        self.assertTrue(self.bound(A))
-        for mode in (0o701, 0o710, 0o770, 0o2701, 0o2710):
-            with self.subTest(mode=oct(mode)):
-                self.state_dir.chmod(mode)
-                self.assertIn("0700", self.call())
-                self.assertTrue(self.bound(A))
-        self.assertEqual(self.actions(), [("unbind", A), ("bind", A)])
-
-    def test_wrong_runtime_owner_is_rejected(self):
-        self.device(A)
-        self.state_dir.mkdir(mode=0o700)
-        self.env["TEST_REAL_STAT"] = shutil.which("stat")
-        # No chown privileges needed: alter only the ownership reported
-        # for the synthetic directory, while retaining the real mode.
-        self.tool("stat", '''
-            import os
-            import subprocess
-            import sys
-            result = subprocess.check_output([os.environ["TEST_REAL_STAT"], *sys.argv[1:]], text=True)
-            print(str(os.getuid() + 1) + ":" + result.strip().split(":")[1])
-        ''')
-        self.assertIn("correct owner", self.call())
-        self.assertTrue(self.bound(A))
-        self.assertEqual(self.actions(), [])
-
-    def test_mkdir_eexist_rechecks_directory_safety(self):
-        self.device(A)
-        target = self.root / "outside"
-        target.mkdir(mode=0o700)
-        self.tool("mkdir", '''
-            import os
-            from pathlib import Path
-            import sys
-            root = Path(os.environ["SKLO_SLEEP_ROOT"])
-            state_dir = root / "run/sklo-sleep-xhci"
-            if os.environ["TEST_RACING_DIRECTORY"] == "symlink":
-                state_dir.symlink_to(root / "outside")
-            else:
-                state_dir.mkdir(mode=0o755)
-                state_dir.chmod(0o755)  # bypass the hook's inherited umask 077
-            sys.exit(1)  # EEXIST after another creator won the race
-        ''')
-        for kind, diagnostic in (("symlink", "unsafe runtime directory"),
-                                 ("permissions", "0700")):
-            with self.subTest(kind=kind):
-                stderr = self.call(extra_env={"TEST_RACING_DIRECTORY": kind})
-                self.assertIn(diagnostic, stderr)
-                self.assertNotIn("cannot create runtime directory", stderr)
-                if self.state_dir.is_symlink():
-                    self.state_dir.unlink()
-                else:
-                    self.state_dir.rmdir()
-        self.assertEqual(list(target.iterdir()), [])
-        self.assertEqual(self.actions(), [])
-        self.assertTrue(self.bound(A))
-
-    def test_invalid_device_names_are_ignored(self):
-        self.device(A)
-        for name in ("-n", "0000:00:14.8", "0000:00:14.0;touch marker",
-                     "$(touch marker)", "0000:00:1A.0", "not-a-bdf"):
-            self.device(name)
-        self.call()
-        self.assertEqual(self.actions(), [("unbind", A)])
-        self.assertEqual(self.recorded(), [A])
-        self.assertEqual((self.driver / "unbind").read_text(), A + "\n")
-
-    def test_missing_driver_directory_keeps_post_state(self):
-        self.device(A, driver=None)
-        self.seed_state(A + "\n")
-        shutil.rmtree(self.driver)
-        for phase in ("pre", "post"):
-            self.assertIn("xhci_hcd driver unavailable", self.call(phase))
-            self.assertEqual(self.state.read_text(), A + "\n")
-        self.assertEqual(self.actions(), [])
-
-    def test_bind_success_without_change_keeps_state(self):
-        self.device(A, driver=None)
-        self.seed_state(A + "\n")
-        stderr = self.call("post", failures={"bind:" + A: "no_change"})
-        self.assertIn("not bound; keeping state", stderr)
-        self.assertFalse(self.bound(A))
-        self.assertEqual(self.recorded(), [A])
-        self.assertEqual(self.actions(), [("bind", A)])
-
-    def test_atomic_pre_failure_and_failed_rollback_are_reported(self):
-        self.device(A)
-        self.device(B, driver=None)
-        self.seed_state(B + "\n")
-        self.tool("mv", "import sys\nsys.exit(1)\n")
-        stderr = self.call(failures={"bind:" + A: "error"})
-        self.assertIn("cannot atomically replace state", stderr)
-        self.assertIn("rollback failed; manual recovery needed", stderr)
-        self.assertFalse(self.bound(A))
-        self.assertEqual(self.recorded(), [B])
-        self.assertEqual(self.actions(), [("unbind", A), ("bind", A)])
-        self.assertEqual(list(self.state_dir.iterdir()), [self.state])
-
-    def test_atomic_partial_post_failure_retains_original_for_retry(self):
-        self.device(A, driver=None)
-        self.device(B, driver=None)
-        original = A + "\n" + B + "\n"
-        self.seed_state(original)
-        self.tool("mv", "import sys\nsys.exit(1)\n")
-        stderr = self.call("post", failures={"bind:" + B: "error"})
-        self.assertIn("cannot atomically replace state", stderr)
-        self.assertTrue(self.bound(A))
-        self.assertFalse(self.bound(B))
-        self.assertEqual(self.state.read_text(), original)
-        self.assertEqual(list(self.state_dir.iterdir()), [self.state])
-        # The second post skips A and removes state after restoring B;
-        # there is no replacement to perform in the all-success case.
-        self.call("post")
-        self.assertFalse(self.state.exists())
-        self.assertEqual(self.actions(), [("bind", A), ("bind", B), ("bind", B)])
-
-    def test_zero_or_one_argument_is_noop(self):
-        self.device(A)
-        for args in ([], ["pre"], ["post"]):
-            with self.subTest(args=args):
-                result = subprocess.run([str(HOOK), *args], env=self.env,
-                                        capture_output=True, text=True, timeout=16)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("unknown", result.stderr)
-        self.assertEqual(self.actions(), [])
-        self.assertFalse(self.state_dir.exists())
-
-    def test_relative_root_is_rejected(self):
-        self.device(A)
-        for phase in ("pre", "post"):
-            self.assertIn("invalid root", self.call(phase, extra_env={"SKLO_SLEEP_ROOT": "."}))
-        self.assertEqual(self.actions(), [])
-        self.assertFalse(self.state_dir.exists())
-
-    def test_root_with_multiple_trailing_slashes(self):
-        self.device(A)
-        env = {"SKLO_SLEEP_ROOT": str(self.root) + "////"}
-        self.call(extra_env=env)
-        self.assertEqual(self.recorded(), [A])
-        self.call("post", extra_env=env)
-        self.assertTrue(self.bound(A))
-        self.assertFalse(self.state.exists())
-        self.assertEqual(self.actions(), [("unbind", A), ("bind", A)])
-
-    def test_empty_state_and_existing_directory_without_state_are_noops(self):
-        self.device(A, driver=None)
-        self.seed_state("")
-        self.assertEqual(self.call("post"), "")
-        self.assertFalse(self.state.exists())
-        self.assertEqual(self.call("post"), "")
-        shutil.rmtree(self.driver)
-        self.assertEqual(self.call("post"), "")
-        self.assertEqual(self.actions(), [])
-        self.assertEqual(list(self.state_dir.iterdir()), [])
-
-    def test_duplicate_state_does_not_repeat_bind_or_remaining_address(self):
-        self.device(A, driver=None)
-        self.device(B, driver=None)
-        self.seed_state(A + "\n" + A + "\n" + B + "\n" + B + "\n")
-        self.call("post", failures={"bind:" + B: "error"})
-        self.assertEqual(self.actions(), [("bind", A), ("bind", B), ("bind", B)])
-        self.assertEqual(self.recorded(), [B])
-        self.call("post")
-        self.assertFalse(self.state.exists())
-        self.assertTrue(self.bound(A) and self.bound(B))
-
-    def test_blank_state_lines_are_rejected_before_any_write(self):
-        self.device(A)
-        for contents in ("\n", A + "\n\n", "\n" + A + "\n"):
-            with self.subTest(contents=contents):
-                self.seed_state(contents)
-                for phase in ("pre", "post"):
-                    stderr = self.call(phase)
-                    self.assertIn("invalid device address", stderr)
-                    self.assertNotIn("state retained", stderr)
-                self.assertEqual(self.state.read_text(), contents)
-        self.assertEqual(self.actions(), [])
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_missing_synthetic_ip_has_no_fallback(self):
+        self.netdev()
+        (self.root / "bin/ip").unlink()
+        self.assertIn("ip or timeout unavailable", self.call())
+        self.assertEqual(self.events(), [])

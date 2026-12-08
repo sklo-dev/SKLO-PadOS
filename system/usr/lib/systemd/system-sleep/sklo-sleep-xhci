@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Mi Pad 2: workaround for restart hanging after s2idle (task 004, part 3).
-# Called by systemd-sleep; failures are diagnostic, never a veto on sleep.
+# Mi Pad 2, task 010: retain xHCI for S0I3; cycle BCM4356 after resume.
+# Keep the installed filename so the old xHCI workaround is replaced.
 umask 077
 LC_ALL=C
 export LC_ALL
@@ -17,254 +17,175 @@ case ${2:-} in
     *) log 'unknown sleep action; skipped'; exit 0 ;;
 esac
 
-root=${SKLO_SLEEP_ROOT:-/}
-case "$root" in
-    /*) ;;
-    *) log 'invalid root; skipped'; exit 0 ;;
-esac
-while [ "${root%/}" != "$root" ]; do
-    root=${root%/}
-done
-pci="$root/sys/bus/pci"
-driver="$pci/drivers/xhci_hcd"
-state_dir="$root/run/sklo-sleep-xhci"
-state="$state_dir/unbound"
-tmp=
-
-cleanup() {
-    if [ -n "$tmp" ]; then
-        rm -f -- "$tmp" || log 'cannot remove temporary state'
-    fi
-}
-trap cleanup EXIT
-trap 'exit 0' HUP INT TERM
-
-valid_bdf() {
-    case "$1" in
-        [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) return 0 ;;
-        *) return 1 ;;
+# A test root must not accidentally invoke the host's real ip command.
+root=
+if [ "${SKLO_SLEEP_ROOT+x}" = x ]; then
+    case "$SKLO_SLEEP_ROOT" in
+        /*) ;;
+        *) log 'invalid root; skipped'; exit 0 ;;
     esac
-}
+fi
 
-is_xhci() {
-    [ "$(cat "$pci/devices/$1/class" 2>/dev/null)" = 0x0c0330 ]
-}
+# No PCI writes, no link changes, no runtime state, no delays before sleep.
+[ "$phase" = post ] || exit 0
 
-bound_xhci() {
-    # The canonical link target must be the actual xhci_hcd driver.
-    [ -L "$pci/devices/$1/driver" ] &&
-        [ "$(readlink -f -- "$pci/devices/$1/driver" 2>/dev/null)" = "$driver_real" ]
-}
-
-has_driver() {
-    [ -L "$pci/devices/$1/driver" ] || [ -e "$pci/devices/$1/driver" ]
-}
-
-write_device() {
-    # Open and write the sysfs file inside the bounded subprocess, not
-    # with a redirection performed by this parent before timeout starts.
-    # GNU coreutils timeout is available on Debian; kill after one extra second.
-    if [ ! -e "$2" ]; then
-        log 'sysfs bind/unbind attribute unavailable'
-        return 1
+if [ "${SKLO_SLEEP_ROOT+x}" = x ]; then
+    if ! root=$(readlink -f -- "$SKLO_SLEEP_ROOT" 2>/dev/null) ||
+       [ "$root" = / ] || [ ! -d "$root" ]; then
+        log 'invalid synthetic root; skipped'
+        exit 0
     fi
-    # A stuck writer must not retain the directory lock after the hook exits.
-    timeout -k 1s 5s sh -c 'printf "%s\n" "$1" > "$2"' sh "$1" "$2" 9<&- </dev/null
-}
+    ip="$root/bin/ip"
+else
+    ip=$(command -v ip) || { log 'ip unavailable; Wi-Fi cycle skipped'; exit 0; }
+fi
+if [ ! -x "$ip" ] || ! command -v timeout >/dev/null 2>&1; then
+    log 'ip or timeout unavailable; Wi-Fi cycle skipped'
+    exit 0
+fi
 
-new_temp() {
-    cleanup
-    tmp=$(mktemp "$state_dir/.unbound.XXXXXX") || {
-        tmp=
-        log 'cannot create temporary state'
-        return 1
-    }
-}
+pci="$root/sys/bus/pci"
+device="$pci/devices/0000:01:00.0"
+driver="$pci/drivers/brcmfmac"
+old="$root/run/sklo-sleep-xhci"
+# Retain any old recovery record, including unsafe/dangling links, for
+# the administrator. Never interpret it or perform a PCI bind/unbind.
+if [ -L "$old" ] || { [ -e "$old" ] && [ ! -d "$old" ]; } ||
+   [ -e "$old/unbound" ] || [ -L "$old/unbound" ]; then
+    log 'legacy xHCI state ignored and retained; check previous recovery'
+fi
 
-save_temp() {
-    if mv -fT -- "$tmp" "$state"; then
-        tmp=
-        return 0
-    fi
-    log 'cannot atomically replace state'
-    return 1
-}
+find_iface() {
+    iface=
+    index=
+    device_real=$(readlink -f -- "$device" 2>/dev/null) || return 1
+    driver_real=$(readlink -f -- "$driver" 2>/dev/null) || return 1
+    [ -d "$device" ] && [ -d "$driver" ] && [ -L "$device/driver" ] || return 1
+    [ "$(readlink -f -- "$device/driver" 2>/dev/null)" = "$driver_real" ] || return 1
 
-check_state() {
-    if [ -L "$state" ] || { [ -e "$state" ] && [ ! -f "$state" ]; }; then
-        log 'unsafe state file; skipped'
-        return 1
-    fi
-    [ -f "$state" ] || return 0
-    # Validate every line before touching any PCI device. Reject malformed
-    # state rather than treating an arbitrary string as a sysfs path.
-    if ! cat -- "$state" >/dev/null; then
-        log 'cannot read state; skipped'
-        return 1
-    fi
-    while IFS= read -r bdf || [ -n "$bdf" ]; do
-        if ! valid_bdf "$bdf"; then
-            log 'invalid device address in state; skipped'
+    # Both sysfs views must identify the same PCI-backed wireless netdev.
+    # Do not choose arbitrarily when several interfaces are present.
+    for entry in "$device/net/"*; do
+        [ -d "$entry" ] || continue
+        name=${entry##*/}
+        case "$name" in
+            ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_.-]*) continue ;;
+        esac
+        [ "${#name}" -le 15 ] || continue
+        net="$root/sys/class/net/$name"
+        [ -d "$net" ] && [ -L "$net/device" ] || continue
+        entry_real=$(readlink -f -- "$entry" 2>/dev/null) || continue
+        [ "$(readlink -f -- "$net" 2>/dev/null)" = "$entry_real" ] || continue
+        [ "$(readlink -f -- "$net/device" 2>/dev/null)" = "$device_real" ] || continue
+        [ -d "$net/wireless" ] || [ -L "$net/phy80211" ] || continue
+        if [ -n "$iface" ]; then
             return 1
         fi
-    done < "$state"
-}
-
-remember() {
-    # Prepare the complete atomic replacement BEFORE attempting unbind.
-    # A previous pre without post must never lose its saved addresses.
-    new_temp || return 1
-    if [ -f "$state" ]; then
-        cat -- "$state" > "$tmp" || return 1
-        if grep -Fxq -- "$1" "$state"; then
-            return 0
-        fi
-        # A non-newline-terminated valid state is accepted; normalize it
-        # before appending. The normal writer always supplies a newline.
-        if [ -s "$tmp" ]; then
-            previous=$(cat -- "$tmp") || return 1
-            printf '%s\n' "$previous" > "$tmp" || return 1
-        fi
-    fi
-    printf '%s\n' "$1" >> "$tmp"
-}
-
-restore_one() {
-    bdf=$1
-    if ! is_xhci "$bdf"; then
-        log "$bdf: xHCI missing or class changed; keeping state"
-        return 1
-    fi
-    if bound_xhci "$bdf"; then
-        return 0
-    fi
-    if has_driver "$bdf"; then
-        log "$bdf: other driver present; keeping state"
-        return 1
-    fi
-    if ! write_device "$bdf" "$driver/bind"; then
-        log "$bdf: bind failed or timed out"
-    fi
-    if bound_xhci "$bdf"; then
-        log "$bdf: bound"
-        return 0
-    fi
-    log "$bdf: not bound; keeping state"
-    return 1
-}
-
-pre() {
-    if [ ! -d "$pci/devices" ]; then
-        log 'PCI devices directory unavailable'
-        return 0
-    fi
-    for device in "$pci/devices/"*; do
-        bdf=${device##*/}
-        valid_bdf "$bdf" || continue
-        bound_xhci "$bdf" || continue
-        if ! class=$(cat "$device/class" 2>/dev/null); then
-            log "$bdf: cannot read class; skipped"
-            continue
-        fi
-        [ "$class" = 0x0c0330 ] || continue
-        if ! remember "$bdf"; then
-            log "$bdf: cannot prepare state; not unbinding"
-            continue
-        fi
-        # Use the known driver's own unbind file (same target as the
-        # device's driver/unbind link), never another driver's attribute.
-        if ! write_device "$bdf" "$driver/unbind"; then
-            log "$bdf: unbind failed or timed out"
-        fi
-        # A failed/expired write may nevertheless have detached the device.
-        # Save only observed detachments, not merely successful exit codes.
-        if ! is_xhci "$bdf" || has_driver "$bdf"; then
-            log "$bdf: detachment not confirmed"
-            cleanup
-            tmp=
-            continue
-        fi
-        if save_temp; then
-            log "$bdf: unbound"
-        else
-            # Best-effort immediate recovery if persistence unexpectedly
-            # fails after the kernel has already detached the controller.
-            log "$bdf: attempting rollback after state failure"
-            restore_one "$bdf" || log "$bdf: rollback failed; manual recovery needed"
-            cleanup
-            tmp=
-        fi
+        iface=$name
     done
+    [ -n "$iface" ] || return 1
+    index=$(cat "$root/sys/class/net/$iface/ifindex" 2>/dev/null) || return 1
+    case "$index" in
+        ''|0*|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#index}" -le 10 ]
 }
 
-post() {
-    [ -f "$state" ] || return 0
-    new_temp || { log 'cannot prepare remaining state; skipped'; return 0; }
-    # Keep only failures. If interrupted before the final atomic update,
-    # the original list remains and already-bound devices are skipped.
-    while IFS= read -r address || [ -n "$address" ]; do
-        if ! restore_one "$address"; then
-            if ! grep -Fxq -- "$address" "$tmp"; then
-                if ! printf '%s\n' "$address" >> "$tmp"; then
-                    log 'cannot write remaining state; original retained'
-                    return 0
-                fi
-            fi
+radio_allowed() {
+    # Respect per-device rfkill; never toggle rfkill or global NM radio.
+    # No matching rfkill node is not evidence that radio is blocked.
+    for radio in "$root/sys/class/rfkill/rfkill"*; do
+        [ -d "$radio" ] || continue
+        radio_real=$(readlink -f -- "$radio" 2>/dev/null) || continue
+        radio_device=$(readlink -f -- "$radio/device" 2>/dev/null) || radio_device=
+        case "$radio_real/" in
+            "$device_real/"*) ;;
+            *) case "$radio_device/" in "$device_real/"*) ;; *) continue ;; esac ;;
+        esac
+        kind=$(cat "$radio/type" 2>/dev/null) || return 1
+        [ "$kind" = wlan ] || continue
+        [ "$(cat "$radio/soft" 2>/dev/null)" = 0 ] || return 1
+        [ "$(cat "$radio/hard" 2>/dev/null)" = 0 ] || return 1
+    done
+    return 0
+}
+
+read_flags() {
+    # IFF_UP (bit 0) is administrative state, not carrier/operstate.
+    raw=$(cat "$root/sys/class/net/$iface/flags" 2>/dev/null) || return 1
+    case "$raw" in 0x*) hex=${raw#0x} ;; *) return 1 ;; esac
+    case "$hex" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+    [ "${#hex}" -le 8 ] || return 1
+    up=$((0x$hex & 1))
+}
+
+same_iface() {
+    find_iface && [ "$iface" = "$saved_iface" ] && [ "$index" = "$saved_index" ]
+}
+
+link_set() {
+    # No retries of down. Timeout includes the command's netlink exchange.
+    timeout -k 1s 3s "$ip" link set dev "$1" "$2" </dev/null
+}
+
+# Up to 8 one-second waits for the driver to re-register and NM to bring
+# the interface administratively up. An absent/down radio is a normal skip.
+waited=0
+while :; do
+    if find_iface; then
+        if ! radio_allowed; then
+            log 'Wi-Fi rfkill blocked or unknown; cycle skipped'
+            exit 0
         fi
-    done < "$state"
-    if [ -s "$tmp" ]; then
-        save_temp || :
-    else
-        rm -f -- "$state" || log 'cannot remove completed state'
+        if read_flags && [ "$up" -eq 1 ]; then
+            break
+        fi
     fi
-}
+    if [ "$waited" -ge 8 ]; then
+        log 'Wi-Fi interface absent, down or not uniquely identified; cycle skipped'
+        exit 0
+    fi
+    sleep 1 || { log 'Wi-Fi appearance wait interrupted; skipped'; exit 0; }
+    waited=$((waited + 1))
+done
 
-locked() {
-    if ! command -v flock >/dev/null 2>&1; then
-        log 'flock unavailable; skipped'
-        return 0
-    fi
-    if ! flock -w 5 9; then
-        log 'another hook is active or lock failed after bounded wait; skipped'
-        return 0
-    fi
-    check_state || return 0
-    [ "$phase" != post ] || [ -f "$state" ] || return 0
-    driver_real=$(readlink -f -- "$driver" 2>/dev/null)
-    if [ -z "$driver_real" ] || [ ! -d "$driver" ]; then
-        log 'xhci_hcd driver unavailable; state retained'
-        return 0
-    fi
-    "$phase"
-}
+saved_iface=$iface
+saved_index=$index
+# Revalidate immediately before changing the administrative state.
+if ! same_iface || ! radio_allowed || ! read_flags || [ "$up" -ne 1 ]; then
+    log 'Wi-Fi changed before cycle; skipped'
+    exit 0
+fi
+log "$saved_iface: Wi-Fi cycle down"
+if ! link_set "$saved_iface" down; then
+    # A failed command may still have changed kernel state. Try to restore
+    # the originally-up interface, never a new or explicitly blocked one.
+    log "$saved_iface: down failed or timed out; checking recovery"
+fi
 
-# If the directory exists, only inspect state under the lock: a concurrent
-# pre may still be preparing the first list. Do not create a directory for post.
-if [ "$phase" = post ] && [ ! -e "$state_dir" ] && [ ! -L "$state_dir" ]; then
+sleep 2 || log "$saved_iface: two-second pause interrupted; checking recovery"
+if ! same_iface; then
+    log "$saved_iface: interface disappeared, changed identity or became ambiguous; up skipped"
     exit 0
 fi
-if [ -L "$state_dir" ] || { [ -e "$state_dir" ] && [ ! -d "$state_dir" ]; }; then
-    log 'unsafe runtime directory; skipped'
+if ! radio_allowed; then
+    log "$saved_iface: Wi-Fi blocked or unknown after down; up skipped"
     exit 0
 fi
-if [ ! -d "$state_dir" ]; then
-    mkdir -m 700 -- "$state_dir" 2>/dev/null || [ -d "$state_dir" ] || {
-        log 'cannot create runtime directory'; exit 0;
-    }
-fi
-# Recheck after mkdir, including EEXIST from another first pre. Production
-# requires root ownership; synthetic roots allow an unprivileged test caller.
-if [ -L "$state_dir" ] || [ ! -d "$state_dir" ]; then
-    log 'unsafe runtime directory; skipped'
+if ! read_flags; then
+    log "$saved_iface: administrative state unavailable; up skipped"
     exit 0
 fi
-owner=0
-[ -z "$root" ] || owner=$(id -u)
-case $(stat -c '%u:%a' -- "$state_dir" 2>/dev/null) in
-    "$owner":700|"$owner":[0-7]700) ;;
-    *) log 'runtime directory must have correct owner and mode 0700 (special bits allowed); skipped'; exit 0 ;;
-esac
-# Linux flock on the directory descriptor; no extra persistent lock file,
-# wait at most five seconds for an overlapping invocation.
-locked 9< "$state_dir" || log 'hook could not finish; state retained'
+if [ "$up" -eq 1 ]; then
+    log "$saved_iface: already up after pause; no additional up"
+    exit 0
+fi
+if ! link_set "$saved_iface" up; then
+    log "$saved_iface: up failed or timed out"
+fi
+if same_iface && read_flags && [ "$up" -eq 1 ]; then
+    log "$saved_iface: Wi-Fi administrative up confirmed"
+else
+    log "$saved_iface: Wi-Fi up not confirmed; NetworkManager/manual recovery may be needed"
+fi
 exit 0
