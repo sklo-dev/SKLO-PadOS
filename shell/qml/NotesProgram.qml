@@ -9,13 +9,13 @@ Item {
     required property var controller
     signal keyboardRequested()
     signal keyboardHideRequested()
-    property bool confirmDelete: false
+    property string confirmation: ""
     function back() {
-        if (confirmDelete) { confirmDelete = false; return true }
+        if (confirmation !== "") { confirmation = ""; return true }
         return false
     }
     Item {
-        anchors.fill: parent; enabled: !notes.confirmDelete
+        anchors.fill: parent; enabled: notes.confirmation === "" && !notes.controller.noteBusy
     Rectangle {
         id: searchBox
         x: 0; y: 0; width: 270; height: 48; radius: 12
@@ -42,11 +42,12 @@ Item {
     }
     ListView {
         id: list
-        x: 0; y: 120; width: 270; height: notes.height - y
+        x: 0; y: 120; width: 270; height: notes.height - y - 60
         clip: true; spacing: 6
         model: notes.controller.noteRows
         delegate: Rectangle {
             id: noteRow
+            objectName: "noteRow"
             required property var modelData
             width: list.width; height: 86; radius: 12
             color: modelData.id === notes.controller.selectedNote ? notes.theme.colorFor("accentSoft") : notes.theme.colorFor("card")
@@ -105,6 +106,11 @@ Item {
         }
     }
     SettingButton {
+        x: 0; y: notes.height - 52; width: 270
+        theme: notes.theme; typeface: notes.typeface; label: "Очистити кошик"; role: "criticalFill"
+        onClicked: { notes.keyboardHideRequested(); notes.confirmation = "clear" }
+    }
+    SettingButton {
         x: 286; y: notes.height - 52; width: 190
         theme: notes.theme; typeface: notes.typeface; label: "Зберегти"; filled: true
         enabled: !!notes.controller.selectedNote
@@ -114,18 +120,34 @@ Item {
         x: 490; y: notes.height - 52; width: 230
         theme: notes.theme; typeface: notes.typeface; label: "До кошика"; role: "criticalFill"
         enabled: !!notes.controller.selectedNote
-        onClicked: { notes.keyboardHideRequested(); notes.confirmDelete = true }
+        onClicked: { notes.keyboardHideRequested(); notes.confirmation = "trash" }
     }
     }
     Rectangle {
-        anchors.fill: parent; z: 2; visible: notes.confirmDelete
+        anchors.fill: parent; z: 2; visible: notes.confirmation !== ""
         color: notes.theme.colorFor("overlay")
         MouseArea { anchors.fill: parent }
         Column {
             anchors.centerIn: parent; width: 420; spacing: 16
-            SettingText { width: parent.width; height: 80; theme: notes.theme; typeface: notes.typeface; metric: theme.typeScale.title2; text: "Перемістити нотатку до кошика?"; horizontalAlignment: Text.AlignHCenter }
-            SettingButton { width: parent.width; theme: notes.theme; typeface: notes.typeface; label: "Скасувати"; filled: true; onClicked: notes.confirmDelete = false }
-            SettingButton { width: parent.width; theme: notes.theme; typeface: notes.typeface; label: "Перемістити"; role: "criticalFill"; onClicked: { notes.confirmDelete = false; notes.controller.trashNote() } }
+            SettingText {
+                width: parent.width; height: 104; theme: notes.theme; typeface: notes.typeface; metric: theme.typeScale.title2
+                text: notes.confirmation === "clear" ? "Остаточно видалити нотатки з кошика?" :
+                                                     "Перемістити до кошика? Незбережені зміни буде втрачено."
+                horizontalAlignment: Text.AlignHCenter
+            }
+            SettingButton {
+                width: parent.width; theme: notes.theme; typeface: notes.typeface
+                label: "Скасувати"; filled: true; onClicked: notes.confirmation = ""
+            }
+            SettingButton {
+                width: parent.width; theme: notes.theme; typeface: notes.typeface
+                label: notes.confirmation === "clear" ? "Очистити" : "Перемістити"; role: "criticalFill"
+                onClicked: {
+                    if (notes.confirmation === "clear") notes.controller.clearTrash()
+                    else notes.controller.trashNote()
+                    notes.confirmation = ""
+                }
+            }
         }
     }
 }

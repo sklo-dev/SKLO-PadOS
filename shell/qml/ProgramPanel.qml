@@ -31,6 +31,12 @@ FocusScope {
         keyboardHideRequested()
         panel.forceActiveFocus()
     }
+    Keys.onPressed: function(event) {
+        if (event.key === Qt.Key_Escape || event.key === Qt.Key_Back) {
+            panel.back()
+            event.accepted = true
+        }
+    }
     Rectangle { anchors.fill: parent; color: theme.colorFor("backdrop") }
     SettingButton {
         x: 24; y: panel.theme.statusHeight + 8

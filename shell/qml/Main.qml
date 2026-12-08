@@ -32,6 +32,8 @@ Item {
     property var programModel: null
     property var programTiles: []
     property string programId: ""
+    property string programCloseTarget: ""
+    signal programCloseFinished(bool success)
     property var switcherModel: null
     readonly property bool switcherOpen: !!switcherModel && switcherModel.opened
     readonly property bool oskBlocked: switcherOpen || shadeOpen || (!!settingsModel && settingsModel.menuOpen)
@@ -124,15 +126,38 @@ Item {
         screenName = "program"
     }
     function closeProgram(target) {
-        if (screenName !== "program") return true
-        if (!programModel || !programModel.close()) return false
+        if (screenName !== "program") return
+        if (programCloseTarget !== "") {
+            if (target === "home") programCloseTarget = target
+            return
+        }
+        programCloseTarget = target
+        if (programModel.prepareClose()) finishProgramClose(true)
+    }
+    function cancelProgramClose() {
+        programCloseTarget = ""
+        programModel.cancelClose()
+    }
+    function finishProgramClose(success) {
+        if (programCloseTarget === "") return
+        const target = programCloseTarget
+        programCloseTarget = ""
+        if (success) releaseProgram(target)
+        programCloseFinished(success)
+    }
+    function releaseProgram(target) {
         Qt.inputMethod.hide()
         if (target !== "home") hideKeyboardRequested(false)
-        screenName = target === "home" ? "home" : "apps"
+        // Unload the inner page before detaching its containing panel.
         programId = ""
+        screenName = target === "home" ? "home" : "apps"
+        programModel.close()
         if (target === "home") returnScreen = "home"
         restoreFocus()
-        return true
+    }
+    Connections {
+        target: root.programModel || null
+        function onCloseReady(success) { root.finishProgramClose(success) }
     }
     function showSettings() {
         if (screenName !== "settings") {
@@ -202,7 +227,7 @@ Item {
                 ProgramPanel {
                     settings: root.settings; theme: shellTheme
                     controller: root.programModel; appId: root.programId
-                    onCloseRequested: root.closeProgram(root.returnScreen)
+                    onCloseRequested: Qt.callLater(root.closeProgram, root.returnScreen)
                     onKeyboardRequested: if (!root.oskBlocked) root.showKeyboardRequested()
                     onKeyboardHideRequested: root.hideKeyboardRequested(false)
                 }

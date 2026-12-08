@@ -9,18 +9,212 @@ import unittest
 
 SHELL = Path(__file__).resolve().parents[1]
 SCRIPT = r'''
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import tempfile
+from threading import Event
+import time
+from types import SimpleNamespace
 from unittest.mock import patch
-from PySide6.QtCore import QObject, QPoint, QUrl, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QUrl, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
+from shiboken6 import delete
 from builtin_programs import TILES
 from main import load_config, external_settings, HERE
 from programs_model import ProgramsModel
-app=QGuiApplication([])
-with tempfile.TemporaryDirectory() as tmp:
+from switcher_controller import SwitcherController
+
+
+class Launcher:
+    def __init__(self):
+        self.stopping = Event()
+        self.focused = []
+
+    def show_power_menu(self, opened):
+        pass
+
+    def clear_power_menu(self):
+        pass
+
+    def checked_tree(self):
+        return {"type": "root", "nodes": [{"id": 11, "app_id": "qterminal", "pid": 999999}]}
+
+    def _focus_app(self, command):
+        self.focused.append(command)
+        return True
+
+
+def until(predicate, seconds=3):
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        assert time.monotonic() < deadline, "deadline"
+        QTest.qWait(10)
+
+
+def exercise(view, model, launcher, worker, fake, alerts):
+    root = view.rootObject()
+    programs = {"qterminal": {"name": "Термінал", "icon": "prompt", "color": "#243546"}}
+    switcher = SwitcherController(root, SimpleNamespace(menuOpen=False, dialog={}),
+                                  launcher, worker, programs, view)
+    root.setProperty("switcherModel", switcher)
+    view.show()
+    until(view.isExposed)
+    requested, keyboard, destroyed = [], [], []
+    root.launchRequested.connect(requested.append)
+    root.showKeyboardRequested.connect(lambda: keyboard.append(True))
+
+    def items(parent):
+        yield parent
+        for child in parent.childItems():
+            yield from items(child)
+
+    def named(name):
+        return [item for item in items(root) if item.objectName() == name and item.isVisible()]
+
+    def find(name):
+        return named(name)[0]
+
+    def tap(item):
+        point = item.mapToScene(item.boundingRect().center()).toPoint()
+        QTest.mouseClick(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+
+    def button(label):
+        return next((item for item in items(root) if item.isVisible() and item.isEnabled()
+                     and item.property("label") == label), None)
+
+    def click(label):
+        until(lambda: button(label) is not None)
+        tap(button(label))
+
+    def open_program(ident, name):
+        assert root.property("screenName") == "apps"
+        root.showProgram(ident)
+        until(lambda: named(name))
+        assert root.property("screenName") == "program"
+        assert find("programLoader").property("item") is not None
+        assert not requested
+        find(name).destroyed.connect(lambda: destroyed.append(name))
+
+    def closed(name, count, target="apps"):
+        until(lambda: root.property("screenName") == target)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        until(lambda: destroyed.count(name) == count)
+        assert not find("programLoader").property("active")
+        assert find("programLoader").property("item") is None
+
+    def write_note(text):
+        tap(find("notesEditor"))
+        until(lambda: find("notesEditor").hasActiveFocus())
+        QGuiApplication.clipboard().setText(text)
+        QTest.keyClick(view, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+        QTest.keyClick(view, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+        assert model.noteText == text
+
+    def row(ident):
+        return next((item for item in named("noteRow")
+                     if item.property("modelData").property("id").toString() == ident), None)
+
+    assert not find("programLoader").property("active")
+    open_program("sklo-notes", "notesProgram")
+    click("+ Нова нотатка")
+    until(lambda: model.selectedNote and not model.noteBusy)
+    first = model.selectedNote
+    assert not keyboard and not find("notesEditor").hasActiveFocus()
+    write_note("First note")
+    assert keyboard == [True]
+    until(lambda: model.noteRows and model.noteRows[0]["title"] == "First note")
+    click("+ Нова нотатка")
+    until(lambda: model.selectedNote != first and not model.noteBusy)
+    second = model.selectedNote
+    write_note("Second note")
+    until(lambda: row(first) is not None)
+    tap(row(first))
+    until(lambda: model.selectedNote == first)
+    assert find("notesEditor").property("text") == "First note"
+    until(lambda: row(second) is not None)
+    tap(row(second))
+    until(lambda: model.selectedNote == second)
+    assert find("notesEditor").property("text") == "Second note"
+
+    click("До кошика")
+    QTest.keyClick(view, Qt.Key.Key_Escape)
+    assert not find("notesProgram").property("confirmation") and model.selectedNote == second
+    click("До кошика")
+    click("Перемістити")
+    until(lambda: not model.selectedNote and len(model.noteRows) == 1)
+    until(lambda: row(first) is not None)
+    tap(row(first))
+    until(lambda: model.selectedNote == first)
+
+    with patch.object(model.notes, "save", side_effect=OSError("injected")):
+        write_note("Unsaved note")
+        switcher.toggle()
+        until(lambda: named("switcherRow") and not switcher.busy)
+        assert root.property("oskBlocked")
+        tap(find("switcherRow"))
+        until(lambda: switcher.error)
+        assert switcher.opened and not switcher.busy and not launcher.focused
+        assert root.property("screenName") == "program" and model.noteText == "Unsaved note"
+    tap(find("switcherRow"))
+    closed("notesProgram", 1, "home")
+    until(lambda: launcher.focused == ["[con_id=11] focus"])
+    assert not switcher.opened
+
+    root.setProperty("screenName", "apps")
+    open_program("sklo-notes", "notesProgram")
+    until(lambda: row(first) is not None)
+    tap(row(first))
+    until(lambda: model.selectedNote == first)
+    assert find("notesEditor").property("text") == "Unsaved note"
+    click("Очистити кошик")
+    click("Очистити")
+    until(lambda: not model.noteBusy)
+    assert not any((model.notes.home / "Документи/Нотатки/.Trash").iterdir())
+    QTest.keyClick(view, Qt.Key.Key_Back)
+    closed("notesProgram", 2)
+
+    open_program("sklo-calculator", "calculatorProgram")
+    for key in ("2", "+", "3", "="):
+        click(key)
+    assert model.result == "5"
+    click("‹ Назад")
+    closed("calculatorProgram", 1)
+    open_program("sklo-calculator", "calculatorProgram")
+    assert model.history[0]["result"] == "5"
+    QTest.keyClick(view, Qt.Key.Key_Escape)
+    closed("calculatorProgram", 2)
+
+    for index, tone in enumerate(("night", "day"), 1):
+        root.setProperty("live", dict(root.property("live").toVariant(), tone=tone))
+        open_program("sklo-clock", "clockProgram")
+        assert named("stopwatchPage")
+        click("Старт")
+        click("Коло")
+        assert model.laps
+        click("Скинути")
+        click("Таймер")
+        assert named("timerPage")
+        click("Старт")
+        assert model.timerRunning
+        click("Скасувати")
+        click("Будильник")
+        assert named("alarmPage") and not model.wakeAvailable
+        click("Зберегти")
+        until(lambda: len(model.alarms) == index and len(named("alarmRow")) == index)
+        root.back()
+        closed("clockProgram", index)
+    model.timerStart(2)
+    fake[0] = 3.0
+    model.tick()
+    model.tick()
+    assert alerts == [("Таймер", "Час вичерпано")], alerts
+    switcher.stop()
+
+
+def run(app, tmp):
     config=load_config(HERE/'config/shell.example.json')
     original=config['apps'][0]
     for tile in TILES:
@@ -32,7 +226,7 @@ with tempfile.TemporaryDirectory() as tmp:
     alerts=[]; fake=[0.0]
     def notify(summary,body):
         alerts.append((summary,body)); return True
-    model=ProgramsModel(view,home=Path(tmp),sound=False,notify=notify,monotonic=lambda:fake[0])
+    model=ProgramsModel(view,home=Path(tmp),sound=False,notify=notify,countdown_clock=lambda:fake[0])
     live={'clock':'12:34','date':'Субота','tone':'night','battery':{'state':'battery','percent':84,'severity':'normal'},'wifi':{'state':'up','arcs':3},'bluetooth':'on','volume':10}
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     view.resize(768,1024)
@@ -40,80 +234,40 @@ with tempfile.TemporaryDirectory() as tmp:
                                'programModel':model,'programTiles':list(TILES)})
     warnings=[]
     view.engine().warnings.connect(lambda es:warnings.extend(e.toString() for e in es))
-    view.setSource(QUrl.fromLocalFile(str(HERE/'qml/Main.qml')))
-    assert view.status()==QQuickView.Status.Ready,view.errors()
-    root=view.rootObject()
-    view.show(); QTest.qWait(60)
-    loader=root.findChild(QObject,'programLoader')
-    assert loader and not loader.property('active')
-    requested=[]; root.launchRequested.connect(requested.append)
-    keyboard=[]; root.showKeyboardRequested.connect(lambda:keyboard.append(True))
-    def find(name):
-        obj=root.findChild(QObject,name)
-        assert obj is not None,name
-        return obj
-    def open_program(ident, name):
-        assert root.property('screenName')=='apps'
-        root.showProgram(ident); QTest.qWait(60)
-        assert root.property('screenName')=='program',root.property('screenName')
-        assert loader.property('active') and loader.property('item') is not None
-        assert find(name)
-        assert not requested
-    def close_program():
-        root.back(); QTest.qWait(60)
-        assert root.property('screenName')=='apps'
-        assert not loader.property('active') and loader.property('item') is None
-    open_program('sklo-notes','notesProgram')
-    assert not keyboard
-    model.newNote(); QTest.qWait(50)
-    editor=find('notesEditor')
-    assert not editor.property('activeFocus')
-    p=editor.mapToScene(editor.boundingRect().center()).toPoint()
-    QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,p)
-    QTest.qWait(50)
-    assert keyboard and editor.property('activeFocus')
-    editor.setProperty('text','Тестова нотатка')
-    QTest.qWait(600)
-    ident=model.selectedNote
-    assert model.notes.load(ident)=='Тестова нотатка'
-    model.editNote('Не збережено')
-    with patch.object(model.notes,'save',side_effect=OSError('injected')):
-        root.back(); QTest.qWait(30)
-        assert root.property('screenName')=='program'
-    close_program()
-    assert model.notes.load(ident)=='Не збережено'
-    open_program('sklo-calculator','calculatorProgram')
-    for key in ('2','+','3','='): model.calcKey(key)
-    assert model.result=='5'
-    close_program()
-    open_program('sklo-calculator','calculatorProgram')
-    assert model.history[0]['result']=='5'
-    close_program()
-    for tone in ('night','day'):
-        root.setProperty('live',dict(live,tone=tone))
-        open_program('sklo-clock','clockProgram')
-        clock=find('clockProgram')
-        assert find('stopwatchPage')
-        clock.setProperty('tab',1); QTest.qWait(50); assert find('timerPage')
-        clock.setProperty('tab',2); QTest.qWait(50); assert find('alarmPage')
-        assert not model.wakeAvailable
-        assert model.alarmSave('',7,30,[0,1,2,3,4])
-        assert len(model.alarms)>=1
-        close_program()
-    model.timerStart(2)
-    fake[0]=3.0
-    model.tick(); model.tick()
-    assert alerts==[("Таймер","Час вичерпано")],alerts
-    assert not warnings,warnings
-    model.stop()
-    view.close()
+    try:
+        view.setSource(QUrl.fromLocalFile(str(HERE/"qml/Main.qml")))
+        assert view.status() == QQuickView.Status.Ready, view.errors()
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            exercise(view, model, Launcher(), worker, fake, alerts)
+    finally:
+        model.stop()
+        view.close()
+        view.setSource(QUrl())
+        app.processEvents()
+        delete(view)
+    assert not warnings, warnings
+
+
+app = QGuiApplication([])
+with tempfile.TemporaryDirectory() as tmp:
+    run(app, tmp)
+    if hasattr(os, "timerfd_create") and hasattr(time, "CLOCK_BOOTTIME"):
+        model = ProgramsModel(home=Path(tmp), sound=False)
+        try:
+            assert model._timer_fd is not None
+            model._timer.stop()
+            model.timerStart(1)
+            until(lambda: model.lastAlert and not model.timerRunning)
+        finally:
+            model.stop()
+            delete(model)
 '''
 
 
 @unittest.skipUnless(importlib.util.find_spec("PySide6"), "Потрібний PySide6")
 class ProgramsQmlTests(unittest.TestCase):
     def test_actual_screens_and_loader_lifecycle(self):
-        result = subprocess.run([sys.executable,"-B","-c",SCRIPT],cwd=SHELL,
+        result = subprocess.run([sys.executable,"-B","-X","faulthandler","-c",SCRIPT],cwd=SHELL,
           env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software",
                "QT_SCALE_FACTOR":"1","QML_DISABLE_DISK_CACHE":"1"},
           capture_output=True,text=True,timeout=35)

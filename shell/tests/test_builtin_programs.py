@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -40,6 +41,13 @@ class CalculatorTests(unittest.TestCase):
             c.evaluate(str(i))
         self.assertEqual(len(c.history), 30)
         self.assertEqual(c.history[0], {"expression": "39", "result": "39"})
+
+    def test_decimal_underflow(self):
+        c = Calculator()
+        self.assertEqual(c.evaluate("1÷1" + "0"*60), "0." + "0"*59 + "1")
+        for expr in ("1÷1" + "0"*61, "1÷1" + "0"*95 + "÷100000"):
+            with self.subTest(expr=expr), self.assertRaisesRegex(ProgramError, "Занадто мале число"):
+                c.evaluate(expr)
 
     def test_registry(self):
         self.assertEqual(BUILTIN_IDS, {"sklo-notes", "sklo-calculator", "sklo-clock"})
@@ -101,6 +109,8 @@ class NotesTests(TempHome):
         with self.assertRaises(ProgramError):
             self.notes.save(ident, "bad")
         with self.assertRaises(ProgramError):
+            self.notes.list()
+        with self.assertRaises(ProgramError):
             self.notes.load("../target")
         self.assertEqual(target.read_text(), "secret")
 
@@ -138,6 +148,42 @@ class NotesTests(TempHome):
         (self.path/(ident+".txt")).chmod(0o644)
         with self.assertRaises(ProgramError):
             self.notes.load(ident)
+
+    def test_list_skips_individual_damaged_files_and_searches_full_text(self):
+        good = self.notes.create()
+        self.notes.save(good, "Назва\n" + "а"*200 + "Шукати")
+        for data, mode in ((b"\xff", 0o600), (b"x"*(MAX_TEXT+1), 0o600), (b"x", 0o644)):
+            path = self.path / (self.notes.create() + ".txt")
+            path.write_bytes(data)
+            path.chmod(mode)
+        rows, warning = self.notes.listing("ШУКАТИ")
+        self.assertEqual([row["id"] for row in rows], [good])
+        self.assertNotIn("Шукати", rows[0]["preview"])
+        self.assertTrue(warning.endswith(": 3"))
+
+    def test_list_reuses_summaries_and_sees_external_edits(self):
+        a = self.notes.create()
+        b = self.notes.create()
+        self.notes.save(a, "Перший")
+        with patch("builtin_programs.read_file", side_effect=AssertionError("unexpected read")):
+            self.assertEqual(len(self.notes.list()), 2)
+            self.notes.save(b, "Другий")
+            self.assertEqual({r["title"] for r in self.notes.list()}, {"Перший", "Другий"})
+        (self.path/(a+".txt")).write_text("Змінений", encoding="utf-8")
+        self.assertEqual([r["id"] for r in self.notes.list("змінений")], [a])
+        with patch("builtin_programs.read_file", side_effect=AssertionError("repeated search read")):
+            self.assertEqual([r["id"] for r in self.notes.list("змінений")], [a])
+
+    def test_trash_evicts_oldest_and_clears(self):
+        self.notes.clear_trash()
+        trash = self.path/".Trash"
+        with patch("builtin_programs.MAX_TRASH", 2):
+            ids = [self.notes.create() for _ in range(3)]
+            for ident in ids:
+                self.notes.trash(ident)
+            self.assertEqual({p.name.split("-")[0] for p in trash.iterdir()}, set(ids[1:]))
+        self.notes.clear_trash()
+        self.assertEqual(list(trash.iterdir()), [])
 
     def test_limit_no_silent_overwrite(self):
         with patch("builtin_programs.MAX_NOTES", 2):
@@ -200,6 +246,14 @@ class ClockTests(unittest.TestCase):
         for value in (0, -1, 86400, True, 1.5):
             with self.assertRaises(ProgramError):
                 timer.start(value)
+
+    @unittest.skipUnless(hasattr(time, "CLOCK_BOOTTIME"), "Потрібний CLOCK_BOOTTIME")
+    def test_countdown_defaults_to_boottime(self):
+        with patch("builtin_programs.time.clock_gettime", side_effect=[100, 115]) as read_clock:
+            timer = Countdown()
+            timer.start(10)
+            self.assertTrue(timer.tick())
+            self.assertEqual([call.args for call in read_clock.call_args_list], [(time.CLOCK_BOOTTIME,)]*2)
 
     def test_laps_bounded(self):
         watch = Stopwatch(FakeClock())

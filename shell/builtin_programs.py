@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from datetime import datetime, date, time as wall_time, timedelta, timezone
 from decimal import Decimal, DecimalException, Subnormal, localcontext
+import errno
 import json
 import os
 from pathlib import Path
@@ -20,14 +21,20 @@ TILES = (
 BUILTIN_IDS = frozenset(t["app_id"] for t in TILES)
 MAX_TEXT = 64 * 1024
 MAX_NOTES = 256
+MAX_TRASH = 64
 MAX_ALARMS = 32
 ID = re.compile(r"[0-9a-f]{32}\Z")
 NOTE = re.compile(r"[0-9a-f]{32}\.txt\Z")
+TRASH_NOTE = re.compile(r"[0-9a-f]{32}-(?:([0-9]{1,20})-)?[0-9a-f]{32}\.txt\Z")
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
 
 class ProgramError(ValueError):
+    pass
+
+
+class UnsafeLink(ProgramError):
     pass
 
 
@@ -60,8 +67,10 @@ def directory(home, parts, create=False):
 
 
 def check_file(info):
+    if stat.S_ISLNK(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
+        raise UnsafeLink("Небезпечне посилання на файл")
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+            or stat.S_IMODE(info.st_mode) != 0o600):
         raise ProgramError("Небезпечний файл")
 
 
@@ -103,6 +112,9 @@ class Notes:
 
     def __init__(self, home):
         self.home = Path(home)
+        self.warning = ""
+        self._summaries = {}
+        self._query = ""
 
     @staticmethod
     def name(ident):
@@ -112,18 +124,47 @@ class Notes:
 
     def list(self, query=""):
         query = query[:256].casefold()
-        rows = []
+        summaries = {}
+        skipped = 0
         with directory(self.home, self.parts, True) as fd:
             names = sorted(n for n in os.listdir(fd) if NOTE.fullmatch(n))
             if len(names) > MAX_NOTES:
                 raise ProgramError("Забагато нотаток (межа 256)")
             for name in names:
-                data, info = read_file(fd, name, MAX_TEXT)
-                text = data.decode("utf-8")
-                title = next((line.strip() for line in text.splitlines() if line.strip()), "Без назви")
-                if query in title.casefold() or query in text.casefold():
-                    rows.append((info.st_mtime_ns, dict(id=name[:-4], title=title[:100], preview=text[:150])))
-        return [r for _, r in sorted(rows, key=lambda row: (-row[0], row[1]["id"]))]
+                try:
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    check_file(info)
+                    cached = self._summaries.get(name)
+                    if cached and cached[0] == self._file_key(info) and (not query or query == self._query):
+                        key, row, matches = cached
+                        summaries[name] = (key, row, not query or matches)
+                    else:
+                        data, info = read_file(fd, name, MAX_TEXT)
+                        summaries[name] = self._summary(name, info, data.decode("utf-8"), query)
+                except UnsafeLink:
+                    raise
+                except (OSError, ValueError) as error:
+                    if isinstance(error, OSError) and error.errno == errno.ELOOP:
+                        raise UnsafeLink("Небезпечне посилання на файл") from error
+                    skipped += 1
+        self._summaries, self._query = summaries, query
+        self.warning = f"Пропущено пошкоджених або недоступних нотаток: {skipped}" if skipped else ""
+        ordered = sorted(summaries.values(), key=lambda entry: (-entry[0][0], entry[1]["id"]))
+        return [row for _, row, matches in ordered if matches]
+
+    @staticmethod
+    def _file_key(info):
+        return info.st_mtime_ns, info.st_ctime_ns, info.st_dev, info.st_ino, info.st_size
+
+    def _summary(self, name, info, text, query):
+        title = next((line.strip() for line in text.splitlines() if line.strip()), "Без назви")
+        row = dict(id=name[:-4], title=title[:100], preview=text[:150])
+        matches = query in title.casefold() or query in text.casefold()
+        return self._file_key(info), row, matches
+
+    def listing(self, query):
+        rows = self.list(query)
+        return rows, self.warning
 
     def load(self, ident):
         with directory(self.home, self.parts) as fd:
@@ -134,7 +175,7 @@ class Notes:
         with directory(self.home, self.parts, True) as fd:
             if sum(bool(NOTE.fullmatch(n)) for n in os.listdir(fd)) >= MAX_NOTES:
                 raise ProgramError("Забагато нотаток (межа 256)")
-            atomic_write(fd, self.name(ident), b"")
+            self._write(fd, self.name(ident), "", b"")
         return ident
 
     def save(self, ident, text):
@@ -144,17 +185,60 @@ class Notes:
         with directory(self.home, self.parts) as fd:
             name = self.name(ident)
             check_file(os.stat(name, dir_fd=fd, follow_symlinks=False))
-            atomic_write(fd, name, data)
+            self._write(fd, name, text, data)
+
+    def _write(self, fd, name, text, data):
+        atomic_write(fd, name, data)
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        check_file(info)
+        self._summaries[name] = self._summary(name, info, text, self._query)
+
+    @staticmethod
+    def _trash_entries(fd):
+        entries = []
+        for name in os.listdir(fd):
+            match = TRASH_NOTE.fullmatch(name)
+            if match:
+                try:
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                check_file(info)
+                deleted_at = int(match[1]) if match[1] else info.st_ctime_ns
+                entries.append((deleted_at, name))
+        return sorted(entries)
+
+    @staticmethod
+    def _remove_trash(fd, entries):
+        for _, name in entries:
+            try:
+                os.unlink(name, dir_fd=fd)
+            except FileNotFoundError:
+                continue
+        os.fsync(fd)
 
     def trash(self, ident):
         name = self.name(ident)
         with directory(self.home, self.parts) as fd, directory(self.home, self.parts + (".Trash",), True) as trash:
             check_file(os.stat(name, dir_fd=fd, follow_symlinks=False))
+            entries = self._trash_entries(trash)
             # Unique name; same filesystem, no copy/delete window.
-            target = ident + "-" + uuid.uuid4().hex + ".txt"
+            target = f"{ident}-{time.time_ns()}-{uuid.uuid4().hex}.txt"
             os.rename(name, target, src_dir_fd=fd, dst_dir_fd=trash)
-            os.fsync(trash)
-            os.fsync(fd)
+            self._summaries.pop(name, None)
+            try:
+                self._remove_trash(trash, entries[:max(0, len(entries) + 1 - MAX_TRASH)])
+                os.fsync(fd)
+            except OSError:
+                return "Нотатку переміщено, але не вдалося завершити запис кошика"
+        return ""
+
+    def clear_trash(self):
+        try:
+            with directory(self.home, self.parts + (".Trash",)) as fd:
+                self._remove_trash(fd, self._trash_entries(fd))
+        except FileNotFoundError:
+            pass
 
 
 # Recursive descent: ASCII decimal numbers; no Python grammar, eval, or functions.
@@ -190,9 +274,13 @@ class Calculator:
                 result = self.sum(0)
                 if self.index != len(tokens):
                     raise ProgramError("Неповний вираз")
-                if not result.is_finite() or (result and abs(result.adjusted()) > 60):
+                if not result.is_finite() or (result and result.adjusted() > 60):
                     raise ProgramError("Переповнення")
+                if result and result.adjusted() < -60:
+                    raise ProgramError("Занадто мале число")
                 value = format(result.normalize(), "f") if result else "0"
+        except Subnormal:
+            raise ProgramError("Занадто мале число") from None
         except DecimalException as error:
             if type(error).__name__ in ("DivisionByZero", "InvalidOperation"):
                 raise ProgramError("Ділення на нуль або невизначений результат") from None
@@ -272,8 +360,14 @@ class Stopwatch:
         self.started, self.total, self.laps = None, 0.0, []
 
 
+def boottime():
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
+
+
 class Countdown:
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=boottime):
         self.clock = clock
         self.deadline = None
         self.left = 0.0
@@ -394,10 +488,12 @@ class AlarmScheduler:
         self.rows = store.load()
         self.previous = wall()
         self.previous_mono = monotonic()
+        self.save_pending = False
 
     def replace(self, rows):
         self.store.save(rows)
         self.rows = rows
+        self.save_pending = False
         self.previous = self.wall()
         self.previous_mono = self.monotonic()
         self.sync_wake()
@@ -415,20 +511,27 @@ class AlarmScheduler:
         mono_before, self.previous_mono = self.previous_mono, mono
         zone = self.zone()
         # Do not replay a missed alarm after suspend, a clock jump, or startup.
-        if (zone is None or not 0 < now - before <= 30 or
-                abs((now - before) - (mono - mono_before)) > 2):
-            return []
-        due, rows = [], []
-        for row in self.rows:
-            stamp = next_alarm(row, before, zone)
-            if stamp is not None and stamp <= now:
-                row = dict(row, last=datetime.fromtimestamp(stamp, zone).date().isoformat())
-                due.append(row)
-            rows.append(row)
-        if due:
-            self.store.save(rows)
-            self.rows = rows
-            self.sync_wake()
+        due = []
+        if (zone is not None and 0 < now - before <= 30 and
+                abs((now - before) - (mono - mono_before)) <= 2):
+            rows = []
+            for row in self.rows:
+                stamp = next_alarm(row, before, zone)
+                if stamp is not None and stamp <= now:
+                    row = dict(row, last=datetime.fromtimestamp(stamp, zone).date().isoformat())
+                    due.append(row)
+                rows.append(row)
+            if due:
+                self.rows = rows
+                self.save_pending = True
+        if self.save_pending:
+            try:
+                self.store.save(self.rows)
+            except (OSError, ValueError):
+                pass
+            else:
+                self.save_pending = False
+                self.sync_wake()
         return due
 
 

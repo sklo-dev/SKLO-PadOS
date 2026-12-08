@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Qt bridge; QML pages are disposable, only bounded session data survives."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import math
+import os
 import shutil
 import sys
+import time
 import uuid
-from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer, QProcess
+from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer, QProcess, QSocketNotifier, Qt
 from builtin_programs import (Notes, Calculator, Stopwatch, Countdown, AlarmStore,
                               AlarmScheduler, LocalZone, ProgramError, MAX_ALARMS,
                               BUILTIN_IDS)
@@ -14,17 +17,28 @@ from builtin_programs import (Notes, Calculator, Stopwatch, Countdown, AlarmStor
 class ProgramsModel(QObject):
     changed = Signal()
     noteChanged = Signal()
+    closeReady = Signal(bool)
+    _note_done = Signal(object)
     clockChanged = Signal()
     alarmsChanged = Signal()
 
     def __init__(self, parent=None, *, home=None, notify=None, sound=True,
-                 monotonic=None, wall=None, zone=None):
+                 monotonic=None, countdown_clock=None, wall=None, zone=None):
         super().__init__(parent)
         home = Path.home() if home is None else Path(home)
         self.notes = Notes(home)
         self.calc = Calculator()
         self.watch = Stopwatch(**({"clock": monotonic} if monotonic else {}))
-        self.countdown = Countdown(**({"clock": monotonic} if monotonic else {}))
+        self.countdown = Countdown(**({"clock": countdown_clock} if countdown_clock else {}))
+        self._timer_fd = None
+        self._timer_notifier = None
+        if countdown_clock is None and hasattr(os, "timerfd_create") and hasattr(time, "CLOCK_BOOTTIME"):
+            try:
+                self._timer_fd = os.timerfd_create(time.CLOCK_BOOTTIME, flags=os.TFD_NONBLOCK | os.TFD_CLOEXEC)
+                self._timer_notifier = QSocketNotifier(self._timer_fd, QSocketNotifier.Type.Read, self)
+                self._timer_notifier.activated.connect(self._countdown_ready)
+            except OSError:
+                pass
         self.store = AlarmStore(home)
         self.scheduler = None
         self.alarm_error = ""
@@ -42,13 +56,18 @@ class ProgramsModel(QObject):
         self.sound_limit = QTimer(self)
         self.sound_limit.setSingleShot(True)
         self.sound_limit.timeout.connect(self.sound.kill)
-        self.sound.finished.connect(lambda *_: self.sound_limit.stop())
+        self.sound.finished.connect(self.sound_limit.stop)
         self._alert = ""
         self._app = ""
         self._notes, self._query, self._selected, self._text = [], "", "", ""
-        self._dirty = False
+        self._saved_text = self._notes_warning = ""
+        self._notes_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="notes")
+        self._note_done.connect(self._complete_note, Qt.ConnectionType.QueuedConnection)
+        self._note_job = self._note_request = None
+        self._list_requested = self._save_requested = self._closing = False
         self._expression = ""
         self._result = ""
+        self._sign_toggled = False
         self._autosave = QTimer(self)
         self._autosave.setSingleShot(True)
         self._autosave.setInterval(500)
@@ -70,35 +89,53 @@ class ProgramsModel(QObject):
 
     @Slot(str, result=bool)
     def open(self, app_id):
-        if app_id not in BUILTIN_IDS:
+        if self.stopped or app_id not in BUILTIN_IDS:
             return False
         if app_id == self._app:
             return True
-        if not self.close():
+        if self._app:
             return False
         self._app = app_id
         self._error = ""
         if app_id == "sklo-notes":
-            self.refresh_notes()
+            self._list_requested = True
+            self._schedule_notes()
         self.update_display()
         self.changed.emit()
         return True
 
     @Slot(result=bool)
+    def prepareClose(self):
+        if (not self.noteBusy and not self._dirty
+                and (self._note_job is None or self._note_job[0] != "save")):
+            return True
+        self._autosave.stop()
+        self._closing = True
+        self.changed.emit()
+        self._schedule_notes()
+        return False
+
+    @Slot()
+    def cancelClose(self):
+        self._closing = False
+        if self._dirty:
+            self._autosave.start()
+        self.changed.emit()
+
+    @Slot()
     def close(self):
-        if not self.flush():
-            return False
+        self._autosave.stop()
         self._app = ""
         self._selected, self._text, self._query, self._notes = "", "", "", []
-        self._error = ""
+        self._saved_text = self._error = self._notes_warning = ""
+        self._list_requested = self._save_requested = self._closing = False
         self.update_display()
         self.noteChanged.emit()
         self.changed.emit()
-        return True
 
     @Property(str, notify=changed)
     def error(self):
-        return self._error or (self.alarm_error if self._app == "sklo-clock" else "")
+        return self._error or (self.alarm_error if self._app == "sklo-clock" else self._notes_warning)
 
     @Property("QVariantList", notify=changed)
     def noteRows(self):
@@ -112,84 +149,140 @@ class ProgramsModel(QObject):
     def noteText(self):
         return self._text
 
-    def refresh_notes(self):
-        try:
-            self._notes = self.notes.list(self._query)
-        except (OSError, ValueError, UnicodeError) as error:
-            self.failure(error)
-            return False
-        self.changed.emit()
-        return True
+    @Property(bool, notify=changed)
+    def noteBusy(self):
+        return self._closing or self._note_request is not None
+
+    @property
+    def _dirty(self):
+        return self._text != self._saved_text
 
     @Slot(str)
     def searchNotes(self, query):
+        if self._app != "sklo-notes":
+            return
         self._query = query[:256]
-        self._error = ""
-        self.refresh_notes()
+        self._list_requested = True
+        self._schedule_notes()
 
-    @Slot(str, result=bool)
+    @Slot(str)
     def selectNote(self, ident):
-        if ident == self._selected:
-            return True
-        if not self.flush():
-            return False
-        try:
-            text = self.notes.load(ident)
-        except (OSError, ValueError, UnicodeError) as error:
-            return self.failure(error)
-        self._selected, self._text = ident, text
-        self._error = ""
-        self.noteChanged.emit()
-        self.changed.emit()
-        return True
+        if ident != self._selected:
+            self._request_note("select", ident)
 
     @Slot()
     def newNote(self):
-        if not self.flush():
-            return
-        try:
-            ident = self.notes.create()
-        except (OSError, ValueError) as error:
-            self.failure(error)
-            return
-        self._query = ""
-        self.selectNote(ident)
-        self.refresh_notes()
+        self._request_note("new")
 
     @Slot(str)
     def editNote(self, text):
-        if not self._selected or text == self._text:
+        if not self._selected or self.noteBusy or text == self._text:
             return
-        self._text, self._dirty = text, True
+        self._text = text
         self._autosave.start()
 
-    @Slot(result=bool)
+    @Slot()
     def flush(self):
         self._autosave.stop()
-        if not self._dirty:
-            return True
-        try:
-            self.notes.save(self._selected, self._text)
-        except (OSError, ValueError, UnicodeError) as error:
-            return self.failure(error)
-        self._dirty = False
-        self._error = ""
-        self.refresh_notes()
-        return True
+        self._save_requested = self._dirty or (self._note_job is not None and self._note_job[0] == "save")
+        self._schedule_notes()
 
     @Slot()
     def trashNote(self):
-        if not self._selected or not self.flush():
+        if self._selected:
+            self._request_note("trash", self._selected)
+
+    @Slot()
+    def clearTrash(self):
+        self._request_note("clear")
+
+    def _request_note(self, action, *args):
+        if self._app != "sklo-notes" or self.noteBusy or self.stopped:
             return
+        self._note_request = action, args
+        if action == "trash":
+            self._autosave.stop()
+            self._save_requested = False
+        if action == "new":
+            self._query = ""
+            self._list_requested = True
+        self.changed.emit()
+        self._schedule_notes()
+
+    def _submit_note(self, action, job, *args):
+        self._note_job = action, args
+        self._notes_worker.submit(job, *args).add_done_callback(self._note_done.emit)
+
+    def _schedule_notes(self):
+        if self.stopped or self._note_job is not None:
+            return
+        action, args = self._note_request or ("", ())
+        # A foreground request freezes the editor. Autosave can run while
+        # the user keeps typing, so it only commits the captured snapshot.
+        save_before_action = action in ("select", "new") or (self._closing and not action)
+        if self._dirty and (save_before_action or (self._save_requested and not action)):
+            self._autosave.stop()
+            self._save_requested = False
+            self._submit_note("save", self.notes.save, self._selected, self._text)
+        elif action:
+            job = {"select": self.notes.load, "new": self.notes.create,
+                   "trash": self.notes.trash, "clear": self.notes.clear_trash}[action]
+            self._submit_note(action, job, *args)
+        elif self._closing:
+            self._closing = False
+            self.closeReady.emit(True)
+        elif self._list_requested:
+            self._list_requested = False
+            self._submit_note("list", self.notes.listing, self._query)
+
+    @Slot(object)
+    def _complete_note(self, future):
+        if self.stopped:
+            return
+        action, args = self._note_job
+        self._note_job = None
+        if action == "list" and (self._app != "sklo-notes" or self._closing or self._list_requested):
+            self._schedule_notes()
+            return
+        if action not in ("list", "save"):
+            self._note_request = None
         try:
-            self.notes.trash(self._selected)
+            result = future.result()
         except (OSError, ValueError) as error:
-            self.failure(error)
-            return
-        self._selected, self._text = "", ""
-        self._error = ""
-        self.noteChanged.emit()
-        self.refresh_notes()
+            if action == "list":
+                self._notes = []
+                self._notes_warning = (str(error) if isinstance(error, ProgramError)
+                                       else "Не вдалося прочитати список нотаток")
+                self.changed.emit()
+            else:
+                if action == "save" and args[1] == self._text:
+                    self._save_requested = False
+                    if self._note_request and self._note_request[0] in ("select", "new"):
+                        self._note_request = None
+                    if self._closing and self._note_request is None:
+                        self._closing = False
+                        self.closeReady.emit(False)
+                self.failure(error)
+        else:
+            if action == "list":
+                self._notes, self._notes_warning = result
+            else:
+                self._error = result if action == "trash" else ""
+            if action == "save":
+                self._saved_text = args[1]
+            elif action in ("new", "select", "trash"):
+                if action == "select":
+                    ident, text = args[0], result
+                else:
+                    ident, text = result if action == "new" else "", ""
+                self._autosave.stop()
+                self._save_requested = False
+                self._selected, self._text, self._saved_text = ident, text, text
+                self.noteChanged.emit()
+            if action in ("save", "new", "trash") and not self._closing:
+                self._list_requested = True
+            self.changed.emit()
+        self._schedule_notes()
 
     @Property(str, notify=changed)
     def expression(self):
@@ -220,21 +313,31 @@ class ProgramsModel(QObject):
                 return
         elif key == "±":
             base = self._result or self._expression or "0"
-            candidate = "−(" + base + ")"
+            unwrap = self._sign_toggled and not self._result
+            if unwrap:
+                candidate = base[2:-1]
+            elif self._result.startswith("-"):
+                candidate = base[1:]
+            else:
+                candidate = "−(" + base + ")"
             if len(candidate) <= 160:
                 self._expression, self._result = candidate, ""
+                self._sign_toggled = candidate.startswith("−(") and not unwrap
         elif key in tuple("0123456789.+−×÷%()"):
             base = self._expression
             if self._result:
                 base = self._result if key in "+−×÷%" else ""
             if len(base) < 160:
                 self._expression, self._result = base + key, ""
+        if key != "±":
+            self._sign_toggled = False
         self.changed.emit()
 
     @Slot(str)
     def recall(self, value):
         if any(row["result"] == value for row in self.calc.history):
             self._expression, self._result = value, ""
+            self._sign_toggled = False
             self._error = ""
             self.changed.emit()
 
@@ -283,14 +386,37 @@ class ProgramsModel(QObject):
     def timerRunning(self):
         return self.countdown.deadline is not None
 
+    def _arm_countdown(self):
+        if self._timer_fd is not None:
+            try:
+                os.timerfd_settime(self._timer_fd, flags=os.TFD_TIMER_ABSTIME,
+                                   initial=self.countdown.deadline or 0)
+            except OSError:
+                self._close_timer_fd()
+
+    def _countdown_ready(self):
+        try:
+            os.read(self._timer_fd, 8)
+        except BlockingIOError:
+            return
+        self.tick()
+
+    def _close_timer_fd(self):
+        if self._timer_fd is not None:
+            self._timer_notifier.setEnabled(False)
+            os.close(self._timer_fd)
+            self._timer_fd = None
+
     @Slot(int)
     def timerStart(self, seconds):
         try:
             if self.countdown.tick():
                 self.alert("Таймер", "Час вичерпано")
             self.countdown.start(seconds)
+            self._arm_countdown()
             self.clockChanged.emit()
             self._error = ""
+            self._alert = ""
             self.changed.emit()
         except ProgramError as error:
             self.failure(error)
@@ -302,12 +428,15 @@ class ProgramsModel(QObject):
             self.alert("Таймер", "Час вичерпано")
         else:
             self.countdown.toggle()
+        self._arm_countdown()
         self.clockChanged.emit()
         self.changed.emit()
 
     @Slot()
     def timerCancel(self):
         self.countdown.cancel()
+        self._arm_countdown()
+        self._alert = ""
         self.clockChanged.emit()
         self.changed.emit()
 
@@ -328,7 +457,7 @@ class ProgramsModel(QObject):
             self.scheduler.replace(rows)
         except (OSError, ValueError, UnicodeError) as error:
             return self.failure(error)
-        self._error = ""
+        self._error = self.alarm_error = ""
         self.alarmsChanged.emit()
         self.changed.emit()
         return True
@@ -387,14 +516,14 @@ class ProgramsModel(QObject):
         if self.countdown.tick():
             self.alert("Таймер", "Час вичерпано")
         if self.scheduler:
-            try:
-                due = self.scheduler.tick()
-                if due:
-                    self.alarmsChanged.emit()
-                    self.alert("Будильник", ", ".join(f"{r['hour']:02d}:{r['minute']:02d}" for r in due))
-            except (OSError, ValueError, UnicodeError):
-                self.alarm_error = "Не вдалося зберегти стан будильника"
+            due = self.scheduler.tick()
+            error = "Не вдалося зберегти стан будильника" if self.scheduler.save_pending else ""
+            if self.alarm_error != error:
+                self.alarm_error = error
                 self.changed.emit()
+            if due:
+                self.alarmsChanged.emit()
+                self.alert("Будильник", ", ".join(f"{r['hour']:02d}:{r['minute']:02d}" for r in due))
         available = self.alarmsAvailable
         if available != self._zone_available:
             self._zone_available = available
@@ -410,8 +539,17 @@ class ProgramsModel(QObject):
         self._timer.stop()
         self._display.stop()
         self._autosave.stop()
-        if not self.flush():
-            print("Нотатки: не вдалося зберегти зміни перед завершенням", file=sys.stderr)
+        self._close_timer_fd()
+        save = None
+        if (self._selected and (self._dirty or (self._note_job and self._note_job[0] == "save"))
+                and not (self._note_job and self._note_job[0] == "trash")):
+            save = self._notes_worker.submit(self.notes.save, self._selected, self._text)
+        self._notes_worker.shutdown(wait=True)
+        if save is not None:
+            try:
+                save.result()
+            except (OSError, ValueError):
+                print("Нотатки: не вдалося зберегти зміни перед завершенням", file=sys.stderr)
         self.sound_limit.stop()
         if self.sound.state() != QProcess.ProcessState.NotRunning:
             self.sound.kill()

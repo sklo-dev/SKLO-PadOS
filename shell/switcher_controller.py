@@ -17,9 +17,11 @@ class SwitcherController(QObject):
         self._busy = False
         self._rows = []
         self._error = ""
+        self._program_selection = None
         self.generation = 0
         self.stopped = False
         self._done.connect(self.completed, Qt.ConnectionType.QueuedConnection)
+        self.host.programCloseFinished.connect(self.program_closed)
 
     @Property(bool, notify=openedChanged)
     def opened(self):
@@ -91,6 +93,9 @@ class SwitcherController(QObject):
     def _close(self, restore):
         if not self._opened:
             return
+        if self._program_selection is not None:
+            self._program_selection = None
+            self.host.cancelProgramClose()
         self.generation += 1
         self._opened = False
         self._busy = False
@@ -122,13 +127,26 @@ class SwitcherController(QObject):
         if row is None:
             return
         if not close_window and self.host.property("screenName") == "program":
-            # A built-in is not a sway window. Release its QML before
-            # switching out, but never silently discard an unsaved note.
+            self._program_selection = row
+            self._busy = True
+            self.changed.emit()
             self.host.closeProgram("home")
-            if self.host.property("screenName") == "program":
-                self._error = "Спочатку збережіть нотатку"
-                self.changed.emit()
-                return
+            return
+        self.select_window(row, close_window)
+
+    @Slot(bool)
+    def program_closed(self, success):
+        row, self._program_selection = self._program_selection, None
+        if row is None:
+            return
+        if success:
+            self.select_window(row, False)
+        else:
+            self._busy = False
+            self._error = "Спочатку збережіть нотатку"
+            self.changed.emit()
+
+    def select_window(self, row, close_window):
         def act():
             if self.launcher.stopping.is_set():
                 return None, "Перемикач зупиняється"

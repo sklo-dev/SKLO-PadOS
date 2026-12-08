@@ -384,6 +384,17 @@ def action(key,index=0):
     rows=[o for o in named("dockMenuRow") if o.isVisible() and o.property("actionKey")==key]
     assert len(rows)>index,(key,len(rows))
     tap(pos(rows[index]))
+def confirm_menu_ready(key):
+    if not named("dockContextMenu")[0].property("confirming"):
+        return False
+    scroll=named("dockMenuList")[0]
+    rows={row.property("actionKey"):row for row in named("dockMenuRow") if row.isVisible()}
+    if not {"confirm","cancel"}<=rows.keys() or scroll.height()<=0:
+        return False
+    confirm,cancel=rows["confirm"],rows["cancel"]
+    row=rows[key]
+    center=row.mapToItem(scroll,QPointF(row.width()/2,row.height()/2))
+    return confirm.height()>0 and cancel.y()>=confirm.y()+confirm.height() and 0<center.y()<scroll.height()
 def legacy_point(x,y): return QPoint(round(x*1.6),round(y*1.6))
 term=legacy_point(240,593)
 tap(term)
@@ -420,10 +431,13 @@ assert not visible_menu() and len(events)==2,events
 # Force requires explicit confirmation, cancel is inert.
 root.setProperty("dockModel",decorated_dock(config,["qterminal"],{"states":{"qterminal":"force"}}))
 hold(term);action("force")
+until(lambda:confirm_menu_ready("cancel"))
 assert visible_menu() and len(events)==2
 action("cancel")
 assert not visible_menu() and len(events)==2
-hold(term);action("force");action("confirm")
+hold(term);action("force")
+until(lambda:confirm_menu_ready("confirm"))
+action("confirm")
 assert events[-1]==("force","qterminal") and not visible_menu()
 # Menu toggle is not a pinnable application.
 QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,legacy_point(184,593))
@@ -478,6 +492,7 @@ back()
 # Confirmation resets when force disappears while the menu stays open.
 root.setProperty("dockModel",decorated_dock(config,["qterminal"],{"states":{"qterminal":"force"}}))
 hold(term);action("force")
+until(lambda:confirm_menu_ready("confirm"))
 root.setProperty("dockModel",decorated_dock(config,[],{}))
 QTest.qWait(20)
 assert not named("dockContextMenu")[0].property("confirming")

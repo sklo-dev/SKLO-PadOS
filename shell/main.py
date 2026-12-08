@@ -354,6 +354,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         view.resize(view.screen().size())
     view.setSource(QUrl.fromLocalFile(str(HERE / "qml" / "Main.qml")))
     if view.status() != QQuickView.Status.Ready or view.rootObject() is None:
+        if program_model is not None:
+            program_model.stop()
         for error in view.errors():
             print(error.toString(), file=sys.stderr)
         print("Помилка: QML не завантажено", file=sys.stderr)
@@ -479,10 +481,15 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             observer.result.connect(lambda _ids: switcher.refresh())
             app.aboutToQuit.connect(switcher.stop)
             root.hideKeyboardRequested.connect(observer.hide_keyboard)
+            def keyboard_allowed():
+                return not (observer.stopped or observer.osk_blocked or launcher.stopping.is_set())
+            def show_keyboard_if_home():
+                if keyboard_allowed() and launcher.confirmed_home() and keyboard_allowed():
+                    launcher.keyboard(True)
             def show_program_keyboard():
-                if (root.property("screenName") == "program" and
+                if (not observer.stopped and root.property("screenName") == "program" and
                         not root.property("oskBlocked") and root.property("homeWorkspace")):
-                    executor.submit(launcher.keyboard, True)
+                    executor.submit(show_keyboard_if_home)
             root.showKeyboardRequested.connect(show_program_keyboard)
             observer.home_arrived.connect(root.goHome, Qt.ConnectionType.QueuedConnection)
             if layers is not None:

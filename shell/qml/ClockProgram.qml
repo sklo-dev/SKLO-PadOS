@@ -121,7 +121,7 @@ Item {
             SettingText {
                 x: 12; y: 410; width: parent.width - 24; height: 76
                 theme: clock.theme; typeface: clock.typeface; role: "muted"
-                text: "Таймер працює після закриття екрана. Під час системного сну відлік призупиняється."
+                text: "Таймер рахує час системного сну. Прострочений сигнал лунає після пробудження."
             }
         }
     }
@@ -153,6 +153,7 @@ Item {
                 model: clock.controller.alarms
                 delegate: Rectangle {
                     id: alarmRow
+                    objectName: "alarmRow"
                     required property var modelData
                     width: alarmList.width; height: 92; radius: 12
                     color: alarmsPage.editing === modelData.id ? clock.theme.colorFor("accentSoft") : clock.theme.colorFor("card")

@@ -103,6 +103,14 @@ try:
     while context.pending():
         context.iteration(False)
     assert not any(signal[1]==orphan for signal in signals)
+    assert server.submit(("builtin-notify","Таймер","Час вичерпано"))
+    wait(lambda:server.snapshot[1].get("summary")=="Таймер")
+    rows,banner=server.snapshot
+    builtin=next(row for row in rows if row["id"]==banner["id"])
+    assert builtin["app"]=="Годинник" and builtin["body"]=="Час вичерпано"
+    assert not builtin["actions"]
+    assert server.submit(("dismiss",builtin["id"],builtin["revision"]))
+    wait(lambda:server.snapshot==([],{}))
     # External client smoke when installed, in this isolated test bus only.
     if shutil.which("notify-send"):
         subprocess.run(["notify-send","--expire-time=0","017 external smoke","test"],
