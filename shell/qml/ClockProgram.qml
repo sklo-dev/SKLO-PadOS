@@ -130,6 +130,7 @@ Item {
         Item {
             id: alarmsPage
             objectName: "alarmPage"
+            enabled: !clock.controller.alarmSaving
             property string editing: ""
             property var days: [0,1,2,3,4,5,6]
             function edit(row) {
@@ -137,6 +138,10 @@ Item {
             }
             function reset() {
                 editing = ""; alarmHour.value = 7; alarmMinute.value = 0; days = [0,1,2,3,4,5,6]
+            }
+            Connections {
+                target: clock.controller
+                function onAlarmFormSaved() { alarmsPage.reset() }
             }
             SettingText {
                 x: 0; y: 0; width: parent.width; height: 56
@@ -214,12 +219,12 @@ Item {
                     SettingButton {
                         width: parent.width; height: 48; theme: clock.theme; typeface: clock.typeface
                         label: "Зберегти"; filled: true; enabled: alarmsPage.days.length > 0 && clock.controller.alarmsAvailable
-                        onClicked: if (clock.controller.alarmSave(alarmsPage.editing, alarmHour.value, alarmMinute.value, alarmsPage.days)) alarmsPage.reset()
+                        onClicked: clock.controller.alarmSave(alarmsPage.editing, alarmHour.value, alarmMinute.value, alarmsPage.days)
                     }
                     SettingButton {
                         width: parent.width; height: 48; theme: clock.theme; typeface: clock.typeface
                         label: "Видалити"; role: "criticalFill"; visible: !!alarmsPage.editing
-                        onClicked: { clock.controller.alarmDelete(alarmsPage.editing); alarmsPage.reset() }
+                        onClicked: clock.controller.alarmDelete(alarmsPage.editing)
                     }
                     SettingText {
                         width: parent.width; height: 66; theme: clock.theme; typeface: clock.typeface

@@ -325,7 +325,7 @@ class AlarmTests(TempHome):
             self.store.save([alarm()])
         self.assertEqual(target.read_text(), "private")
 
-    def test_scheduler_fires_once_persists_and_skips_missed(self):
+    def test_scheduler_fires_once_and_skips_missed(self):
         due = self.stamp(2026,12,7,7,0)
         wall = FakeClock(due-2)
         self.store.save([alarm()])
@@ -335,13 +335,13 @@ class AlarmTests(TempHome):
         wall.advance(1)
         self.assertEqual(len(s.tick()), 1)
         self.assertEqual(s.rows[0]["last"], "2026-12-07")
-        self.assertEqual(self.store.load(), s.rows)
         wall.advance(1)
         self.assertEqual(s.tick(), [])
         wall.value = due-1
         self.assertEqual(s.tick(), [])
         wall.advance(2)
         self.assertEqual(s.tick(), [])
+        self.store.save(s.rows)
         restart = AlarmScheduler(self.store, lambda:self.zone, wall, monotonic=wall)
         wall.advance(86400)
         self.assertEqual(restart.tick(), [])

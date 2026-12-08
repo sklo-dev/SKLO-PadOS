@@ -226,7 +226,8 @@ def run(app, tmp):
     alerts=[]; fake=[0.0]
     def notify(summary,body):
         alerts.append((summary,body)); return True
-    model=ProgramsModel(view,home=Path(tmp),sound=False,notify=notify,countdown_clock=lambda:fake[0])
+    model=ProgramsModel(view,home=Path(tmp),sound=False,notify=notify,
+                        countdown_clock=lambda:fake[0],wall=lambda:1796623198.0)
     live={'clock':'12:34','date':'Субота','tone':'night','battery':{'state':'battery','percent':84,'severity':'normal'},'wifi':{'state':'up','arcs':3},'bluetooth':'on','volume':10}
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     view.resize(768,1024)

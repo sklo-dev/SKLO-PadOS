@@ -21,6 +21,9 @@ class ProgramsModel(QObject):
     _note_done = Signal(object)
     clockChanged = Signal()
     alarmsChanged = Signal()
+    alarmSavingChanged = Signal()
+    alarmFormSaved = Signal()
+    _alarm_done = Signal(object)
 
     def __init__(self, parent=None, *, home=None, notify=None, sound=True,
                  monotonic=None, countdown_clock=None, wall=None, zone=None):
@@ -42,12 +45,18 @@ class ProgramsModel(QObject):
         self.store = AlarmStore(home)
         self.scheduler = None
         self.alarm_error = ""
+        self._alarm_edit_error = ""
         self._error = ""
         try:
             self.scheduler = AlarmScheduler(self.store, zone or LocalZone(), **({"wall": wall} if wall else {}),
                                             **({"monotonic": monotonic} if monotonic else {}))
         except (OSError, ValueError, UnicodeError, RecursionError):
             self.alarm_error = "Будильники недоступні: перевірте alarms.json"
+        self._alarm_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="alarms")
+        self._alarm_done.connect(self._complete_alarm_write, Qt.ConnectionType.QueuedConnection)
+        self._alarm_saved = self.scheduler.rows if self.scheduler else []
+        self._alarm_job = None
+        self._alarm_retry_at, self._alarm_delay = 0.0, 1
         self.notify = notify
         self.sound_enabled = sound
         self.sound = QProcess(self)
@@ -135,7 +144,9 @@ class ProgramsModel(QObject):
 
     @Property(str, notify=changed)
     def error(self):
-        return self._error or (self.alarm_error if self._app == "sklo-clock" else self._notes_warning)
+        if self._app == "sklo-clock":
+            return self._error or self._alarm_edit_error or self.alarm_error
+        return self._error or self._notes_warning
 
     @Property("QVariantList", notify=changed)
     def noteRows(self):
@@ -224,9 +235,10 @@ class ProgramsModel(QObject):
             self._autosave.stop()
             self._save_requested = False
             self._submit_note("save", self.notes.save, self._selected, self._text)
+        elif action in ("trash", "clear"):
+            self._submit_note(action, self._change_trash, action, *args)
         elif action:
-            job = {"select": self.notes.load, "new": self.notes.create,
-                   "trash": self.notes.trash, "clear": self.notes.clear_trash}[action]
+            job = self.notes.load if action == "select" else self.notes.create
             self._submit_note(action, job, *args)
         elif self._closing:
             self._closing = False
@@ -234,6 +246,20 @@ class ProgramsModel(QObject):
         elif self._list_requested:
             self._list_requested = False
             self._submit_note("list", self.notes.listing, self._query)
+
+    def _change_trash(self, action, *args):
+        # Also report failures when the panel or shell closes during the job.
+        job = self.notes.trash if action == "trash" else self.notes.clear_trash
+        try:
+            warning = job(*args)
+        except (OSError, ValueError) as error:
+            detail = str(error) if isinstance(error, ProgramError) else type(error).__name__
+            operation = "перемістити нотатку до кошика" if action == "trash" else "очистити кошик"
+            print(f"Нотатки: не вдалося {operation} ({detail})", file=sys.stderr)
+            raise
+        if warning:
+            print(f"Нотатки: {warning}", file=sys.stderr)
+        return warning
 
     @Slot(object)
     def _complete_note(self, future):
@@ -452,15 +478,72 @@ class ProgramsModel(QObject):
     def alarmsAvailable(self):
         return self.scheduler is not None and self.scheduler.zone() is not None
 
-    def save_alarms(self, rows):
+    @Property(bool, notify=alarmSavingChanged)
+    def alarmSaving(self):
+        return self._alarm_job is not None
+
+    def save_alarms(self, rows, *, reset_form=False):
+        if self.stopped or self.alarmSaving:
+            return False
         try:
-            self.scheduler.replace(rows)
-        except (OSError, ValueError, UnicodeError) as error:
+            self.store.validate(rows)
+        except ValueError as error:
             return self.failure(error)
-        self._error = self.alarm_error = ""
-        self.alarmsChanged.emit()
+        self._error = self._alarm_edit_error = ""
+        self._write_alarms(rows, replace=True, reset_form=reset_form)
         self.changed.emit()
         return True
+
+    def _write_alarms(self, rows, *, replace=False, reset_form=False):
+        future = self._alarm_worker.submit(self.store.save, rows)
+        self._alarm_job = future, rows, replace, reset_form
+        future.add_done_callback(self._alarm_done.emit)
+        self.alarmSavingChanged.emit()
+
+    def _retry_alarm_write(self):
+        if (not self.stopped and not self.alarmSaving and self.scheduler.rows != self._alarm_saved
+                and self.scheduler.monotonic() >= self._alarm_retry_at):
+            self._write_alarms(self.scheduler.rows)
+
+    @Slot(object)
+    def _complete_alarm_write(self, future):
+        if self.stopped:
+            return
+        _, rows, replace, reset_form = self._alarm_job
+        self._alarm_job = None
+        try:
+            future.result()
+        except (OSError, ValueError) as error:
+            if replace:
+                self._alarm_edit_error = (str(error) if isinstance(error, ProgramError)
+                                          else "Не вдалося зберегти зміни будильника")
+            else:
+                self.alarm_error = "Не вдалося зберегти стан будильника"
+                self._alarm_retry_at = self.scheduler.monotonic() + self._alarm_delay
+                self._alarm_delay = min(60, self._alarm_delay * 2)
+        else:
+            self._alarm_saved = rows
+            self._alarm_retry_at, self._alarm_delay = 0.0, 1
+            self.alarm_error = ""
+            if replace:
+                # The old schedule can fire during a write. Keep its last
+                # date for alarms whose time and days survived the edit.
+                current = {row["id"]: row for row in self.scheduler.rows}
+                merged = []
+                for row in rows:
+                    old = current.get(row["id"])
+                    if old and all(row[k] == old[k] for k in ("hour", "minute", "days")):
+                        row = dict(row, last=old["last"])
+                    merged.append(row)
+                self.scheduler.replace(merged)
+                self.alarmsChanged.emit()
+                if reset_form:
+                    self.alarmFormSaved.emit()
+            elif self.scheduler.rows == rows:
+                self.scheduler.sync_wake()
+        self.alarmSavingChanged.emit()
+        self.changed.emit()
+        self._retry_alarm_write()
 
     @Slot(str, int, int, "QVariantList", result=bool)
     def alarmSave(self, ident, hour, minute, days):
@@ -479,7 +562,7 @@ class ProgramsModel(QObject):
                    days=sorted(int(d) for d in days), enabled=existing["enabled"] if existing else True, last="")
         if existing and all(row[k] == existing[k] for k in ("hour", "minute", "days")):
             row["last"] = existing["last"]
-        return self.save_alarms([r for r in rows if r["id"] != ident] + [row])
+        return self.save_alarms([r for r in rows if r["id"] != ident] + [row], reset_form=True)
 
     @Slot(str)
     def alarmToggle(self, ident):
@@ -489,7 +572,7 @@ class ProgramsModel(QObject):
     @Slot(str)
     def alarmDelete(self, ident):
         if self.scheduler:
-            self.save_alarms([r for r in self.scheduler.rows if r["id"] != ident])
+            self.save_alarms([r for r in self.scheduler.rows if r["id"] != ident], reset_form=True)
 
     @Property(str, notify=changed)
     def lastAlert(self):
@@ -517,13 +600,10 @@ class ProgramsModel(QObject):
             self.alert("Таймер", "Час вичерпано")
         if self.scheduler:
             due = self.scheduler.tick()
-            error = "Не вдалося зберегти стан будильника" if self.scheduler.save_pending else ""
-            if self.alarm_error != error:
-                self.alarm_error = error
-                self.changed.emit()
             if due:
                 self.alarmsChanged.emit()
                 self.alert("Будильник", ", ".join(f"{r['hour']:02d}:{r['minute']:02d}" for r in due))
+            self._retry_alarm_write()
         available = self.alarmsAvailable
         if available != self._zone_available:
             self._zone_available = available
@@ -550,6 +630,12 @@ class ProgramsModel(QObject):
                 save.result()
             except (OSError, ValueError):
                 print("Нотатки: не вдалося зберегти зміни перед завершенням", file=sys.stderr)
+        self._alarm_worker.shutdown(wait=True)
+        if self._alarm_job is not None:
+            try:
+                self._alarm_job[0].result()
+            except (OSError, ValueError):
+                print("Будильники: не вдалося завершити запис", file=sys.stderr)
         self.sound_limit.stop()
         if self.sound.state() != QProcess.ProcessState.NotRunning:
             self.sound.kill()

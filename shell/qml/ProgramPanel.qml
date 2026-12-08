@@ -27,6 +27,7 @@ FocusScope {
         keyboardRequested()
     }
     function hideKeyboard() {
+        Qt.inputMethod.commit()
         Qt.inputMethod.hide()
         keyboardHideRequested()
         panel.forceActiveFocus()

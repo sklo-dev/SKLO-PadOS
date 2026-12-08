@@ -483,17 +483,15 @@ class WakeAdapter:
 
 class AlarmScheduler:
     def __init__(self, store, zone, wall=time.time, wake=None, monotonic=time.monotonic):
-        self.store, self.zone, self.wall, self.monotonic = store, zone, wall, monotonic
+        self.zone, self.wall, self.monotonic = zone, wall, monotonic
         self.wake = wake or WakeAdapter()
         self.rows = store.load()
         self.previous = wall()
         self.previous_mono = monotonic()
-        self.save_pending = False
 
     def replace(self, rows):
-        self.store.save(rows)
+        """Apply a saved configuration."""
         self.rows = rows
-        self.save_pending = False
         self.previous = self.wall()
         self.previous_mono = self.monotonic()
         self.sync_wake()
@@ -523,15 +521,6 @@ class AlarmScheduler:
                 rows.append(row)
             if due:
                 self.rows = rows
-                self.save_pending = True
-        if self.save_pending:
-            try:
-                self.store.save(self.rows)
-            except (OSError, ValueError):
-                pass
-            else:
-                self.save_pending = False
-                self.sync_wake()
         return due
 
 

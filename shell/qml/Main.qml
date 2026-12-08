@@ -39,6 +39,7 @@ Item {
     readonly property bool oskBlocked: switcherOpen || shadeOpen || (!!settingsModel && settingsModel.menuOpen)
     onOskBlockedChanged: {
         if (oskBlocked && screenName === "program") {
+            Qt.inputMethod.commit()
             Qt.inputMethod.hide()
             if (!shadeOpen) hideKeyboardRequested(layered)
         }
@@ -131,6 +132,7 @@ Item {
             if (target === "home") programCloseTarget = target
             return
         }
+        Qt.inputMethod.commit()
         programCloseTarget = target
         if (programModel.prepareClose()) finishProgramClose(true)
     }

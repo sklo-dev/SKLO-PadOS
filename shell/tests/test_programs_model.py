@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Exercise Python controller transitions with fake Qt; not a QML or Qt test."""
 import importlib.util
+from contextlib import redirect_stderr
 from datetime import datetime
+from io import StringIO
 from pathlib import Path
 from queue import Queue
 import sys
@@ -107,6 +109,8 @@ def load_model():
 
 class ModelTests(unittest.TestCase):
     def setUp(self):
+        while not callbacks.empty():
+            callbacks.get_nowait()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.mono = self.boot = 0.0
@@ -126,6 +130,13 @@ class ModelTests(unittest.TestCase):
         while not condition():
             slot, args = callbacks.get(timeout=max(0, deadline - time.monotonic()))
             slot(*args)
+
+    def create_note(self):
+        m = self.model
+        m.open("sklo-notes")
+        m.newNote()
+        self.until(lambda: bool(m.selectedNote) and m._note_job is None)
+        return m.selectedNote
 
     def test_note_flush_on_close_and_reopen(self):
         m = self.model
@@ -201,6 +212,130 @@ class ModelTests(unittest.TestCase):
         trashed, = (m.notes.home / "Документи/Нотатки/.Trash").glob(ident + "-*.txt")
         self.assertEqual(trashed.read_text(), "Збережене")
 
+    def test_trash_failure_is_logged_when_panel_closes(self):
+        m = self.model
+        ident = self.create_note()
+        closes, log = [], StringIO()
+        m.closeReady.connect(closes.append)
+        with redirect_stderr(log), patch.object(m.notes, "trash", side_effect=OSError("injected")):
+            m.trashNote()
+            self.assertFalse(m.prepareClose())
+            self.until(lambda: closes == [True])
+            m.close()
+        self.assertIn("не вдалося перемістити нотатку до кошика", log.getvalue())
+        self.assertEqual(m.notes.load(ident), "")
+
+    def test_stop_with_unsubmitted_draft(self):
+        m = self.model
+        ident = self.create_note()
+        m.editNote("Чернетка")
+        original_save = m.notes.save
+        threads = []
+
+        def save(ident, text):
+            threads.append(get_ident())
+            original_save(ident, text)
+
+        with patch.object(m.notes, "save", save):
+            m.stop()
+            m.stop()
+        self.assertEqual(m.notes.load(ident), "Чернетка")
+        self.assertEqual(len(threads), 1)
+        self.assertNotEqual(threads[0], get_ident())
+
+    def test_stop_persists_reverted_text_after_active_save(self):
+        m = self.model
+        ident = self.create_note()
+        started, release = Event(), Event()
+        original_save = m.notes.save
+        texts = []
+
+        def save(ident, text):
+            texts.append(text)
+            started.set()
+            if not release.wait(3):
+                raise OSError("test deadline")
+            original_save(ident, text)
+
+        shutdown = m._notes_worker.shutdown
+
+        def release_and_shutdown(**kwargs):
+            release.set()
+            shutdown(**kwargs)
+
+        with patch.object(m.notes, "save", save), patch.object(m._notes_worker, "shutdown", release_and_shutdown):
+            m.editNote("Проміжна версія")
+            m.flush()
+            self.assertTrue(started.wait(2))
+            m.editNote("")
+            m.stop()
+        self.assertEqual(texts, ["Проміжна версія", ""])
+        self.assertEqual(m.notes.load(ident), "")
+
+    def test_stop_waits_for_active_trash_without_saving_draft(self):
+        m = self.model
+        ident = self.create_note()
+        m.editNote("Відкинута чернетка")
+        started, release = Event(), Event()
+        trash = m.notes.trash
+        shutdown = m._notes_worker.shutdown
+
+        def delayed_trash(ident):
+            started.set()
+            if not release.wait(3):
+                raise OSError("test deadline")
+            return trash(ident)
+
+        def release_and_shutdown(**kwargs):
+            release.set()
+            shutdown(**kwargs)
+
+        with (patch.object(m.notes, "trash", delayed_trash),
+              patch.object(m.notes, "save", wraps=m.notes.save) as save,
+              patch.object(m._notes_worker, "shutdown", release_and_shutdown)):
+            m.trashNote()
+            self.assertTrue(started.wait(2))
+            m.stop()
+            save.assert_not_called()
+        trashed, = (m.notes.home / "Документи/Нотатки/.Trash").glob(ident + "-*.txt")
+        self.assertEqual(trashed.read_text(), "")
+        self.assertEqual(m.notes.list(), [])
+
+    def test_cancel_close_during_active_save_leaves_draft_editable(self):
+        m = self.model
+        ident = self.create_note()
+        started, release = Event(), Event()
+        closes = []
+        original_save = m.notes.save
+        m.closeReady.connect(closes.append)
+
+        def delayed_save(ident, text):
+            started.set()
+            if not release.wait(3):
+                raise OSError("test deadline")
+            original_save(ident, text)
+
+        with patch.object(m.notes, "save", delayed_save):
+            m.editNote("Перший")
+            self.assertFalse(m.prepareClose())
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertTrue(m.noteBusy)
+                m.cancelClose()
+                self.assertFalse(m.noteBusy)
+                self.assertTrue(m._autosave.running)
+                m.editNote("Другий")
+            finally:
+                release.set()
+            self.until(lambda: m._note_job is None)
+        self.assertEqual(closes, [])
+        self.assertEqual(m.selectedNote, ident)
+        self.assertEqual(m.noteText, "Другий")
+        self.assertEqual(m.notes.load(ident), "Перший")
+        m.flush()
+        self.until(lambda: not m._dirty)
+        self.assertEqual(m.notes.load(ident), "Другий")
+
     def test_calculator_state_and_no_unknown_program(self):
         m=self.model
         self.assertFalse(m.open("arbitrary"))
@@ -241,36 +376,114 @@ class ModelTests(unittest.TestCase):
         m.timerCancel()
         self.assertEqual(m.lastAlert, "")
 
-    def test_alarm_signals_when_save_fails_and_clears_error_after_retry(self):
+    def alarm_due_next_minute(self):
         m = self.model
-        m.open("sklo-clock")
-        now = m.scheduler.zone()
         due = int(self.wall // 60 + 1) * 60
-        local = datetime.fromtimestamp(due, now)
+        local = datetime.fromtimestamp(due, m.scheduler.zone())
         self.assertTrue(m.alarmSave("", local.hour, local.minute, [local.weekday()]))
+        self.until(lambda: not m.alarmSaving)
         self.mono += due - self.wall - 1
         self.wall = due - 1
         m.tick()
-        self.mono += 1
-        self.wall += 1
-        with patch.object(m.store, "save", side_effect=OSError("injected")):
-            m.tick()
-            m.tick()
+        return local
+
+    def advance_alarm(self, delta):
+        self.mono += delta
+        self.wall += delta
+        self.model.tick()
+
+    def test_alarm_signals_once_and_retries_with_bounded_backoff(self):
+        m = self.model
+        m.open("sklo-clock")
+        local = self.alarm_due_next_minute()
+        attempts = []
+
+        def fail_save(rows):
+            attempts.append(get_ident())
+            raise OSError("injected")
+
+        with patch.object(m.store, "save", fail_save):
+            self.advance_alarm(1)
+            self.until(lambda: not m.alarmSaving)
+            for count, delay in enumerate((1, 2, 4, 8, 16, 32, 60), 1):
+                with self.subTest(delay=delay):
+                    self.advance_alarm(delay - .25)
+                    self.assertFalse(m.alarmSaving)
+                    self.assertEqual(len(attempts), count)
+                    self.advance_alarm(.25)
+                    self.assertTrue(m.alarmSaving)
+                    m.tick()
+                    self.until(lambda: not m.alarmSaving)
+                    self.assertEqual(len(attempts), count + 1)
+            self.advance_alarm(59)
+            self.assertFalse(m.alarmSaving)
+        self.assertEqual(len(set(attempts)), 1)
+        self.assertNotEqual(attempts[0], get_ident())
         self.assertEqual(self.notifications, [("Будильник", f"{local:%H:%M}")])
         self.assertTrue(m.error)
-        m.tick()
+        self.advance_alarm(1)
+        self.until(lambda: not m.alarmSaving)
         self.assertEqual(len(self.notifications), 1)
         self.assertEqual(m.error, "")
+        self.assertEqual(m.store.load(), m.alarms)
+        self.assertEqual(m._alarm_delay, 1)
+
+    def test_alarm_due_during_edit_is_preserved_in_followup_write(self):
+        m = self.model
+        local = self.alarm_due_next_minute()
+        ident = m.alarms[0]["id"]
+        started, release = Event(), Event()
+        original_save = m.store.save
+        snapshots = []
+
+        def save(rows):
+            snapshots.append(rows)
+            started.set()
+            if not release.wait(3):
+                raise OSError("test deadline")
+            original_save(rows)
+
+        with patch.object(m.store, "save", save):
+            m.alarmToggle(ident)
+            try:
+                self.assertTrue(started.wait(2))
+                self.advance_alarm(1)
+                self.assertTrue(m.alarmSaving)
+                self.assertEqual(self.notifications, [("Будильник", f"{local:%H:%M}")])
+            finally:
+                release.set()
+            self.until(lambda: not m.alarmSaving)
+        self.assertEqual(len(snapshots), 2)
+        self.assertEqual(snapshots[0][0]["last"], "")
+        self.assertEqual(m.alarms[0]["last"], local.date().isoformat())
+        self.assertFalse(m.alarms[0]["enabled"])
         self.assertEqual(m.store.load(), m.alarms)
 
     def test_alarm_create_toggle_and_delete(self):
         m=self.model
         self.assertTrue(m.alarmSave("",7,30,[0,1.0,2]))
+        self.until(lambda: not m.alarmSaving)
         ident=m.alarms[0]["id"]
         self.assertEqual(m.alarms[0]["days"],[0,1,2])
         self.assertFalse(m.alarmSave(ident,7,30,[1.5]))
         m.alarmToggle(ident)
+        self.until(lambda: not m.alarmSaving)
         self.assertFalse(m.alarms[0]["enabled"])
         self.assertEqual(m.alarms,m.store.load())
         m.alarmDelete(ident)
+        self.until(lambda: not m.alarmSaving)
         self.assertEqual(m.store.load(),[])
+
+    def test_alarm_edit_error_stays_with_clock_after_closing_it(self):
+        m = self.model
+        m.open("sklo-clock")
+        with patch.object(m.store, "save", side_effect=OSError("injected")):
+            self.assertTrue(m.alarmSave("", 7, 30, [0]))
+            m.close()
+            self.create_note()
+            self.until(lambda: not m.alarmSaving)
+        self.assertEqual(m.error, "")
+        self.assertEqual(m.alarms, [])
+        m.close()
+        m.open("sklo-clock")
+        self.assertIn("Не вдалося зберегти зміни будильника", m.error)

@@ -38,7 +38,7 @@ Item {
     SettingButton {
         x: 0; y: 60; width: 270; height: 48
         theme: notes.theme; typeface: notes.typeface; label: "+ Нова нотатка"; filled: true
-        onClicked: { searchDelay.stop(); search.text = ""; notes.controller.newNote(); notes.keyboardHideRequested() }
+        onClicked: { notes.keyboardHideRequested(); searchDelay.stop(); search.text = ""; notes.controller.newNote() }
     }
     ListView {
         id: list
@@ -114,7 +114,7 @@ Item {
         x: 286; y: notes.height - 52; width: 190
         theme: notes.theme; typeface: notes.typeface; label: "Зберегти"; filled: true
         enabled: !!notes.controller.selectedNote
-        onClicked: { notes.controller.flush(); notes.keyboardHideRequested() }
+        onClicked: { notes.keyboardHideRequested(); notes.controller.flush() }
     }
     SettingButton {
         x: 490; y: notes.height - 52; width: 230
