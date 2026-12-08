@@ -4,8 +4,8 @@ Description=SKLO Pad OS RTC alarm refresh
 
 [Timer]
 OnActiveSec=1s
-OnUnitInactiveSec=15s
 OnClockChange=yes
+OnTimezoneChange=yes
 AccuracySec=1s
 WakeSystem=no
 Unit=sklo-time-reconcile.service

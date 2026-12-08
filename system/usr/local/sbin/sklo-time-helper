@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""One authenticated request, or root-only RTC reconciliation."""
+"""Authenticated time requests and root-only RTC maintenance."""
+from contextlib import contextmanager
 import fcntl
 import grp
 import hashlib
@@ -10,12 +11,13 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
+import select
 import socket
 import stat
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 
 MAX_LINE = 8192
@@ -23,13 +25,19 @@ MAX_ALARMS = 64
 MIN_TIME = 1577836800  # 2020-01-01 UTC
 MAX_TIME = 4102444799  # 2099-12-31 UTC
 HORIZON = 366 * 86400
+RTC_HORIZON = 28 * 86400
+DEADLINE_DELAY = 3
 TIMEOUT = 4
 STATE = '/var/lib/sklo/time'
 RTC = '/sys/class/rtc/rtc0/wakealarm'
+DEADLINE = '/run/sklo-time-deadline'
 PROPS = ('NTP', 'NTPSynchronized', 'Timezone', 'LocalRTC')
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z')
 ZONE = re.compile(r'[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*\Z')
+EXCLUDED_ZONES = ('posix', 'right', 'SystemV', 'localtime', 'posixrules')
 DIGEST = re.compile(r'[a-f0-9]{64}\Z')
+LOCATION_NUMBER = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z')
+LOCATION_LIMITS = ((-90, 90), (-180, 180), (-500, 9000), (1, 100000))
 
 
 class Error(Exception):
@@ -93,12 +101,13 @@ def zone(value, root):
     # Only IANA names, not arbitrary paths, posix/right trees or metadata.
     if type(value) is not str or len(value) > 128 or value.startswith('-') or not ZONE.fullmatch(value):
         fail('range')
-    if value.split('/')[0] in ('posix', 'right', 'SystemV', 'localtime', 'posixrules'):
+    if value.split('/')[0] in EXCLUDED_ZONES:
         fail('range')
     try:
         root = Path(root).resolve(strict=True)
         target = (root / value).resolve(strict=True)
-        if not target.is_relative_to(root) or not target.is_file():
+        parts = target.relative_to(root).parts
+        if not parts or parts[0] in EXCLUDED_ZONES or not target.is_file():
             fail('range')
         with target.open('rb') as stream:
             if stream.read(4) != b'TZif':
@@ -135,16 +144,20 @@ def receive(conn, timeout=TIMEOUT):
 
 
 def authorized(conn):
-    raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('iII'))
-    _, uid, gid = struct.unpack('iII', raw)
-    user = pwd.getpwnam('andriy')
-    group = grp.getgrnam('sklo-time')
-    return (uid == user.pw_uid and gid in (user.pw_gid, group.gr_gid)
-            and (user.pw_gid == group.gr_gid or user.pw_name in group.gr_mem))
+    try:
+        raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('iII'))
+        _, uid, gid = struct.unpack('iII', raw)
+        user = pwd.getpwnam('andriy')
+        group = grp.getgrnam('sklo-time').gr_gid
+        return (user.pw_uid != 0 and uid == user.pw_uid and gid in (user.pw_gid, group)
+                and group in os.getgrouplist(user.pw_name, user.pw_gid))
+    except (OSError, KeyError):
+        fail('peer')
 
 
-def safe_read(path, owner, limit, private=False):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+def safe_read(path, owner, limit, private=False, directory=None):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    fd = os.open(path, flags, dir_fd=directory)
     with os.fdopen(fd, 'rb') as stream:
         info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner
@@ -160,43 +173,61 @@ class Store:
     def __init__(self, path=STATE, owner=0):
         self.path, self.owner = Path(path), owner
 
-    def lock(self, wait=0):
-        parent = self.path.parent.lstat()
-        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != self.owner or parent.st_mode & 0o022:
-            fail('io')
-        info = self.path.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != self.owner or stat.S_IMODE(info.st_mode) != 0o700:
-            fail('io')
-        fd = os.open(self.path / 'lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW |
-                     os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    @contextmanager
+    def directory(self):
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        parent = os.open(self.path.parent, flags)
+        try:
+            info = os.fstat(parent)
+            if info.st_uid != self.owner or info.st_mode & 0o022:
+                fail('io')
+            directory = os.open(self.path.name, flags, dir_fd=parent)
+            try:
+                info = os.fstat(directory)
+                if info.st_uid != self.owner or stat.S_IMODE(info.st_mode) != 0o700:
+                    fail('io')
+                yield directory
+            finally:
+                os.close(directory)
+        finally:
+            os.close(parent)
+
+    @contextmanager
+    def lock(self, directory, wait=0, shared=False):
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        fd = os.open('lock', flags, 0o600, dir_fd=directory)
         try:
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != self.owner or
                     info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
                 fail('io')
             deadline = time.monotonic() + wait
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
             while True:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         fail('busy')
                     time.sleep(min(0.05, remaining))
-            return os.fdopen(fd, 'rb')
-        except BaseException:
+            yield
+        finally:
             os.close(fd)
-            raise
 
-    def load(self):
+    def load(self, directory):
         try:
-            data = safe_read(self.path / 'state.json', self.owner, MAX_LINE, private=True)
+            data = safe_read('state.json', self.owner, MAX_LINE, private=True, directory=directory)
         except FileNotFoundError:
-            return {'alarms': None, 'location_zone': None}
+            return {'alarms': None, 'location_zone': None, 'rtc_target': None}
         try:
             obj = parse(data)
-            shape(obj, ('alarms', 'location_zone'))
+            if type(obj) is dict:
+                obj.setdefault('rtc_target', None)  # state written by the original helper
+            shape(obj, ('alarms', 'location_zone', 'rtc_target'))
+            if obj['rtc_target'] is not None:
+                timestamp(obj['rtc_target'])
             if obj['alarms'] is not None:
                 obj['alarms'] = alarms(obj['alarms'])
             loc = obj['location_zone']
@@ -209,23 +240,23 @@ class Store:
         except Error:
             fail('io')
 
-    def save(self, obj):
-        fd, name = tempfile.mkstemp(prefix='.state-', dir=self.path)
+    def save(self, directory, obj):
+        name = '.state-' + secrets.token_hex(16)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open(name, flags, 0o600, dir_fd=directory)
         try:
             with os.fdopen(fd, 'wb') as stream:
                 os.fchmod(stream.fileno(), 0o600)
                 stream.write(encode(obj))
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(name, self.path / 'state.json')
-            directory = os.open(self.path, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            os.replace(name, 'state.json', src_dir_fd=directory, dst_dir_fd=directory)
+            os.fsync(directory)
         finally:
-            if os.path.exists(name):
-                os.unlink(name)
+            try:
+                os.unlink(name, dir_fd=directory)
+            except FileNotFoundError:
+                pass
 
 
 class Clock:
@@ -274,60 +305,155 @@ class Wake:
         except OSError:
             fail('rtc')
 
-    def arm(self, utc):
-        current = self.read()
+    def now(self):
+        try:
+            with self.path.with_name('since_epoch').open(encoding='ascii') as stream:
+                return timestamp(int(stream.read(64)))
+        except (OSError, ValueError, Error):
+            fail('rtc')
+
+    def arm(self, utc, current, overwrite=False):
+        if self.read() != current:
+            fail('rtc_conflict')
         if current == utc:
             return
-        self.write(0)
-        if utc is not None:
-            self.write(utc)
-        if self.read() != utc:
+        if utc is not None and utc <= self.now():
             fail('rtc')
+        if overwrite:
+            print('time rtc overwrite', file=sys.stderr)
+        self.write(0)
+        try:
+            if utc is not None:
+                self.write(utc)
+            if self.read() != utc:
+                fail('rtc')
+        except Error:
+            # Recover our previous slot only if it is still usable and empty.
+            if current is not None:
+                try:
+                    if self.read() is None and current > self.now():
+                        self.write(current)
+                        if self.read() != current:
+                            fail('rtc')
+                except Error:
+                    print('time rtc restore failed', file=sys.stderr)
+            raise
+
+
+def notify_deadline():
+    try:
+        fd = os.open(DEADLINE, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+                fail('io')
+            os.write(fd, b'1')
+        finally:
+            os.close(fd)
+    except BlockingIOError:
+        pass  # The FIFO already contains a notification.
+    except (OSError, Error):
+        print('time deadline notify failed', file=sys.stderr)
 
 
 class Helper:
     def __init__(self, store=None, clock=None, wake=None, now=time.time,
-                 zones='/usr/share/zoneinfo', location='/etc/geolocation', adjtime='/etc/adjtime'):
+                 zones='/usr/share/zoneinfo', location='/etc/geolocation', adjtime='/etc/adjtime',
+                 notify=notify_deadline):
         self.store = store if store is not None else Store()
         self.clock = clock if clock is not None else Clock()
         self.wake = wake if wake is not None else Wake()
         self.now, self.zones, self.location, self.adjtime = now, zones, location, Path(adjtime)
+        self.notify = notify
 
     def location_hash(self):
         try:
             data = safe_read(self.location, self.store.owner, 4096)
-            values = [float(x) for x in data.decode('ascii').splitlines()]
-            if (len(values) != 4 or any(not math.isfinite(x) or not lo <= x <= hi
-                    for x, (lo, hi) in zip(values, ((-90,90),(-180,180),(-500,9000),(1,100000))))):
+            lines = [line.partition('#')[0].strip() for line in data.decode('utf-8').splitlines()]
+            lines = [line for line in lines if line]
+            if len(lines) != 4 or any(not LOCATION_NUMBER.fullmatch(line) for line in lines):
+                return None
+            values = [float(line) for line in lines]
+            if any(not math.isfinite(value) or not low <= value <= high
+                   for value, (low, high) in zip(values, LOCATION_LIMITS)):
                 return None
             return hashlib.sha256(data).hexdigest()
         except (OSError, Error, ValueError, UnicodeError):
             return None
 
-    def reconcile(self, state, new=False):
-        if state['alarms'] is None:
+    def reconcile(self, directory, state, requested=None, notify=True):
+        pending = state['alarms'] if requested is None else requested
+        if pending is None:
             return None  # not yet an RTC owner
-        # timedated defaults to UTC when adjtime does not exist. No D-Bus on sleep path.
+        # timedated uses local RTC only when the third line is LOCAL.
         try:
-            with self.adjtime.open(encoding='ascii') as stream:
-                rtc_mode = stream.read(4096).splitlines()
+            with self.adjtime.open('rb') as stream:
+                stream.readline()
+                stream.readline()
+                rtc_mode = stream.readline().removesuffix(b'\n')
         except FileNotFoundError:
-            rtc_mode = ['', '', 'UTC']
-        if len(rtc_mode) < 3 or rtc_mode[2].strip() != 'UTC':
+            rtc_mode = b''
+        if rtc_mode == b'LOCAL':
             fail('rtc_mode')
-        if not state['alarms']:
-            self.wake.arm(None)
-            return None
-        now = timestamp(int(self.now()))
-        if new and state['alarms'][0]['utc'] <= now:
-            fail('rtc')  # never acknowledge a new alarm already missed during the request
-        future = [a for a in state['alarms'] if a['utc'] > now]
-        if future != state['alarms']:
-            state['alarms'] = future
-            self.store.save(state)
-        target = future[0]['utc'] if future else None
-        self.wake.arm(target)
+
+        current = self.wake.read()
+        if state['alarms'] is None and current is not None:
+            fail('rtc_conflict')
+        target = None
+        future = []
+        if pending:
+            now = timestamp(int(self.now()))
+            future = [alarm for alarm in pending if alarm['utc'] > now]
+            if future:
+                rtc_now = self.wake.now()
+                next_utc = next((alarm['utc'] for alarm in future if alarm['utc'] > rtc_now), None)
+                if next_utc is None or (requested is not None and next_utc != pending[0]['utc']):
+                    fail('rtc')
+                target = min(next_utc, now + RTC_HORIZON, rtc_now + RTC_HORIZON)
+                if target <= max(now, rtc_now):
+                    fail('rtc')
+            elif requested is not None:
+                fail('rtc')
+
+        overwrite = current is not None and current != state['rtc_target']
+        self.wake.arm(target, current, overwrite)
+        updated = dict(state, alarms=future, rtc_target=target)
+        if updated != state:
+            try:
+                self.store.save(directory, updated)
+            except OSError:
+                self.restore_after_save_error(directory, state, target, current)
+                raise
+        if notify:
+            self.notify()
         return target
+
+    def restore_after_save_error(self, directory, state, target, previous):
+        try:
+            if self.store.load(directory) != state:
+                # The rename may have completed before directory fsync failed.
+                self.notify()
+            elif previous != target:
+                if previous is not None and previous <= self.wake.now():
+                    previous = None
+                self.wake.arm(previous, target)
+        except (Error, OSError):
+            print('time rtc restore failed', file=sys.stderr)
+
+    def status(self):
+        values = self.clock.status()
+        loc = self.location_hash()
+        with self.store.directory() as directory, self.store.lock(directory, shared=True):
+            state = self.store.load(directory)
+            now = int(self.now())
+            actual = self.wake.read()
+        saved = state['location_zone']
+        next_utc = next((a['utc'] for a in state['alarms'] or [] if a['utc'] > now), None)
+        return {'ntp': values['NTP'] == 'yes', 'synchronized': values['NTPSynchronized'] == 'yes',
+                'timezone': values['Timezone'], 'utc': now, 'rtc_utc': values['LocalRTC'] == 'no',
+                'timezone_mode': 'location' if saved else 'manual', 'location_sha256': loc,
+                'location_current': bool(saved and loc == saved['sha256'] and values['Timezone'] == saved['zone']),
+                'next_wake_utc': next_utc, 'rtc_wake_utc': actual,
+                'alarms': state['alarms'] or [], 'rtc_managed': state['alarms'] is not None}
 
     def execute(self, obj):
         if type(obj) is not dict or type(obj.get('op')) is not str:
@@ -339,20 +465,10 @@ class Helper:
         if op not in keys:
             fail('json')
         shape(obj, ('op', *keys[op]))
-        with self.store.lock():
-            state = self.store.load()
-            if op == 'status':
-                values = self.clock.status()
-                now = int(self.now())
-                loc = self.location_hash()
-                saved = state['location_zone']
-                next_utc = min((a['utc'] for a in state['alarms'] or [] if a['utc'] > now), default=None)
-                return {'ntp': values['NTP'] == 'yes', 'synchronized': values['NTPSynchronized'] == 'yes',
-                        'timezone': values['Timezone'], 'utc': now, 'rtc_utc': values['LocalRTC'] == 'no',
-                        'timezone_mode': 'location' if saved else 'manual', 'location_sha256': loc,
-                        'location_current': bool(saved and loc == saved['sha256'] and values['Timezone'] == saved['zone']),
-                        'next_wake_utc': next_utc, 'rtc_wake_utc': self.wake.read(),
-                        'alarms': state['alarms'] or [], 'rtc_managed': state['alarms'] is not None}
+        if op == 'status':
+            return self.status()
+        with self.store.directory() as directory, self.store.lock(directory):
+            state = self.store.load(directory)
             if op == 'ntp':
                 if type(obj['enabled']) is not bool:
                     fail('range')
@@ -375,25 +491,53 @@ class Helper:
                     loc = {'zone': name, 'sha256': digest}
                 self.clock.call('set-timezone', name)
                 state['location_zone'] = loc
-                self.store.save(state)
+                self.store.save(directory, state)
             else:
-                previous = state['alarms']
                 requested = alarms(obj['alarms']) if op == 'alarms-set' else []
-                # Refuse local RTC or an existing unowned alarm before claiming it.
-                if previous is None and self.wake.read() is not None:
-                    fail('rtc_conflict')
                 if self.clock.status()['LocalRTC'] != 'no':
                     fail('rtc_mode')
-                state['alarms'] = alarms(requested, timestamp(int(self.now()))) if requested else []
-                self.store.save(state)
-                self.reconcile(state, new=True)
+                if requested:
+                    requested = alarms(requested, timestamp(int(self.now())))
+                self.reconcile(directory, state, requested)
                 return None
-            self.reconcile(state)
+            self.reconcile(directory, state)
             return None
 
-    def refresh(self, wait=12):
-        with self.store.lock(wait):
-            return self.reconcile(self.store.load())
+    def refresh(self, wait=12, notify=True):
+        with self.store.directory() as directory, self.store.lock(directory, wait):
+            return self.reconcile(directory, self.store.load(directory), notify=notify)
+
+    def deadline(self):
+        with self.store.directory() as directory, self.store.lock(directory, wait=12, shared=True):
+            state = self.store.load(directory)
+        if state['alarms']:
+            utc = state['alarms'][0]['utc']
+            if state['rtc_target'] is not None:
+                utc = min(utc, state['rtc_target'])
+            return utc + DEADLINE_DELAY
+
+    def watch_deadline(self, source):
+        if not stat.S_ISFIFO(os.fstat(source).st_mode):
+            fail('io')
+        timer = os.timerfd_create(time.CLOCK_REALTIME)
+        try:
+            ready = [source]
+            while True:
+                if source in ready:
+                    try:
+                        os.read(source, 4096)
+                    except BlockingIOError:
+                        pass
+                else:
+                    os.read(timer, 8)
+                    self.refresh(notify=False)
+                deadline = self.deadline()
+                if deadline is None:
+                    return
+                os.timerfd_settime(timer, flags=os.TFD_TIMER_ABSTIME, initial=deadline)
+                ready, _, _ = select.select([source, timer], [], [])
+        finally:
+            os.close(timer)
 
 
 def serve(conn, helper=None, check=authorized, log=lambda s: print(s, file=sys.stderr), timeout=TIMEOUT):
@@ -419,9 +563,13 @@ def serve(conn, helper=None, check=authorized, log=lambda s: print(s, file=sys.s
 def main():
     if os.geteuid() != 0:
         return 1
-    if sys.argv[1:] == ['--reconcile']:
+    if sys.argv[1:] in (['--reconcile'], ['--deadline']):
         try:
-            Helper().refresh()
+            helper = Helper()
+            if sys.argv[1] == '--reconcile':
+                helper.refresh()
+            else:
+                helper.watch_deadline(3)  # sole systemd activation descriptor
             return 0
         except Error as error:
             print('time reconcile error=' + error.args[0], file=sys.stderr)

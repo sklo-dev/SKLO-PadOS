@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS wait for the next RTC deadline
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -IB /usr/local/sbin/sklo-time-helper --deadline
+NonBlocking=yes
+User=root
+Group=root
+UMask=0077
+StateDirectory=sklo/time
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ReadWritePaths=-/sys/class/rtc/rtc0/wakealarm
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=none
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @keyring @ipc @setuid
+MemoryMax=64M
+TimeoutStopSec=5
+StandardOutput=null
+StandardError=journal

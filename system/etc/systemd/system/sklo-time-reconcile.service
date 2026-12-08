@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 [Unit]
 Description=SKLO Pad OS RTC alarm reconciliation
+After=sklo-time-deadline.socket
 
 [Service]
 Type=oneshot
@@ -14,8 +15,7 @@ StateDirectoryMode=0700
 NoNewPrivileges=yes
 PrivateNetwork=yes
 ProtectSystem=strict
-# Only RTC alarm is writable in sysfs; timedated changes time over D-Bus.
-ReadWritePaths=/sys/class/rtc/rtc0/wakealarm
+ReadWritePaths=-/sys/class/rtc/rtc0/wakealarm -/run/sklo-time-deadline
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -29,11 +29,10 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=none
 CapabilityBoundingSet=
 SystemCallFilter=@system-service
 SystemCallFilter=~@resources @keyring @ipc @setuid
-SystemCallFilter=pipe pipe2
 MemoryMax=64M
 TimeoutStopSec=15
 StandardOutput=null
