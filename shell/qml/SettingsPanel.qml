@@ -220,6 +220,7 @@ FocusScope {
             VolumeSlider {
                 x: 16; y: 16; width: parent.width-32
                 theme: panel.theme; typeface: panel.typeface; level: panel.controller ? panel.controller.volume : -1
+                muted: !!panel.controller && panel.controller.audioEnabled && panel.controller.muted
                 enabled: !!panel.controller && !panel.busy
                 onCommitted: function(value) { panel.controller.setVolume(value) }
             }
@@ -249,9 +250,10 @@ FocusScope {
                         model: panel.controller.audioOutputs
                         delegate: SettingButton {
                             required property var modelData
-                            width: ListView.view.width; height: 60
+                            width: ListView.view ? ListView.view.width : 0; height: 60
                             theme: panel.theme; typeface: panel.typeface
                             label: (panel.controller.audioActive === modelData.name ? "✓  " : "") + modelData.label
+                            elide: Text.ElideRight
                             onClicked: panel.controller.setOutput(modelData.name)
                             Accessible.role: Accessible.RadioButton
                             Accessible.checked: panel.controller.audioActive === modelData.name

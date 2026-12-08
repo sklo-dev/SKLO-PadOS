@@ -71,8 +71,9 @@ FocusScope {
             x: 24; y: 176; width: 672; height: 88
             sourceComponent: VolumeSlider {
                 theme: shade.theme; typeface: shade.typeface
-                level: shade.controller.volume
-                enabled: !shade.controller.busy
+                level: shade.controller ? shade.controller.volume : -1
+                muted: !!shade.controller && shade.controller.muted
+                enabled: !!shade.controller && !shade.controller.busy && !shade.controller.dialog.source
                 onCommitted: function(value) { shade.controller.setVolume(value) }
             }
         }

@@ -52,6 +52,7 @@ class SettingsModel(QObject):
     _busChanged=Signal(str)
     _menu_done=Signal(object)
     desktopChanged=Signal()
+    audioOutputsChanged=Signal()
     menuWorkspaceRequested=Signal(bool)
     saveIconsRequested=Signal(dict)
     saveGesturesRequested=Signal(dict)
@@ -61,9 +62,10 @@ class SettingsModel(QObject):
         super().__init__(parent)
         self.fixture=fixture
         self.read_volume=read_volume
-        self._audio_enabled = (os.environ.get('SKLO_AUDIO_PIPEWIRE') == '1' or fixture) if audio_enabled is None else audio_enabled
+        self._audio_enabled = os.environ.get('SKLO_AUDIO_PIPEWIRE') == '1' if audio_enabled is None else audio_enabled
         self._audio_send = audio_send
         self._audio = unavailable()
+        self._audio_request_error = ''
         if fixture and self._audio_enabled:
             self._audio = dict(volume=11, muted=False, outputs=[dict(name=SPEAKER,label='Динаміки',kind='speaker')], active=SPEAKER, error='')
         self._volume=11 if fixture else -1
@@ -88,6 +90,11 @@ class SettingsModel(QObject):
         self._popup_timer.setSingleShot(True)
         self._popup_timer.setInterval(1500)
         self._popup_timer.timeout.connect(self._hide_popup)
+        self._audio_error_timer = QTimer(self)
+        self._audio_error_timer.setSingleShot(True)
+        self._audio_error_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._audio_error_timer.setInterval(3000)
+        self._audio_error_timer.timeout.connect(self._clear_audio_request_error)
         self._menu_timer=QTimer(self)
         self._menu_timer.setSingleShot(True)
         self._menu_timer.setInterval(20000)
@@ -155,29 +162,38 @@ class SettingsModel(QObject):
     def audioEnabled(self):return self._audio_enabled
     @Property(bool,notify=desktopChanged)
     def muted(self):return self._audio['muted'] if self._audio_enabled else self._volume==0
-    @Property('QVariantList',notify=desktopChanged)
+    @Property('QVariantList',notify=audioOutputsChanged)
     def audioOutputs(self):return self._audio['outputs']
     @Property(str,notify=desktopChanged)
     def audioActive(self):return self._audio['active']
     @Property(str,notify=desktopChanged)
-    def audioError(self):return self._audio['error'] if self._audio_enabled else ''
+    def audioError(self):return (self._audio_request_error or self._audio['error']) if self._audio_enabled else ''
 
     def _audio_sample(self,state,external=True):
+        external = external and not state.get('ui')
+        state = {key: state[key] for key in self._audio}
         old = self._audio
+        if old == state:return
         self._audio = state
-        if old['muted'] != state['muted'] and external and old['volume'] >= 0 and state['volume'] >= 0:
-            if not self._popup:self._popup_start_volume=self._volume
-            self._popup=True
-            self._popup_timer.start()
-        self._volume_sample(state['volume'],external)
-        if old != state:self.desktopChanged.emit()
+        self._volume = state['volume']
+        if (external and old['volume'] >= 0 and self._volume >= 0 and
+                (old['volume'] != self._volume or old['muted'] != state['muted'])):
+            self._show_popup(old['volume'])
+        if old['outputs'] != state['outputs']:
+            self.audioOutputsChanged.emit()
+        self.desktopChanged.emit()
 
     def _audio_request(self,kind,value):
         try:
             self._audio_send(kind,value)
         except AudioError as error:
-            self._audio={**self._audio,'error':str(error)}
+            self._audio_request_error = str(error)
+            self._audio_error_timer.start()
             self.desktopChanged.emit()
+
+    def _clear_audio_request_error(self):
+        self._audio_request_error = ''
+        self.desktopChanged.emit()
 
     @Slot(bool)
     def setMute(self,enabled):
@@ -219,14 +235,17 @@ class SettingsModel(QObject):
         self._popup=False
         self.desktopChanged.emit()
 
+    def _show_popup(self,old):
+        if not self._popup:
+            self._popup_start_volume=old
+        self._popup=True
+        self._popup_timer.start()
+
     def _volume_sample(self,value,external=True):
         if value==self._volume:return
         old,self._volume=self._volume,value
         if external and not self._volume_job and old>=0 and value>=0:
-            if not self._popup:
-                self._popup_start_volume=old
-            self._popup=True
-            self._popup_timer.start()
+            self._show_popup(old)
         self.desktopChanged.emit()
 
     @Slot(dict)
@@ -300,7 +319,9 @@ class SettingsModel(QObject):
         if self._closed or self.busy or type(level) is not int or not 0<=level<=16:return
         if self._audio_enabled:
             if self._volume < 0:return
-            if self.fixture:self._audio_sample({**self._audio,'volume':level},False)
+            if self.fixture:
+                self._audio_sample({**self._audio, 'volume': level,
+                                    'muted': self.muted if level == 0 else False}, False)
             else:self._audio_request('volume',level)
             return
         if self.fixture:
@@ -706,6 +727,7 @@ class SettingsModel(QObject):
         self._debounce.stop()
         self._timer.stop()
         self._popup_timer.stop()
+        self._audio_error_timer.stop()
         self._menu_timer.stop()
         self._menu_watchdog.stop()
         self._pending_refresh=None

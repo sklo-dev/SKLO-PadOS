@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import importlib.machinery
 import importlib.util
+import json
 import os
+from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -592,7 +594,7 @@ class DiscoveryTests(unittest.TestCase):
 
 class MainLoopTests(unittest.TestCase):
     def run_loop(self, frames, real_inputs=False, discovery=None, open_failure=None, grab_failure=None,
-                 config_override=None, wake_at=None, snapshot_failure=None):
+                 config_override=None, wake_at=None, snapshot_failure=None, volume_events=None):
         """Frames: (time, events, charger, slept[, snapshot contact]).
 
         Events are (key, value) or (fd, type, code, value). Real Inputs and
@@ -693,7 +695,11 @@ class MainLoopTests(unittest.TestCase):
                 return
             raise FileNotFoundError(path)
 
+        real_lstat = os.lstat
+
         def lstat(path):
+            if volume_events is not None and path == volume_events.directory:
+                return real_lstat(path)
             if path == '/run/sklo-powerkey':
                 return os.stat_result((stat.S_IFDIR | 0o755,) + (0,) * 9)
             self.assertEqual(path, '/run/sklo-powerkey/wake')
@@ -708,6 +714,9 @@ class MainLoopTests(unittest.TestCase):
             return False
         config = config_override or SimpleNamespace(values=dict(DEFAULTS), reload=lambda now: None)
         with ExitStack() as stack:
+            if volume_events is not None:
+                stack.enter_context(patch.dict(os.environ, SKLO_AUDIO_PIPEWIRE='1'))
+                stack.enter_context(patch.object(powerkey, '_volume_events', volume_events))
             for name, value in (
                 ('Inputs', lambda now: inputs), ('Screen', lambda inputs: screen),
                 ('Menu', lambda: menu), ('PowerConfig', lambda **kwargs: config),
@@ -929,6 +938,36 @@ class MainLoopTests(unittest.TestCase):
                     (121.2, [(key, 2)], '0', 0), (121.3, [(key, 0)], '0', 0),
                 ])
                 self.assertEqual(history, [('off', 120), ('wake', 121)])
+
+    def test_pipewire_volume_keys_only_publish_when_screen_is_on_and_menu_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            directory.chmod(0o755)
+            seq = iter((1, 2))
+            events = powerkey.VolumeEvents(directory, lambda: next(seq), os.getuid())
+            journal = directory/'events.json'
+            for key, direction in ((114, 1), (115, -1)):
+                with self.subTest(key=key):
+                    history, _ = self.run_loop([
+                        (120, [], '0', 0), (121, [(key, 1)], '0', 0),
+                        (121.2, [(key, 2)], '0', 0), (121.3, [(key, 0)], '0', 0),
+                    ], volume_events=events)
+                    self.assertEqual(history, [('off', 120), ('wake', 121)])
+                    self.assertFalse(journal.exists())
+                    history, _ = self.run_loop([
+                        (1, [(116, 1)], '0', 0), (2.5, [(116, 0)], '0', 0),
+                        (3, [(key, 1)], '0', 0),
+                    ], volume_events=events)
+                    self.assertEqual(history, [('menu', 2.5), ('move', direction)])
+                    self.assertFalse(journal.exists())
+
+            history, _ = self.run_loop([
+                (1, [(115, 1)], '0', 0), (2, [(114, 1)], '0', 0),
+            ], volume_events=events)
+            self.assertEqual(history, [])  # legacy vol_set was never called
+            self.assertEqual(json.loads(journal.read_text()), [
+                {'seq': 1, 'op': 'up'}, {'seq': 2, 'op': 'down'},
+            ])
 
     def test_long_release_at_threshold_opens_menu(self):
         history, _ = self.run_loop([

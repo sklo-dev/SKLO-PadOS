@@ -6,6 +6,7 @@ Item {
     required property var theme
     required property string typeface
     property int level: -1
+    property bool muted: false
     property int preview: 0
     readonly property int shownLevel: hit.pressed ? preview : Math.max(0,level)
     signal committed(int value)
@@ -47,13 +48,13 @@ Item {
             onPositionChanged: function(m) { if(pressed)control.preview=levelAt(m.x) }
             onReleased: function(m) {
                 const value=levelAt(m.x)
-                if(value!==control.level)control.committed(value)
+                if(value!==control.level || (control.muted && value>0))control.committed(value)
             }
         }
         Keys.onPressed: function(e) {
             if(e.key===Qt.Key_Left || e.key===Qt.Key_Right) {
                 const value=Math.max(0,Math.min(16,control.level+(e.key===Qt.Key_Right?1:-1)))
-                if(value!==control.level)control.committed(value)
+                if(value!==control.level || (control.muted && value>0))control.committed(value)
                 e.accepted=true
             }
         }

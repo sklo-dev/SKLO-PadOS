@@ -5,6 +5,7 @@ from pathlib import Path
 import socket
 import tempfile
 import unittest
+from unittest.mock import patch
 from audio_backend import (AudioController, AudioError, SPEAKER, CONTROL, command,
                            decode_request, graph, parse_volume, read_keys, read_state,
                            send, unavailable, write_state)
@@ -28,19 +29,20 @@ class Fake:
         self.volumes = {SPEAKER:[.5,False], USB:[.25,False], BT:[.75,True]}
         self.calls = []
 
-    def __call__(self,*args):
+    def __call__(self,*args, timeout=None):
         self.calls.append(args)
         if args == ('pw-dump',):
             return json.dumps(make_graph(self.names, self.active))
+        if args[1] == 'set-volume':
+            assert args[2:4] == ('--limit', '1.0')
+            self.volumes[self.names[int(args[4])-30]][0] = float(args[5])
+            return ''
         name = self.names[int(args[2])-30]
         if args[1] == 'set-default':
             self.active = name
         elif args[1] == 'get-volume':
             level, muted = self.volumes[name]
             return f'Volume: {level:.2f}' + (' [MUTED]' if muted else '') + '\n'
-        elif args[1] == 'set-volume':
-            assert args[4:] == ('--limit','1.0')
-            self.volumes[name][0] = float(args[3])
         elif args[1] == 'set-mute':
             self.volumes[name][1] = args[3] == '1'
         else:
@@ -58,12 +60,17 @@ class AudioTests(unittest.TestCase):
             self.model.apply(command('volume',level))
             self.assertEqual(self.model.sample()['volume'],level)
         self.model.apply(command('mute',True))
+        self.model.apply(command('volume', 0))
+        self.assertTrue(self.model.sample()['muted'])
+        self.model.apply(command('volume', 7))
+        self.assertFalse(self.model.sample()['muted'])
+        self.model.apply(command('mute', True))
         state = self.model.sample()
         self.assertTrue(state['muted'])
-        self.assertEqual(state['volume'],16)
+        self.assertEqual(state['volume'],7)
         self.model.apply(command('up'))
         self.assertFalse(self.model.sample()['muted'])
-        self.assertEqual(self.model.sample()['volume'],16)
+        self.assertEqual(self.model.sample()['volume'],8)
         self.model.apply(command('volume',0))
         self.model.apply(command('down'))
         self.assertEqual(self.model.sample()['volume'],0)
@@ -104,6 +111,64 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(graph(data)[1],SPEAKER)
         data[0]['metadata'][0]['value'] = json.dumps({'name':SPEAKER})
         self.assertEqual(graph(data)[1],SPEAKER)
+
+    def test_graph_null_props_and_non_ascii_device_id(self):
+        data = make_graph([SPEAKER], SPEAKER)
+        data[0]['info'] = {'props': data[0]['props']}
+        data[0]['props'] = None
+        data += [dict(id=1, type='PipeWire:Interface:Device', info={'props': None}),
+                 dict(id=31, type='PipeWire:Interface:Node', info={'props': None})]
+        data[1]['info']['props']['device.id'] = '²'
+        self.assertEqual(graph(data)[1], SPEAKER)
+
+    def test_non_utf8_output_is_replaced(self):
+        with patch('audio_backend.subprocess.run') as run:
+            run.return_value.stdout = b'usb\xff'
+            self.assertEqual(AudioController._run('pw-dump'), 'usb\ufffd')
+            self.assertNotIn('stderr', run.call_args.kwargs)
+
+    def test_batches_keys_once_and_preserves_clamping_order(self):
+        self.fake.volumes[SPEAKER] = [1, True]
+        self.model.apply_keys([command('up'), command('up'), command('down')])
+        self.assertEqual(self.model.sample()['volume'], 15)
+        self.assertFalse(self.model.sample()['muted'])
+        self.assertEqual([cmd[1] for cmd in self.fake.calls if cmd[0] == 'wpctl'].count('set-volume'), 1)
+
+    def test_set_default_waits_for_actual_route(self):
+        for succeeds in (True, False):
+            with self.subTest(succeeds=succeeds):
+                fake = Fake()
+                fake.names.append(USB)
+                now = 0
+                requested = []
+                timeouts = []
+
+                def sleep(delay):
+                    nonlocal now
+                    now += delay
+
+                def run(*args, timeout=None):
+                    if args[1:2] == ('set-default',):
+                        requested.append(args)
+                        return ''
+                    if timeout is not None:
+                        timeouts.append(timeout)
+                    if succeeds and requested and now >= .15:
+                        fake.active = USB
+                    return fake(*args)
+
+                controller = AudioController(run, clock=lambda: now, sleep=sleep)
+                if succeeds:
+                    self.assertEqual(controller.apply(command('output', USB))['active'], USB)
+                    self.assertGreaterEqual(now, .15)
+                else:
+                    with self.assertRaisesRegex(AudioError, 'Вихід ще не готовий'):
+                        controller.apply(command('output', USB))
+                    self.assertEqual(now, 1)
+                    self.assertEqual(controller.sample()['active'], SPEAKER)
+                self.assertEqual(len(requested), 1)
+                self.assertTrue(timeouts)
+                self.assertTrue(all(0 < timeout <= 1 for timeout in timeouts))
 
     def test_commands_validation(self):
         for op,value in [('volume',True),('volume',17),('mute',1),('output','--bad option'),('up',2)]:

@@ -179,6 +179,7 @@ def parser():
                      help="початкова сторінка лише для офлайн-знімка Налаштувань")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
     cli.add_argument("--fake-root", type=Path, help="корінь підроблених sys/proc для проб")
+    cli.add_argument("--preview-pipewire", action="store_true", help="показати стан PipeWire в офлайн-прев’ю")
     group = cli.add_mutually_exclusive_group()
     group.add_argument("--screenshot", type=Path, metavar="PNG",
                        help="рендер 1536×2048 без композитора; завершити")
@@ -254,7 +255,8 @@ def external_settings(config):
     return result
 
 
-def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, settings_page='root'):
+def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, settings_page='root', *,
+           preview_pipewire=False):
     # The standalone screenshot uses an actual native-sized Qt render target,
     # independent of compositor scaling. No image enlargement after capture.
     if screenshot is not None:
@@ -307,7 +309,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     view.setFlags(Qt.WindowType.FramelessWindowHint)
     view.setTitle("SKLO Pad OS")
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
-    settings_model = SettingsModel(view, fixture=not can_launch)
+    settings_model = SettingsModel(view, fixture=not can_launch,
+                                   audio_enabled=None if can_launch else preview_pipewire)
     app.aboutToQuit.connect(settings_model.stop)
     runtime = DesktopRuntime(view) if can_launch else None
     if runtime is not None:
@@ -623,7 +626,12 @@ def main(argv=None):
     if args.settings_page != "root" and (args.screen != "settings" or args.screenshot is None):
         print("Помилка: --settings-page лише для офлайн-знімка Налаштувань", file=sys.stderr)
         return 2
-    return run_qt(config, args.screen, args.screenshot, args.fake_root, args.tone, args.settings_page)
+    if args.preview_pipewire and args.screenshot is None and args.fake_root is None:
+        print("Помилка: --preview-pipewire потребує --screenshot або --fake-root", file=sys.stderr)
+        return 2
+    options = {"preview_pipewire": True} if args.preview_pipewire else {}
+    return run_qt(config, args.screen, args.screenshot, args.fake_root, args.tone, args.settings_page,
+                  **options)
 
 
 if __name__ == "__main__":

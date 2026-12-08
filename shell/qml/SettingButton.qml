@@ -10,6 +10,7 @@ Rectangle {
     property bool filled: false
     property alias metric: caption.metric
     property alias textColor: caption.color
+    property alias elide: caption.elide
     readonly property alias pressed: hit.pressed
     signal clicked()
     width: Math.max(44,caption.implicitWidth+24)

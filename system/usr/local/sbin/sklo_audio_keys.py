@@ -25,13 +25,16 @@ class VolumeEvents:
         seq = self.clock()
         if self.events and seq <= self.events[-1]['seq']:
             raise ValueError('non-increasing clock')
-        self.events.append(dict(seq=seq, op=direction))
+        event = dict(seq=seq, op=direction)
+        pending = [*self.events, event][-self.events.maxlen:]
         fd, tmp = tempfile.mkstemp(prefix='.events-', dir=self.directory)
         try:
             with os.fdopen(fd, 'w', encoding='ascii') as stream:
                 os.fchmod(stream.fileno(), 0o644)
-                json.dump(list(self.events), stream, separators=(',',':'))
+                json.dump(pending, stream, separators=(',',':'))
             os.replace(tmp, self.directory/'events.json')
+            tmp = None
+            self.events.append(event)
         finally:
-            if os.path.exists(tmp):
+            if tmp is not None:
                 os.unlink(tmp)

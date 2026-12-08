@@ -236,6 +236,17 @@ class ConfigTests(unittest.TestCase):
             parser().parse_args(["--config", str(config), "--settings-page", "invalid"])
         self.assertEqual(result.exception.code, 2)
 
+    def test_pipewire_preview_is_opt_in_for_offline_modes(self):
+        config = SHELL / "config/shell.example.json"
+        with tempfile.TemporaryDirectory() as tmp, patch("main.run_qt", return_value=0) as run:
+            args = ["--config", str(config), "--preview-pipewire"]
+            with patch("sys.stderr"):
+                self.assertEqual(main(args), 2)
+            run.assert_not_called()
+            for mode in (["--screenshot", str(Path(tmp)/"preview.png")], ["--fake-root", tmp]):
+                self.assertEqual(main(args + mode), 0)
+                self.assertEqual(run.call_args.kwargs, {"preview_pipewire": True})
+
 
 if __name__ == "__main__":
     unittest.main()
