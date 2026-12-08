@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS RTC alarm refresh
+
+[Timer]
+OnActiveSec=1s
+OnUnitInactiveSec=15s
+OnClockChange=yes
+AccuracySec=1s
+WakeSystem=no
+Unit=sklo-time-reconcile.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS time request socket
+
+[Socket]
+ListenStream=/run/sklo-time.sock
+Accept=yes
+Backlog=8
+TriggerLimitIntervalSec=0
+TriggerLimitBurst=0
+PollLimitIntervalSec=2s
+PollLimitBurst=8
+SocketMode=0660
+SocketUser=root
+SocketGroup=sklo-time
+RemoveOnStop=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

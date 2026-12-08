@@ -1,0 +1,444 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""One authenticated request, or root-only RTC reconciliation."""
+import fcntl
+import grp
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import pwd
+import re
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+MAX_LINE = 8192
+MAX_ALARMS = 64
+MIN_TIME = 1577836800  # 2020-01-01 UTC
+MAX_TIME = 4102444799  # 2099-12-31 UTC
+HORIZON = 366 * 86400
+TIMEOUT = 4
+STATE = '/var/lib/sklo/time'
+RTC = '/sys/class/rtc/rtc0/wakealarm'
+PROPS = ('NTP', 'NTPSynchronized', 'Timezone', 'LocalRTC')
+ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z')
+ZONE = re.compile(r'[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*\Z')
+DIGEST = re.compile(r'[a-f0-9]{64}\Z')
+
+
+class Error(Exception):
+    pass
+
+
+def fail(code):
+    raise Error(code)
+
+
+def pairs(items):
+    out = {}
+    for key, value in items:
+        if key in out:
+            fail('json')
+        out[key] = value
+    return out
+
+
+def parse(data):
+    try:
+        return json.loads(data.decode('utf-8'), object_pairs_hook=pairs,
+                          parse_constant=lambda _: fail('json'))
+    except (ValueError, UnicodeError, RecursionError):
+        fail('json')
+
+
+def encode(obj):
+    return (json.dumps(obj, ensure_ascii=True, allow_nan=False,
+                       separators=(',', ':')) + '\n').encode('ascii')
+
+
+def shape(obj, keys):
+    if type(obj) is not dict or set(obj) != set(keys):
+        fail('json')
+
+
+def timestamp(value):
+    if type(value) is not int or not MIN_TIME <= value <= MAX_TIME:
+        fail('range')
+    return value
+
+
+def alarms(value, now=None):
+    if type(value) is not list or len(value) > MAX_ALARMS:
+        fail('range')
+    ids = set()
+    for item in value:
+        shape(item, ('id', 'utc'))
+        key = item['id']
+        if type(key) is not str or not ID.fullmatch(key) or key in ids:
+            fail('range')
+        ids.add(key)
+        utc = timestamp(item['utc'])
+        if now is not None and not now + 5 <= utc <= now + HORIZON:
+            fail('range')
+    return sorted(value, key=lambda a: (a['utc'], a['id']))
+
+
+def zone(value, root):
+    # Only IANA names, not arbitrary paths, posix/right trees or metadata.
+    if type(value) is not str or len(value) > 128 or value.startswith('-') or not ZONE.fullmatch(value):
+        fail('range')
+    if value.split('/')[0] in ('posix', 'right', 'SystemV', 'localtime', 'posixrules'):
+        fail('range')
+    try:
+        root = Path(root).resolve(strict=True)
+        target = (root / value).resolve(strict=True)
+        if not target.is_relative_to(root) or not target.is_file():
+            fail('range')
+        with target.open('rb') as stream:
+            if stream.read(4) != b'TZif':
+                fail('range')
+    except (OSError, RuntimeError, ValueError):
+        fail('range')
+    return value
+
+
+def receive(conn, timeout=TIMEOUT):
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            fail('timeout')
+        conn.settimeout(remaining)
+        try:
+            part = conn.recv(MAX_LINE + 1 - len(data))
+        except TimeoutError:
+            fail('timeout')
+        if not part:
+            fail('json')
+        data.extend(part)
+        if len(data) > MAX_LINE:
+            fail('size')
+        if b'\n' in data:
+            line, trailing = data.split(b'\n', 1)
+            if trailing:
+                fail('json')
+            return parse(line)
+        if len(data) == MAX_LINE:
+            fail('size')
+
+
+def authorized(conn):
+    raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('iII'))
+    _, uid, gid = struct.unpack('iII', raw)
+    user = pwd.getpwnam('andriy')
+    group = grp.getgrnam('sklo-time')
+    return (uid == user.pw_uid and gid in (user.pw_gid, group.gr_gid)
+            and (user.pw_gid == group.gr_gid or user.pw_name in group.gr_mem))
+
+
+def safe_read(path, owner, limit, private=False):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner
+                or info.st_nlink != 1 or info.st_mode & (0o077 if private else 0o022)):
+            fail('io')
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        fail('io')
+    return data
+
+
+class Store:
+    def __init__(self, path=STATE, owner=0):
+        self.path, self.owner = Path(path), owner
+
+    def lock(self, wait=0):
+        parent = self.path.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != self.owner or parent.st_mode & 0o022:
+            fail('io')
+        info = self.path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != self.owner or stat.S_IMODE(info.st_mode) != 0o700:
+            fail('io')
+        fd = os.open(self.path / 'lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW |
+                     os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != self.owner or
+                    info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+                fail('io')
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        fail('busy')
+                    time.sleep(min(0.05, remaining))
+            return os.fdopen(fd, 'rb')
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def load(self):
+        try:
+            data = safe_read(self.path / 'state.json', self.owner, MAX_LINE, private=True)
+        except FileNotFoundError:
+            return {'alarms': None, 'location_zone': None}
+        try:
+            obj = parse(data)
+            shape(obj, ('alarms', 'location_zone'))
+            if obj['alarms'] is not None:
+                obj['alarms'] = alarms(obj['alarms'])
+            loc = obj['location_zone']
+            if loc is not None:
+                shape(loc, ('zone', 'sha256'))
+                if (type(loc['zone']) is not str or len(loc['zone']) > 128 or not ZONE.fullmatch(loc['zone'])
+                        or type(loc['sha256']) is not str or not DIGEST.fullmatch(loc['sha256'])):
+                    fail('json')
+            return obj
+        except Error:
+            fail('io')
+
+    def save(self, obj):
+        fd, name = tempfile.mkstemp(prefix='.state-', dir=self.path)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(encode(obj))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, self.path / 'state.json')
+            directory = os.open(self.path, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+
+
+class Clock:
+    def __init__(self, executable='/usr/bin/timedatectl'):
+        self.executable = executable
+
+    def call(self, *args):
+        try:
+            result = subprocess.run([self.executable, '--no-ask-password', *args],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=5, check=True,
+                                    env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}, text=True)
+            return result.stdout
+        except subprocess.TimeoutExpired:
+            fail('timeout')
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            fail('command')
+
+    def status(self):
+        result = self.call('show', *(f'--property={p}' for p in PROPS))
+        values = dict(line.split('=', 1) for line in result.splitlines() if '=' in line)
+        if set(values) != set(PROPS) or any(values[p] not in ('yes', 'no') for p in PROPS if p != 'Timezone'):
+            fail('command')
+        return values
+
+
+class Wake:
+    def __init__(self, path=RTC):
+        self.path = Path(path)
+
+    def read(self):
+        try:
+            with self.path.open(encoding='ascii') as stream:
+                value = stream.read(64).strip()
+            if not value or value == '0':
+                return None
+            if not re.fullmatch(r'[0-9]{1,12}', value):
+                fail('rtc')
+            return int(value)
+        except (OSError, UnicodeError):
+            fail('rtc')
+
+    def write(self, value):
+        try:
+            self.path.write_text(str(value) + '\n', encoding='ascii')
+        except OSError:
+            fail('rtc')
+
+    def arm(self, utc):
+        current = self.read()
+        if current == utc:
+            return
+        self.write(0)
+        if utc is not None:
+            self.write(utc)
+        if self.read() != utc:
+            fail('rtc')
+
+
+class Helper:
+    def __init__(self, store=None, clock=None, wake=None, now=time.time,
+                 zones='/usr/share/zoneinfo', location='/etc/geolocation', adjtime='/etc/adjtime'):
+        self.store = store if store is not None else Store()
+        self.clock = clock if clock is not None else Clock()
+        self.wake = wake if wake is not None else Wake()
+        self.now, self.zones, self.location, self.adjtime = now, zones, location, Path(adjtime)
+
+    def location_hash(self):
+        try:
+            data = safe_read(self.location, self.store.owner, 4096)
+            values = [float(x) for x in data.decode('ascii').splitlines()]
+            if (len(values) != 4 or any(not math.isfinite(x) or not lo <= x <= hi
+                    for x, (lo, hi) in zip(values, ((-90,90),(-180,180),(-500,9000),(1,100000))))):
+                return None
+            return hashlib.sha256(data).hexdigest()
+        except (OSError, Error, ValueError, UnicodeError):
+            return None
+
+    def reconcile(self, state, new=False):
+        if state['alarms'] is None:
+            return None  # not yet an RTC owner
+        # timedated defaults to UTC when adjtime does not exist. No D-Bus on sleep path.
+        try:
+            with self.adjtime.open(encoding='ascii') as stream:
+                rtc_mode = stream.read(4096).splitlines()
+        except FileNotFoundError:
+            rtc_mode = ['', '', 'UTC']
+        if len(rtc_mode) < 3 or rtc_mode[2].strip() != 'UTC':
+            fail('rtc_mode')
+        if not state['alarms']:
+            self.wake.arm(None)
+            return None
+        now = timestamp(int(self.now()))
+        if new and state['alarms'][0]['utc'] <= now:
+            fail('rtc')  # never acknowledge a new alarm already missed during the request
+        future = [a for a in state['alarms'] if a['utc'] > now]
+        if future != state['alarms']:
+            state['alarms'] = future
+            self.store.save(state)
+        target = future[0]['utc'] if future else None
+        self.wake.arm(target)
+        return target
+
+    def execute(self, obj):
+        if type(obj) is not dict or type(obj.get('op')) is not str:
+            fail('json')
+        op = obj['op']
+        keys = {'status': (), 'ntp': ('enabled',), 'set-time': ('utc',),
+                'set-timezone': ('zone',), 'timezone-auto': ('zone', 'location_sha256'),
+                'alarms-set': ('alarms',), 'alarms-clear': ()}
+        if op not in keys:
+            fail('json')
+        shape(obj, ('op', *keys[op]))
+        with self.store.lock():
+            state = self.store.load()
+            if op == 'status':
+                values = self.clock.status()
+                now = int(self.now())
+                loc = self.location_hash()
+                saved = state['location_zone']
+                next_utc = min((a['utc'] for a in state['alarms'] or [] if a['utc'] > now), default=None)
+                return {'ntp': values['NTP'] == 'yes', 'synchronized': values['NTPSynchronized'] == 'yes',
+                        'timezone': values['Timezone'], 'utc': now, 'rtc_utc': values['LocalRTC'] == 'no',
+                        'timezone_mode': 'location' if saved else 'manual', 'location_sha256': loc,
+                        'location_current': bool(saved and loc == saved['sha256'] and values['Timezone'] == saved['zone']),
+                        'next_wake_utc': next_utc, 'rtc_wake_utc': self.wake.read(),
+                        'alarms': state['alarms'] or [], 'rtc_managed': state['alarms'] is not None}
+            if op == 'ntp':
+                if type(obj['enabled']) is not bool:
+                    fail('range')
+                self.clock.call('set-ntp', 'true' if obj['enabled'] else 'false')
+            elif op == 'set-time':
+                utc = timestamp(obj['utc'])
+                values = self.clock.status()
+                if values['NTP'] != 'no':
+                    fail('ntp')
+                if values['LocalRTC'] != 'no':
+                    fail('rtc_mode')
+                self.clock.call('set-time', '@' + str(utc))
+            elif op in ('set-timezone', 'timezone-auto'):
+                name = zone(obj['zone'], self.zones)
+                loc = None
+                if op == 'timezone-auto':
+                    digest = obj['location_sha256']
+                    if type(digest) is not str or not DIGEST.fullmatch(digest) or self.location_hash() != digest:
+                        fail('location')
+                    loc = {'zone': name, 'sha256': digest}
+                self.clock.call('set-timezone', name)
+                state['location_zone'] = loc
+                self.store.save(state)
+            else:
+                previous = state['alarms']
+                requested = alarms(obj['alarms']) if op == 'alarms-set' else []
+                # Refuse local RTC or an existing unowned alarm before claiming it.
+                if previous is None and self.wake.read() is not None:
+                    fail('rtc_conflict')
+                if self.clock.status()['LocalRTC'] != 'no':
+                    fail('rtc_mode')
+                state['alarms'] = alarms(requested, timestamp(int(self.now()))) if requested else []
+                self.store.save(state)
+                self.reconcile(state, new=True)
+                return None
+            self.reconcile(state)
+            return None
+
+    def refresh(self, wait=12):
+        with self.store.lock(wait):
+            return self.reconcile(self.store.load())
+
+
+def serve(conn, helper=None, check=authorized, log=lambda s: print(s, file=sys.stderr), timeout=TIMEOUT):
+    try:
+        if not check(conn):
+            fail('peer')
+        result = (helper or Helper()).execute(receive(conn, timeout))
+        response = b'OK\n' if result is None else encode(result)
+        log('time ok')
+    except Error as error:
+        response = ('ERR ' + error.args[0] + '\n').encode('ascii')
+        log('time error=' + error.args[0])
+    except (OSError, KeyError, ValueError, OverflowError):
+        response = b'ERR io\n'
+        log('time error=io')
+    try:
+        conn.settimeout(1)
+        conn.sendall(response)
+    except OSError:
+        log('time error=reply')
+
+
+def main():
+    if os.geteuid() != 0:
+        return 1
+    if sys.argv[1:] == ['--reconcile']:
+        try:
+            Helper().refresh()
+            return 0
+        except Error as error:
+            print('time reconcile error=' + error.args[0], file=sys.stderr)
+        except (OSError, ValueError, OverflowError):
+            print('time reconcile error=io', file=sys.stderr)
+        return 1
+    if len(sys.argv) != 1:
+        return 1
+    try:
+        with socket.socket(fileno=0) as conn:
+            if conn.family != socket.AF_UNIX or conn.type != socket.SOCK_STREAM:
+                return 1
+            serve(conn)
+    except OSError:
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

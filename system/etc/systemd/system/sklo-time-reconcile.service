@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS RTC alarm reconciliation
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /usr/local/sbin/sklo-time-helper --reconcile
+TimeoutStartSec=15
+User=root
+Group=root
+UMask=0077
+StateDirectory=sklo/time
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+# Only RTC alarm is writable in sysfs; timedated changes time over D-Bus.
+ReadWritePaths=/sys/class/rtc/rtc0/wakealarm
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @keyring @ipc @setuid
+SystemCallFilter=pipe pipe2
+MemoryMax=64M
+TimeoutStopSec=15
+StandardOutput=null
+StandardError=journal

@@ -1,0 +1,95 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Unprivileged client for the SKLO Pad OS time helper."""
+import argparse
+import json
+import socket
+import sys
+
+SOCKET = '/run/sklo-time.sock'
+MAX_LINE = 8192
+ERRORS = {'peer', 'json', 'range', 'size', 'timeout', 'io', 'busy', 'ntp',
+          'rtc', 'rtc_mode', 'rtc_conflict', 'command', 'location'}
+
+
+def error(code, result=1):
+    print('ERR ' + code, file=sys.stderr)
+    return result
+
+
+def request(obj, path=SOCKET):
+    try:
+        data = (json.dumps(obj, ensure_ascii=True, allow_nan=False,
+                           separators=(',', ':')) + '\n').encode('ascii')
+    except (ValueError, TypeError, RecursionError):
+        return error('json')
+    if len(data) > MAX_LINE:
+        return error('size')
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(25)
+            conn.connect(path)
+            conn.sendall(data)
+            conn.shutdown(socket.SHUT_WR)
+            with conn.makefile('rb') as stream:
+                response = stream.readline(MAX_LINE + 1)
+    except OSError:
+        return error('service', 2)
+    if response == b'OK\n' and obj['op'] != 'status':
+        print('OK')
+        return 0
+    for code in ERRORS:
+        if response == ('ERR ' + code + '\n').encode('ascii'):
+            return error(code)
+    if obj['op'] == 'status' and len(response) <= MAX_LINE and response.endswith(b'\n'):
+        try:
+            result = json.loads(response)
+            if type(result) is dict:
+                print(json.dumps(result, ensure_ascii=True, allow_nan=False))
+                return 0
+        except (ValueError, RecursionError):
+            pass
+    return error('protocol')
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(1, f'{self.prog}: error: {message}\n')
+
+
+def main(argv=None):
+    parser = Parser(description='SKLO Pad OS — дата, час і пробудження')
+    sub = parser.add_subparsers(dest='op', required=True)
+    sub.add_parser('status')
+    sub.add_parser('ntp').add_argument('enabled', choices=('on', 'off'))
+    sub.add_parser('set-time').add_argument('utc', type=int)
+    sub.add_parser('set-timezone').add_argument('zone')
+    auto = sub.add_parser('timezone-auto')
+    auto.add_argument('zone')
+    auto.add_argument('location_sha256')
+    sub.add_parser('alarms-set', help='JSON array on stdin')
+    sub.add_parser('alarms-clear')
+    args = vars(parser.parse_args(argv))
+    if args['op'] == 'ntp':
+        args['enabled'] = args['enabled'] == 'on'
+    elif args['op'] == 'alarms-set':
+        try:
+            data = sys.stdin.buffer.read(MAX_LINE + 1)
+            if len(data) > MAX_LINE:
+                return error('size')
+            def pairs(items):
+                result = {}
+                for key, value in items:
+                    if key in result:
+                        raise ValueError('duplicate key')
+                    result[key] = value
+                return result
+            args['alarms'] = json.loads(data, object_pairs_hook=pairs)
+        except (OSError, ValueError, RecursionError):
+            return error('json')
+    return request(args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
