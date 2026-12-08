@@ -8,6 +8,7 @@ Rectangle {
     required property var controller
     required property var record
     property bool banner: false
+    signal defaultActivated()
     readonly property var actions: record && record.actions ? record.actions : []
     width: 672
     height: banner || actions.length === 0 ? 144 : 196
@@ -62,8 +63,8 @@ Rectangle {
         property real startX: 0
         property real startY: 0
         onPressed: function(m) {
-            pressedId = card.record.id || 0
-            revision = card.record.revision || ""
+            pressedId = card.record ? card.record.id || 0 : 0
+            revision = card.record ? card.record.revision || "" : ""
             startX = m.x; startY = m.y
         }
         onReleased: function(m) {
@@ -71,8 +72,10 @@ Rectangle {
             if (card.banner && m.y - startY < -30)
                 card.controller.dismiss(pressedId, revision)
             else if (m.x >= 0 && m.x < width && m.y >= 0 && m.y < height &&
-                     Math.abs(m.x-startX)<20 && Math.abs(m.y-startY)<20)
+                     Math.abs(m.x-startX)<20 && Math.abs(m.y-startY)<20) {
                 card.controller.activate(pressedId, revision, "default")
+                card.defaultActivated()
+            }
             pressedId = 0
         }
         onCanceled: pressedId = 0
@@ -94,10 +97,10 @@ Rectangle {
             property int pressedId: 0
             property string revision: ""
             onPressed: {
-                pressedId = card.record.id || 0
-                revision = card.record.revision || ""
+                pressedId = card.record ? card.record.id || 0 : 0
+                revision = card.record ? card.record.revision || "" : ""
             }
-            onClicked: if (card.controller) card.controller.dismiss(pressedId, revision)
+            onClicked: if (pressedId && card.controller) card.controller.dismiss(pressedId, revision)
         }
         Accessible.role: Accessible.Button
         Accessible.name: "Закрити сповіщення"
@@ -123,15 +126,16 @@ Rectangle {
                 MouseArea {
                     id: actionHit
                     anchors.fill: parent
+                    objectName: "notificationAction-" + modelData.key
                     property int pressedId: 0
                     property string revision: ""
                     property string key: ""
                     onPressed: {
-                        pressedId=card.record.id || 0
-                        revision=card.record.revision || ""
+                        pressedId = card.record ? card.record.id || 0 : 0
+                        revision = card.record ? card.record.revision || "" : ""
                         key=modelData.key
                     }
-                    onClicked: if (card.controller) card.controller.activate(pressedId, revision, key)
+                    onClicked: if (pressedId && card.controller) card.controller.activate(pressedId, revision, key)
                 }
                 Accessible.role: Accessible.Button
                 Accessible.name: modelData.label

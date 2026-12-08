@@ -22,7 +22,7 @@ Window {
                                     popupSurface ? !!host.settingsModel && host.settingsModel.popup && !powerOpen :
                                     bannerSurface ? host.bannerWanted : powerOpen || shadeOpen
     width: bannerSurface ? Math.round(672 * unit) : popupSurface ? Math.round(94 * unit) : screen.width
-    height: bannerSurface ? bannerTop + Math.round(144 * unit) : statusSurface ? reservedHeight : popupSurface ? Math.round(280 * unit) : screen.height
+    height: bannerSurface ? Math.round(144 * unit) : statusSurface ? reservedHeight : popupSurface ? Math.round(280 * unit) : screen.height
     color: "transparent"
     flags: Qt.FramelessWindowHint | (modalSurface ? 0 : Qt.WindowDoesNotAcceptFocus) |
            (popupSurface ? Qt.WindowTransparentForInput : 0)
@@ -39,7 +39,7 @@ Window {
     Item {
         id: scene
         width: surface.bannerSurface ? 672 : surface.popupSurface ? 94 : 768
-        height: surface.bannerSurface ? 196 : surface.statusSurface ? 44 : surface.popupSurface ? 280 : 1024
+        height: surface.bannerSurface ? 144 : surface.statusSurface ? 44 : surface.popupSurface ? 280 : 1024
         scale: surface.unit
         transformOrigin: Item.TopLeft
         Loader {
@@ -83,7 +83,7 @@ Window {
             }
         }
         Loader {
-            x: 0; y: 52; width: 672; height: 144
+            width: 672; height: 144
             active: surface.bannerSurface && surface.armed && surface.wanted
             sourceComponent: Component {
                 NotificationCard {

@@ -1,35 +1,45 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """GUI-only bridge; the bus thread publishes bounded, immutable-by-contract snapshots."""
-from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer
+from threading import Event
+
+from PySide6.QtCore import QObject, Property, Qt, Signal, Slot
 
 
 class NotificationModel(QObject):
     changed = Signal()
+    _refresh_requested = Signal()
 
     def __init__(self, bus, parent=None):
         super().__init__(parent)
         self.bus = bus
         self._snapshot = bus.snapshot
-        self.timer = QTimer(self)
-        self.timer.setInterval(200)
-        self.timer.timeout.connect(self.refresh)
+        self._refresh_pending = Event()
+        self._refresh_requested.connect(self.refresh, Qt.ConnectionType.QueuedConnection)
+        self.bus.on_snapshot = self._queue_refresh
 
     def start(self):
         self.bus.start()
-        self.timer.start()
 
     def stop(self):
-        self.timer.stop()
         self.bus.stop()
+
+    def _queue_refresh(self):
+        if not self._refresh_pending.is_set():
+            self._refresh_pending.set()
+            try:
+                self._refresh_requested.emit()
+            except RuntimeError:
+                # The QObject may already have been deleted during shutdown.
+                pass
 
     @Slot()
     def refresh(self):
+        # Clear before reading so a publication during refresh can queue again.
+        self._refresh_pending.clear()
         snapshot = self.bus.snapshot
         if snapshot is not self._snapshot:
             self._snapshot = snapshot
             self.changed.emit()
-        if self.bus.finished.is_set():
-            self.timer.stop()
 
     @Property("QVariantList", notify=changed)
     def items(self):

@@ -25,13 +25,20 @@ class Notifications(unittest.TestCase):
         self.assertEqual([x["id"] for x in rows], [b, a])
         self.assertEqual(banner["id"], a)
         self.assertEqual(banner["time"], "12:34")
+        self.assertEqual(self.store.next_deadline(), self.now + 6)
         self.advance(5.9)
         self.assertEqual(self.store.snapshot()[1]["id"], a)
         self.advance(.1)
-        self.assertEqual(self.signals, [(":1.10", "NotificationClosed", a, 1)])
+        self.assertEqual(self.signals, [])
         self.assertEqual(self.store.snapshot()[1]["id"], b)
         self.advance(6)
-        self.assertEqual(self.store.snapshot(), ([], {}))
+        rows, banner = self.store.snapshot()
+        self.assertEqual([x["id"] for x in rows], [b, a])
+        self.assertEqual(banner, {})
+        self.assertIsNone(self.store.next_deadline())
+        self.assertEqual(self.signals, [])
+        self.assertTrue(self.store.ui("dismiss", b, rows[0]["revision"]))
+        self.assertEqual(self.signals, [(":1.10", "NotificationClosed", b, 2)])
 
     def test_persistent_and_explicit_timeout(self):
         a = self.send(timeout=0)
@@ -46,6 +53,7 @@ class Notifications(unittest.TestCase):
         self.advance(6)
         self.assertEqual(self.store.snapshot()[1], {})
         self.assertIn(c, self.store.entries)
+        self.assertEqual(self.store.next_deadline(), self.now + 14)
         self.advance(14)
         self.assertNotIn(c, self.store.entries)
         self.assertIn(a, self.store.entries)
@@ -83,9 +91,11 @@ class Notifications(unittest.TestCase):
         self.assertFalse(self.store.close(b))
         self.assertEqual(self.store.snapshot()[1]["id"], a)
         self.advance(6)
+        self.assertEqual(self.store.snapshot()[1], {})
+        self.assertTrue(self.store.close(a))
         self.assertEqual(self.store.snapshot(), ([], {}))
         self.assertEqual(self.signals, [(":1.10", "NotificationClosed", b, 3),
-                                        (":1.10", "NotificationClosed", a, 1)])
+                                        (":1.10", "NotificationClosed", a, 3)])
 
     def test_dismiss_and_actions_only_current_revision(self):
         a = self.send(actions=["default", "Open", "reply", "Reply", "delete", "Delete"])
@@ -122,7 +132,7 @@ class Notifications(unittest.TestCase):
         ids = []
         for i in range(LIMIT + 5):
             self.advance(1)
-            ids.append(self.send(timeout=0))
+            ids.append(self.send())
         rows, banner = self.store.snapshot()
         self.assertEqual(len(rows), LIMIT)
         self.assertEqual([r["id"] for r in rows], list(reversed(ids[5:])))

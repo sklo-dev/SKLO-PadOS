@@ -14,6 +14,7 @@ Surface {
         LayerShell.Window.AnchorTop | LayerShell.Window.AnchorBottom |
         LayerShell.Window.AnchorLeft | LayerShell.Window.AnchorRight
     LayerShell.Window.exclusionZone: reservedHeight
+    LayerShell.Window.margins.top: bannerSurface ? bannerTop : 0
     LayerShell.Window.keyboardInteractivity: modalSurface ?
         LayerShell.Window.KeyboardInteractivityExclusive : LayerShell.Window.KeyboardInteractivityNone
 }

@@ -21,8 +21,8 @@ server=NotificationBus(log=logs.append)
 other=NotificationBus(log=logs.append)
 server.start()
 context=GLib.MainContext.default()
-def wait(predicate):
-    end=time.monotonic()+5
+def wait(predicate, timeout=5):
+    end=time.monotonic()+timeout
     while time.monotonic()<end:
         while context.pending():
             context.iteration(False)
@@ -30,7 +30,7 @@ def wait(predicate):
         time.sleep(.025)
     raise AssertionError("timed out")
 
-client=None
+client=replacement=None
 try:
     wait(lambda: server.active)
     other.start()
@@ -48,13 +48,14 @@ try:
         p=GLib.Variant(signature,args) if signature else None
         return client.call_sync(NAME,PATH,NAME,method,p,None,
             Gio.DBusCallFlags.NO_AUTO_START,2000,None).unpack()
-    def notify(replace=0, title="Literal <b>title</b>", timeout=0):
+    def notify(replace=0, title="Literal <b>title</b>", timeout=0, hints=None):
         return call("Notify","(susssasa{sv}i)",
             ("Test",replace,"file:///never-read",title,"<img src='private'>",
-             ["default","Open","reply","Reply"],{"image-data":GLib.Variant("ay",[1,2,3])},timeout))[0]
+             ["default","Open","reply","Reply"],hints or {},timeout))[0]
     assert set(call("GetCapabilities")[0])=={"body","actions"}
     assert call("GetServerInformation")[-1]=="1.2"
-    a=notify()
+    image=GLib.Variant("(iiibiiay)",(256,256,1024,True,8,4,bytes(256*256*4)))
+    a=notify(hints={"image-data":image})
     wait(lambda:server.snapshot[1].get("id")==a)
     old=server.snapshot[1]["revision"]
     assert notify(a,"replacement")==a
@@ -69,6 +70,15 @@ try:
     wait(lambda:("NotificationClosed",b,3) in signals)
     c=notify(timeout=100)
     wait(lambda:("NotificationClosed",c,1) in signals and not server.snapshot[0])
+    d=notify(timeout=-1)
+    wait(lambda:server.snapshot[1].get("id")==d)
+    wait(lambda:not server.snapshot[1], timeout=8)
+    rows,banner=server.snapshot
+    assert [row["id"] for row in rows]==[d]
+    assert not any(signal[1]==d for signal in signals)
+    assert server.submit(("activate",d,rows[0]["revision"],"reply"))
+    wait(lambda:("NotificationClosed",d,2) in signals)
+    assert signals[-2:]==[("ActionInvoked",d,"reply"),("NotificationClosed",d,2)], signals
     # External client smoke when installed, in this isolated test bus only.
     if shutil.which("notify-send"):
         subprocess.run(["notify-send","--expire-time=0","017 external smoke","test"],
@@ -79,8 +89,15 @@ try:
                                "--method",NAME+".GetCapabilities"],capture_output=True,text=True,
                               check=True,timeout=5)
         assert "body" in result.stdout and "actions" in result.stdout
-    print("PASS isolated Gio session, ownership, methods, signals and expiry")
+    server.stop()
+    assert server.finished.is_set()
+    replacement=NotificationBus(log=logs.append)
+    replacement.start()
+    wait(lambda: replacement.active)
+    assert set(call("GetCapabilities")[0])=={"body","actions"}
+    print("PASS isolated Gio session, large image hint, signals, expiry, and name reacquisition")
 finally:
+    if replacement is not None: replacement.stop()
     other.stop()
     server.stop()
     if client is not None: client.close_sync(None)
@@ -88,9 +105,9 @@ assert server.finished.wait(2)
 '''
 
 QT_SCRIPT = r'''
-import threading
 from PySide6.QtCore import QUrl, Qt, QPoint, QPointF, QCoreApplication, QEvent
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtQml import QQmlExpression, qmlContext
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
 from shiboken6 import isValid
@@ -107,13 +124,15 @@ controller=SettingsModel(view,fixture=True)
 events=[]
 store=Store(lambda *args:events.append(args))
 class Fake:
-    finished=threading.Event()
     snapshot=store.snapshot()
+    def publish(self):
+        self.snapshot=store.snapshot()
+        self.on_snapshot()
     def submit(self,cmd):
         if cmd[0]=="clear":
             for ident,rev in cmd[1]:store.ui("dismiss",ident,rev)
         else:store.ui(*cmd)
-        self.snapshot=store.snapshot()
+        self.publish()
         return True
 bus=Fake()
 model=NotificationModel(bus,view)
@@ -128,12 +147,11 @@ assert view.status()==QQuickView.Status.Ready, view.errors()
 root=view.rootObject()
 view.show()
 def check():
-    model.refresh()
     QTest.qWait(70)
     assert not warnings,warnings
 def add(title="Notice"):
     ident=store.notify(":1.1",0,"Chrome",title,"<b>literal</b>",["reply","Reply"],0)
-    bus.snapshot=store.snapshot()
+    bus.publish()
     check()
     return ident
 def items(parent):
@@ -153,8 +171,8 @@ try:
     assert named(root,"notificationBanner")
     body=named(root,"notificationBody")[0]
     assert body.property("text")=="<b>literal</b>"
-    fmt=body.property("textFormat")
-    assert getattr(fmt,"value",fmt)==0  # Qt Quick Text.PlainText
+    fmt=QQmlExpression(qmlContext(body),body,"textFormat === Text.PlainText")
+    assert fmt.evaluate()==(True,False), fmt.error().toString()
     click(named(root,"notificationBanner")[0])
     assert events[-2:]==[(":1.1","ActionInvoked",a,"default"),(":1.1","NotificationClosed",a,2)]
     a=add()
@@ -169,6 +187,12 @@ try:
     assert events[-1]==(":1.1","NotificationClosed",b,2)
     click(named(root,"notificationCard")[0])
     assert events[-2:]==[(":1.1","ActionInvoked",a,"default"),(":1.1","NotificationClosed",a,2)]
+    assert not root.property("shadeOpen")
+    a=add("Reply to me")
+    root.setProperty("shadeOpen",True)
+    check()
+    click(named(root,"notificationAction-reply")[0])
+    assert events[-2:]==[(":1.1","ActionInvoked",a,"reply"),(":1.1","NotificationClosed",a,2)]
     c=add("Clear me")
     click(named(root,"notificationClear")[0])
     assert events[-1]==(":1.1","NotificationClosed",c,2)
@@ -196,8 +220,10 @@ try:
     window=layers.windows["banner"]
     assert window.isVisible() and window.flags() & Qt.WindowType.WindowDoesNotAcceptFocus
     assert window.property("reservedHeight")==-1
-    assert window.mask().boundingRect().top()==window.property("bannerTop")
-    assert named(window.contentItem(),"notificationBanner")
+    assert window.width()==round(672*window.property("unit"))
+    assert window.height()==round(144*window.property("unit"))
+    card=named(window.contentItem(),"notificationBanner")[0]
+    assert card.mapToItem(window.contentItem(),QPointF(0,0))==QPointF(0,0)
     assert not named(root,"notificationBanner")
     model.dismiss(a,model.banner["revision"])
     check()

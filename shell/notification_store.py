@@ -6,7 +6,7 @@ import time
 LIMIT = 50
 BANNER_MS = 6000
 MAX_SENDERS = 128
-MAX_MESSAGE = 256 * 1024
+MAX_ACTION_FIELDS = 10
 CAPABILITIES = ("body", "actions")
 SERVER_INFO = ("SKLO Pad OS", "SKLO", "1.0", "1.2")
 
@@ -26,7 +26,7 @@ def clip(value, limit, multiline=False):
 def action_rows(actions):
     rows = []
     seen = set()
-    for i in range(0, min(len(actions) - 1, 10), 2):
+    for i in range(0, min(len(actions) - 1, MAX_ACTION_FIELDS), 2):
         key, label = actions[i:i+2]
         if (not isinstance(key, str) or not key or len(key) > 128
                 or any(ord(ch) < 32 or ord(ch) == 127 for ch in key) or key in seen):
@@ -95,14 +95,23 @@ class Store:
     def present(self, ident, now):
         entry = self.entries[ident]
         timeout = entry["timeout"]
-        entry["expires"] = now + timeout / 1000 if timeout else None
+        entry["expires"] = now + timeout / 1000 if timeout > 0 else None
         self.current = ident
-        self.banner_until = now + min(timeout or BANNER_MS, BANNER_MS) / 1000
+        banner_ms = min(timeout, BANNER_MS) if timeout > 0 else BANNER_MS
+        self.banner_until = now + banner_ms / 1000
         self.changed()
 
     def advance(self, now):
         if self.current is None and self.pending:
             self.present(self.pending.popleft(), now)
+
+    def next_deadline(self):
+        deadline = self.banner_until
+        for entry in self.entries.values():
+            expires = entry["expires"]
+            if expires is not None and (deadline is None or expires < deadline):
+                deadline = expires
+        return deadline
 
     def tick(self):
         now = self.clock()
@@ -134,8 +143,7 @@ class Store:
         self.serial += 1
         data.update(id=ident, revision=str(self.serial))
         self.entries[ident] = {"data": data, "sender": sender,
-                               "timeout": BANNER_MS if timeout == -1 else timeout,
-                               "expires": None}
+                               "timeout": timeout, "expires": None}
         if self.current == ident:
             self.present(ident, self.clock())
         elif ident not in self.pending:

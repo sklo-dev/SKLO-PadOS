@@ -2,14 +2,15 @@
 """Protocol dispatch without importing Gio or touching any session bus."""
 import unittest
 from xml.etree import ElementTree
-from notification_store import Store, MAX_MESSAGE
-from notification_protocol import DBUS, NAME, XML, handle_method
+from notification_store import Store
+from notification_protocol import DBUS, NAME, XML, MAX_NOTIFY_TEXT, handle_method
 
 
 class Variant:
     def __init__(self, value=None, *, size=100, forbidden=(), visited=None):
         self.value, self.size, self.forbidden = value, size, set(forbidden)
         self.visited = [] if visited is None else visited
+        self.unpacked = False
 
     def get_size(self):
         return self.size
@@ -18,12 +19,14 @@ class Variant:
         self.visited.append(index)
         if index in self.forbidden:
             raise AssertionError("ignored field was accessed")
-        return Variant(self.value[index])
+        value = self.value[index]
+        return value if isinstance(value, Variant) else Variant(value)
 
     def n_children(self):
         return len(self.value)
 
     def unpack(self):
+        self.unpacked = True
         return self.value
 
 
@@ -50,10 +53,11 @@ class Protocol(unittest.TestCase):
                       ":1.2", name, params, call)
         return call
 
-    def notify(self, replace=0, size=100, timeout=0):
-        params = Variant(["App", replace, object(), "<b>Title</b>", "<img>",
-                          ["default","Open","reply","Reply"], object(), timeout],
-                         size=size, forbidden=(2,6))
+    def notify(self, replace=0, *, size=100, timeout=0, body="<img>", actions=None):
+        if actions is None:
+            actions = ["default", "Open", "reply", "Reply"]
+        params = Variant(["App", replace, object(), "<b>Title</b>", body,
+                          actions, object(), timeout], size=size, forbidden=(2, 6))
         return self.call("Notify", params), params
 
     def test_exact_introspection_signatures(self):
@@ -73,9 +77,11 @@ class Protocol(unittest.TestCase):
         self.assertEqual(self.call("GetCapabilities").reply, ("(as)",(["body","actions"],)))
         self.assertEqual(self.call("GetServerInformation").reply,
                          ("(ssss)",("SKLO Pad OS","SKLO","1.0","1.2")))
-        result, params = self.notify()
+        actions = Variant(["default", "Open", "reply", "Reply"] * 3, forbidden=(10, 11))
+        result, params = self.notify(size=MAX_NOTIFY_TEXT + 1, actions=actions)
         self.assertIsNone(result.error)
         self.assertEqual(set(params.visited), {0,1,3,4,5,7})
+        self.assertEqual(actions.visited, list(range(10)))
         ident = result.reply[1][0]
         self.assertEqual(result.reply, ("(u)",(ident,)))
         self.assertEqual(self.store.snapshot()[1]["summary"], "<b>Title</b>")
@@ -84,10 +90,13 @@ class Protocol(unittest.TestCase):
         self.assertEqual(self.events,[(":1.2","NotificationClosed",ident,3)])
         self.assertEqual(self.store.snapshot(),([],{}))
 
-    def test_size_cap_before_access_and_errors_have_no_payload(self):
-        result, params = self.notify(size=MAX_MESSAGE+1)
-        self.assertEqual(result.error,(DBUS+".Error.LimitsExceeded","Notification limit"))
-        self.assertEqual(params.visited,[])
+    def test_size_cap_before_unpack_and_errors_have_no_payload(self):
+        body = Variant("<img>", size=MAX_NOTIFY_TEXT // 2)
+        action_label = Variant("Reply", size=MAX_NOTIFY_TEXT // 2)
+        result, params = self.notify(body=body, actions=["reply", action_label])
+        self.assertEqual(result.error, (DBUS+".Error.LimitsExceeded", "Notification limit"))
+        self.assertEqual(set(params.visited), {0, 3, 4, 5})
+        self.assertFalse(body.unpacked or action_label.unpacked)
         result, _ = self.notify(timeout=-2)
         self.assertEqual(result.error,(DBUS+".Error.InvalidArgs","Invalid notification"))
         self.assertEqual(self.call("CloseNotification",Variant([987])).error[0],

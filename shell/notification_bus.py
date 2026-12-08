@@ -3,6 +3,7 @@
 import os
 import queue
 import threading
+from math import ceil
 from notification_store import Store
 
 from notification_protocol import NAME, PATH, DBUS, XML, handle_method
@@ -13,11 +14,13 @@ class NotificationBus:
         self.log = log
         self.address = os.environ.get("DBUS_SESSION_BUS_ADDRESS") if address is None else address
         self.snapshot = ([], {})
+        self.on_snapshot = None
         self.commands = queue.Queue(maxsize=64)
         self.stopping = threading.Event()
         self.finished = threading.Event()
         self.active = False
         self.cancel = None
+        self.context = None
         self.thread = None
 
     def start(self):
@@ -26,21 +29,32 @@ class NotificationBus:
             self.thread.start()
 
     def submit(self, command):
-        if not self.active or self.stopping.is_set():
+        context = self.context
+        if context is None or not self.active or self.stopping.is_set():
             return False
         try:
             self.commands.put_nowait(command)
-            return True
         except queue.Full:
             return False
+        context.wakeup()
+        return True
 
     def stop(self):
         self.stopping.set()
         if self.cancel is not None:
             self.cancel.cancel()
+        context = self.context
+        if context is not None:
+            context.wakeup()
         # Called at shutdown only; never wait indefinitely for D-Bus.
         if self.thread is not None:
             self.thread.join(.4)
+
+    def publish(self, snapshot):
+        self.snapshot = snapshot
+        callback = self.on_snapshot
+        if callback is not None:
+            callback()
 
     def run(self):
         context = connection = registration = timer = None
@@ -53,6 +67,7 @@ class NotificationBus:
             from gi.repository import Gio, GLib
             context = GLib.MainContext.new()
             context.push_thread_default()
+            self.context = context
             self.cancel = Gio.Cancellable.new()
             if self.stopping.is_set():
                 return
@@ -61,7 +76,6 @@ class NotificationBus:
             connection = Gio.DBusConnection.new_for_address_sync(
                 self.address, flags, None, self.cancel)
             connection.set_exit_on_close(False)
-            loop = GLib.MainLoop.new(context, False)
 
             def emit(sender, name, ident, value):
                 signature = "(us)" if name == "ActionInvoked" else "(uu)"
@@ -72,20 +86,10 @@ class NotificationBus:
                 except GLib.Error:
                     pass
 
-            store = Store(emit)
-            published = -1
-
-            def publish():
-                nonlocal published
-                if published != store.version:
-                    self.snapshot = store.snapshot()
-                    published = store.version
+            store = Store(emit, clock=lambda: GLib.get_monotonic_time() / 1_000_000)
 
             def method(_connection, sender, _path, _interface, name, params, invocation):
-                try:
-                    handle_method(store, GLib.Variant, sender, name, params, invocation)
-                finally:
-                    publish()
+                handle_method(store, GLib.Variant, sender, name, params, invocation)
 
             node = Gio.DBusNodeInfo.new_for_xml(XML)
             registration = connection.register_object(PATH, node.interfaces[0], method, None, None)
@@ -99,45 +103,51 @@ class NotificationBus:
                 self.log("Сповіщення: ім'я вже зайняте; власний сервер вимкнено")
                 return
 
-            def tick(*_):
-                if self.stopping.is_set() or connection.is_closed():
-                    loop.quit()
-                    return False
-                try:
-                    # Bounded mailbox from the GUI, only this thread owns Store.
-                    for _ in range(64):
-                        try:
-                            command = self.commands.get_nowait()
-                        except queue.Empty:
-                            break
-                        if command[0] == "clear":
-                            for ident, revision in command[1]:
-                                store.ui("dismiss", ident, revision)
-                        else:
-                            store.ui(*command)
-                    store.tick()
-                    publish()
-                except Exception:
-                    self.log("Сповіщення: внутрішня помилка; сервер зупинено")
-                    loop.quit()
-                    return False
-                return True
-
-            timer = GLib.timeout_source_new(200)
-            timer.set_callback(tick)
-            timer.attach(context)
             self.active = True
             self.log("Сповіщення: сервер сесійної шини готовий")
-            if not self.stopping.is_set():
-                loop.run()
+            published = store.version
+            deadline = None
+            while not self.stopping.is_set() and not connection.is_closed():
+                # Bound each drain so incoming D-Bus calls get a turn as well.
+                for _ in range(self.commands.maxsize):
+                    try:
+                        command = self.commands.get_nowait()
+                    except queue.Empty:
+                        break
+                    if command[0] == "clear":
+                        for ident, revision in command[1]:
+                            store.ui("dismiss", ident, revision)
+                    else:
+                        store.ui(*command)
+                store.tick()
+                if published != store.version:
+                    self.publish(store.snapshot())
+                    published = store.version
+
+                next_deadline = store.next_deadline()
+                if next_deadline != deadline:
+                    if timer is not None:
+                        timer.destroy()
+                        timer = None
+                    deadline = next_deadline
+                    if deadline is not None:
+                        timer = GLib.timeout_source_new(0)
+                        timer.set_ready_time(ceil(deadline * 1_000_000))
+                        timer.set_callback(lambda *_: False)
+                        timer.attach(context)
+
+                # submit() and stop() wake this wait even when no source is ready.
+                context.iteration(self.commands.empty())
         except Exception:
             if not self.stopping.is_set():
                 # No exception strings: they may contain untrusted message text.
                 self.log("Сповіщення: сервер сесійної шини недоступний")
         finally:
             self.active = False
-            self.snapshot = ([], {})
+            self.context = None
             try:
+                if self.snapshot[0]:
+                    self.publish(([], {}))
                 if timer is not None:
                     timer.destroy()
                 if connection is not None:

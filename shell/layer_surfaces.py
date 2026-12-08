@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 
 from PySide6.QtCore import QTimer, QUrl
-from PySide6.QtGui import QRegion
 from PySide6.QtQml import QQmlComponent
 
 
@@ -73,15 +72,6 @@ class LayerSurfaces:
         if window is None:
             raise RuntimeError(f"Layer-shell: {kind}")
         self.windows[kind] = window
-        if kind == "banner":
-            # Top-anchored layer surface ignores exclusive zones. Its transparent
-            # 52pt spacer is excluded from input by the QWindow mask. No focus.
-            def mask(*_):
-                top = window.property("bannerTop")
-                window.setMask(QRegion(0, top, window.width(), max(1, window.height()-top)))
-            window.widthChanged.connect(mask)
-            window.heightChanged.connect(mask)
-            mask()
         window.setProperty("armed", True)
 
     def close_window(self, kind):
