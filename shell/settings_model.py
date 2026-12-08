@@ -190,6 +190,10 @@ class SettingsModel(QObject):
             self._audio_request_error = str(error)
             self._audio_error_timer.start()
             self.desktopChanged.emit()
+        else:
+            if self._audio_error_timer.isActive():
+                self._audio_error_timer.stop()
+                self._clear_audio_request_error()
 
     def _clear_audio_request_error(self):
         self._audio_request_error = ''

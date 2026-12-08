@@ -41,6 +41,12 @@ class KeyWatch:
     def __init__(self, path):
         self.path = path
         self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.inotify_init1.argtypes = (ctypes.c_int,)
+        self.libc.inotify_init1.restype = ctypes.c_int
+        self.libc.inotify_add_watch.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
+        self.libc.inotify_add_watch.restype = ctypes.c_int
+        self.libc.inotify_rm_watch.argtypes = (ctypes.c_int, ctypes.c_int)
+        self.libc.inotify_rm_watch.restype = ctypes.c_int
         self.directory_watch = None
 
     @staticmethod
@@ -57,7 +63,8 @@ class KeyWatch:
     def watch_directory(self):
         try:
             watch = self.add(self.path.parent, self.MOVED_TO | self.CLOSE_WRITE)
-        except (FileNotFoundError, NotADirectoryError):
+        except OSError as error:
+            print(f'audio-session: warning: cannot watch audio keys: {error}', file=sys.stderr)
             watch = None
         if self.directory_watch is not None and self.directory_watch != watch:
             self.libc.inotify_rm_watch(self.fd, self.directory_watch)
@@ -120,13 +127,13 @@ class MonitorEvents:
             raise ValueError('oversized PipeWire monitor update')
         changed = False
         while self.pending:
+            if not self.pending.startswith('['):
+                raise ValueError('invalid PipeWire monitor update')
             try:
                 rows, end = self.json.raw_decode(self.pending)
             except json.JSONDecodeError:
                 break  # more bytes may be needed
             self.pending = self.pending[end:].lstrip()
-            if not isinstance(rows, list):
-                raise ValueError('invalid PipeWire monitor update')
             for item in rows:
                 if isinstance(item, dict):
                     changed |= self.relevant(item)
@@ -184,6 +191,13 @@ def stop_processes(children, clock, grace):
             child.wait()
 
 
+def drain_wakeup(wakeup):
+    try:
+        os.read(wakeup, 65536)
+    except BlockingIOError:
+        pass
+
+
 class Session:
     def __init__(self, runtime=RUNTIME, popen=subprocess.Popen, clock=time.monotonic,
                  sleep=time.sleep, key_path=KEY_EVENTS):
@@ -196,7 +210,7 @@ class Session:
         self.ui_change = False
         self.stop_signal = None
         self.audio_retry, self.monitor_retry = Backoff(), Backoff()
-        self.sample_due = self.fallback = self.keys_due = self.error_until = NEVER
+        self.sample_due = self.fallback = self.error_until = NEVER
         self.request_error = ''
         self.key_cursor = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 
@@ -274,6 +288,7 @@ class Session:
             if monitor is not None:
                 monitor.stdout.close()
                 stop_processes([monitor], self.clock, 2)
+                log_exit('pw-dump monitor', monitor.poll())
             print(f'audio-session: pw-dump monitor: {error}', file=sys.stderr)
             self.monitor_retry.failed(self.clock())
             return
@@ -288,23 +303,31 @@ class Session:
             stop_processes([self.monitor], self.clock, 2)
             self.monitor = None
 
-    def monitor_failed(self, error):
+    def monitor_failed(self, error, *, eof=False):
+        monitor = self.monitor
         print(f'audio-session: pw-dump monitor: {error}', file=sys.stderr)
-        log_exit('pw-dump monitor', self.monitor.poll())
         self.monitor_retry.failed(self.clock())
+        if eof:
+            try:
+                monitor.wait(timeout=.1)
+            except subprocess.TimeoutExpired:
+                pass
         self.stop_monitor()
+        log_exit('pw-dump monitor', monitor.poll())
 
     def read_monitor(self):
         try:
             data = os.read(self.monitor.stdout.fileno(), 65536)
-            if not data:
-                self.monitor_failed('end of output')
-            elif self.events.feed(data):
-                self.sample_due = min(self.sample_due, self.clock() + DEBOUNCE)
+            changed = bool(data) and self.events.feed(data)
         except BlockingIOError:
-            pass
-        except (OSError, ValueError) as error:
+            return
+        except (OSError, ValueError, RecursionError) as error:
             self.monitor_failed(error)
+            return
+        if not data:
+            self.monitor_failed('end of output', eof=True)
+        elif changed:
+            self.sample_due = min(self.sample_due, self.clock() + DEBOUNCE)
 
     def sample(self, *, ui=False):
         try:
@@ -343,13 +366,14 @@ class Session:
             self.publish_error(error)
             self.sample(ui=ui)
             return
+        if ui:
+            self.request_error, self.error_until = '', NEVER
         if state is None:
             self.sample(ui=ui)
         else:
             self.sampled(state, ui=ui)
 
     def keys(self):
-        self.keys_due = NEVER
         now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         self.key_cursor, events = read_keys(self.key_cursor, now, self.key_path)
         if events and self.audio_running():
@@ -405,7 +429,7 @@ class Session:
 
     def ready_keys(self, watch):
         if watch.read():
-            self.keys_due = min(self.keys_due, self.clock() + DEBOUNCE)
+            self.keys()
 
     def wait_for_desktop_audio(self):
         # Bounded initial wait; a failed audio service must not prevent the desktop.
@@ -434,13 +458,11 @@ class Session:
         if self.clock() >= self.error_until:
             self.request_error, self.error_until = '', NEVER
             self.publish(self.state)
-        if self.clock() >= self.keys_due:
-            self.keys()
         if self.children and self.clock() >= min(self.sample_due, self.fallback):
             self.sample()
 
     def timeout(self):
-        deadline = min(self.keys_due, self.error_until)
+        deadline = self.error_until
         if self.children:
             deadline = min(deadline, self.sample_due, self.fallback)
             if self.monitor is None:
@@ -461,7 +483,7 @@ class Session:
               KeyWatch(self.key_path) as watch):
             self.selector.register(sock, selectors.EVENT_READ, lambda: self.receive(sock))
             self.selector.register(watch.fd, selectors.EVENT_READ, lambda: self.ready_keys(watch))
-            self.selector.register(wakeup, selectors.EVENT_READ, lambda: os.read(wakeup, 65536))
+            self.selector.register(wakeup, selectors.EVENT_READ, lambda: drain_wakeup(wakeup))
             try:
                 self.start_audio()
                 self.wait_for_desktop_audio()

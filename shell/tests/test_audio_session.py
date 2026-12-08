@@ -128,6 +128,10 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(selector.select(.1))
             self.assertEqual(os.read(wakeup, 10), bytes([signal.SIGTERM]))
             self.assertEqual(session.stop_signal, signal.SIGTERM)
+            audio_session.drain_wakeup(wakeup)
+            signal.raise_signal(signal.SIGCHLD)
+            audio_session.drain_wakeup(wakeup)
+            self.assertFalse(selector.select(0))
         self.assertEqual({sig: signal.getsignal(sig) for sig in before}, before)
 
     def test_sigterm_stops_without_starting_sway(self):
@@ -185,9 +189,11 @@ class SessionTests(unittest.TestCase):
         sock.recvmsg.return_value = datagram(uid)
         session.controller.apply.return_value = None
         session.controller.sample.return_value = state(11)
+        session.publish_error('Стара помилка')
         session.receive(sock)
         session.controller.apply.assert_called_once_with(command('volume', 11))
         self.assertEqual(read_state(self.root), state(11, ui=True))
+        self.assertEqual(session.error_until, audio_session.NEVER)
         session.sample()
         self.assertEqual(read_state(self.root), state(11, ui=True))
         session.controller.sample.return_value = state(12)
@@ -231,7 +237,8 @@ class SessionTests(unittest.TestCase):
     def test_inotify_late_directory_and_atomic_batch(self):
         session = self.session
         session.children = {name: Child() for name in audio_session.AUDIO}
-        events = [command('up'), command('down'), command('down')]
+        first = [command('up')]
+        queued = [command('down'), command('down')]
         with audio_session.KeyWatch(session.key_path) as watch, selectors.DefaultSelector() as selector:
             selector.register(watch.fd, selectors.EVENT_READ)
             session.key_path.parent.mkdir()
@@ -243,21 +250,55 @@ class SessionTests(unittest.TestCase):
             self.assertFalse(watch.read())  # a write to the temporary name
             tmp.replace(session.key_path)
             self.assertTrue(selector.select(.1))
-            session.ready_keys(watch)
-            self.assertAlmostEqual(session.keys_due - self.clock(), .125)
-            with patch.object(audio_session, 'read_keys', return_value=(17, events)) as read:
-                session.keys()
-                read.assert_called_once()
-            session.controller.apply_keys.assert_called_once_with(events)
-            self.assertEqual(session.key_cursor, 17)
-            session.key_path.write_bytes(b'[]')
-            self.assertTrue(selector.select(.1))
-            self.assertTrue(watch.read())
+
+            def apply_keys(events):
+                if events == first:
+                    session.key_path.write_bytes(b'[]')
+                    session.key_path.write_bytes(b'[]')
+
+            session.controller.apply_keys.side_effect = apply_keys
+            with patch.object(audio_session, 'read_keys', side_effect=[(17, first), (19, queued)]) as read:
+                session.ready_keys(watch)
+                session.controller.apply_keys.assert_called_once_with(first)
+                self.assertEqual(session.key_cursor, 17)
+                self.assertTrue(selector.select(.1))
+                session.ready_keys(watch)
+                read.assert_called_with(17, unittest.mock.ANY, session.key_path)
+            self.assertEqual(session.controller.apply_keys.call_args_list,
+                             [unittest.mock.call(first), unittest.mock.call(queued)])
+            self.assertEqual(session.key_cursor, 19)
             session.key_path.parent.rename(self.root/'old-keys')
             session.key_path.parent.mkdir()
             session.key_path.write_bytes(b'[]')
             self.assertTrue(selector.select(.1))
             self.assertTrue(watch.read())
+
+    def test_inotify_overflow_ignored_and_unavailable_directory(self):
+        path = self.session.key_path
+        path.parent.mkdir()
+        with audio_session.KeyWatch(path) as watch:
+            overflow = watch.EVENT.pack(-1, watch.OVERFLOW, 0, 0)
+            with patch.object(os, 'read', return_value=overflow):
+                self.assertTrue(watch.read())
+            self.assertIsNotNone(watch.directory_watch)
+
+            old_watch = watch.directory_watch
+            path.parent.rmdir()
+            ignored = watch.EVENT.pack(old_watch, watch.IGNORED, 0, 0)
+            with (patch.object(os, 'read', return_value=ignored),
+                  redirect_stderr(io.StringIO()) as log):
+                self.assertTrue(watch.read())
+            self.assertIsNone(watch.directory_watch)
+            self.assertIn('warning: cannot watch audio keys', log.getvalue())
+
+            with (patch.object(watch, 'add', side_effect=PermissionError('permission denied')),
+                  redirect_stderr(io.StringIO()) as log):
+                watch.watch_directory()
+            self.assertIsNone(watch.directory_watch)
+            self.assertIn('permission denied', log.getvalue())
+            path.parent.mkdir()
+            self.assertTrue(watch.read())
+            self.assertIsNotNone(watch.directory_watch)
 
     def test_monitor_ignores_cli_clients_and_debounces_relevant_pipe_updates(self):
         session = self.session
@@ -283,3 +324,63 @@ class SessionTests(unittest.TestCase):
                 b'[{"id":20,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"}}]'))
             for _ in range(2):
                 self.assertTrue(session.events.feed(b'[{"id":20,"metadata":[]}]'))
+
+    def test_monitor_failures_reap_and_retry_independently_of_audio(self):
+        session = self.session
+        audio = {name: Child() for name in audio_session.AUDIO}
+        session.children = audio.copy()
+        session.sample()
+
+        with selectors.DefaultSelector() as selector, redirect_stderr(io.StringIO()) as log:
+            session.selector = selector
+            for failure, delay, diagnostic, exit_status in (
+                    ('eof', 3, 'end of output', 'exit 9'),
+                    ('prefix', 6, 'invalid PipeWire monitor update', 'signal 15'),
+                    ('oversized', 12, 'oversized PipeWire monitor update', 'signal 15'),
+                    ('exit', 30, 'process ended', 'exit 7'),
+                    ('stable exit', 3, 'process ended', 'exit 7')):
+                with self.subTest(failure=failure):
+                    read_fd, write_fd = os.pipe()
+                    with os.fdopen(read_fd, 'rb') as stream, os.fdopen(write_fd, 'wb') as writer:
+                        monitor = Child(stream)
+                        session.popen = Mock(return_value=monitor)
+                        session.tick()
+                        self.assertIs(session.monitor, monitor)
+                        if failure == 'eof':
+                            writer.close()
+
+                            def finish(*, timeout=None):
+                                monitor.code = 9
+                                monitor.waited = True
+                                return monitor.code
+
+                            monitor.wait = finish
+                            session.read_monitor()
+                        elif failure == 'prefix':
+                            writer.write(b'[]\nnot JSON')
+                            writer.flush()
+                            session.read_monitor()
+                        elif failure == 'oversized':
+                            session.events.pending = '[' + ' ' * (4 * 1024 * 1024 - 1)
+                            writer.write(b'1')
+                            writer.flush()
+                            session.read_monitor()
+                        else:
+                            if failure == 'stable exit':
+                                self.clock.advance(60)
+                            monitor.code = 7
+                            session.tick()
+                        self.assertIsNone(session.monitor)
+                        self.assertTrue(monitor.waited)
+                        self.assertTrue(stream.closed)
+                        self.assertFalse(selector.get_map())
+                        self.assertEqual(session.children, audio)
+                        self.assertEqual(session.monitor_retry.retry_at - self.clock(), delay)
+                        self.assertIn(diagnostic, log.getvalue())
+                        self.assertIn(f'pw-dump monitor: {exit_status}', log.getvalue())
+                        log.truncate(0)
+                        log.seek(0)
+                        self.clock.advance(delay - 1)
+                        session.tick()
+                        session.popen.assert_called_once()
+                        self.clock.advance(1)

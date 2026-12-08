@@ -91,7 +91,10 @@ class AudioModelsTests(unittest.TestCase):
         self.assertEqual(model.audioError, 'Помилка надсилання')
         self.assertTrue(model._audio_error_timer.isActive())
         self.assertEqual(model._audio_error_timer.interval(), 3000)
-        model._clear_audio_request_error()
+        send.side_effect = None
+        model.setMute(True)
+        send.assert_called_with('mute', True)
+        self.assertFalse(model._audio_error_timer.isActive())
         self.assertEqual(model.audioError, 'Інша помилка')
 
     def test_fixture_does_not_activate_pipewire(self):
