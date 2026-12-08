@@ -597,10 +597,10 @@ class IPCClient:
             self.close()
             raise
 
-    def reconnect_path(self, preferred):
+    def reconnect_paths(self, preferred):
         directory = preferred.parent if preferred is not None else SWAY_SOCKET_DIR
         uid = os.getuid()
-        newest = None
+        candidates = []
         for path in directory.glob("sway-ipc.*.sock"):
             if path == preferred:
                 continue
@@ -609,11 +609,9 @@ class IPCClient:
             except OSError:
                 continue
             if stat.S_ISSOCK(info.st_mode) and info.st_uid == uid:
-                if newest is None or info.st_mtime_ns > newest[0]:
-                    newest = (info.st_mtime_ns, path)
-        if newest is None:
-            raise OSError("no sway socket found")
-        return newest[1]
+                candidates.append((info.st_mtime_ns, path))
+        candidates.sort(key=lambda candidate: candidate[0], reverse=True)
+        return [path for _, path in candidates]
 
     def open(self, deadline):
         path = self.path if self.path is not None else os.environ.get("SWAYSOCK")
@@ -624,7 +622,20 @@ class IPCClient:
                 return
             except OSError:
                 pass
-        self.connect(self.reconnect_path(preferred), deadline)
+        if time.monotonic() < deadline:
+            try:
+                paths = self.reconnect_paths(preferred)
+            except OSError:
+                paths = []
+            for path in paths:
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    self.connect(path, deadline)
+                    return
+                except OSError:
+                    continue
+        raise OSError("sway IPC connection failed")
 
     def request(self, kind, value=""):
         sent = False
@@ -765,7 +776,9 @@ class ActionWorker:
         self.thread = threading.Thread(target=self.run,name="gesture-ipc",daemon=True)
 
     def start(self):
-        self.thread.start()
+        with self.lock:
+            if not self.stopping.is_set():
+                self.thread.start()
 
     def handle(self, candidate):
         with self.lock:
@@ -828,9 +841,10 @@ class ActionWorker:
                 if self.thread.is_alive():
                     self.jobs.put_nowait(self.STOP)
         # The worker owns its socket, even if an action outlasts the join.
-        self.thread.join(timeout=self.JOIN_TIMEOUT)
-        if self.thread.is_alive():
-            self.log("потік IPC sway не завершився вчасно")
+        if self.thread.ident is not None:
+            self.thread.join(timeout=self.JOIN_TIMEOUT)
+            if self.thread.is_alive():
+                self.log("потік IPC sway не завершився вчасно")
 
 
 def ioctl_read(number, size):

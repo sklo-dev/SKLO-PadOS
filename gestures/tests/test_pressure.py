@@ -120,7 +120,7 @@ class IPCPressureTests(unittest.TestCase):
         client = g.IPCClient()
         self.addCleanup(client.close)
         with patch.dict(os.environ, {"SWAYSOCK": server.path}), \
-             patch.object(client, "reconnect_path") as scan:
+             patch.object(client, "reconnect_paths") as scan:
             self.assertEqual(client.request(g.GET_OUTPUTS), Fixture().output)
         scan.assert_not_called()
 
@@ -138,7 +138,7 @@ class IPCPressureTests(unittest.TestCase):
             os.environ.pop("SWAYSOCK", None)
             self.assertEqual(client.request(g.GET_OUTPUTS), Fixture().output)
 
-    def test_restart_finds_newest_owned_socket_in_same_directory(self):
+    def test_restart_skips_newer_unavailable_socket_and_filters_candidates(self):
         def script(server):
             with server.accept() as conn:
                 self.assertEqual(request(conn), (g.GET_OUTPUTS, ""))
@@ -154,21 +154,25 @@ class IPCPressureTests(unittest.TestCase):
                 sway = g.Sway(copy.deepcopy(CONFIG), client=client, logger=Mock())
                 with patch.dict(os.environ, {"SWAYSOCK": old.path}), \
                      socket.socket(socket.AF_UNIX) as stale, \
-                     socket.socket(socket.AF_UNIX) as foreign:
+                     socket.socket(socket.AF_UNIX) as foreign, \
+                     socket.socket(socket.AF_UNIX) as symlink_target:
                     self.assertIsNotNone(sway.geometry())
                     self.assertTrue(old.closed.wait(2))
                     if unlink:
                         Path(old.path).unlink()
                     stale_path = directory / "sway-ipc.stale.sock"
                     stale.bind(str(stale_path))
-                    os.utime(stale_path, (100, 100))
+                    os.utime(stale_path, (300, 300))
                     new = Server(self, script, directory=directory, name="sway-ipc.new.sock")
                     os.utime(new.path, (200, 200))
                     (directory / "sway-ipc.regular.sock").touch()
-                    (directory / "sway-ipc.symlink.sock").symlink_to(stale_path)
+                    target_path = directory / "target.sock"
+                    symlink_target.bind(str(target_path))
+                    os.utime(target_path, (500, 500))
+                    (directory / "sway-ipc.symlink.sock").symlink_to(target_path)
                     foreign_path = directory / "sway-ipc.foreign.sock"
                     foreign.bind(str(foreign_path))
-                    os.utime(foreign_path, (300, 300))
+                    os.utime(foreign_path, (400, 400))
                     lstat = Path.lstat
 
                     def socket_info(path, *args, **kwargs):
@@ -178,10 +182,32 @@ class IPCPressureTests(unittest.TestCase):
                                         st_mtime_ns=info.st_mtime_ns)
                         return info
 
-                    with patch.object(Path, "lstat", socket_info):
+                    with patch.object(Path, "lstat", socket_info), \
+                         patch.object(client, "connect", wraps=client.connect) as connect:
                         self.assertIsNotNone(sway.geometry())
+                    attempts = connect.call_args_list
+                    self.assertEqual([attempt.args[0] for attempt in attempts],
+                                     [Path(old.path), stale_path, Path(new.path)])
+                    self.assertEqual(len({attempt.args[1] for attempt in attempts}), 1)
                     self.assertTrue(new.closed.wait(2))
                     self.assertEqual(new.accepts, 1)
+
+    def test_no_valid_socket_reports_ipc_error_without_logging_paths(self):
+        client = g.IPCClient()
+        self.addCleanup(client.close)
+        logs = []
+        sway = g.Sway(copy.deepcopy(CONFIG), client=client, logger=logs.append)
+        with tempfile.TemporaryDirectory() as directory:
+            preferred = str(Path(directory) / "missing.sock")
+            (Path(directory) / "sway-ipc.regular.sock").touch()
+            with patch.dict(os.environ, {"SWAYSOCK": preferred}):
+                with self.assertRaises(g.IPCError) as failure:
+                    client.request(g.GET_OUTPUTS)
+                self.assertEqual(str(failure.exception), "sway IPC failure")
+                self.assertFalse(failure.exception.sent)
+                self.assertIsNone(sway.geometry())
+        self.assertEqual(logs, ["перепідключення IPC sway; повторна спроба",
+                                "помилка IPC sway; служба продовжує роботу"])
 
     def test_idle_disconnect_reconnects_and_retries_action_once(self):
         output=Fixture().output
@@ -336,6 +362,18 @@ class IPCPressureTests(unittest.TestCase):
 
 
 class ActionWorkerTests(unittest.TestCase):
+    def test_close_before_start_prevents_later_start(self):
+        sway, logger = Mock(), Mock()
+        worker = g.ActionWorker(sway, logger=logger)
+        worker.close()
+        worker.start()
+        worker.close()
+        self.assertIsNone(worker.thread.ident)
+        self.assertFalse(worker.thread.is_alive())
+        self.assertTrue(worker.jobs.empty())
+        self.assertEqual(sway.mock_calls, [])
+        logger.assert_not_called()
+
     def test_full_queue_is_discarded_on_close_with_worker_busy(self):
         entered, release = threading.Event(), threading.Event()
         sway, logger = Mock(), Mock()
