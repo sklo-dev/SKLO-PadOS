@@ -11,7 +11,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, Future
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 SHELL=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(SHELL))
@@ -589,3 +589,20 @@ class Osk019Tests(unittest.TestCase):
         f.launcher.toggle_keyboard()
         self.assertEqual(f.calls,before)
         self.assertTrue(f.launcher.power_menu_active)
+
+    def test_focus_hide_merges_events_during_the_dbus_call(self):
+        f = Fixture([])
+        f.launcher.suppress_osk = True
+        f.now = 1
+
+        def slow_reply(args, **kwargs):
+            self.assertIn("--reply-timeout=150", args)
+            self.assertEqual(kwargs["timeout"], .2)
+            f.now = 1.15
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.object(f.launcher, "run", side_effect=slow_reply) as call:
+            f.launcher.hide_after_focus(1)
+            self.assertEqual(f.launcher._last_osk_hide, 1.15)
+            f.launcher.hide_after_focus(1.1)
+            self.assertEqual(call.call_count, 1)

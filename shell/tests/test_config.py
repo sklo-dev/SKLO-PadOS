@@ -27,6 +27,13 @@ class ConfigTests(unittest.TestCase):
     def test_example(self):
         self.assertEqual(validate_config(self.example), self.example)
 
+    def test_chrome_popups_default_and_opt_out(self):
+        config = dict(self.example)
+        del config["chrome_popups"]
+        self.assertIs(validate_config(config)["chrome_popups"], True)
+        self.assertIs(validate_config(dict(config, chrome_popups=False))["chrome_popups"], False)
+        self.invalid(lambda config: config.update(chrome_popups=1), "chrome_popups")
+
     def test_missing_field(self):
         self.invalid(lambda c: c.pop("font"), "відсутнє поле font")
 
@@ -100,7 +107,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_variable_counts_and_full_fixture(self):
         full = json.loads((SHELL / "tests/full-tiles.json").read_text())
-        full["renderer"] = "software"
+        full.update(renderer="software", chrome_popups=True)
         self.assertEqual(len(full["apps"]),11)
         self.assertEqual(len(full["dock"]["apps"]),5)
         self.assertEqual(validate_config(full),full)

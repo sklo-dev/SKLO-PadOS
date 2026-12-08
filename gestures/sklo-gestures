@@ -791,12 +791,13 @@ class Sway:
         if not enabled.get(name,True):
             return
         action = self.cfg["actions"].get(name)
-        if action is None:
-            return
-        if candidate.count == 3 and not candidate.tap and not self.swipe_guard.accept(candidate.finished_at):
+        if (candidate.count == 3 and not candidate.tap and action is not None
+                and not self.swipe_guard.accept(candidate.finished_at)):
             self.log("повторний трипальцевий свайп пропущено")
             return
         self.log(name)
+        if action is None:
+            return
         if action == "rightclick":
             seat = self.cfg["seat"]
             if self.dry_run:

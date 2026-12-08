@@ -12,6 +12,7 @@ class WindowObserver(QObject):
     operation_completed = Signal(object)
     _workspace_changed = Signal(str, float)
     _shortcut_requested = Signal(str, float)
+    _focus_hide_completed = Signal()
     home_arrived = Signal()
     home_shortcut = Signal()
     switcher_requested = Signal()
@@ -26,6 +27,9 @@ class WindowObserver(QObject):
         self.refresh_pending = False
         self.workspace_epoch = 0
         self.snapshot_epoch = 0
+        self.osk_blocked = False
+        self.focus_hide_busy = False
+        self.latest_focus_hide = None
         self.workspace_thread = (Thread(target=workspace_watch,
                                         args=(launcher.stopping,
                                               lambda name: self._workspace_changed.emit(name, launcher.clock()),
@@ -38,6 +42,7 @@ class WindowObserver(QObject):
         self.operation_completed.connect(self.operation_done, Qt.ConnectionType.QueuedConnection)
         self._workspace_changed.connect(self.workspace_changed, Qt.ConnectionType.QueuedConnection)
         self._shortcut_requested.connect(self.shortcut_requested, Qt.ConnectionType.QueuedConnection)
+        self._focus_hide_completed.connect(self.focus_hide_completed, Qt.ConnectionType.QueuedConnection)
 
     def start(self):
         if not self.stopped:
@@ -80,14 +85,30 @@ class WindowObserver(QObject):
                     self.home_arrived.emit()
             self.executor.submit(go_home)
         elif action == OSK_TICK:
-            self.executor.submit(self.launcher.toggle_keyboard)
+            if not self.osk_blocked:
+                self.executor.submit(self.launcher.toggle_keyboard)
         elif action == SWITCHER_TICK:
             self.switcher_requested.emit()
         elif action == OSK_HIDE_TICK:
-            self.executor.submit(self.launcher.hide_after_focus, received_at)
+            if self.focus_hide_busy:
+                self.latest_focus_hide = received_at
+            else:
+                self.queue_focus_hide(received_at)
         elif action == CHROME_NEW_TICK:
             self.refresh_pending = self.busy
             self.collect()
+
+    def queue_focus_hide(self, received_at):
+        self.focus_hide_busy = True
+        future = self.executor.submit(self.launcher.hide_after_focus, received_at)
+        future.add_done_callback(lambda _future: self._focus_hide_completed.emit())
+
+    @Slot()
+    def focus_hide_completed(self):
+        self.focus_hide_busy = False
+        received_at, self.latest_focus_hide = self.latest_focus_hide, None
+        if not self.stopped and received_at is not None:
+            self.queue_focus_hide(received_at)
 
     @Slot(object)
     def operation_done(self, future):

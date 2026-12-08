@@ -30,7 +30,9 @@ class IconTests(unittest.TestCase):
             pix.write_bytes(b"fixture")
             self.assertEqual(resolve_icon("other",root),pix.as_uri())
             self.assertEqual(resolve_icon(str(pix),root),pix.as_uri())
-            pix.write_bytes(b"x"*(2*1024*1024+1))
+            pix.write_bytes(b"x"*(512*1024))
+            self.assertEqual(resolve_icon("other",root),pix.as_uri())
+            pix.write_bytes(b"x"*(512*1024+1))
             self.assertEqual(resolve_icon("other",root),"")
             self.assertEqual(resolve_icon(str(pix),root),"")
 

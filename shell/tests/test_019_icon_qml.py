@@ -33,12 +33,15 @@ with tempfile.TemporaryDirectory() as tmp:
         yield parent
         for child in parent.childItems(): yield from items(child)
     icon=next(i for i in items(root) if i.objectName()=="systemAppIcon")
+    assert icon.property("asynchronous")
     for _ in range(50):
         if icon.isVisible():break
         QTest.qWait(20)
     assert icon.isVisible()
     size=icon.property("sourceSize")
     assert size.width()==size.height()==119,size
+    root.setProperty("asyncAssets",False)
+    assert not icon.property("asynchronous")
     root.setProperty("externalSource","")
     QTest.qWait(40)
     assert not icon.isVisible()

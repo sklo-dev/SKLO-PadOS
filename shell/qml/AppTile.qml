@@ -8,6 +8,7 @@ Item {
     required property string tileKind
     required property var tileData
     required property real renderScale
+    property bool asyncAssets: true
     property string externalSource: ""
     readonly property string builtinIcon: (tileKind === "dock" && tileData.icon === "grid") || ["house", "sunburst", "prompt", "shield", "server", "remote", "layers", "folder", "compass", "gear"].includes(tileData.icon) ? tileData.icon : "prompt"
     property bool clickable: false
@@ -66,13 +67,14 @@ Item {
     Image {
         id: externalImage
         objectName: "systemAppIcon"
+        readonly property bool loading: status === Image.Loading
         anchors.centerIn: parent
         width: tile.tileSize * 0.78; height: width
         source: tile.visible ? tile.externalSource : ""
         sourceSize: Qt.size(Math.min(192, Math.ceil(width * tile.renderScale)),
                             Math.min(192, Math.ceil(height * tile.renderScale)))
         fillMode: Image.PreserveAspectFit
-        cache: true; smooth: true; asynchronous: true
+        cache: true; smooth: true; asynchronous: tile.asyncAssets
         visible: status === Image.Ready
     }
 }

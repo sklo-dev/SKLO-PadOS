@@ -135,14 +135,16 @@ class Launcher:
 
     def keyboard(self, visible=True):
         try:
-            self._osk_call("sm.puri.OSK0.SetVisible", "boolean:true" if visible else "boolean:false")
+            self._osk_call("sm.puri.OSK0.SetVisible", "boolean:true" if visible else "boolean:false",
+                           quick=self.suppress_osk and not visible)
         except (OSError, ValueError, subprocess.SubprocessError):
             self.log("Помилка запуску: екранна клавіатура недоступна")
 
-    def _osk_call(self, method, *args):
-        result = self.run(["dbus-send", "--session", "--print-reply", "--reply-timeout=2000",
+    def _osk_call(self, method, *args, quick=False):
+        reply_ms = 150 if quick else 2000
+        result = self.run(["dbus-send", "--session", "--print-reply", f"--reply-timeout={reply_ms}",
                            "--dest=sm.puri.OSK0", "/sm/puri/OSK0", method, *args],
-                          capture_output=True, text=True, timeout=3, check=False)
+                          capture_output=True, text=True, timeout=.2 if quick else 3, check=False)
         if result.returncode:
             raise ValueError
         return result.stdout
@@ -195,8 +197,8 @@ class Launcher:
                      or received_at <= self._last_osk_manual
                      or received_at <= self._last_osk_hide))):
             return
-        self._last_osk_hide = now
         self.keyboard(False)
+        self._last_osk_hide = self.clock()
 
     def expire_pending(self):
         for app_id, (child, until) in list(self.pending.items()):
@@ -275,6 +277,8 @@ class Launcher:
         return order.update(tree)
 
     def observation_interval(self):
+        if self.chrome_popups is not None and self.chrome_popups.retry_soon:
+            return 100
         return 250 if any(self.clock() < until for app_id, until in
                           self.foreground_until.items() if app_id in self.pending) else 2000
 
@@ -419,11 +423,11 @@ class Launcher:
                 self.power_menu_return = name, focused
             return
 
-        self.power_menu_active = False
-        if self.power_menu_return is None:
+        previous = self.power_menu_return
+        self.clear_power_menu()
+        if previous is None:
             return
-        name, focused = self.power_menu_return
-        self.power_menu_return = None
+        name, focused = previous
         tree = self.checked_tree()
         if not any(node.get("type") == "workspace" and node.get("name") == name
                    and workspace_has_windows(node) for node in nodes(tree)):
@@ -439,6 +443,10 @@ class Launcher:
                 and any(node.get("id") == focused and node.get("focused") is not True
                         for node in nodes(workspace))):
             self.command(f"[con_id={focused}] focus")
+
+    def clear_power_menu(self):
+        self.power_menu_active = False
+        self.power_menu_return = None
 
     def checked_tree(self):
         tree = self.ipc(["-t", "get_tree"])

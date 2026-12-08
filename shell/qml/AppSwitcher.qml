@@ -21,6 +21,7 @@ FocusScope {
         anchors.centerIn: parent
         width: 608
         height: 128 + Math.max(100, Math.min(736, menu.controller.rows.length * 106 - 10))
+        MouseArea { anchors.fill: parent }
         SettingText {
             x: 16; y: 0; width: 576; height: 60
             theme: menu.theme; typeface: menu.typeface
@@ -52,6 +53,7 @@ FocusScope {
                         tileKind: "app"; tileData: row.modelData
                         renderScale: menu.renderScale
                         externalSource: menu.iconSources[row.modelData.icon] || ""
+                        asyncAssets: menu.theme.asyncAssets
                     }
                     SettingText {
                         x: 92; y: row.modelData.slow ? 8 : 18

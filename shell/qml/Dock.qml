@@ -59,6 +59,7 @@ Item {
             x: panel.tileX(index + 1); y: panel.panelY+panel.field; tileSize: panel.iconSize; corner: panel.iconRadius
             tileKind: "dock"; tileData: modelData; renderScale: panel.renderScale
             externalSource: panel.iconSources[modelData.icon] || ""
+            asyncAssets: panel.theme.asyncAssets
             clickable: true
             holdEnabled: true
             onHeld: panel.menuAppId = modelData.app_id

@@ -6,10 +6,12 @@ from window_tree import matching_windows, nodes
 
 MAX_ROWS = 50
 CHROME = "google-chrome"
+CHROME_APP_PREFIX = "chrome-"
+TILED_SIZE_TOLERANCE = 4
 
 
-def predominantly_swapped(pid, proc=Path("/proc")):
-    """A window PID, not the sum of browser child processes. Unknown -> false."""
+def predominantly_swapped(pid, proc=Path("/proc"), *, browser=False):
+    """Compare swap and RSS for the process owning the window."""
     if type(pid) is not int or pid <= 1:
         return False
     try:
@@ -24,8 +26,8 @@ def predominantly_swapped(pid, proc=Path("/proc")):
                 if match is None or match[1] in values:
                     return False
                 values[match[1]] = int(match[2])
-        return (values[b"VmSwap"] > values[b"VmRSS"] and
-                values[b"VmSwap"] >= 64 * 1024)
+        minimum = (64 if browser else 16) * 1024
+        return values[b"VmSwap"] > values[b"VmRSS"] and values[b"VmSwap"] >= minimum
     except (OSError, KeyError, ValueError):
         return False
 
@@ -43,12 +45,13 @@ def switcher_rows(tree, programs, proc=Path("/proc")):
             if ident in seen or type(pid) is not int or pid <= 1:
                 continue
             seen.add(ident)
-            if pid not in memory:
-                memory[pid] = predominantly_swapped(pid, proc)
+            browser = app_id == CHROME or app_id.startswith(CHROME_APP_PREFIX)
+            if (pid, browser) not in memory:
+                memory[pid, browser] = predominantly_swapped(pid, proc, browser=browser)
             result.append({"app_id": app_id, "conId": str(ident), "pid": pid,
                            "name": app["name"] + (f" · {number}" if len(matches) > 1 else ""),
                            "icon": app["icon"], "color": app["color"],
-                           "slow": memory[pid], "focused": window.get("focused") is True})
+                           "slow": memory[pid, browser], "focused": window.get("focused") is True})
             if len(result) >= MAX_ROWS:
                 return sorted(result, key=lambda row: not row["focused"])
     return sorted(result, key=lambda row: not row["focused"])
@@ -69,11 +72,12 @@ def dimensions(rect):
 class ChromePopups:
     """Only newly observed, native, small windows after a known Chrome window.
 
-    Never use a title, URL, tiled rect, unknown natural size or a guessed
-    transient role. Existing windows at startup are not reclassified.
+    A tiled rect serves as a veto when the client has adopted that size.
     """
     def __init__(self):
-        self.known = None
+        self.known = set()
+        self.pending = set()
+        self.retry_soon = False
 
     def observe(self, tree):
         current = {}
@@ -92,21 +96,25 @@ class ChromePopups:
                         and n["id"] > 0):
                     current[n["id"]] = (n, area)
         # Existing floating Chrome still counts as a mapped window.
-        all_ids = {n["id"] for n in matching_windows(tree, CHROME)}
+        mapped = {n["id"]: dimensions(n.get("geometry")) for n in matching_windows(tree, CHROME)}
         previous = self.known
-        self.known = all_ids
-        if previous is None or not previous.intersection(all_ids):
+        pending = {ident for ident, size in mapped.items() if size is None and ident not in previous}
+        self.retry_soon = bool((pending & current.keys()) - self.pending)
+        self.pending = pending
+        self.known = mapped.keys() - pending
+        if not previous.intersection(mapped):
             return []
         result = []
         for ident, (node, area) in current.items():
-            if (ident not in all_ids or ident in previous or node.get("shell") != "xdg_shell"
+            if (ident not in self.known or ident in previous or node.get("shell") != "xdg_shell"
                     or node.get("fullscreen_mode") != 0 or node.get("sticky") is True
                     or node.get("scratchpad_state") not in (None, "none") or area is None):
                 continue
-            natural = dimensions(node.get("geometry"))
-            if natural is None:
+            w, h = mapped[ident]
+            tiled_size = dimensions(node.get("rect"))
+            if tiled_size is None or (abs(w - tiled_size[0]) <= TILED_SIZE_TOLERANCE
+                                      and abs(h - tiled_size[1]) <= TILED_SIZE_TOLERANCE):
                 continue
-            w,h = natural
             aw,ah = area
             # A visibly smaller two-dimensional dialog, not a narrow tiled
             # sibling. Margin is conservative; if ambiguous, leave it tiled.

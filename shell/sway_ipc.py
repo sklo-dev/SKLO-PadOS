@@ -12,11 +12,10 @@ SUBSCRIBE = 2
 GET_TREE = 4
 WORKSPACE_EVENT = 1 << 31
 TICK_EVENT = WORKSPACE_EVENT | 7
-from home_button import HomeButton, HOME_TICK, SWITCHER_TICK
-BINDING_EVENT = WORKSPACE_EVENT | 5
 WINDOW_EVENT = WORKSPACE_EVENT | 3
+HOME_TICK = "sklo-home"
+SWITCHER_TICK = "sklo-switcher"
 OSK_TICK = "sklo-osk-toggle"
-MENU_COMMAND = "nop sklo-osk-menu"
 OSK_HIDE_TICK = "sklo-osk-focus"
 CHROME_NEW_TICK = "sklo-chrome-new"
 _HEADER = struct.Struct("<6sII")
@@ -72,11 +71,10 @@ def request(message_type, payload=""):
 
 def watch_workspace_focus(stopped, changed, requested=None):
     """Deliver workspace changes and known shortcut ticks, reconnecting on failure."""
-    events = '["workspace"]' if requested is None else '["workspace","tick","binding","window"]'
+    events = '["workspace"]' if requested is None else '["workspace","tick","window"]'
     event_types = ((WORKSPACE_EVENT,) if requested is None else
-                   (WORKSPACE_EVENT, TICK_EVENT, BINDING_EVENT, WINDOW_EVENT))
+                   (WORKSPACE_EVENT, TICK_EVENT, WINDOW_EVENT))
     while not stopped.is_set():
-        button = HomeButton()  # a reconnect discards an incomplete hold
         try:
             path = _socket_path()
             deadline = time.monotonic() + 2
@@ -88,23 +86,10 @@ def watch_workspace_focus(stopped, changed, requested=None):
                 if not isinstance(reply, dict) or reply.get("success") is not True:
                     raise ValueError("Workspace subscription rejected")
                 while not stopped.is_set():
-                    if not select.select([sock], [], [], button.wait_time(time.monotonic()))[0]:
-                        if requested is not None and not stopped.is_set():
-                            action = button.due(time.monotonic())
-                            if action is not None:
-                                requested(action)
+                    if not select.select([sock], [], [], .5)[0]:
                         continue
                     kind, event = _message(sock, event_types, time.monotonic() + 2)
                     if not isinstance(event, dict) or stopped.is_set():
-                        continue
-                    if kind == BINDING_EVENT:
-                        binding = event.get("binding")
-                        if event.get("change") == "run" and isinstance(binding, dict):
-                            command = binding.get("command")
-                            action = (OSK_TICK if command == MENU_COMMAND else
-                                      button.event(command, time.monotonic()))
-                            if action is not None:
-                                requested(action)
                         continue
                     if kind == WINDOW_EVENT:
                         node = event.get("container")
@@ -116,7 +101,7 @@ def watch_workspace_focus(stopped, changed, requested=None):
                             requested(CHROME_NEW_TICK)
                         continue
                     if kind == TICK_EVENT:
-                        if event.get("first") is False and event.get("payload") in (HOME_TICK, OSK_TICK):
+                        if event.get("first") is False and event.get("payload") in (HOME_TICK, OSK_TICK, SWITCHER_TICK):
                             requested(event["payload"])
                         continue
                     if event.get("change") != "focus":

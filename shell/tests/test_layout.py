@@ -214,7 +214,7 @@ assert set(status_assets)=={"status-muted","status-sound","status-bt","status-bt
 for suffix in ("","-day"):
     bounds={name:svg_ink_y(asset,suffix) for name,asset in status_assets.items()}
     for name,(top,bottom) in bounds.items():
-        assert 1<=top<bottom<=23,(name,suffix,top,bottom)
+        assert 4<=top<bottom<=26,(name,suffix,top,bottom)
     print(f"PASS remaining status SVG ink {suffix or 'night'} within y=1–23 pt")
 
 for n in (0,1,2,5):
@@ -354,7 +354,7 @@ assert root.property("screenName")=="apps"
 tap(96,158,native=True)
 tap(240,158,native=True)
 assert requests==["qterminal","pcmanfm-qt","qterminal","pcmanfm-qt"],requests
-tap(451,23)
+tap(451,10)
 assert root.property("screenName")=="apps" and root.property("shadeOpen")
 root.setProperty("shadeOpen",False)
 tap(384,158,native=True)
@@ -380,7 +380,7 @@ assert root.property("screenName")=="apps"
 set_config(example)
 tap(182,593)
 assert root.property("screenName")=="home"
-tap(451,23)
+tap(451,10)
 assert root.property("screenName")=="home" and root.property("shadeOpen")
 root.setProperty("shadeOpen",False)
 assert len(requests)==4

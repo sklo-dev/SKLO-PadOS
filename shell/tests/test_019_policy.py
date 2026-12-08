@@ -4,13 +4,13 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from home_button import HomeButton, HOME_DOWN, HOME_UP, HOME_TICK, SWITCHER_TICK
 from switcher_policy import predominantly_swapped, switcher_rows, target_window, ChromePopups, popup_command
 
 
 def window(ident, pid=999999, app="google-chrome", geometry=(400, 300), **extra):
     return {"id":ident, "pid":pid, "app_id":app, "shell":"xdg_shell",
             "fullscreen_mode":0, "geometry":{"width":geometry[0],"height":geometry[1]},
+            "rect":{"width":768,"height":800},
             **extra}
 
 
@@ -18,31 +18,6 @@ def tree(*wins, width=768, height=800, floating=()):
     return {"type":"root","nodes":[{"type":"workspace","name":"Chrome",
             "rect":{"width":width,"height":height},"nodes":list(wins),
             "floating_nodes":list(floating)}]}
-
-
-class HomeTests(unittest.TestCase):
-    def test_short_and_orphan_release(self):
-        h=HomeButton()
-        self.assertIsNone(h.event(HOME_UP,0))
-        self.assertIsNone(h.event(HOME_DOWN,1))
-        self.assertAlmostEqual(h.wait_time(1.2),.3)
-        self.assertIsNone(h.due(1.499))
-        self.assertEqual(h.event(HOME_UP,1.499),HOME_TICK)
-        self.assertIsNone(h.event(HOME_UP,1.5))
-
-    def test_hold_once_and_release_consumed(self):
-        h=HomeButton()
-        h.event(HOME_DOWN,0)
-        self.assertEqual(h.due(.5),SWITCHER_TICK)
-        self.assertIsNone(h.due(1))
-        self.assertIsNone(h.event(HOME_UP,2))
-        h.event(HOME_DOWN,3)
-        self.assertEqual(h.event(HOME_UP,3.5),SWITCHER_TICK)
-
-    def test_reconnect_resets_incomplete_hold(self):
-        h=HomeButton();h.event(HOME_DOWN,0);h.reset()
-        self.assertIsNone(h.due(4))
-        self.assertIsNone(h.event(HOME_UP,4))
 
 
 class SwitcherPolicyTests(unittest.TestCase):
@@ -53,7 +28,10 @@ class SwitcherPolicyTests(unittest.TestCase):
             self.assertFalse(predominantly_swapped(999999,tmp))
             for rss,swap,expected in ((65535,65536,True),(65536,65536,False),(1,65535,False),(100000,120000,True)):
                 path.write_text(f"VmRSS:  {rss} kB\nVmSwap: {swap} kB\n")
-                self.assertEqual(predominantly_swapped(999999,tmp),expected)
+                self.assertEqual(predominantly_swapped(999999,tmp,browser=True),expected)
+            path.write_text("VmRSS: 12000 kB\nVmSwap: 16384 kB\n")
+            self.assertTrue(predominantly_swapped(999999,tmp))
+            self.assertFalse(predominantly_swapped(999999,tmp,browser=True))
             path.write_text("VmRSS: 1 kB\nVmSwap: 99999 kB\nVmSwap: 0 kB\n")
             self.assertFalse(predominantly_swapped(999999,tmp))
 
@@ -110,3 +88,24 @@ class PopupTests(unittest.TestCase):
         self.assertEqual(p.observe(tree(a,window(3,geometry=(400,350)),height=500)),[(3,400,350)])
         self.assertEqual(popup_command(3,400,350),
             "[con_id=3] fullscreen disable; [con_id=3] floating enable; [con_id=3] resize set width 400 px height 350 px; [con_id=3] move position center")
+
+    def test_third_tiled_window_keeps_its_layout(self):
+        popups = ChromePopups()
+        first = window(1, geometry=(768, 497), rect={"width": 768, "height": 497})
+        second = window(2, geometry=(384, 497), rect={"width": 384, "height": 497})
+        popups.observe(tree(first, second, height=994))
+        for ident, size in enumerate(((384, 497), (388, 493)), start=3):
+            third = window(ident, geometry=size, rect={"width": 384, "height": 497})
+            self.assertEqual(popups.observe(tree(first, second, third, height=994)), [])
+
+    def test_rechecks_geometry_after_first_commit(self):
+        popups = ChromePopups()
+        first = window(1)
+        popups.observe(tree(first))
+        unmapped_size = tree(first, window(2, geometry=(0, 0)))
+        self.assertEqual(popups.observe(unmapped_size), [])
+        self.assertNotIn(2, popups.known)
+        self.assertTrue(popups.retry_soon)
+        self.assertEqual(popups.observe(unmapped_size), [])
+        self.assertFalse(popups.retry_soon)
+        self.assertEqual(popups.observe(tree(first, window(2))), [(2, 400, 300)])

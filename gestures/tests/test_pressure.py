@@ -88,7 +88,9 @@ class IPCPressureTests(unittest.TestCase):
         logs=[]
         client=g.IPCClient(server.path,timeout)
         self.addCleanup(client.close)
-        return g.Sway(copy.deepcopy(CONFIG),client=client,logger=logs.append),logs
+        return g.Sway(copy.deepcopy(CONFIG),client=client,logger=logs.append,
+                      preferences=lambda: dict(g.GESTURE_DEFAULTS, swipe3_left=True,
+                                               swipe3_right=True)),logs
 
     def test_persistent_connection_fragmented_binary_and_utf8(self):
         output=Fixture().output
@@ -346,9 +348,9 @@ class IPCPressureTests(unittest.TestCase):
             self.assertTrue(waiting.wait(2))
             start=time.monotonic()
             # A second complete gesture while command #1 is unanswered.
-            f.down(300,[(400,500),(520,580),(640,660)])
-            f.move(500,[(700,500),(820,580),(940,660)])
-            f.up(540,range(3))
+            f.down(600,[(400,500),(520,580),(640,660)])
+            f.move(800,[(700,500),(820,580),(940,660)])
+            f.up(840,range(3))
             self.assertLess(time.monotonic()-start,.5)
             self.assertTrue(completed.wait(4))
         finally:

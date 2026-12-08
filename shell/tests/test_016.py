@@ -161,10 +161,11 @@ def named(parent,name):
 def check():
     QTest.qWait(60)
     assert not warnings,warnings
-def click(item):
+def click(item, window=view, x=None, y=None):
     from PySide6.QtCore import QPointF,QPoint
-    p=item.mapToItem(root,QPointF(item.width()/2,item.height()/2))
-    QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(round(p.x()),round(p.y())))
+    p=item.mapToScene(QPointF(item.width()/2 if x is None else x,
+                             item.height()/2 if y is None else y))
+    QTest.mouseClick(window,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(round(p.x()),round(p.y())))
     check()
 try:
     assert controller.gestures==DEFAULT_GESTURES
@@ -204,10 +205,18 @@ try:
     from concurrent.futures import Future
     import threading
     class TestExecutor:
+        defer=False
+        pending=None
         def submit(self, fn, *args):
             result=Future()
-            try: result.set_result(fn(*args))
-            except Exception as e: result.set_exception(e)
+            def finish():
+                try: result.set_result(fn(*args))
+                except Exception as e: result.set_exception(e)
+            if self.defer:
+                assert self.pending is None
+                self.pending=finish
+            else:
+                finish()
             return result
     class TestLauncher:
         def __init__(self):
@@ -216,6 +225,7 @@ try:
             self.calls=[]
             self.wins=[{"id":11,"app_id":"qterminal","pid":999999},
                        {"id":12,"app_id":"qterminal","pid":999998}]
+            self.close_polls=0
         def checked_tree(self):
             return {"type":"root","nodes":list(self.wins)}
         def show_power_menu(self, opened):
@@ -224,8 +234,16 @@ try:
         def command(self, cmd):
             self.calls.append(cmd)
             if cmd=="[con_id=11] kill":
-                self.wins=[w for w in self.wins if w["id"]!=11]
+                self.close_polls=2
             return True
+        def sleep(self, seconds):
+            assert seconds==.2 and self.close_polls>0
+            self.close_polls-=1
+            if not self.close_polls:
+                self.wins=[w for w in self.wins if w["id"]!=11]
+        def clear_power_menu(self):
+            self.power_menu_active=False
+            self.calls.append(("clear",))
         def _focus_app(self, cmd):
             self.calls.append(cmd)
             return True
@@ -233,29 +251,52 @@ try:
             raise AssertionError(message)
     fake=TestLauncher()
     programs={"qterminal":{"name":"Термінал","icon":"prompt","color":"#243546"}}
-    switcher=SwitcherController(root,controller,fake,TestExecutor(),programs,view)
+    worker=TestExecutor()
+    switcher=SwitcherController(root,controller,fake,worker,programs,view)
     root.setProperty("switcherModel",switcher)
     root.setProperty("shadeOpen",True)
     check()
+    shade_window=layers.windows["modal"]
+    assert root.property("oskBlocked")
+    worker.defer=True
     switcher.toggle()
     check()
+    switcher_window=layers.windows["modal"]
+    click(named(switcher_window.contentItem(),"switcherList")[0],switcher_window)
+    assert switcher.opened and switcher.busy
+    worker.defer=False
+    worker.pending()
+    worker.pending=None
+    check()
     assert switcher.opened and not switcher.busy and fake.power_menu_active
+    assert root.property("oskBlocked")
     assert not root.property("shadeOpen")
     switcher_window=layers.windows["modal"]
+    assert switcher_window is shade_window
     assert named(switcher_window.contentItem(),"appSwitcher")
     assert len(named(switcher_window.contentItem(),"switcherRow"))==2
     assert not named(switcher_window.contentItem(),"quickShade")
-    switcher.select("qterminal","11",True)
-    check()
+    switcher_item=named(switcher_window.contentItem(),"appSwitcher")[0]
+    click(switcher_item,switcher_window,384,395)  # heading
+    click(named(switcher_window.contentItem(),"switcherList")[0],switcher_window,288,101)  # row gap
+    assert switcher.opened and len(switcher.rows)==2
+    click(named(switcher_window.contentItem(),"switcherCloseWindow")[0],switcher_window)
     assert "[con_id=11] kill" in fake.calls
     assert len(switcher.rows)==1 and switcher.opened
     switcher.select("qterminal","11",False)
     assert switcher.opened
-    switcher.select("qterminal","12",False)
-    check()
-    assert fake.calls[-2:]==[("modal",False),"[con_id=12] focus"]
+    click(named(switcher_window.contentItem(),"switcherRow")[0],switcher_window,180)
+    assert fake.calls[-2:]==[("clear",),"[con_id=12] focus"]
     assert not switcher.opened and not fake.power_menu_active
+    assert not root.property("oskBlocked")
     assert not isValid(switcher_window) and layers.windows=={"status":status}
+    switcher.toggle()
+    check()
+    assert switcher.opened
+    switcher.close_for_home()
+    check()
+    assert fake.calls[-1]==("clear",)
+    assert not switcher.opened and layers.windows=={"status":status}
     switcher.toggle()
     check()
     assert switcher.opened
@@ -285,6 +326,7 @@ try:
     controller.desktopSample(dict(volume=8,event=dict(seq=1,event="open")))
     check()
     assert modal.isVisible() and named(modal.contentItem(),"powerMenu")
+    assert root.property("oskBlocked")
     assert not named(modal.contentItem(),"quickShade")
     assert "volume" not in layers.windows and not isValid(popup) and not named(root,"powerMenu")
     controller.closeMenu()

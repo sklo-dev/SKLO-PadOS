@@ -31,6 +31,7 @@ Item {
     property var notificationModel: null
     property var switcherModel: null
     readonly property bool switcherOpen: !!switcherModel && switcherModel.opened
+    readonly property bool oskBlocked: switcherOpen || shadeOpen || (!!settingsModel && settingsModel.menuOpen)
     readonly property bool bannerWanted: !!notificationModel && !!notificationModel.banner.id &&
                                           !shadeOpen && !switcherOpen && !(settingsModel && settingsModel.menuOpen)
     property bool layered: false

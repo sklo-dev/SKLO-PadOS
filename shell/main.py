@@ -92,7 +92,8 @@ def validate_config(value):
     """Validate settings, accepting the legacy static fields for migration."""
     config = dict(_object(value, "config", (
         "font", "search", "apps", "dock",
-    ), ("clock", "date", "batteryPercent", "tone", "day_lux", "night_lux", "hold_s", "status", "renderer", "weather", "today", "home", "projects")))
+    ), ("clock", "date", "batteryPercent", "tone", "day_lux", "night_lux", "hold_s",
+        "status", "renderer", "weather", "today", "home", "projects", "chrome_popups")))
     for key in ("font", "search"):
         _text(config[key], key)
     # Accept old configurations, but never use their time or charge data.
@@ -105,11 +106,14 @@ def validate_config(value):
         battery = config["batteryPercent"]
         if type(battery) is not int or not 0 <= battery <= 100:
             raise ConfigError("batteryPercent: ціле число від 0 до 100")
-    defaults = {"renderer": "software", "tone": "auto", "day_lux": 40, "night_lux": 10, "hold_s": 20}
+    defaults = {"renderer": "software", "tone": "auto", "day_lux": 40, "night_lux": 10,
+                "hold_s": 20, "chrome_popups": True}
     for key, default in defaults.items():
         config.setdefault(key, default)
     if not isinstance(config["renderer"], str) or config["renderer"] not in ("software", "gpu"):
         raise ConfigError("renderer: очікується software або gpu")
+    if type(config["chrome_popups"]) is not bool:
+        raise ConfigError("chrome_popups: потрібне true/false")
     if config["tone"] not in ("auto", "day", "night"):
         raise ConfigError("tone: очікується auto, day або night")
     for key, minimum, maximum in (("day_lux", 0, 1000000), ("night_lux", 0, 1000000), ("hold_s", 1, 3600)):
@@ -384,7 +388,9 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         executor = None
         if can_launch:
             from concurrent.futures import ThreadPoolExecutor
-            launcher = Launcher(layered=layers is not None, suppress_osk=True, chrome_popups=True)
+            from osk_block import OskBlock
+            launcher = Launcher(layered=layers is not None, suppress_osk=True,
+                                chrome_popups=config["chrome_popups"])
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sklo-launch")
             programs = {entry["app_id"]: entry for entry in config["apps"] + config["dock"]["apps"]}
             def notify_request(app_id, kind):
@@ -437,13 +443,28 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             from switcher_controller import SwitcherController
             switcher = SwitcherController(root, settings_model, launcher, executor, programs, view)
             root.setProperty("switcherModel", switcher)
+            osk_block = OskBlock()
+
+            def publish_osk_block():
+                blocked = root.property("oskBlocked")
+                observer.osk_blocked = blocked
+                try:
+                    osk_block.set(blocked)
+                except BlockingIOError:
+                    # The external Menu script may be probing the lock.
+                    QTimer.singleShot(20, view, publish_osk_block)
+                except OSError as error:
+                    print(f"Клавіатура: стан накладки недоступний: {error}", file=sys.stderr)
+
+            root.oskBlockedChanged.connect(publish_osk_block)
+            publish_osk_block()
             def power_changed(opened):
                 if opened:
                     switcher.close_for_power()
                 observer.show_power_menu(opened)
             settings_model.menuWorkspaceRequested.connect(power_changed)
             observer.switcher_requested.connect(switcher.toggle)
-            observer.home_shortcut.connect(switcher.close)
+            observer.home_shortcut.connect(switcher.close_for_home)
             observer.result.connect(lambda _ids: switcher.refresh())
             app.aboutToQuit.connect(switcher.stop)
             root.hideKeyboardRequested.connect(observer.hide_keyboard)
@@ -496,6 +517,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             if runtime is not None: runtime.stop()
             poller.stop()
             if executor is not None:
+                root.oskBlockedChanged.disconnect(publish_osk_block)
+                osk_block.set(False)
                 switcher.stop()
                 observer.stop()
                 launcher.stop()
@@ -513,11 +536,14 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         attempts += 1
         root = view.rootObject()
         assets = [obj for obj in root.findChildren(QObject) if obj.objectName() == "svgAsset"]
-        if not initial_ready or not view.isExposed() or not assets or not all(obj.property("ready") for obj in assets):
+        icons = [obj for obj in root.findChildren(QObject) if obj.objectName() == "systemAppIcon"]
+        if (not initial_ready or not view.isExposed() or not assets
+                or not all(obj.property("ready") for obj in assets)
+                or any(obj.property("loading") for obj in icons)):
             if attempts < 50:
                 QTimer.singleShot(100, capture)
                 return
-            print("Помилка: джерела, SVG-ресурси або вікно не готові", file=sys.stderr)
+            print("Помилка: джерела, зображення або вікно не готові", file=sys.stderr)
             app.exit(1)
             return
         if warnings:

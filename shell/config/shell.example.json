@@ -1,5 +1,6 @@
 {
   "renderer": "software",
+  "chrome_popups": true,
   "font": "Liberation Sans",
   "tone": "auto",
   "day_lux": 40,

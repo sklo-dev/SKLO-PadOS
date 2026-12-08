@@ -63,9 +63,9 @@ class SwitcherController(QObject):
         self._rows = []
         self._error = ""
         self._busy = True
-        self.host.setProperty("shadeOpen", False)
         self._opened = True
         self.openedChanged.emit()
+        self.host.setProperty("shadeOpen", False)
         def open_and_collect():
             # Reuse the existing modal lock, including the non-layer
             # workspace restoration path. This is not a power operation.
@@ -81,6 +81,12 @@ class SwitcherController(QObject):
         # The power menu takes over the same lock; do not unlock/restore
         # a workspace between two exclusive modal surfaces.
         self._close(restore=False)
+
+    @Slot()
+    def close_for_home(self):
+        if self._opened and not self.stopped:
+            self._close(restore=False)
+            self.executor.submit(self.launcher.clear_power_menu)
 
     def _close(self, restore):
         if not self._opened:
@@ -126,25 +132,36 @@ class SwitcherController(QObject):
                 if not self.launcher.command(f"[con_id={int(row['conId'])}] kill"):
                     rows, _ = self.snapshot()
                     return rows, "Закриття не підтверджено"
-                # A successful command is only a request. Observe whether
-                # the window actually disappeared; no SIGTERM/SIGKILL.
-                return self.snapshot()
+                return self.wait_for_close(row)
             if not self.launcher._focus_app(f"[con_id={int(row['conId'])}] focus"):
                 return None, "Перехід не підтверджено"
             return None, ""
         if close_window:
             self.submit(act)
         else:
-            # Release the modal lock (and restore the previous workspace in
-            # fallback mode) before focus. Both operations are serialized.
-            self.close()
+            self._close(restore=False)
             def focus():
-                if self.launcher.power_menu_active or self.launcher.stopping.is_set():
+                if self.launcher.stopping.is_set():
                     return
+                self.launcher.clear_power_menu()
                 _, error = act()
                 if error:
                     self.launcher.log("Перемикач: перехід до вікна не підтверджено")
             self.executor.submit(focus)
+
+    def wait_for_close(self, row):
+        # A Wayland close is a request. Keep the row busy until it unmaps
+        # or until the short wait for a client confirmation has elapsed.
+        for _ in range(4):
+            if self.launcher.stopping.is_set():
+                return None, ""
+            self.launcher.sleep(.2)
+            tree = self.launcher.checked_tree()
+            if tree is None:
+                return None, "Вікна недоступні"
+            if target_window(tree, row) is None:
+                break
+        return switcher_rows(tree, self.programs), ""
 
     @Slot(object, int)
     def completed(self, future, generation):
