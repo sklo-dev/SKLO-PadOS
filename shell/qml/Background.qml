@@ -10,6 +10,7 @@ Item {
     required property var theme
     required property real renderScale
     readonly property bool software: GraphicsInfo.api === GraphicsInfo.Software
+    readonly property bool gpu: GraphicsInfo.api !== GraphicsInfo.Unknown && GraphicsInfo.api !== GraphicsInfo.Software
     readonly property bool transitioning: theme.preparing
     Loader {
         anchors.fill: parent
@@ -25,14 +26,14 @@ Item {
     Loader {
         objectName: "nightBackgroundLoader"
         anchors.fill: parent
-        active: !panel.software && (panel.theme.blend < 1 || panel.transitioning)
+        active: panel.gpu && (panel.theme.blend < 1 || panel.transitioning)
         opacity: 1 - panel.theme.blend
         sourceComponent: BackgroundLayer { palette: panel.theme.nightPalette }
     }
     Loader {
         objectName: "dayBackgroundLoader"
         anchors.fill: parent
-        active: !panel.software && (panel.theme.blend > 0 || panel.transitioning)
+        active: panel.gpu && (panel.theme.blend > 0 || panel.transitioning)
         opacity: panel.theme.blend
         sourceComponent: BackgroundLayer { palette: panel.theme.dayPalette }
     }

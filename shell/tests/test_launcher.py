@@ -169,6 +169,51 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(f.commands, [SWITCH_HOME])
         self.assertTrue(f.launcher.go_home())
         self.assertEqual(f.commands, [SWITCH_HOME])
+        self.assertEqual([a[-1] for a in f.calls if a[0]=="dbus-send"], ["boolean:false","boolean:false"])
+
+    def test_late_home_tick_does_not_cancel_new_launch_or_focus(self):
+        terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
+        f = Fixture([workspace_tree(HOME, terminal_unfocused), workspace_tree(TERMINAL)])
+        launcher = f.launcher
+        f.now = 12  # The worker is already delayed relative to the socket.
+        self.assertTrue(launcher.workspace_focus_changed("дім", 10))
+        self.assertTrue(launcher.begin_launch(TERM))
+        launcher.workspace_focus_changed(TERM["name"], 10.1)
+        launcher.foreground_until["another-app"] = 20
+        before = list(f.calls)
+        f.now = 15
+        self.assertFalse(launcher.go_home(10.3))
+        self.assertEqual(f.calls, before)
+        self.assertEqual(launcher.foreground_until, {"another-app": 20})
+        # A later independent tick can still return from the application.
+        self.assertTrue(launcher.go_home(15))
+        self.assertEqual(f.commands, ["[con_id=42] focus", SWITCH_HOME])
+
+    def test_tick_first_pairs_workspace_event_with_the_actual_switch_time(self):
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME)])
+        f.now = 15
+        self.assertTrue(f.launcher.go_home(10))
+        before = list(f.calls)
+        self.assertFalse(f.launcher.workspace_focus_changed("дім", 15.1))
+        self.assertEqual(f.calls, before)
+
+    def test_workspace_notification_queued_behind_a_launch_still_pairs(self):
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(TERMINAL)])
+        self.assertFalse(f.launcher.workspace_focus_changed("дім", 10))
+        self.assertFalse(f.launcher.go_home(10.3))
+        self.assertFalse(f.commands)
+        # A separate transition followed by a tick outside the pairing window.
+        self.assertFalse(f.launcher.workspace_focus_changed("дім", 11))
+        self.assertTrue(f.launcher.go_home(11.6))
+        self.assertEqual(f.commands, [SWITCH_HOME])
+
+    def test_power_modal_ignores_home_and_manual_osk(self):
+        f = Fixture([workspace_tree(HOME)])
+        f.launcher.power_menu_active = True
+        self.assertFalse(f.launcher.go_home())
+        self.assertFalse(f.launcher.workspace_focus_changed("дім"))
+        f.launcher.toggle_keyboard()
+        self.assertFalse(f.calls)
 
     def test_home_restores_only_the_shell_surface_border_and_fullscreen(self):
         own = {"id": 14, "app_id": "python3", "pid": os.getpid(),
@@ -180,6 +225,44 @@ class LauncherTests(unittest.TestCase):
         f.launcher.return_home(workspace_tree(workspace(
             "дім", {**own, "border": "none", "fullscreen_mode": 1}, foreign)))
         self.assertEqual(len(f.commands), 1)
+
+    def test_home_does_not_fullscreen_its_window_over_a_focused_dialog(self):
+        own = {"id": 14, "app_id": "python3", "pid": os.getpid(),
+               "border": "normal", "fullscreen_mode": 0, "focused": False}
+        dialog = {"id": 22, "app_id": "polkit", "pid": os.getpid()+1, "focused": True}
+        f = Fixture([workspace_tree(workspace("дім", own, dialog))])
+        f.launcher.return_home(f.trees[0])
+        self.assertTrue(f.launcher.workspace_focus_changed("дім"))
+        self.assertFalse(f.commands)
+
+    def test_pending_foreground_placement_does_not_use_stale_home_focus(self):
+        from dock_model import RunningOrder
+
+        own = {"id": 14, "app_id": "python3", "pid": os.getpid(),
+               "border": "normal", "fullscreen_mode": 0, "focused": True}
+        terminal = {"id": 42, "app_id": TERM["app_id"], "focused": False}
+        f = Fixture([workspace_tree(workspace("дім", own))])
+        self.assertTrue(f.launcher.begin_launch(TERM))
+        f.trees = [workspace_tree(workspace("дім", own, terminal))]
+        self.assertEqual(f.launcher.observe(RunningOrder([TERM["app_id"]])), [TERM["app_id"]])
+        self.assertEqual(len(f.commands), 1)
+        self.assertTrue(f.commands[0].endswith("[con_id=42] focus"))
+        self.assertEqual([a[-1] for a in f.calls if a[0]=="dbus-send"], ["boolean:true"])
+        self.assertFalse(f.launcher.home_focused)
+
+    def test_pending_background_move_rechecks_current_workspace_after_placement(self):
+        from dock_model import RunningOrder
+
+        f = Fixture([workspace_tree(HOME)])
+        self.assertTrue(f.launcher.begin_launch(TERM))
+        f.launcher.foreground_until.clear()
+        terminal = {"id": 42, "app_id": TERM["app_id"], "focused": False}
+        f.trees = [workspace_tree({**workspace("порожній", terminal), "focused": True}),
+                   workspace_tree({**workspace("порожній"), "focused": True})]
+        f.launcher.observe(RunningOrder([TERM["app_id"]]))
+        self.assertEqual(len(f.commands), 2)
+        self.assertIn("[con_id=42] move container", f.commands[0])
+        self.assertEqual(f.commands[1], 'workspace "дім"')
 
     def test_manual_osk_toggle_in_terminal_reads_its_real_state_and_ignores_home(self):
         f = Fixture([workspace_tree(TERMINAL), workspace_tree(TERMINAL), workspace_tree(HOME)])
@@ -196,6 +279,16 @@ class LauncherTests(unittest.TestCase):
         f.launcher.toggle_keyboard()
         self.assertEqual([argv[-1] for argv in calls],
                          ["string:Visible", "boolean:true", "string:Visible", "boolean:false"])
+
+    def test_manual_osk_toggle_with_invalid_or_failed_read_does_not_set_visibility(self):
+        for returncode, output in ((0, "variant string false"), (1, "variant boolean false")):
+            with self.subTest(returncode=returncode):
+                f = Fixture([workspace_tree(TERMINAL)])
+                f.launcher.run = Mock(return_value=SimpleNamespace(returncode=returncode, stdout=output))
+                f.launcher.toggle_keyboard()
+                f.launcher.run.assert_called_once()
+                self.assertEqual(f.launcher.run.call_args.args[0][-1], "string:Visible")
+                self.assertTrue(f.logs)
 
     def test_poll_hides_osk_when_sway_already_returned_home_after_close(self):
         from dock_model import RunningOrder

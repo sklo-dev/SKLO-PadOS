@@ -35,6 +35,7 @@ view.engine().warnings.connect(lambda errors: warnings.extend(e.toString() for e
 view.setSource(QUrl.fromLocalFile(str(HERE/"qml/Main.qml")))
 assert view.status()==QQuickView.Status.Ready,view.errors()
 root=view.rootObject()
+assert root.findChild(QObject,"backgroundLayer") is None
 view.show()
 QTest.qWait(100)
 
@@ -428,6 +429,7 @@ def check_rasters(tone):
 check_rasters("night")
 background=next(o for o in named("svgAsset") if o.property("artwork")=="background")
 assert not named("backgroundLayer")
+assert all(not named(name)[0].property("active") for name in ("nightBackgroundLoader","dayBackgroundLoader"))
 assert (background.property("rasterSize").width(),background.property("rasterSize").height())==(768,1024)
 # Screenshots decode synchronously; live preparation uses asynchronous decoding.
 assert all(not o.property("asynchronous") for asset in named("svgAsset")
@@ -442,6 +444,8 @@ assert all(o.property("source").isEmpty() for item in named("appTile")
            for o in item.findChildren(QObject) if o.objectName() in ("nightRaster","dayRaster"))
 outlines=[o for o in named("svgAsset") if o.property("artwork") in ("app-outline","dock-outline")]
 assert outlines and all(o.findChild(QObject,"nightRaster").property("cache") for o in outlines)
+glyphs=[o for o in named("svgAsset") if o.property("cacheSmall")]
+assert glyphs and all(o.findChild(QObject,"nightRaster").property("cache") for o in glyphs)
 root.setProperty("asyncAssets",True)
 assert all(o.property("asynchronous") for asset in named("svgAsset") if asset.property("themed")
            for o in asset.findChildren(QObject) if o.objectName() in ("nightRaster","dayRaster"))

@@ -7,6 +7,7 @@ Item {
     required property string artwork
     required property real renderScale
     property var theme: null
+    property bool cacheSmall: false
     readonly property bool themed: theme !== null && theme.hasDay(artwork)
     readonly property real blend: themed ? theme.blend : 0
     // Release inactive/hidden pixmaps, including the full-sized background.
@@ -28,7 +29,8 @@ Item {
         anchors.fill: parent
         asynchronous: art.themed && art.theme.asyncAssets
         source: art.loadNight ? Qt.resolvedUrl("../icons/" + art.artwork + ".svg") : ""
-        cache: art.sharedSmall
+        cache: art.sharedSmall || (art.cacheSmall && !art.themed &&
+                                   art.rasterSize.width <= 160 && art.rasterSize.height <= 160)
         sourceSize: art.rasterSize
         fillMode: Image.Stretch
         smooth: true

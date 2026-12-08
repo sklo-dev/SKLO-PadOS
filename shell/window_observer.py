@@ -10,8 +10,8 @@ class WindowObserver(QObject):
     result = Signal(object)
     _completed = Signal(object)
     operation_completed = Signal(object)
-    _workspace_changed = Signal(str)
-    _shortcut_requested = Signal(str)
+    _workspace_changed = Signal(str, float)
+    _shortcut_requested = Signal(str, float)
     home_arrived = Signal()
 
     def __init__(self, launcher, executor, requests, order, parent=None, *, workspace_watch=None):
@@ -22,7 +22,9 @@ class WindowObserver(QObject):
         self.stopped = False
         self.refresh_pending = False
         self.workspace_thread = (Thread(target=workspace_watch,
-                                        args=(launcher.stopping, self._workspace_changed.emit, self._shortcut_requested.emit),
+                                        args=(launcher.stopping,
+                                              lambda name: self._workspace_changed.emit(name, launcher.clock()),
+                                              lambda action: self._shortcut_requested.emit(action, launcher.clock())),
                                         name="sklo-workspace") if workspace_watch else None)
         self.timer = QTimer(self)
         self.timer.setInterval(2000)
@@ -49,21 +51,21 @@ class WindowObserver(QObject):
         if not self.stopped:
             self.executor.submit(self.launcher.hide_keyboard_if_home)
 
-    @Slot(str)
-    def workspace_changed(self, name):
+    @Slot(str, float)
+    def workspace_changed(self, name, received_at=None):
         if not self.stopped:
             def focus_changed():
-                if self.launcher.workspace_focus_changed(name):
+                if self.launcher.workspace_focus_changed(name, received_at):
                     self.home_arrived.emit()
             self.executor.submit(focus_changed)
 
-    @Slot(str)
-    def shortcut_requested(self, action):
+    @Slot(str, float)
+    def shortcut_requested(self, action, received_at=None):
         if self.stopped:
             return
         if action == HOME_TICK:
             def go_home():
-                if self.launcher.go_home():
+                if self.launcher.go_home(received_at):
                     self.home_arrived.emit()
             self.executor.submit(go_home)
         elif action == OSK_TICK:

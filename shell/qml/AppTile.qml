@@ -54,6 +54,7 @@ Item {
     }
     SvgArt {
         width: tile.width; height: tile.height
+        cacheSmall: tile.tileKind === "app"
         artwork: (tile.tileKind === "dock" &&
                   ["grid", "house", "sunburst", "prompt", "folder", "compass"].indexOf(tile.tileData.icon) < 0
                   ? "app" : tile.tileKind) + "-" + tile.tileData.icon

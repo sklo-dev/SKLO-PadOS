@@ -299,13 +299,22 @@ with tempfile.TemporaryDirectory() as tmp:
         assert named("quickShade")
         QTest.keyClick(view,Qt.Key.Key_Super_L)
         assert root.property("screenName")=="home" and not named("quickShade") and not named("settingsPanel")
-        # Sway reports Home from a gesture or compositor shortcut.
+        # The workspace event handles Home. A paired tick must not close a
+        # new surface opened before it arrives, even when dispatch is delayed.
+        for index,(screen,shade) in enumerate((("apps",False),("home",True),("settings",False))):
+            root.setProperty("screenName","apps")
+            received=10.0+index
+            observer.workspace_changed("дім",received)
+            wait(lambda:root.property("screenName")=="home")
+            root.setProperty("screenName",screen)
+            root.setProperty("shadeOpen",shade)
+            observer.shortcut_requested(HOME_TICK,received+0.3)
+            launch_worker.submit(lambda:None).result(2)
+            QTest.qWait(20)
+            assert root.property("screenName")==screen and root.property("shadeOpen")==shade
+        # A fresh compositor tick is delivered even when sway stays on «дім».
         root.setProperty("screenName","apps")
-        observer.workspace_changed("дім")
-        wait(lambda:root.property("screenName")=="home")
-        # A compositor tick is delivered even if the workspace stays on «дім».
-        root.setProperty("screenName","apps")
-        observer.shortcut_requested(HOME_TICK)
+        observer.shortcut_requested(HOME_TICK,20.0)
         wait(lambda:root.property("screenName")=="home")
         sway.workspace,sway.focus="Термінал",42
         observer.shortcut_requested(OSK_TICK)
@@ -408,6 +417,8 @@ with tempfile.TemporaryDirectory() as tmp:
             check_power_backdrop()
         root.setProperty("live",live)
         assert controller.menuSelected==2
+        QTest.keyClick(view,Qt.Key.Key_Super_L)
+        assert controller.menuOpen and controller.menuSelected==2
         selection=one("powerSelection-cancel")
         assert selection.property("color").alpha()==0
         assert button_pixel(view.grabWindow(),one("powerMenu-cancel"),7)=="#111827"

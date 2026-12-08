@@ -13,6 +13,9 @@ from copy import deepcopy
 from sway_ipc import request, GET_TREE, RUN_COMMAND
 
 
+HOME_PAIR_WINDOW = .5
+
+
 def installed_settings(config, which=shutil.which):
     """Keep only configured executable applications, never discover arbitrary apps."""
     result = deepcopy(config)
@@ -103,6 +106,7 @@ class Launcher:
         self.power_menu_active = False
         self.power_menu_return = None
         self.home_focused = False
+        self._recent_home_signal = None
         self.snapshot = {"windows": {}, "states": {}}
         # A slow-starting application must not be spawned again just because
         # its window has not yet appeared. A crash permits immediate retry;
@@ -214,10 +218,10 @@ class Launcher:
             self.last_observation_error = True
             return None
         self.last_observation_error = False
-        self.return_home(tree)
         self.advance_closing(tree)
         self.expire_pending()
-        for app_id, (child, until) in list(self.pending.items()):
+        moved = focused_app = False
+        for app_id in list(self.pending):
             if self.stopping.is_set():
                 return None
             app = self.pending_apps.get(app_id)
@@ -229,19 +233,25 @@ class Launcher:
                 # another workspace after the request.
                 criteria = f"[con_id={con_id}]"
                 target = workspace_name(app["name"])
-                focused = (node.get("focused") is True or
-                           self.clock() < self.foreground_until.get(app_id, -1))
-                if focused and not self.power_menu_active:
+                focus_app = not self.power_menu_active and (
+                    node.get("focused") is True or self.clock() < self.foreground_until.get(app_id, -1))
+                if focus_app:
                     placed = self.place(con_id, target)
                 else:
                     placed = self.command(f"{criteria} move container to workspace {target}; "
                                           f"{criteria} border none; {criteria} fullscreen enable")
                 if placed:
+                    moved = True
+                    focused_app = focused_app or focus_app
                     self.pending.pop(app_id, None)
                     self.pending_apps.pop(app_id, None)
                     self.foreground_until.pop(app_id, None)
-                    if focused and not self.power_menu_active and app.get("keyboard", False) and not self.stopping.is_set():
+                    if focus_app and app.get("keyboard", False) and not self.stopping.is_set():
                         self.keyboard()
+        # A foreground placement already chose the workspace. A background
+        # move can empty a workspace, so use a fresh tree in that case.
+        if not focused_app:
+            self.return_home(self.checked_tree() if moved else tree)
         self.publish(tree, order.app_ids)
         return order.update(tree)
 
@@ -278,7 +288,10 @@ class Launcher:
         return False
 
     def restore_home_window(self, workspace):
+        if workspace.get("name") != "дім":
+            return
         shell_windows = [node for node in nodes(workspace) if node.get("pid") == os.getpid()
+                         and node.get("focused") is True
                          and (node.get("app_id") or node.get("window"))
                          and type(node.get("id")) is int and node["id"] > 0]
         if len(shell_windows) != 1:
@@ -297,13 +310,31 @@ class Launcher:
         if not self.stopping.is_set() and self.confirmed_home():
             self.hide_home_keyboard()
 
-    def go_home(self):
+    def _paired_home_signal(self, source, received_at):
+        last = self._recent_home_signal
+        if last is not None and last[0] != source and 0 <= received_at - last[1] <= HOME_PAIR_WINDOW:
+            self._recent_home_signal = None
+            return True
+        return False
+
+    def go_home(self, received_at=None):
         if self.stopping.is_set() or self.power_menu_active:
+            return False
+        received_at = self.clock() if received_at is None else received_at
+        if self._paired_home_signal("tick", received_at):
             return False
         self.foreground_until.clear()
         if self.confirmed_home():
+            self._recent_home_signal = "tick", received_at
+            self.hide_home_keyboard()
             return True
-        return self.switch_home(no_auto_back_and_forth=True)
+        # A tick-only binding can itself cause a workspace event. Pair it
+        # with the switch time even if the request waited in the queue.
+        issued_at = self.clock()
+        if self.switch_home(no_auto_back_and_forth=True):
+            self._recent_home_signal = "tick", issued_at
+            return True
+        return False
 
     def switch_home(self, *, no_auto_back_and_forth=False):
         flag = " --no-auto-back-and-forth" if no_auto_back_and_forth else ""
@@ -312,17 +343,23 @@ class Launcher:
         self.hide_home_keyboard()
         return True
 
-    def workspace_focus_changed(self, name):
+    def workspace_focus_changed(self, name, received_at=None):
         if self.stopping.is_set():
-            return
+            return False
         if name != "дім":
             self.home_focused = False
-        # The notification may have waited behind a launch on this worker.
-        elif self.confirmed_home():
+            return False
+        received_at = self.clock() if received_at is None else received_at
+        if self.power_menu_active or self._paired_home_signal("workspace", received_at):
+            return False
+        # Remember the transition even if a launch changed focus while the
+        # notification was queued. Only the UI reset needs current Home focus.
+        self._recent_home_signal = "workspace", received_at
+        if self.confirmed_home():
             self.foreground_until.clear()
             if not self.home_focused:
                 self.hide_home_keyboard()
-            return not self.power_menu_active
+            return True
         return False
 
     def show_power_menu(self, opened):
