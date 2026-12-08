@@ -24,7 +24,7 @@ def socket_identity(path):
     return info.st_dev, info.st_ino
 
 
-def discover_socket(runtime, explicit=None):
+def discover_socket(runtime, explicit=None, *, known=None):
     if explicit:
         path = os.fspath(explicit)
         return path, socket_identity(path)
@@ -41,8 +41,13 @@ def discover_socket(runtime, explicit=None):
         return candidates[0]
 
     deadline = time.monotonic() + TIMEOUT
-    live = None
+    if known is not None and known not in candidates:
+        raise OSError("session changed during discovery")
+    live = known
     for path, identity in candidates:
+        if (path, identity) == known:
+            # The subscription already established liveness for this inode.
+            continue
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
             remaining(probe, deadline)
             try:
@@ -103,7 +108,8 @@ class Session:
         self.path = self.identity = None
 
     def verify(self):
-        if discover_socket(self.runtime, self.explicit) != (self.path, self.identity):
+        known = self.path, self.identity
+        if discover_socket(self.runtime, self.explicit, known=known) != known:
             raise OSError("session changed")
 
     def connect(self):

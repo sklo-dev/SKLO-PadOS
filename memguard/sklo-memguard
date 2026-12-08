@@ -75,6 +75,7 @@ def main(argv=None):
     next_sample = 0.0
     retry_at = 0.0
     ipc_error = False
+    seeded = False
     try:
         while not stopping:
             now = time.monotonic()
@@ -84,7 +85,6 @@ def main(argv=None):
                     continue
                 try:
                     session.connect()
-                    guard.observe_session()
                 except (OSError, ValueError, RecursionError):
                     guard.disconnected()
                     if not ipc_error:
@@ -95,12 +95,15 @@ def main(argv=None):
                 if ipc_error:
                     print("sway IPC відновлено", flush=True)
                 ipc_error = False
+                seeded = False
                 next_sample = time.monotonic()
             try:
                 session.pump(guard.history, min(.25, max(0, next_sample - time.monotonic())))
                 if stopping:
                     break
                 if time.monotonic() >= next_sample:
+                    if not seeded:
+                        seeded = guard.observe_session()
                     guard.step()
                     next_sample = time.monotonic() + cfg["interval_s"]
             except (OSError, ValueError, RecursionError):

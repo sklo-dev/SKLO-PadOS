@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import tempfile
 import threading
@@ -247,6 +248,8 @@ class IpcTests(unittest.TestCase):
         try:
             s.connect()
             self.assertEqual(s.path, str(replacement.path))
+            s.verify()
+            self.assertEqual(select.select([replacement.listener], [], [], 0)[0], [])
             h = History()
             s.pump(h, 1)
             self.assertEqual(set(h.windows), {3})
@@ -273,6 +276,8 @@ class IpcTests(unittest.TestCase):
                 second.listen(4)
                 with self.assertRaises(OSError):
                     discover_socket(directory)
+                with self.assertRaises(OSError):
+                    discover_socket(directory, known=(str(a), identity))
                 self.assertEqual(discover_socket(directory,str(a)),(str(a),identity))
                 a.unlink()
                 with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as replacement:

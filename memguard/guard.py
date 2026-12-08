@@ -143,8 +143,10 @@ class Guard:
 
     def observe_session(self):
         snapshot = self.session.snapshot(self.history)
-        if snapshot is not None:
-            self.history.observe(snapshot, self.clock())
+        if snapshot is None:
+            return False
+        self.history.observe(snapshot, self.clock())
+        return True
 
     def disconnected(self):
         self.cancel()

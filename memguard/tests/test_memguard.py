@@ -519,6 +519,8 @@ class MainTests(unittest.TestCase):
         first = ordinary(win(2))
         second = scene(ws("new", [win(10)], True, True), ws("hidden", [win(11)]))
         connections = []
+        snapshots = []
+        sampled = []
         handlers = {}
         now = 100
 
@@ -526,18 +528,23 @@ class MainTests(unittest.TestCase):
             events = None
 
             def connect(self):
-                connections.append(History())
+                connections.append(None)
+                snapshots.append(0)
                 self.events = object()
 
             def snapshot(self, history):
                 connections[-1] = history
+                snapshots[-1] += 1
+                if snapshots[-1] == 1:
+                    return None
                 return first if len(connections) == 1 else second
 
             def pump(self, history, timeout):
-                if len(connections) == 1 and sampled:
+                if len(connections) == 1 and len(sampled) == 3:
                     raise OSError("old subscription disconnected")
-                if len(connections) == 2 and len(sampled) == 2:
+                if len(connections) == 2 and len(sampled) == 6:
                     handlers[signal.SIGTERM](signal.SIGTERM, None)
+                sleep(timeout)
 
             def close(self):
                 self.events = None
@@ -546,10 +553,9 @@ class MainTests(unittest.TestCase):
             nonlocal now
             now += seconds
 
-        sampled = []
-
         def sample():
-            sampled.append(dict(connections[-1].windows))
+            history = connections[-1]
+            sampled.append(dict(history.windows) if history is not None else {})
             return memory(800, 900, 0, 0)
 
         session = ReconnectingSession()
@@ -562,7 +568,8 @@ class MainTests(unittest.TestCase):
              patch("signal.signal", side_effect=handlers.__setitem__), \
              patch("os.getuid", return_value=1000), patch("builtins.print"):
             self.assertEqual(main(["--config", str(ROOT / "memguard.example.json"), "--dry-run"]), 0)
-        self.assertEqual(sampled, [{1: 100}, {10: 103}])
+        self.assertEqual(sampled, [{}, {1: 103}, {1: 103}, {}, {10: 112}, {10: 112}])
+        self.assertEqual(snapshots, [2, 2])
         self.assertIsNot(connections[0], connections[1])
         self.assertIsNone(session.events)
 
@@ -609,6 +616,50 @@ class NotificationTests(unittest.TestCase):
             self.assertEqual([call.args for call in wait.call_args_list],
                              [(123, os.WNOHANG), (123, 0)])
             kill.assert_called_once_with(123, signal.SIGKILL)
+
+    def test_real_notification_children_exit_or_are_killed_and_reaped(self):
+        from guard import notify
+
+        waitpid = os.waitpid
+        spawn = os.posix_spawn
+        for delay, exit_code in ((0.1, 0), (3, -signal.SIGKILL)):
+            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as tmp:
+                program = Path(tmp) / "notify-fixture"
+                program.write_text(f"#!{sys.executable}\nimport time\ntime.sleep({delay})\n")
+                program.chmod(0o700)
+                children = []
+                reaped = []
+
+                def track_spawn(*args, **kwargs):
+                    pid = spawn(*args, **kwargs)
+                    children.append(pid)
+                    return pid
+
+                def track_wait(pid, options):
+                    result = waitpid(pid, options)
+                    if result[0]:
+                        reaped.append(result)
+                    return result
+
+                try:
+                    with patch("guard.NOTIFY_PROGRAM", str(program)), \
+                         patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/fixture/bus"}), \
+                         patch("guard.os.posix_spawn", side_effect=track_spawn), \
+                         patch("guard.os.waitpid", side_effect=track_wait):
+                        notify("editor", "message", tmp)
+                    self.assertEqual(len(children), 1)
+                    self.assertEqual(len(reaped), 1)
+                    pid, status = reaped[0]
+                    self.assertEqual(pid, children[0])
+                    self.assertEqual(os.waitstatus_to_exitcode(status), exit_code)
+                    with self.assertRaises(ChildProcessError):
+                        waitpid(pid, os.WNOHANG)
+                finally:
+                    for pid in children:
+                        try:
+                            waitpid(pid, 0)
+                        except ChildProcessError:
+                            pass
 
 
 class ProcessTests(unittest.TestCase):
