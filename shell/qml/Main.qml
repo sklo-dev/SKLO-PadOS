@@ -242,6 +242,7 @@ Item {
             visible: !root.layered || root.homeWorkspace
             enabled: !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             volume: root.settingsModel ? root.settingsModel.volume : (root.live.volume === undefined ? -1 : root.live.volume)
+            muted: root.settingsModel ? root.settingsModel.muted : false
             icons: root.settingsModel ? root.settingsModel.icons : ({volume:true,bluetooth:true,wifi:true,percent:true})
             onShadeRequested: {
                 if (root.settingsModel && root.settingsModel.dialog.source) return
@@ -334,6 +335,7 @@ Item {
                     theme: shellTheme; typeface: root.settings.font
                     renderScale: root.rasterScale
                     level: root.settingsModel ? root.settingsModel.popupStartVolume : -1
+                    muted: !!root.settingsModel && root.settingsModel.audioEnabled && root.settingsModel.muted
                 }
             }
         }

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Independent file/event and BlueZ readers. No blocking I/O in QML/GUI."""
+import os
 from pathlib import Path
+from audio_backend import read_state, STATE
 from PySide6.QtCore import QObject,QThread,QTimer,QFileSystemWatcher,Signal,Slot,Qt
 from desktop_state import volume_level,power_event,IconPreferences,GesturePreferences,bluetooth_state
 from dbus_adapter import GioAdapter,BusError,BLUEZ
@@ -14,6 +16,8 @@ class FileReader(QObject):
     def __init__(self,root,preferences,gesture_preferences):
         super().__init__()
         self.root=Path(root)
+        self.audio_enabled=os.environ.get('SKLO_AUDIO_PIPEWIRE') == '1'
+        self.audio_runtime=self.root/'run/sklo-shell'
         self.preferences=preferences
         self.gesture_preferences=gesture_preferences
         self.watcher=self.timer=self.debounce=None
@@ -42,7 +46,7 @@ class FileReader(QObject):
     @Slot()
     def read(self):
         if QThread.currentThread().isInterruptionRequested():return
-        paths=[self.root/"var/lib/sklo/volume",self.root/"run/sklo-powerkey/power-menu"]
+        paths=[self.audio_runtime/STATE if self.audio_enabled else self.root/"var/lib/sklo/volume",self.root/"run/sklo-powerkey/power-menu"]
         # Watch the file and its own directory for in-place writes and replacements.
         # The fallback timer discovers missing directories.
         candidates = {str(candidate) for path in paths
@@ -50,7 +54,10 @@ class FileReader(QObject):
         existing=set(self.watcher.files()+self.watcher.directories())
         if existing-candidates:self.watcher.removePaths(sorted(existing-candidates))
         if candidates-existing:self.watcher.addPaths(sorted(candidates-existing))
-        self.sample.emit(dict(volume=volume_level(self.root),event=power_event(self.root),rfkill=self.sources.bluetooth()))
+        audio=read_state(self.audio_runtime) if self.audio_enabled else None
+        sample=dict(volume=audio["volume"] if audio is not None else volume_level(self.root),event=power_event(self.root),rfkill=self.sources.bluetooth())
+        if audio is not None:sample["audio"]=audio
+        self.sample.emit(sample)
     @Slot(dict)
     def save(self,obj):
         if QThread.currentThread().isInterruptionRequested():return

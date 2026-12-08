@@ -8,7 +8,8 @@ Rectangle {
     required property string typeface
     required property real renderScale
     property int level: -1
-    readonly property real fraction: Math.max(0, Math.min(16, level)) / 16
+    property bool muted: false
+    readonly property real fraction: muted ? 0 : Math.max(0, Math.min(16, level)) / 16
     visible: level >= 0
     radius: 20
     color: theme.colorFor("card")
@@ -55,7 +56,7 @@ Rectangle {
         anchors.verticalCenterOffset: -34
         width: gauge.width
         height: width * 23 / 25
-        visible: popup.level === 0 && !gauge.visible
+        visible: (popup.muted || popup.level === 0) && !gauge.visible
         SvgArt {
             anchors.fill: parent
             artwork: "status-muted"

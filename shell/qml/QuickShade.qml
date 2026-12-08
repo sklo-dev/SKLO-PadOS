@@ -10,6 +10,8 @@ FocusScope {
     property var controller: null
     property var notifications: null
     signal closeRequested()
+    readonly property bool audioControls: !!controller && controller.audioEnabled
+    readonly property int audioOffset: audioControls ? 96 : 0
     readonly property var radio: controller ? controller.data.radio : ({})
     Keys.onPressed: function(e) {
         if (e.key===Qt.Key_Back || e.key===Qt.Key_Escape) { closeRequested();e.accepted=true }
@@ -63,19 +65,30 @@ FocusScope {
                 }
             }
         }
-        SettingText {
-            objectName: "shadeError"
-            x: 24; y: 176; width: 672; height: 44
-            theme: shade.theme; typeface: shade.typeface; role: "muted"
-            text: shade.controller ? [shade.controller.radioError, shade.controller.error].filter(Boolean).join("\n") : ""
+        Loader {
+            objectName: "shadeVolume"
+            active: shade.audioControls
+            x: 24; y: 176; width: 672; height: 88
+            sourceComponent: VolumeSlider {
+                theme: shade.theme; typeface: shade.typeface
+                level: shade.controller.volume
+                enabled: !shade.controller.busy
+                onCommitted: function(value) { shade.controller.setVolume(value) }
+            }
         }
         SettingText {
-            x: 24; y: 228; width: 420; height: 44
+            objectName: "shadeError"
+            x: 24; y: 176 + shade.audioOffset; width: 672; height: 44
+            theme: shade.theme; typeface: shade.typeface; role: "muted"
+            text: shade.controller ? [shade.controller.radioError, shade.controller.error, shade.audioControls ? shade.controller.audioError : ""].filter(Boolean).join("\n") : ""
+        }
+        SettingText {
+            x: 24; y: 228 + shade.audioOffset; width: 420; height: 44
             theme: shade.theme; typeface: shade.typeface
             metric: theme.typeScale.title2; text: "Сповіщення"
         }
         SettingButton {
-            x: 520; y: 228; width: 176
+            x: 520; y: 228 + shade.audioOffset; width: 176
             objectName: "notificationClear"
             theme: shade.theme; typeface: shade.typeface; label: "Очистити все"
             visible: !!shade.notifications && shade.notifications.items.length > 0
@@ -84,7 +97,7 @@ FocusScope {
         ListView {
             id: notificationList
             objectName: "notificationList"
-            x: 24; y: 280; width: 672; height: 392
+            x: 24; y: 280 + shade.audioOffset; width: 672; height: 392 - shade.audioOffset
             clip: true; spacing: 10
             visible: count > 0
             model: shade.notifications ? shade.notifications.items : []
@@ -97,7 +110,7 @@ FocusScope {
             reuseItems: true
         }
         SettingText {
-            x: 24; y: 288; width: 672; height: 88
+            x: 24; y: 288 + shade.audioOffset; width: 672; height: 88
             objectName: "shadeNotifications"
             theme: shade.theme; typeface: shade.typeface; role: "muted"
             visible: notificationList.count === 0

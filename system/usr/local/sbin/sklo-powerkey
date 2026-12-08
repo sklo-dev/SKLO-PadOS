@@ -6,6 +6,7 @@
 import os, struct, select, time, glob, subprocess, syslog, fcntl, re, stat
 
 from sklo_power_state import PowerConfig, PowerState, WakeRequest
+from sklo_audio_keys import VolumeEvents
 
 KEY_POWER, KEY_VOLDOWN, KEY_VOLUP = 116, 114, 115
 LONG = 1.5
@@ -351,6 +352,19 @@ def vol_set(level):
     os.makedirs(os.path.dirname(VOL_FILE), exist_ok=True); wr(VOL_FILE, level)
     subprocess.Popen(['alsactl', 'store', VOL_CARD], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     log(f'volume level {level} ({vol_db(level):.0f} dB)')
+
+_volume_events = VolumeEvents()
+
+
+def volume_step(direction):
+    if os.environ.get('SKLO_AUDIO_PIPEWIRE') == '1':
+        try:
+            _volume_events.publish(direction)
+        except (OSError, ValueError) as error:
+            log(f'audio key: {error}')
+        return
+    vol_set(vol_get() + (1 if direction == 'up' else -1))
+
 
 def airplane_state():
     softs = [rd(p) for p in glob.glob('/sys/class/rfkill/rfkill*/soft')]
@@ -734,7 +748,7 @@ def main():
                 elif code in (KEY_VOLUP, KEY_VOLDOWN) and val == 1 and was_on and menu.active:
                     menu.move(-1 if code == KEY_VOLUP else 1)
                 elif code in (KEY_VOLUP, KEY_VOLDOWN) and val == 1 and was_on and down_at is None:
-                    vol_set(vol_get() + (1 if code == KEY_VOLUP else -1))
+                    volume_step('up' if code == KEY_VOLUP else 'down')
         if wake_request.poll(now):
             state.wake(now)
             sync_screen(now)

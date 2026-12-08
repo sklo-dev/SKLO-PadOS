@@ -22,7 +22,7 @@ FocusScope {
     readonly property bool busy: controller ? controller.busy : false
     readonly property var dialog: controller ? controller.dialog : ({})
     readonly property bool modal: !!dialog.source
-    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",shutdown:"Вимкнення",volume:"Гучність",status:"Смуга стану",gestures:"Жести"})
+    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",shutdown:"Вимкнення",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести"})
     function navigate(target) {
         if (!titles[target] || modal) return
         // Explicit deactivation destroys the old page, including delegates.
@@ -93,7 +93,7 @@ FocusScope {
                    radioRow("wifi","Wi-Fi",snapshot.radio.wifiHard?"Апаратно заблоковано":"","wifi"),
                    radioRow("bluetooth","Bluetooth",snapshot.radio.bluetoothHard?"Апаратно заблоковано":"","bluetooth")]),
             group([{id:"power",label:"Живлення",action:"page",target:"power",chevron:true}]),
-            group([{id:"volume",label:"Гучність",action:"page",target:"volume",chevron:true},
+            group([{id:"volume",label:controller && controller.audioEnabled ? "Звук" : "Гучність",action:"page",target:"volume",chevron:true},
                    {id:"status",label:"Смуга стану",action:"page",target:"status",chevron:true},
                    {id:"gestures",label:"Жести",action:"page",target:"gestures",chevron:true}])]
         if (page==="wifi") {
@@ -197,6 +197,7 @@ FocusScope {
         text: {
             if (!panel.controller) return ""
             if (panel.page==="gestures") return panel.controller.gestureError
+            if (panel.page==="volume" && panel.controller.audioEnabled) return panel.controller.audioError
             if (panel.page==="volume" || panel.page==="status") return panel.controller.desktopError
             const radioError = ["root","wifi","bluetooth"].includes(panel.page) ? panel.controller.radioError : ""
             return [radioError,panel.controller.error].filter(Boolean).join("\n")
@@ -221,6 +222,42 @@ FocusScope {
                 theme: panel.theme; typeface: panel.typeface; level: panel.controller ? panel.controller.volume : -1
                 enabled: !!panel.controller && !panel.busy
                 onCommitted: function(value) { panel.controller.setVolume(value) }
+            }
+            Loader {
+                active: !!panel.controller && panel.controller.audioEnabled
+                x: 16; y: 120; width: parent.width-32; height: parent.height-132
+                sourceComponent: Item {
+                    SettingButton {
+                        objectName: "audioMute"
+                        x: 0; y: 0; width: parent.width; height: 56
+                        theme: panel.theme; typeface: panel.typeface
+                        label: panel.controller.muted ? "Без звуку · увімкнено" : "Без звуку · вимкнено"
+                        enabled: panel.controller.volume >= 0
+                        Accessible.role: Accessible.CheckBox
+                        Accessible.checked: panel.controller.muted
+                        onClicked: panel.controller.setMute(!panel.controller.muted)
+                    }
+                    SettingText {
+                        x: 0; y: 76; width: parent.width; height: 42
+                        theme: panel.theme; typeface: panel.typeface
+                        metric: theme.typeScale.title2; text: "Вихід звуку"
+                    }
+                    ListView {
+                        objectName: "audioOutputList"
+                        x: 0; y: 126; width: parent.width; height: parent.height-126
+                        clip: true; spacing: 8
+                        model: panel.controller.audioOutputs
+                        delegate: SettingButton {
+                            required property var modelData
+                            width: ListView.view.width; height: 60
+                            theme: panel.theme; typeface: panel.typeface
+                            label: (panel.controller.audioActive === modelData.name ? "✓  " : "") + modelData.label
+                            onClicked: panel.controller.setOutput(modelData.name)
+                            Accessible.role: Accessible.RadioButton
+                            Accessible.checked: panel.controller.audioActive === modelData.name
+                        }
+                    }
+                }
             }
         }
     }

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """GUI-facing settings and power menu. No blocking I/O on the GUI thread."""
+import os
+from audio_backend import AudioError, SPEAKER, send as send_audio, unavailable
 from concurrent.futures import ThreadPoolExecutor,wait
 from copy import deepcopy
 from PySide6.QtCore import QObject,Property,Signal,Slot,QTimer,Qt
@@ -55,10 +57,15 @@ class SettingsModel(QObject):
     saveGesturesRequested=Signal(dict)
     radioChanged=Signal()
 
-    def __init__(self,parent=None,*,fixture=False,radio=None,power=None,bluez=None,nm=None,bus=None,read_volume=volume_level):
+    def __init__(self,parent=None,*,fixture=False,radio=None,power=None,bluez=None,nm=None,bus=None,read_volume=volume_level,audio_enabled=None,audio_send=send_audio):
         super().__init__(parent)
         self.fixture=fixture
         self.read_volume=read_volume
+        self._audio_enabled = (os.environ.get('SKLO_AUDIO_PIPEWIRE') == '1' or fixture) if audio_enabled is None else audio_enabled
+        self._audio_send = audio_send
+        self._audio = unavailable()
+        if fixture and self._audio_enabled:
+            self._audio = dict(volume=11, muted=False, outputs=[dict(name=SPEAKER,label='Динаміки',kind='speaker')], active=SPEAKER, error='')
         self._volume=11 if fixture else -1
         self._icons=dict(DEFAULT_ICONS)
         self._gestures=dict(DEFAULT_GESTURES)
@@ -144,6 +151,45 @@ class SettingsModel(QObject):
 
     @Property(int,notify=desktopChanged)
     def volume(self):return self._volume
+    @Property(bool,constant=True)
+    def audioEnabled(self):return self._audio_enabled
+    @Property(bool,notify=desktopChanged)
+    def muted(self):return self._audio['muted'] if self._audio_enabled else self._volume==0
+    @Property('QVariantList',notify=desktopChanged)
+    def audioOutputs(self):return self._audio['outputs']
+    @Property(str,notify=desktopChanged)
+    def audioActive(self):return self._audio['active']
+    @Property(str,notify=desktopChanged)
+    def audioError(self):return self._audio['error'] if self._audio_enabled else ''
+
+    def _audio_sample(self,state,external=True):
+        old = self._audio
+        self._audio = state
+        if old['muted'] != state['muted'] and external and old['volume'] >= 0 and state['volume'] >= 0:
+            if not self._popup:self._popup_start_volume=self._volume
+            self._popup=True
+            self._popup_timer.start()
+        self._volume_sample(state['volume'],external)
+        if old != state:self.desktopChanged.emit()
+
+    def _audio_request(self,kind,value):
+        try:
+            self._audio_send(kind,value)
+        except AudioError as error:
+            self._audio={**self._audio,'error':str(error)}
+            self.desktopChanged.emit()
+
+    @Slot(bool)
+    def setMute(self,enabled):
+        if self._closed or not self._audio_enabled or self._volume < 0:return
+        if self.fixture:self._audio_sample({**self._audio,'muted':enabled},False)
+        else:self._audio_request('mute',enabled)
+
+    @Slot(str)
+    def setOutput(self,name):
+        if self._closed or not self._audio_enabled or name not in {row['name'] for row in self._audio['outputs']}:return
+        if self.fixture:self._audio_sample({**self._audio,'active':name},False)
+        else:self._audio_request('output',name)
     @Property("QVariantMap",notify=desktopChanged)
     def icons(self):return self._icons
     @Property("QVariantMap",notify=desktopChanged)
@@ -186,7 +232,10 @@ class SettingsModel(QObject):
     @Slot(dict)
     def desktopSample(self,sample):
         if self._closed:return
-        self._volume_sample(sample["volume"])
+        if self._audio_enabled:
+            self._audio_sample(sample.get('audio',unavailable()))
+        else:
+            self._volume_sample(sample['volume'])
         event=sample["event"]
         previous=self._menu.seq
         if self._menu_running:
@@ -249,6 +298,11 @@ class SettingsModel(QObject):
     @Slot(int)
     def setVolume(self,level):
         if self._closed or self.busy or type(level) is not int or not 0<=level<=16:return
+        if self._audio_enabled:
+            if self._volume < 0:return
+            if self.fixture:self._audio_sample({**self._audio,'volume':level},False)
+            else:self._audio_request('volume',level)
+            return
         if self.fixture:
             self._volume_sample(level,False)
             return

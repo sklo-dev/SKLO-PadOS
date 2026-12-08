@@ -14,14 +14,15 @@ Item {
     readonly property real inkOffset: (height - 24) / 2
 
     property int volume: -1
+    property bool muted: false
     property var icons: ({volume:true,bluetooth:true,wifi:true,percent:true})
     signal shadeRequested()
     Item {
         objectName: "statusSoundTarget"
         visible: panel.icons.volume && panel.volume >= 0
         x: 524; y: 0; width: panel.targetSize; height: panel.height
-        SvgArt { x: 11; y: 1.88 + panel.inkOffset; width: 22; height: 20.24; artwork: "status-muted"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.volume === 0 }
-        SvgArt { x: 11; y: 1.88 + panel.inkOffset; width: 22; height: 20.24; artwork: "status-sound"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.volume > 0 }
+        SvgArt { x: 11; y: 1.88 + panel.inkOffset; width: 22; height: 20.24; artwork: "status-muted"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.muted || panel.volume === 0 }
+        SvgArt { x: 11; y: 1.88 + panel.inkOffset; width: 22; height: 20.24; artwork: "status-sound"; renderScale: panel.renderScale; theme: panel.theme; visible: !panel.muted && panel.volume > 0 }
     }
     Item {
         objectName: "statusBluetoothTarget"

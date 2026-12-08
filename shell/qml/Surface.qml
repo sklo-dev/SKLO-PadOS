@@ -54,6 +54,7 @@ Window {
                         renderScale: surface.unit * surface.screen.devicePixelRatio
                         compactClock: true; animateClock: false
                         volume: surface.host.settingsModel.volume; icons: surface.host.settingsModel.icons
+                        muted: surface.host.settingsModel.muted
                         onShadeRequested: {
                             if (!surface.switcherOpen && !surface.powerOpen && !surface.host.settingsModel.dialog.source)
                                 surface.host.shadeOpen = true
@@ -112,6 +113,7 @@ Window {
                     theme: surfaceTheme; typeface: surface.host.settings.font
                     renderScale: surface.unit * surface.screen.devicePixelRatio
                     level: surface.host.settingsModel.popupStartVolume
+                    muted: surface.host.settingsModel.audioEnabled && surface.host.settingsModel.muted
                 }
             }
         }
