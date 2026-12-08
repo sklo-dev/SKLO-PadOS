@@ -11,6 +11,7 @@ import threading
 from copy import deepcopy
 
 from sway_ipc import request, GET_TREE, RUN_COMMAND
+from window_tree import notification_window, matching_windows, nodes
 
 
 HOME_PAIR_WINDOW = .5
@@ -33,29 +34,6 @@ def installed_settings(config, which=shutil.which):
     return result
 
 
-def notification_window(node):
-    props=node.get("window_properties")
-    return (node.get("window_type")=="notification" or
-            (isinstance(props,dict) and (props.get("window_type")=="notification"
-                                       or props.get("window_role")=="notification")))
-
-
-
-def matching_windows(tree, app_id):
-    """Walk both tiled and floating nodes; match exact Wayland app_id."""
-    if not isinstance(tree, dict):
-        return
-    con_id = tree.get("id")
-    if (tree.get("pid") != os.getpid() and tree.get("app_id") == app_id
-            and type(con_id) is int and con_id > 0 and not notification_window(tree)):
-        yield tree
-    for key in ("nodes", "floating_nodes"):
-        children = tree.get(key, [])
-        if isinstance(children, list):
-            for child in children:
-                yield from matching_windows(child, app_id)
-
-
 def windows(tree, app_id):
     for node in matching_windows(tree, app_id):
         yield node["id"]
@@ -65,17 +43,6 @@ def workspace_name(name):
     # Sway command language, not shell quoting. Quote separators and escape
     # embedded quotes/backslashes. Reserved names are rejected by validate_config.
     return json.dumps(name, ensure_ascii=False)
-
-
-def nodes(tree):
-    if not isinstance(tree, dict):
-        return
-    yield tree
-    for key in ("nodes", "floating_nodes"):
-        children = tree.get(key, [])
-        if isinstance(children, list):
-            for child in children:
-                yield from nodes(child)
 
 
 def focused_workspace(tree):
@@ -99,7 +66,8 @@ def title_for(node, fallback):
 class Launcher:
     def __init__(self, run=subprocess.run, spawn=subprocess.Popen,
                  which=shutil.which, clock=time.monotonic, sleep=None,
-                 log=lambda message: print(message, file=sys.stderr), ipc_request=request, layered=False):
+                 log=lambda message: print(message, file=sys.stderr), ipc_request=request, layered=False,
+                 suppress_osk=False, chrome_popups=False):
         self.run, self.spawn, self.which = run, spawn, which
         self.ipc_request = ipc_request
         self.last_ipc_error = False
@@ -112,6 +80,13 @@ class Launcher:
         self.forcing = {}
         self.foreground_until = {}
         self.layered = layered
+        self.suppress_osk = suppress_osk
+        self._last_osk_hide = float('-inf')
+        self._last_osk_manual = float('-inf')
+        self.chrome_popups = None
+        if chrome_popups:
+            from switcher_policy import ChromePopups
+            self.chrome_popups = ChromePopups()
         self.power_menu_active = False
         self.power_menu_return = None
         self.active_workspace = None
@@ -186,6 +161,7 @@ class Launcher:
         except (OSError, ValueError, subprocess.SubprocessError):
             self.log("Помилка запуску: стан екранної клавіатури недоступний")
         else:
+            self._last_osk_manual = self.clock()
             self.keyboard(visible[1] == "false")
 
     def reap(self):
@@ -205,7 +181,22 @@ class Launcher:
         if not self.command(command):
             return False
         self.home_focused = False
+        if self.suppress_osk:
+            self.hide_after_focus()
         return True
+
+    def hide_after_focus(self, received_at=None):
+        # Bounded, best-effort suppression, not a way to distinguish a
+        # user's text-field tap from a client's automatic text activation.
+        now = self.clock()
+        if (not self.suppress_osk or self.stopping.is_set()
+                or (received_at is not None and
+                    (not 0 <= now-received_at < 1
+                     or received_at <= self._last_osk_manual
+                     or received_at <= self._last_osk_hide))):
+            return
+        self._last_osk_hide = now
+        self.keyboard(False)
 
     def expire_pending(self):
         for app_id, (child, until) in list(self.pending.items()):
@@ -228,6 +219,16 @@ class Launcher:
             self.last_observation_error = True
             return None
         self.last_observation_error = False
+        if self.chrome_popups is not None:
+            from switcher_policy import popup_command
+            candidates = self.chrome_popups.observe(tree)
+            if candidates:
+                for ident, width, height in candidates:
+                    self.command(popup_command(ident, width, height))
+                fresh = self.checked_tree()
+                if fresh is None:
+                    return None
+                tree = fresh
         self.advance_closing(tree)
         self.expire_pending()
         moved = focused_app = False
@@ -256,7 +257,7 @@ class Launcher:
                     self.pending.pop(app_id, None)
                     self.pending_apps.pop(app_id, None)
                     self.foreground_until.pop(app_id, None)
-                    if focus_app and app.get("keyboard", False) and not self.stopping.is_set():
+                    if focus_app and not self.suppress_osk and app.get("keyboard", False) and not self.stopping.is_set():
                         self.keyboard()
         # Reuse a fresh snapshot after placement. A stale snapshot must
         # not override the confirmed transition to the empty workspace Home.
@@ -469,7 +470,7 @@ class Launcher:
             return False
         if not self._focus_app(f"[con_id={int(con_id)}] focus"):
             return False
-        if app.get("keyboard", False):
+        if not self.suppress_osk and app.get("keyboard", False):
             self.keyboard()
         return True
 
@@ -585,7 +586,7 @@ class Launcher:
             return False
         self.closing.pop(app_id, None)
         self.forcing.pop(app_id, None)
-        if app.get("keyboard", False) and not self.stopping.is_set():
+        if not self.suppress_osk and app.get("keyboard", False) and not self.stopping.is_set():
             self.keyboard()
         return True
 
@@ -621,7 +622,7 @@ class Launcher:
                 self.foreground_until.pop(app_id, None)
             elif not self._focus_app(f"[con_id={con_id}] focus"):
                 return False
-            if app.get("keyboard", False):
+            if not self.suppress_osk and app.get("keyboard", False):
                 self.keyboard()
             return True
 
@@ -679,7 +680,7 @@ class Launcher:
                     return False
                 self.pending.pop(app_id, None)
                 self.pending_apps.pop(app_id, None)
-                if app.get("keyboard", False):
+                if not self.suppress_osk and app.get("keyboard", False):
                     self.keyboard()
                 return True
             remaining = deadline - self.clock()

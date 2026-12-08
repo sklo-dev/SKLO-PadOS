@@ -230,6 +230,7 @@ class Candidate:
     starts: tuple
     ends: tuple
     tap: bool = False
+    finished_at: int | None = None  # kernel event time, microseconds
 
 
 class Recognizer:
@@ -377,7 +378,7 @@ class Recognizer:
                 or not all(aligned(v, avg, cos_min) for v in vectors)):
             self.reject("різні напрямки руху")
             return None
-        return Candidate(count, starts, ends)
+        return Candidate(count, starts, ends, finished_at=now)
 
 
 @dataclass
@@ -543,7 +544,7 @@ class EventStream:
         self.bad = False
 
 
-GESTURE_DEFAULTS = dict(tap2=True,swipe3_left=True,swipe3_right=True,swipe4_up=False)
+GESTURE_DEFAULTS = dict(tap2=True,swipe3_left=False,swipe3_right=False,swipe4_up=False)
 
 
 def gesture_preferences(path=None):
@@ -702,12 +703,27 @@ class IPCClient:
             raise IPCError(sent) from None
 
 
+
+class SwipeGuard:
+    """Reject duplicate accepted three-finger completions within 350 ms."""
+    def __init__(self):
+        self.last = None
+
+    def accept(self, finished_at):
+        now = time.monotonic_ns() // 1000 if finished_at is None else finished_at
+        if self.last is not None and 0 <= now - self.last < 350_000:
+            return False
+        self.last = now
+        return True
+
+
 class Sway:
     def __init__(self, cfg, dry_run=False, verbose=False, client=None, logger=log,
                  preferences=gesture_preferences):
         self.cfg, self.dry_run, self.verbose = cfg, dry_run, verbose
         self.client, self.log = client if client is not None else IPCClient(), logger
         self.preferences = preferences
+        self.swipe_guard = SwipeGuard()
 
     def close(self):
         self.client.close()
@@ -774,10 +790,13 @@ class Sway:
             name = f"swipe{candidate.count}_{direct}"
         if not enabled.get(name,True):
             return
-        self.log(name)
         action = self.cfg["actions"].get(name)
         if action is None:
             return
+        if candidate.count == 3 and not candidate.tap and not self.swipe_guard.accept(candidate.finished_at):
+            self.log("повторний трипальцевий свайп пропущено")
+            return
+        self.log(name)
         if action == "rightclick":
             seat = self.cfg["seat"]
             if self.dry_run:

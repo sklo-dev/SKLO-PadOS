@@ -77,7 +77,7 @@ QtObject {
     })
     readonly property real cardRadius: 26
     readonly property real iconCornerFraction: 0.224
-    readonly property real statusHeight: 24
+    readonly property real statusHeight: 30
     readonly property real gestureInset: 20
     readonly property real touchTarget: 44
     readonly property real screenMargin: 24

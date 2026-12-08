@@ -4,7 +4,7 @@ import QtQuick
 Item {
     id: battery
     objectName: "statusBatteryTarget"
-    width: 88; height: theme.touchTarget
+    width: 88; height: theme.statusHeight
     required property var dataState
     required property var theme
     required property string typeface
@@ -50,7 +50,7 @@ Item {
     }
     SvgLabel {
         objectName: "batteryLabel"
-        anchorX: 62; baselineY: 17; metric: battery.theme.typeScale.footnote; weight: 600; centered: true
+        anchorX: 62; baselineY: 17 + (battery.theme.statusHeight - 24) / 2; metric: battery.theme.typeScale.footnote; weight: 600; centered: true
         color: battery.theme.colorFor("status"); typeface: battery.typeface; text: battery.labelText
         visible: !battery.plugged && battery.showPercent
     }

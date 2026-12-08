@@ -6,6 +6,7 @@ Item {
     objectName: "appsPanel"
     width: 768; height: 1024
     required property var settings
+    property var iconSources: ({})
     required property var theme
     required property real renderScale
     property bool opened: false
@@ -55,6 +56,7 @@ Item {
                 objectName: "appTile"
                 x: (entry.width-76)/2; y: 0; tileSize: 76; corner: tileSize*panel.theme.iconCornerFraction
                 tileKind: "app"; tileData: entry.modelData; renderScale: panel.renderScale
+                externalSource: panel.iconSources[entry.modelData.icon] || ""
                 clickable: true
                 onActivated: {
                     if (entry.modelData.app_id === "sklo-settings") panel.settingsRequested()

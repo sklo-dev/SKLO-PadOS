@@ -23,8 +23,7 @@ from dock_model import RunningOrder, dock_entries, decorated_dock
 from user_dock import UserDock
 
 HERE = Path(__file__).resolve().parent
-APP_ICONS = frozenset({"house", "sunburst", "prompt", "shield", "server",
-                       "remote", "layers", "folder", "compass", "gear"})
+from app_icons import BUILTIN_ICONS as APP_ICONS, valid_icon, icon_sources
 
 
 class ConfigError(ValueError):
@@ -62,7 +61,8 @@ def _tile(value, path, allowed, application=False):
                   ("keyboard",) if application else ())
     _text(obj["name"], path + ".name")
     _color(obj["color"], path + ".color")
-    if not isinstance(obj["icon"], str) or obj["icon"] not in allowed:
+    icon = obj["icon"]
+    if not (valid_icon(icon) if application else isinstance(icon, str) and icon in allowed):
         raise ConfigError(f"{path}.icon: невідома іконка")
     if application:
         _text(obj["app_id"], path + ".app_id")
@@ -320,6 +320,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         notifications = NotificationModel(NotificationBus(log=lambda msg: print(msg, file=sys.stderr)), view)
         app.aboutToQuit.connect(notifications.stop)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
+                               "iconSources": icon_sources(config),
                                "notificationModel": notifications,
                                "settingsModel": settings_model, "settingsPage": settings_page,
                                "dockModel": decorated_dock(config, [], pin_count=len(config["dock"]["apps"]) if user_dock else None), "asyncAssets": screenshot is None})
@@ -383,7 +384,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         executor = None
         if can_launch:
             from concurrent.futures import ThreadPoolExecutor
-            launcher = Launcher(layered=layers is not None)
+            launcher = Launcher(layered=layers is not None, suppress_osk=True, chrome_popups=True)
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sklo-launch")
             programs = {entry["app_id"]: entry for entry in config["apps"] + config["dock"]["apps"]}
             def notify_request(app_id, kind):
@@ -433,7 +434,18 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             root.pinRequested.connect(pin_writer.toggle)
             observer = WindowObserver(launcher, executor, requests, order, view,
                                       workspace_watch=watch_workspace_focus)
-            settings_model.menuWorkspaceRequested.connect(observer.show_power_menu)
+            from switcher_controller import SwitcherController
+            switcher = SwitcherController(root, settings_model, launcher, executor, programs, view)
+            root.setProperty("switcherModel", switcher)
+            def power_changed(opened):
+                if opened:
+                    switcher.close_for_power()
+                observer.show_power_menu(opened)
+            settings_model.menuWorkspaceRequested.connect(power_changed)
+            observer.switcher_requested.connect(switcher.toggle)
+            observer.home_shortcut.connect(switcher.close)
+            observer.result.connect(lambda _ids: switcher.refresh())
+            app.aboutToQuit.connect(switcher.stop)
             root.hideKeyboardRequested.connect(observer.hide_keyboard)
             observer.home_arrived.connect(root.goHome, Qt.ConnectionType.QueuedConnection)
             if layers is not None:
@@ -484,6 +496,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             if runtime is not None: runtime.stop()
             poller.stop()
             if executor is not None:
+                switcher.stop()
                 observer.stop()
                 launcher.stop()
                 executor.shutdown(wait=True, cancel_futures=True)

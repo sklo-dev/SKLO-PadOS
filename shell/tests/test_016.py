@@ -194,10 +194,77 @@ try:
     assert named(root,"homeClock")
     root.setProperty("homeWorkspace",False)
     check()
-    assert status.isVisible() and status.property("reservedHeight")>0
+    assert status.isVisible() and status.property("reservedHeight")==round(30*status.property("unit"))
     assert not named(root,"homeClock")
     assert named(status.contentItem(),"statusClock")
     assert status.flags() & Qt.WindowType.WindowDoesNotAcceptFocus
+    # 019: real QML switcher, shared lazy layer, serialized actions using a
+    # synchronous test executor and a synthetic compositor snapshot.
+    from switcher_controller import SwitcherController
+    from concurrent.futures import Future
+    import threading
+    class TestExecutor:
+        def submit(self, fn, *args):
+            result=Future()
+            try: result.set_result(fn(*args))
+            except Exception as e: result.set_exception(e)
+            return result
+    class TestLauncher:
+        def __init__(self):
+            self.stopping=threading.Event()
+            self.power_menu_active=False
+            self.calls=[]
+            self.wins=[{"id":11,"app_id":"qterminal","pid":999999},
+                       {"id":12,"app_id":"qterminal","pid":999998}]
+        def checked_tree(self):
+            return {"type":"root","nodes":list(self.wins)}
+        def show_power_menu(self, opened):
+            self.power_menu_active=opened
+            self.calls.append(("modal",opened))
+        def command(self, cmd):
+            self.calls.append(cmd)
+            if cmd=="[con_id=11] kill":
+                self.wins=[w for w in self.wins if w["id"]!=11]
+            return True
+        def _focus_app(self, cmd):
+            self.calls.append(cmd)
+            return True
+        def log(self, message):
+            raise AssertionError(message)
+    fake=TestLauncher()
+    programs={"qterminal":{"name":"Термінал","icon":"prompt","color":"#243546"}}
+    switcher=SwitcherController(root,controller,fake,TestExecutor(),programs,view)
+    root.setProperty("switcherModel",switcher)
+    root.setProperty("shadeOpen",True)
+    check()
+    switcher.toggle()
+    check()
+    assert switcher.opened and not switcher.busy and fake.power_menu_active
+    assert not root.property("shadeOpen")
+    switcher_window=layers.windows["modal"]
+    assert named(switcher_window.contentItem(),"appSwitcher")
+    assert len(named(switcher_window.contentItem(),"switcherRow"))==2
+    assert not named(switcher_window.contentItem(),"quickShade")
+    switcher.select("qterminal","11",True)
+    check()
+    assert "[con_id=11] kill" in fake.calls
+    assert len(switcher.rows)==1 and switcher.opened
+    switcher.select("qterminal","11",False)
+    assert switcher.opened
+    switcher.select("qterminal","12",False)
+    check()
+    assert fake.calls[-2:]==[("modal",False),"[con_id=12] focus"]
+    assert not switcher.opened and not fake.power_menu_active
+    assert not isValid(switcher_window) and layers.windows=={"status":status}
+    switcher.toggle()
+    check()
+    assert switcher.opened
+    switcher.close()
+    check()
+    assert not switcher.opened and layers.windows=={"status":status}
+    switcher.stop()
+    root.setProperty("switcherModel",None)
+
     hides=[]
     root.hideKeyboardRequested.connect(hides.append)
     root.setProperty("shadeOpen",True)

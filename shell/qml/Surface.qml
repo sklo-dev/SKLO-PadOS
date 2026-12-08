@@ -13,16 +13,17 @@ Window {
     readonly property bool popupSurface: kind === "volume"
     readonly property bool modalSurface: kind === "modal"
     readonly property bool bannerSurface: kind === "banner"
-    readonly property int bannerTop: Math.round(52 * unit)
+    readonly property int bannerTop: Math.round((surfaceTheme.statusHeight + 8) * unit)
     readonly property real unit: screen ? screen.width / 768 : 1
-    readonly property int reservedHeight: statusSurface ? Math.round(44 * unit) : -1
+    readonly property int reservedHeight: statusSurface ? Math.round(surfaceTheme.statusHeight * unit) : -1
     readonly property bool powerOpen: !!host.settingsModel && host.settingsModel.menuOpen
-    readonly property bool shadeOpen: host.shadeOpen && !powerOpen
+    readonly property bool switcherOpen: host.switcherOpen && !powerOpen
+    readonly property bool shadeOpen: host.shadeOpen && !powerOpen && !switcherOpen
     readonly property bool wanted: statusSurface ? !host.homeWorkspace :
-                                    popupSurface ? !!host.settingsModel && host.settingsModel.popup && !powerOpen :
-                                    bannerSurface ? host.bannerWanted : powerOpen || shadeOpen
+                                    popupSurface ? !!host.settingsModel && host.settingsModel.popup && !powerOpen && !switcherOpen :
+                                    bannerSurface ? host.bannerWanted : powerOpen || shadeOpen || switcherOpen
     width: bannerSurface ? Math.round(672 * unit) : popupSurface ? Math.round(94 * unit) : screen.width
-    height: bannerSurface ? Math.round(144 * unit) : statusSurface ? reservedHeight : popupSurface ? Math.round(280 * unit) : screen.height
+    height: bannerSurface ? Math.round(144 * unit) : statusSurface ? reservedHeight : popupSurface ? Math.round((surfaceTheme.statusHeight + 236) * unit) : screen.height
     color: "transparent"
     flags: Qt.FramelessWindowHint | (modalSurface ? 0 : Qt.WindowDoesNotAcceptFocus) |
            (popupSurface ? Qt.WindowTransparentForInput : 0)
@@ -39,14 +40,14 @@ Window {
     Item {
         id: scene
         width: surface.bannerSurface ? 672 : surface.popupSurface ? 94 : 768
-        height: surface.bannerSurface ? 144 : surface.statusSurface ? 44 : surface.popupSurface ? 280 : 1024
+        height: surface.bannerSurface ? 144 : surface.statusSurface ? surfaceTheme.statusHeight : surface.popupSurface ? surfaceTheme.statusHeight + 236 : 1024
         scale: surface.unit
         transformOrigin: Item.TopLeft
         Loader {
             active: surface.statusSurface && surface.armed && surface.wanted
             sourceComponent: Component {
                 Rectangle {
-                    width: 768; height: 44
+                    width: 768; height: surfaceTheme.statusHeight
                     color: surfaceTheme.colorFor("backdrop")
                     StatusBar {
                         settings: surface.host.settings; theme: surfaceTheme; live: surface.host.live
@@ -54,7 +55,7 @@ Window {
                         compactClock: true; animateClock: false
                         volume: surface.host.settingsModel.volume; icons: surface.host.settingsModel.icons
                         onShadeRequested: {
-                            if (!surface.host.settingsModel.dialog.source)
+                            if (!surface.switcherOpen && !surface.powerOpen && !surface.host.settingsModel.dialog.source)
                                 surface.host.shadeOpen = true
                         }
                     }
@@ -63,7 +64,7 @@ Window {
         }
         Loader {
             active: surface.modalSurface && surface.armed && surface.wanted
-            sourceComponent: surface.powerOpen ? powerComponent : shadeComponent
+            sourceComponent: surface.powerOpen ? powerComponent : surface.switcherOpen ? switcherComponent : shadeComponent
             onLoaded: item.forceActiveFocus()
         }
         Component {
@@ -71,6 +72,15 @@ Window {
             PowerMenu {
                 theme: surfaceTheme; typeface: surface.host.settings.font
                 controller: surface.host.settingsModel
+            }
+        }
+        Component {
+            id: switcherComponent
+            AppSwitcher {
+                theme: surfaceTheme; typeface: surface.host.settings.font
+                controller: surface.host.switcherModel
+                renderScale: surface.unit * surface.screen.devicePixelRatio
+                iconSources: surface.host.iconSources
             }
         }
         Component {
@@ -94,7 +104,7 @@ Window {
             }
         }
         Loader {
-            x: 0; y: 52; width: 82; height: 228
+            x: 0; y: surfaceTheme.statusHeight + 8; width: 82; height: 228
             active: surface.popupSurface && surface.armed && surface.wanted
             onLoaded: item.level = Qt.binding(() => surface.host.settingsModel.volume)
             sourceComponent: Component {

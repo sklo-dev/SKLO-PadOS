@@ -39,9 +39,10 @@ class Fixture:
         }]
         self.sway = g.Sway(
             self.cfg, dry_run, True, self, self.logs.append,
-            preferences=lambda: dict(g.GESTURE_DEFAULTS, swipe4_up=True),
+            preferences=lambda: dict(g.GESTURE_DEFAULTS, swipe3_left=True, swipe3_right=True, swipe4_up=True),
         )
         self.rec = g.Recognizer(self.cfg, True, self.logs.append)
+        self.swipe_base = 0
         self.stream = g.EventStream(axes, 0, 4, self.rec, self.sway.handle)
 
     def request(self, kind, value=""):
@@ -98,9 +99,11 @@ class Fixture:
 
     def swipe(self, n, dx, dy):
         points = [(550+i*120, 650+i*80) for i in range(n)]
-        self.down(0, points)
-        self.move(200, [(x+dx, y+dy) for x, y in points])
-        self.up(240, range(n))
+        base = self.swipe_base
+        self.swipe_base += 1000
+        self.down(base, points)
+        self.move(base+200, [(x+dx, y+dy) for x, y in points])
+        self.up(base+240, range(n))
 
 
 class GestureTests(unittest.TestCase):

@@ -31,7 +31,7 @@ class LayerSurfaces:
         try:
             self.open_window("status")
             for signal in (self.host.shadeOpenChanged, self.controller.desktopChanged,
-                           self.host.bannerWantedChanged):
+                           self.host.bannerWantedChanged, self.host.switcherOpenChanged):
                 signal.connect(self.schedule)
                 self.signals.append(signal)
             self.host.setProperty("layered", True)
@@ -53,9 +53,10 @@ class LayerSurfaces:
             return
         try:
             power_open = self.controller.menuOpen
+            switcher_open = self.host.property("switcherOpen")
             for kind, wanted in (
-                ("modal", power_open or self.host.property("shadeOpen")),
-                ("volume", self.controller.popup and not power_open),
+                ("modal", power_open or switcher_open or self.host.property("shadeOpen")),
+                ("volume", self.controller.popup and not power_open and not switcher_open),
                 ("banner", self.host.property("bannerWanted")),
             ):
                 if wanted and kind not in self.windows:

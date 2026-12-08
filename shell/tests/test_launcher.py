@@ -564,3 +564,28 @@ class LauncherTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+
+class Osk019Tests(unittest.TestCase):
+    def test_new_mode_hides_instead_of_legacy_auto_show(self):
+        f=Fixture([tree((42,TERM["app_id"]))])
+        f.launcher.suppress_osk=True
+        self.assertTrue(f.launcher.launch(TERM))
+        self.assertEqual([a[-1] for a in f.calls if a[0]=="dbus-send"],["boolean:false"])
+        f.launcher.hide_after_focus(f.now)
+        self.assertEqual([a[-1] for a in f.calls if a[0]=="dbus-send"],["boolean:false"])
+        f.now=2
+        f.launcher.hide_after_focus(0)
+        self.assertEqual([a[-1] for a in f.calls if a[0]=="dbus-send"],["boolean:false"])
+        f.launcher.hide_after_focus(2)
+        self.assertEqual([a[-1] for a in f.calls if a[0]=="dbus-send"],["boolean:false","boolean:false"])
+
+    def test_modal_blocks_manual_keyboard(self):
+        f=Fixture([workspace_tree(TERMINAL)])
+        f.launcher.layered=True
+        f.launcher.suppress_osk=True
+        f.launcher.show_power_menu(True)
+        before=list(f.calls)
+        f.launcher.toggle_keyboard()
+        self.assertEqual(f.calls,before)
+        self.assertTrue(f.launcher.power_menu_active)

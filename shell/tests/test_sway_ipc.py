@@ -8,7 +8,8 @@ import threading
 import unittest
 from unittest.mock import patch
 from sway_ipc import (request, watch_workspace_focus, GET_TREE, RUN_COMMAND,
-                      SUBSCRIBE, WORKSPACE_EVENT, TICK_EVENT, HOME_TICK, OSK_TICK)
+                      SUBSCRIBE, WORKSPACE_EVENT, TICK_EVENT, HOME_TICK, OSK_TICK,
+                      BINDING_EVENT, MENU_COMMAND, WINDOW_EVENT, OSK_HIDE_TICK, CHROME_NEW_TICK)
 
 
 class IpcTests(unittest.TestCase):
@@ -85,7 +86,7 @@ class IpcTests(unittest.TestCase):
                 with server.makefile("rb") as stream:
                     magic, size, kind = struct.unpack("<6sII", stream.read(14))
                     self.assertEqual((magic, kind), (b"i3-ipc", SUBSCRIBE))
-                    self.assertEqual(json.loads(stream.read(size)), ["workspace", "tick"])
+                    self.assertEqual(json.loads(stream.read(size)), ["workspace", "tick", "binding", "window"])
                 for kind, body in (
                     (SUBSCRIBE, {"success": True}),
                     (TICK_EVENT, {"first": True, "payload": HOME_TICK}),
@@ -94,14 +95,16 @@ class IpcTests(unittest.TestCase):
                     (WORKSPACE_EVENT, {"change": "focus", "current": None}),
                     (WORKSPACE_EVENT, {"change": "focus", "current": {"name": "дім"}}),
                     (TICK_EVENT, {"first": False, "payload": HOME_TICK}),
-                    (TICK_EVENT, {"first": False, "payload": OSK_TICK}),
+                    (WINDOW_EVENT, {"change":"focus","container":{"app_id":"qterminal"}}),
+                    (WINDOW_EVENT, {"change":"new","container":{"app_id":"google-chrome"}}),
+                    (BINDING_EVENT, {"change":"run","binding":{"command":MENU_COMMAND}}),
                 ):
                     payload = json.dumps(body, ensure_ascii=False).encode()
                     packet = struct.pack("<6sII", b"i3-ipc", len(payload), kind) + payload
                     server.sendall(packet[:7])
                     server.sendall(packet[7:])
                 self.assertTrue(stopped.wait(2))
-                self.assertEqual(events, ["дім", HOME_TICK, OSK_TICK])
+                self.assertEqual(events, ["дім", HOME_TICK, OSK_HIDE_TICK, CHROME_NEW_TICK, OSK_TICK])
             finally:
                 stopped.set()
                 server.close()

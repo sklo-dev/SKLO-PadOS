@@ -6,6 +6,7 @@ Item {
     width: 768
     height: 1024
     required property var settings
+    property var iconSources: ({})
     required property var theme
     required property real renderScale
     required property var model
@@ -57,6 +58,7 @@ Item {
             objectName: "dockAppTile"
             x: panel.tileX(index + 1); y: panel.panelY+panel.field; tileSize: panel.iconSize; corner: panel.iconRadius
             tileKind: "dock"; tileData: modelData; renderScale: panel.renderScale
+            externalSource: panel.iconSources[modelData.icon] || ""
             clickable: true
             holdEnabled: true
             onHeld: panel.menuAppId = modelData.app_id

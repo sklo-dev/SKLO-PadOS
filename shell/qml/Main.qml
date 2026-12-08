@@ -7,6 +7,7 @@ Item {
     width: 768
     height: 1024
     required property var settings
+    property var iconSources: ({})
     required property var live
     property bool asyncAssets: true
     Theme { id: shellTheme; day: root.live.tone === "day"; asyncAssets: root.asyncAssets; sceneRoot: scene }
@@ -28,8 +29,10 @@ Item {
     }
     property var settingsModel: null
     property var notificationModel: null
+    property var switcherModel: null
+    readonly property bool switcherOpen: !!switcherModel && switcherModel.opened
     readonly property bool bannerWanted: !!notificationModel && !!notificationModel.banner.id &&
-                                          !shadeOpen && !(settingsModel && settingsModel.menuOpen)
+                                          !shadeOpen && !switcherOpen && !(settingsModel && settingsModel.menuOpen)
     property bool layered: false
     property bool homeWorkspace: true
     property bool shadeOpen: false
@@ -51,14 +54,16 @@ Item {
     property bool homeKeyPressed: false
     focus: true
     function restoreFocus() {
-        if (layered && (shadeOpen || (settingsModel && settingsModel.menuOpen))) return
+        if (layered && (shadeOpen || switcherOpen || (settingsModel && settingsModel.menuOpen))) return
         if (powerMenuLoader.item) powerMenuLoader.item.forceActiveFocus()
+        else if (switcherLoader.item) switcherLoader.item.forceActiveFocus()
         else if (shadeLoader.item) shadeLoader.item.forceActiveFocus()
         else if (settingsLoader.item) settingsLoader.item.restoreFocus()
         else root.forceActiveFocus()
     }
     function back() {
         if (settingsModel && settingsModel.menuOpen) settingsModel.closeMenu()
+        else if (switcherOpen) switcherModel.close()
         else if (shadeOpen) shadeOpen = false
         else if (dock.menuAppId !== "") dock.dismissMenu()
         else if (screenName === "settings") {
@@ -69,6 +74,7 @@ Item {
     }
     function goHome() {
         if (settingsModel && settingsModel.menuOpen) return
+        if (switcherOpen) switcherModel.close()
         shadeOpen = false
         if (dock.menuAppId !== "") dock.dismissMenu()
         returnScreen = "home"
@@ -122,12 +128,13 @@ Item {
         }
         Apps {
             settings: root.settings
+            iconSources: root.iconSources
             theme: shellTheme
             renderScale: root.rasterScale
             opened: root.presentedScreen === "apps"
             animate: root.animateDesktop
             visible: !settingsLoader.active && (opened || searchOpacity > 0)
-            enabled: opened && !root.shadeOpen && !(root.settingsModel && root.settingsModel.menuOpen)
+            enabled: opened && !root.shadeOpen && !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             onLaunchRequested: function(appId) { root.launchRequested(appId) }
             onSettingsRequested: root.showSettings()
         }
@@ -135,7 +142,7 @@ Item {
             id: settingsLoader
             objectName: "settingsLoader"
             active: root.screenName === "settings"
-            enabled: !root.shadeOpen && !(root.settingsModel && root.settingsModel.menuOpen)
+            enabled: !root.shadeOpen && !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             sourceComponent: Component {
                 SettingsPanel {
                     settings: root.settings; theme: shellTheme
@@ -153,7 +160,7 @@ Item {
             live: root.live; compactClock: root.presentedScreen !== "home"
             animateClock: root.animateDesktop
             visible: !root.layered || root.homeWorkspace
-            enabled: !(root.settingsModel && root.settingsModel.menuOpen)
+            enabled: !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             volume: root.settingsModel ? root.settingsModel.volume : (root.live.volume === undefined ? -1 : root.live.volume)
             icons: root.settingsModel ? root.settingsModel.icons : ({volume:true,bluetooth:true,wifi:true,percent:true})
             onShadeRequested: {
@@ -165,8 +172,9 @@ Item {
         Dock {
             id: dock
             objectName: "shellDock"
-            enabled: !(root.settingsModel && root.settingsModel.menuOpen)
+            enabled: !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             settings: root.settings
+            iconSources: root.iconSources
             model: root.dockModel
             requesting: root.requesting
             requestKind: root.requestKind
@@ -183,7 +191,7 @@ Item {
         }
         Loader {
             id: shadeLoader
-            active: !root.layered && root.shadeOpen
+            active: !root.layered && root.shadeOpen && !root.switcherOpen
             enabled: !powerMenuLoader.active
             onLoaded: root.restoreFocus()
             onActiveChanged: if (!active) Qt.callLater(root.restoreFocus)
@@ -192,6 +200,20 @@ Item {
                     theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel
                     notifications: root.notificationModel
                     onCloseRequested: root.shadeOpen = false
+                }
+            }
+        }
+        Loader {
+            id: switcherLoader
+            z: 1
+            active: !root.layered && root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
+            onLoaded: root.restoreFocus()
+            onActiveChanged: if (!active) Qt.callLater(root.restoreFocus)
+            sourceComponent: Component {
+                AppSwitcher {
+                    theme: shellTheme; typeface: root.settings.font
+                    controller: root.switcherModel; renderScale: root.rasterScale
+                    iconSources: root.iconSources
                 }
             }
         }
@@ -206,7 +228,7 @@ Item {
             }
         }
         Loader {
-            x: 48; y: 52; width: 672; height: 144
+            x: 48; y: shellTheme.statusHeight + 8; width: 672; height: 144
             z: 2
             active: !root.layered && root.bannerWanted
             sourceComponent: Component {
@@ -222,9 +244,9 @@ Item {
             enabled: false
             anchors.right: parent.right
             anchors.rightMargin: 12
-            y: shellTheme.touchTarget + 8
+            y: shellTheme.statusHeight + 8
             width: 82; height: 228
-            active: !root.layered && !!root.settingsModel && root.settingsModel.popup
+            active: !root.layered && !root.switcherOpen && !!root.settingsModel && root.settingsModel.popup
             visible: active
             onLoaded: item.level = Qt.binding(() => root.settingsModel ? root.settingsModel.volume : -1)
             sourceComponent: Component {

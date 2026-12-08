@@ -101,9 +101,9 @@ for prop,expected in (("text",live["date"]),("anchorX",384),("baselineY",112),
     assert date.property(prop)==expected,prop
 for name in ("statusSoundTarget","statusBluetoothTarget","statusWifiTarget","statusBatteryTarget","statusGestureTarget"):
     target=named(name)[0]
-    assert target.width()>=44 and target.height()>=44,(name,rectangle(target))
+    assert target.width()>=44 and target.height()==30,(name,rectangle(target))
 assert not named("settingsGear")
-assert named("statusBatteryTarget")[0].parentItem().height()==24
+assert named("statusBatteryTarget")[0].parentItem().height()==30
 for name,x in (("statusSoundTarget",524),("statusBluetoothTarget",568),
                ("statusWifiTarget",612),("statusBatteryTarget",656)):
     assert position(named(name)[0])==(x,0)

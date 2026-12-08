@@ -3,7 +3,7 @@
 import sys
 from threading import Thread
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
-from sway_ipc import HOME_TICK, OSK_TICK
+from sway_ipc import HOME_TICK, OSK_TICK, SWITCHER_TICK, OSK_HIDE_TICK, CHROME_NEW_TICK
 
 
 class WindowObserver(QObject):
@@ -13,6 +13,8 @@ class WindowObserver(QObject):
     _workspace_changed = Signal(str, float)
     _shortcut_requested = Signal(str, float)
     home_arrived = Signal()
+    home_shortcut = Signal()
+    switcher_requested = Signal()
     workspace_visible = Signal(str)
 
     def __init__(self, launcher, executor, requests, order, parent=None, *, workspace_watch=None):
@@ -72,12 +74,20 @@ class WindowObserver(QObject):
         if self.stopped:
             return
         if action == HOME_TICK:
+            self.home_shortcut.emit()
             def go_home():
                 if self.launcher.go_home(received_at):
                     self.home_arrived.emit()
             self.executor.submit(go_home)
         elif action == OSK_TICK:
             self.executor.submit(self.launcher.toggle_keyboard)
+        elif action == SWITCHER_TICK:
+            self.switcher_requested.emit()
+        elif action == OSK_HIDE_TICK:
+            self.executor.submit(self.launcher.hide_after_focus, received_at)
+        elif action == CHROME_NEW_TICK:
+            self.refresh_pending = self.busy
+            self.collect()
 
     @Slot(object)
     def operation_done(self, future):

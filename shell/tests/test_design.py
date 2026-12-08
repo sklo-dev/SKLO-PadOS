@@ -229,7 +229,7 @@ class DesignTests(unittest.TestCase):
             self.assertIn("text: panel.live.clock", block)
             self.assertIn("shown: " + condition, block)
             self.assertIn("centered: true", block)
-        self.assertIn("clockTop: 17 + smallInk.tightBoundingRect.y", status)
+        self.assertIn("clockTop: 17 + panel.inkOffset + smallInk.tightBoundingRect.y", status)
         self.assertIn("baselineY: panel.clockTop - largeInk.tightBoundingRect.y", status)
         self.assertIn('compactClock: root.presentedScreen !== "home"', qml("Main"))
 

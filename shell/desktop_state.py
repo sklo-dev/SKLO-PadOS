@@ -9,7 +9,7 @@ import tempfile
 from user_dock import unique_pairs
 
 DEFAULT_ICONS=dict(volume=True,bluetooth=True,wifi=True,percent=True)
-DEFAULT_GESTURES=dict(tap2=True,swipe3_left=True,swipe3_right=True,swipe4_up=False)
+DEFAULT_GESTURES=dict(tap2=True,swipe3_left=False,swipe3_right=False,swipe4_up=False)
 EVENTS=frozenset(("open","up","down","confirm","close"))
 
 
