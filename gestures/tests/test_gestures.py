@@ -37,27 +37,31 @@ class Fixture:
             "transform": transform, "rect": {"x": offset[0], "y": offset[1],
                                              "width": round(w/scale), "height": round(h/scale)}
         }]
-        self.sway = g.Sway(self.cfg, dry_run, True, self.run, self.logs.append, preferences=lambda:dict(g.GESTURE_DEFAULTS,swipe4_up=True))
+        self.sway = g.Sway(
+            self.cfg, dry_run, True, self, self.logs.append,
+            preferences=lambda: dict(g.GESTURE_DEFAULTS, swipe4_up=True),
+        )
         self.rec = g.Recognizer(self.cfg, True, self.logs.append)
         self.stream = g.EventStream(axes, 0, 4, self.rec, self.sway.handle)
 
-    def run(self, args, **kwargs):
-        self.calls.append(args)
-        assert not kwargs.get("shell")
-        assert kwargs["timeout"] > 0
+    def request(self, kind, value=""):
+        self.calls.append((kind,value))
         if self.fail == "absent":
-            raise FileNotFoundError("sensitive exception")
-        if "-t" in args:
-            return subprocess.CompletedProcess(args, 0, json.dumps(self.output), "")
-        if self.fail == "press" and "cursor press" in args[-1]:
-            return subprocess.CompletedProcess(args, 1, "", "sensitive output")
-        if self.fail == "set" and "cursor set" in args[-1]:
-            return subprocess.CompletedProcess(args, 0, '[{"success":false,"error":"sensitive"}]', "")
-        return subprocess.CompletedProcess(args, 0, '[{"success":true}]', "")
+            raise g.IPCError(False)
+        if kind == g.GET_OUTPUTS:
+            return self.output
+        if self.fail == "press" and "cursor press" in value:
+            raise g.IPCError(True)
+        if self.fail == "set" and "cursor set" in value:
+            return [{"success":False,"error":"sensitive"}]
+        return [{"success":True}]
+
+    def close(self):
+        pass
 
     @property
     def commands(self):
-        return [a[-1] for a in self.calls if "--" in a]
+        return [value for kind,value in self.calls if kind == g.RUN_COMMAND]
 
     @staticmethod
     def event(ms, typ, code, val):
@@ -106,10 +110,10 @@ class GestureTests(unittest.TestCase):
     def check_click(self, f, x, y):
         f.tap()
         self.assertEqual(f.calls, [
-            ["swaymsg", "-r", "-t", "get_outputs"],
-            ["swaymsg", "-r", "--", f"seat seat0 cursor set {x} {y}"],
-            ["swaymsg", "-r", "--", "seat seat0 cursor press button3"],
-            ["swaymsg", "-r", "--", "seat seat0 cursor release button3"],
+            (g.GET_OUTPUTS, ""),
+            (g.RUN_COMMAND, f"seat seat0 cursor set {x} {y}"),
+            (g.RUN_COMMAND, "seat seat0 cursor press button3"),
+            (g.RUN_COMMAND, "seat seat0 cursor release button3"),
         ])
         self.assertIn("tap2", f.logs)
 
@@ -341,7 +345,7 @@ class GestureTests(unittest.TestCase):
         action = 'workspace "example space"'
         f.cfg["actions"]["swipe3_left"] = action
         f.swipe(3, -300, 0)
-        self.assertEqual(f.calls[-1], ["swaymsg", "-r", "--", action])
+        self.assertEqual(f.calls[-1], (g.RUN_COMMAND, action))
 
 
 class ConfigAndDiscoveryTests(unittest.TestCase):
