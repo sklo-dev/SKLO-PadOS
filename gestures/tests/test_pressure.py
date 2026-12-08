@@ -2,13 +2,14 @@
 """Local UNIX IPC and evdev fixtures: no real compositor or sensor."""
 import copy
 import json
+import os
 from pathlib import Path
 import socket
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from test_gestures import g, Fixture, CONFIG
 
@@ -42,10 +43,10 @@ def reply(sock,kind,data,fragment=False):
 
 class Server:
     """One local listening socket, scripted connections, surfaced errors."""
-    def __init__(self,test,script):
+    def __init__(self,test,script,*,directory=None,name="sway.sock"):
         self.test = test
-        self.temp = tempfile.TemporaryDirectory()
-        self.path = str(Path(self.temp.name)/"sway.sock")
+        self.temp = tempfile.TemporaryDirectory() if directory is None else None
+        self.path = str(Path(self.temp.name if self.temp else directory) / name)
         self.listener = socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
         self.listener.bind(self.path)
         self.listener.listen(4)
@@ -75,7 +76,8 @@ class Server:
     def close(self):
         self.listener.close()
         self.thread.join(5)
-        self.temp.cleanup()
+        if self.temp is not None:
+            self.temp.cleanup()
         self.test.assertFalse(self.thread.is_alive(),"fixture server did not stop")
         if self.error:
             raise self.error
@@ -107,6 +109,79 @@ class IPCPressureTests(unittest.TestCase):
         self.assertTrue(server.closed.wait(2))
         self.assertEqual(server.accepts,1)
         self.assertEqual(logs,[])
+
+    def test_swaysock_from_environment_takes_priority(self):
+        def script(server):
+            with server.accept() as conn:
+                self.assertEqual(request(conn), (g.GET_OUTPUTS, ""))
+                reply(conn, g.GET_OUTPUTS, Fixture().output)
+
+        server = Server(self, script)
+        client = g.IPCClient()
+        self.addCleanup(client.close)
+        with patch.dict(os.environ, {"SWAYSOCK": server.path}), \
+             patch.object(client, "reconnect_path") as scan:
+            self.assertEqual(client.request(g.GET_OUTPUTS), Fixture().output)
+        scan.assert_not_called()
+
+    def test_missing_swaysock_uses_default_directory(self):
+        def script(server):
+            with server.accept() as conn:
+                self.assertEqual(request(conn), (g.GET_OUTPUTS, ""))
+                reply(conn, g.GET_OUTPUTS, Fixture().output)
+
+        server = Server(self, script, name="sway-ipc.default.sock")
+        client = g.IPCClient()
+        self.addCleanup(client.close)
+        with patch.dict(os.environ), \
+             patch.object(g, "SWAY_SOCKET_DIR", Path(server.path).parent):
+            os.environ.pop("SWAYSOCK", None)
+            self.assertEqual(client.request(g.GET_OUTPUTS), Fixture().output)
+
+    def test_restart_finds_newest_owned_socket_in_same_directory(self):
+        def script(server):
+            with server.accept() as conn:
+                self.assertEqual(request(conn), (g.GET_OUTPUTS, ""))
+                reply(conn, g.GET_OUTPUTS, Fixture().output)
+            server.listener.close()
+
+        for unlink in (True, False):
+            with self.subTest(unlink=unlink):
+                old = Server(self, script, name="sway-ipc.old.sock")
+                directory = Path(old.path).parent
+                client = g.IPCClient()
+                self.addCleanup(client.close)
+                sway = g.Sway(copy.deepcopy(CONFIG), client=client, logger=Mock())
+                with patch.dict(os.environ, {"SWAYSOCK": old.path}), \
+                     socket.socket(socket.AF_UNIX) as stale, \
+                     socket.socket(socket.AF_UNIX) as foreign:
+                    self.assertIsNotNone(sway.geometry())
+                    self.assertTrue(old.closed.wait(2))
+                    if unlink:
+                        Path(old.path).unlink()
+                    stale_path = directory / "sway-ipc.stale.sock"
+                    stale.bind(str(stale_path))
+                    os.utime(stale_path, (100, 100))
+                    new = Server(self, script, directory=directory, name="sway-ipc.new.sock")
+                    os.utime(new.path, (200, 200))
+                    (directory / "sway-ipc.regular.sock").touch()
+                    (directory / "sway-ipc.symlink.sock").symlink_to(stale_path)
+                    foreign_path = directory / "sway-ipc.foreign.sock"
+                    foreign.bind(str(foreign_path))
+                    os.utime(foreign_path, (300, 300))
+                    lstat = Path.lstat
+
+                    def socket_info(path, *args, **kwargs):
+                        info = lstat(path, *args, **kwargs)
+                        if path == foreign_path:
+                            return Mock(st_mode=info.st_mode, st_uid=os.getuid() + 1,
+                                        st_mtime_ns=info.st_mtime_ns)
+                        return info
+
+                    with patch.object(Path, "lstat", socket_info):
+                        self.assertIsNotNone(sway.geometry())
+                    self.assertTrue(new.closed.wait(2))
+                    self.assertEqual(new.accepts, 1)
 
     def test_idle_disconnect_reconnects_and_retries_action_once(self):
         output=Fixture().output
@@ -229,8 +304,9 @@ class IPCPressureTests(unittest.TestCase):
                     cmd=request(conn)
                     commands.append(cmd)
                     if index==1:
+                        time.sleep(0.7)
                         waiting.set()
-                        time.sleep(1.7)  # longer than the old swaymsg deadline
+                        time.sleep(1)  # slow reply, with the second gesture still fresh
                     reply(conn,g.RUN_COMMAND,[{"success":True}])
                 completed.set()
         server=Server(self,script)
@@ -258,16 +334,141 @@ class IPCPressureTests(unittest.TestCase):
         self.assertFalse(worker.thread.is_alive())
         self.assertIsNone(sway.client.sock)
 
-    def test_bounded_queue_and_discard(self):
-        f=Fixture()
-        worker=g.ActionWorker(f.sway,logger=f.logs.append)
-        candidate=g.Candidate(3,(),())
-        for _ in range(6):
-            worker.handle(candidate)
-        self.assertEqual(worker.jobs.qsize(),4)
-        self.assertEqual(f.logs.count("черга жестів заповнена; дію пропущено"),2)
-        worker.discard_pending()
+
+class ActionWorkerTests(unittest.TestCase):
+    def test_full_queue_is_discarded_on_close_with_worker_busy(self):
+        entered, release = threading.Event(), threading.Event()
+        sway, logger = Mock(), Mock()
+        worker = g.ActionWorker(sway, logger=logger)
+        closer = threading.Thread(target=worker.close, daemon=True)
+        in_flight = g.Candidate(3, (), ())
+
+        def handle(candidate):
+            entered.set()
+            release.wait(5)
+
+        sway.handle.side_effect = handle
+        worker.start()
+        try:
+            worker.handle(in_flight)
+            self.assertTrue(entered.wait(2))
+            for _ in range(6):
+                worker.handle(g.Candidate(4, (), ()))
+            self.assertTrue(worker.jobs.full())
+            self.assertEqual(logger.call_args_list,
+                             [call("черга жестів заповнена; дію пропущено")] * 2)
+            closer.start()
+            self.assertTrue(worker.stopping.wait(2))
+            worker.handle(g.Candidate(4, (), ()))
+            worker.discard_pending()
+        finally:
+            release.set()
+            if closer.ident is None:
+                worker.close()
+            else:
+                closer.join(2)
+        self.assertFalse(closer.is_alive())
+        self.assertFalse(worker.thread.is_alive())
         self.assertTrue(worker.jobs.empty())
+        sway.handle.assert_called_once_with(in_flight)
+        sway.close.assert_called_once()
+
+    def test_expired_gesture_is_dropped_at_dispatch(self):
+        release, finished = threading.Event(), threading.Event()
+        sway, logger = Mock(), Mock()
+        worker = g.ActionWorker(sway, logger=logger)
+        expired = g.Candidate(3, (), ())
+        boundary = g.Candidate(4, (), ())
+        fresh = g.Candidate(2, (), (), tap=True)
+        sway.geometry.side_effect = lambda: release.wait(5)
+
+        def handle(candidate):
+            if candidate is fresh:
+                finished.set()
+
+        sway.handle.side_effect = handle
+        with patch.object(g.time, "monotonic", return_value=10) as clock:
+            worker.start()
+            try:
+                worker.handle(expired)
+                clock.return_value = 10.5
+                worker.handle(boundary)
+                clock.return_value = 12
+                worker.handle(fresh)
+                release.set()
+                self.assertTrue(finished.wait(2))
+            finally:
+                release.set()
+                worker.close()
+        self.assertEqual(sway.handle.call_args_list, [call(boundary), call(fresh)])
+        logger.assert_called_once_with("жест застарів у черзі; дію пропущено")
+
+    def test_worker_survives_geometry_and_handle_exceptions(self):
+        finished = threading.Event()
+        sway, logger = Mock(), Mock()
+        worker = g.ActionWorker(sway, logger=logger)
+        first = g.Candidate(3, (), ())
+        second = g.Candidate(4, (), ())
+        sway.geometry.side_effect = RuntimeError("private geometry")
+
+        def handle(candidate):
+            if candidate is first:
+                raise ValueError("private candidate")
+            finished.set()
+
+        sway.handle.side_effect = handle
+        worker.start()
+        try:
+            worker.handle(first)
+            worker.handle(second)
+            self.assertTrue(finished.wait(2))
+            self.assertTrue(worker.thread.is_alive())
+        finally:
+            worker.close()
+        self.assertEqual(sway.handle.call_args_list, [call(first), call(second)])
+        self.assertEqual(logger.call_args_list, [
+            call("помилка запуску IPC (RuntimeError)"),
+            call("помилка обробки дії (ValueError)"),
+        ])
+
+    def test_dead_worker_drops_new_gestures_and_logs_once(self):
+        sway, logger = Mock(), Mock()
+        sway.geometry.side_effect = SystemExit
+        worker = g.ActionWorker(sway, logger=logger)
+        worker.start()
+        worker.thread.join(2)
+        try:
+            self.assertFalse(worker.thread.is_alive())
+            candidate = g.Candidate(3, (), ())
+            worker.handle(candidate)
+            worker.handle(candidate)
+            self.assertTrue(worker.jobs.empty())
+            logger.assert_called_once_with("потік IPC sway зупинився; жести пропускаються")
+        finally:
+            worker.close()
+
+    def test_close_logs_when_worker_outlasts_join(self):
+        entered, release = threading.Event(), threading.Event()
+        sway, logger = Mock(), Mock()
+        worker = g.ActionWorker(sway, logger=logger)
+
+        def geometry():
+            entered.set()
+            release.wait(5)
+
+        sway.geometry.side_effect = geometry
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            with patch.object(worker, "JOIN_TIMEOUT", 0):
+                worker.close()
+            logger.assert_called_once_with("потік IPC sway не завершився вчасно")
+            sway.close.assert_not_called()
+        finally:
+            release.set()
+            worker.close()
+        self.assertFalse(worker.thread.is_alive())
+        sway.close.assert_called_once()
 
 
 class RecoveryTests(unittest.TestCase):
@@ -343,6 +544,24 @@ class RecoveryTests(unittest.TestCase):
             self.assertTrue(f.rec.blocked)
             f.up(260,range(3))
             self.assertEqual(f.commands,[])
+
+    def test_repeated_drop_before_report_blocks_recovery(self):
+        f, points = self.before_drop()
+        f.stream.feed(f.event(140, g.EV_SYN, g.SYN_DROPPED, 0))
+        self.assertTrue(f.stream.recoverable)
+        self.assertFalse(f.rec.blocked)
+        f.stream.feed(f.event(150, g.EV_SYN, g.SYN_DROPPED, 0))
+        self.assertFalse(f.stream.recoverable)
+        self.assertTrue(f.rec.blocked)
+        f.stream.feed(f.event(160, g.EV_SYN, g.SYN_REPORT, 0))
+        self.assertTrue(f.stream.needs_snapshot)
+        slots = {i: g.Slot(100 + i, x - 220, y) for i, (x, y) in enumerate(points)}
+        slots.update({i: g.Slot() for i in range(len(points), 5)})
+        f.stream.resync(0, slots, preserve=True)
+        self.assertTrue(f.rec.blocked)
+        f.move(220, [(x - 320, y) for x, y in points])
+        f.up(260, range(3))
+        self.assertEqual(f.commands, [])
 
     def test_snapshot_reversal_and_duration_not_forgiven(self):
         f,points=self.before_drop()

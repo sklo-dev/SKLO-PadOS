@@ -360,6 +360,7 @@ class ServeTests(unittest.TestCase):
             stack.enter_context(patch.object(g, "Device", side_effect=devices))
             find = stack.enter_context(patch.object(g, "find_device", side_effect=paths))
             stack.enter_context(patch.object(g, "Sway"))
+            worker = stack.enter_context(patch.object(g, "ActionWorker")).return_value
             stack.enter_context(patch.object(g, "log", side_effect=logs.append))
             stack.enter_context(patch.object(g.time, "monotonic", side_effect=clock.monotonic))
             stack.enter_context(patch.object(g.time, "clock_gettime", side_effect=clock.boottime))
@@ -369,7 +370,7 @@ class ServeTests(unittest.TestCase):
             stack.enter_context(patch.object(g, "snapshot", side_effect=snap))
             with self.assertRaises(KeyboardInterrupt):
                 g.serve(CONFIG)
-        return logs, find, sleep
+        return logs, find, sleep, worker
 
     @staticmethod
     def empty():
@@ -381,8 +382,8 @@ class ServeTests(unittest.TestCase):
         a, b = [LoopDevice(f,clock,[]) for _ in range(2)]
         a.read.side_effect = OSError("private path")
         b.read.side_effect = f.tap
-        logs, find, sleep = self.run_loop([a,b], [None,"old","new"],clock,
-                                         [(0.1,0,True), (0.1,0,True)])
+        logs, find, sleep, worker = self.run_loop([a,b], [None,"old","new"],clock,
+                                                 [(0.1,0,True), (0.1,0,True)])
         self.assertEqual(find.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
         a.close.assert_called_once()
@@ -391,19 +392,21 @@ class ServeTests(unittest.TestCase):
         self.assertIn("сенсор зник або стан недоступний; повторний пошук", logs)
         self.assertNotIn("private", " ".join(logs))
         self.assertEqual(len(f.commands), 3)
+        worker.discard_pending.assert_called_once_with()
 
     def test_resume_snapshots_before_reading_and_allows_next_gesture(self):
         clock, f = Clock(), Fixture()
         f.down(0, [(384,512), (768,1024)])
         device = LoopDevice(f,clock,[self.empty()])
         device.read.side_effect = f.tap
-        logs, _, _ = self.run_loop([device],["sensor"],clock,
-                                   [(0.1,1,True), (0.1,0,True)])
+        logs, _, _, worker = self.run_loop([device],["sensor"],clock,
+                                           [(0.1,1,True), (0.1,0,True)])
         self.assertEqual(device.snapshots, 1)
         device.read.assert_called_once()
         self.assertIn("відновлення після сну", logs)
         self.assertEqual(len(f.commands), 3)
         device.close.assert_called_once()
+        worker.discard_pending.assert_called_once_with()
 
     def test_hidden_release_timeout_for_active_blocked_and_stale_slots(self):
         for state in ("active", "blocked", "slots", "blocked_without_slots"):
@@ -470,8 +473,8 @@ class ServeTests(unittest.TestCase):
                         broken_read()
 
                 device.read.side_effect = read
-                logs, find, _ = self.run_loop([device], ["sensor"], clock,
-                                             [(0.1,0,True), (0.1,0,True)])
+                logs, find, _, _ = self.run_loop([device], ["sensor"], clock,
+                                                [(0.1,0,True), (0.1,0,True)])
                 self.assertIn(f"помилка розпізнавання жесту ({type(error).__name__}); "
                               "відновлення стану", logs)
                 self.assertNotIn("private", " ".join(logs))
@@ -491,8 +494,8 @@ class ServeTests(unittest.TestCase):
 
         a.read.side_effect = broken_read
         b.read.side_effect = lambda: second.swipe(3, -300, 0)
-        logs, find, _ = self.run_loop([a, b], ["old", "new"], clock,
-                                     [(0.1,0,True), (0.1,0,True)])
+        logs, find, _, _ = self.run_loop([a, b], ["old", "new"], clock,
+                                        [(0.1,0,True), (0.1,0,True)])
         self.assertIn("помилка розпізнавання жесту (KeyError); відновлення стану", logs)
         self.assertIn("сенсор зник або стан недоступний; повторний пошук", logs)
         self.assertNotIn("private", " ".join(logs))
@@ -523,7 +526,8 @@ class ServeTests(unittest.TestCase):
         logs = []
         with patch.object(g, "Device", side_effect=PermissionError("private path")), \
              patch.object(g, "find_device", return_value="private path"), \
-             patch.object(g, "Sway"), patch.object(g, "log", side_effect=logs.append), \
+             patch.object(g, "Sway"), patch.object(g, "ActionWorker"), \
+             patch.object(g, "log", side_effect=logs.append), \
              patch.object(g.time, "sleep", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 g.serve(CONFIG)

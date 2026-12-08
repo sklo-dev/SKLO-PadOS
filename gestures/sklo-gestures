@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import select
+import stat
 import struct
 import socket
 import queue
@@ -33,6 +34,7 @@ DEFAULTS = {
     "swipe_each_fraction": 0.5,
     "width_mm": 120, "height_mm": 160,
 }
+LOG_LOCK = threading.Lock()
 
 
 class ConfigError(ValueError):
@@ -44,7 +46,9 @@ class RecognitionError(Exception):
 
 
 def log(message):
-    print(message, file=sys.stderr, flush=True)
+    with LOG_LOCK:
+        sys.stderr.write(message + "\n")
+        sys.stderr.flush()
 
 
 def unique_pairs(pairs):
@@ -455,6 +459,8 @@ class EventStream:
                         and not rec.blocked and rec.first_lift is None
                         and len(rec.contacts) in (3,4)
                         and set(self.previous) == rec.previous == set(rec.contacts))
+                else:
+                    self.recoverable = False
                 self.dropped = True
                 if not self.recoverable:
                     self.recognizer.reset(blocked=True)
@@ -541,6 +547,7 @@ RUN_COMMAND, GET_OUTPUTS = 0, 3
 IPC_HEADER = struct.Struct("<6sII")
 IPC_MAX_REPLY = 1024*1024
 IPC_TIMEOUT = 5
+SWAY_SOCKET_DIR = Path("/run/sklo-shell")
 
 
 class IPCError(OSError):
@@ -581,17 +588,50 @@ class IPCClient:
             data.extend(part)
         return bytes(data)
 
+    def connect(self, path, deadline):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.remaining(deadline)
+            self.sock.connect(str(path))
+        except OSError:
+            self.close()
+            raise
+
+    def reconnect_path(self, preferred):
+        directory = preferred.parent if preferred is not None else SWAY_SOCKET_DIR
+        uid = os.getuid()
+        newest = None
+        for path in directory.glob("sway-ipc.*.sock"):
+            if path == preferred:
+                continue
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISSOCK(info.st_mode) and info.st_uid == uid:
+                if newest is None or info.st_mtime_ns > newest[0]:
+                    newest = (info.st_mtime_ns, path)
+        if newest is None:
+            raise OSError("no sway socket found")
+        return newest[1]
+
+    def open(self, deadline):
+        path = self.path if self.path is not None else os.environ.get("SWAYSOCK")
+        preferred = Path(path) if path else None
+        if preferred is not None:
+            try:
+                self.connect(preferred, deadline)
+                return
+            except OSError:
+                pass
+        self.connect(self.reconnect_path(preferred), deadline)
+
     def request(self, kind, value=""):
         sent = False
         deadline = time.monotonic()+self.timeout
         try:
             if self.sock is None:
-                path = self.path if self.path is not None else os.environ.get("SWAYSOCK")
-                if not path:
-                    raise OSError("SWAYSOCK absent")
-                self.sock = socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
-                self.remaining(deadline)
-                self.sock.connect(path)
+                self.open(deadline)
             else:
                 # A closed or unexpectedly readable idle socket cannot carry
                 # a new request safely. No subscription/event traffic here.
@@ -712,24 +752,41 @@ class Sway:
 
 class ActionWorker:
     """Keep evdev draining while a slow compositor responds. Bounded FIFO."""
+    STOP = object()
+    MAX_QUEUE_AGE = 1.5
+    JOIN_TIMEOUT = 2 * IPC_TIMEOUT + 1
+
     def __init__(self, sway, logger=log):
         self.sway,self.log = sway,logger
         self.jobs = queue.Queue(maxsize=4)
+        self.lock = threading.Lock()
         self.stopping = threading.Event()
+        self.dead_logged = False
         self.thread = threading.Thread(target=self.run,name="gesture-ipc",daemon=True)
 
     def start(self):
         self.thread.start()
 
     def handle(self, candidate):
-        if self.stopping.is_set():
-            return
-        try:
-            self.jobs.put_nowait(candidate)
-        except queue.Full:
-            self.log("черга жестів заповнена; дію пропущено")
+        with self.lock:
+            if self.stopping.is_set():
+                return
+            if not self.thread.is_alive():
+                if not self.dead_logged:
+                    self.dead_logged = True
+                    self.log("потік IPC sway зупинився; жести пропускаються")
+                return
+            try:
+                self.jobs.put_nowait((time.monotonic(), candidate))
+            except queue.Full:
+                self.log("черга жестів заповнена; дію пропущено")
 
     def discard_pending(self):
+        with self.lock:
+            if not self.stopping.is_set():
+                self._discard_pending()
+
+    def _discard_pending(self):
         while True:
             try:
                 self.jobs.get_nowait()
@@ -743,13 +800,17 @@ class ActionWorker:
                 self.sway.geometry()
             except Exception as error:
                 self.log("помилка запуску IPC ("+type(error).__name__+")")
-            while not self.stopping.is_set():
+            while True:
+                job = self.jobs.get()
                 try:
-                    candidate = self.jobs.get(timeout=.25)
-                except queue.Empty:
-                    continue
-                try:
-                    if not self.stopping.is_set():
+                    if job is self.STOP:
+                        return
+                    if self.stopping.is_set():
+                        continue
+                    queued_at, candidate = job
+                    if time.monotonic() - queued_at > self.MAX_QUEUE_AGE:
+                        self.log("жест застарів у черзі; дію пропущено")
+                    else:
                         self.sway.handle(candidate)
                 except Exception as error:
                     self.sway.close()
@@ -760,11 +821,16 @@ class ActionWorker:
             self.sway.close()
 
     def close(self):
-        self.stopping.set()
-        self.discard_pending()
-        # No new queued actions during shutdown. In-flight exchange is bounded
-        # by IPC deadlines; do not close its socket from another thread.
-        self.thread.join()
+        with self.lock:
+            if not self.stopping.is_set():
+                self.stopping.set()
+                self._discard_pending()
+                if self.thread.is_alive():
+                    self.jobs.put_nowait(self.STOP)
+        # The worker owns its socket, even if an action outlasts the join.
+        self.thread.join(timeout=self.JOIN_TIMEOUT)
+        if self.thread.is_alive():
+            self.log("потік IPC sway не завершився вчасно")
 
 
 def ioctl_read(number, size):
