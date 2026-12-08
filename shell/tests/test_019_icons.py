@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from app_icons import valid_icon, resolve_icon, icon_sources
+from test_032_icons import SVG, png
 
 
 class IconTests(unittest.TestCase):
@@ -19,20 +20,20 @@ class IconTests(unittest.TestCase):
             for size,suffix in (("128x128","png"),("256x256","png"),("scalable","svg")):
                 p=root/"icons/hicolor"/size/"apps"/("test."+suffix)
                 p.parent.mkdir(parents=True)
-                p.write_bytes(b"fixture")
+                p.write_bytes(SVG if suffix=="svg" else png(int(size.split('x')[0]),int(size.split('x')[0])))
             self.assertTrue(resolve_icon("test",root).endswith("/scalable/apps/test.svg"))
             (root/"icons/hicolor/scalable/apps/test.svg").unlink()
-            self.assertTrue(resolve_icon("test",root).endswith("/128x128/apps/test.png"))
+            self.assertTrue(resolve_icon("test",root).endswith("/256x256/apps/test.png"))
             self.assertEqual(resolve_icon("prompt",root),"")
             self.assertEqual(resolve_icon("absent",root),"")
             pix=root/"pixmaps"/"other.svg"
             pix.parent.mkdir()
-            pix.write_bytes(b"fixture")
+            pix.write_bytes(SVG)
             self.assertEqual(resolve_icon("other",root),pix.as_uri())
             self.assertEqual(resolve_icon(str(pix),root),pix.as_uri())
-            pix.write_bytes(b"x"*(512*1024))
+            pix.write_bytes(SVG.ljust(512*1024,b" "))
             self.assertEqual(resolve_icon("other",root),pix.as_uri())
-            pix.write_bytes(b"x"*(512*1024+1))
+            pix.write_bytes(SVG.ljust(512*1024+1,b" "))
             self.assertEqual(resolve_icon("other",root),"")
             self.assertEqual(resolve_icon(str(pix),root),"")
 

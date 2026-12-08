@@ -52,6 +52,8 @@ def switcher_rows(tree, programs, proc=Path("/proc")):
                            "name": app["name"] + (f" · {number}" if len(matches) > 1 else ""),
                            "icon": app["icon"], "color": app["color"],
                            "slow": memory[pid, browser], "focused": window.get("focused") is True})
+            if "fallback_icon" in app:
+                result[-1]["fallback_icon"] = app["fallback_icon"]
             if len(result) >= MAX_ROWS:
                 return sorted(result, key=lambda row: not row["focused"])
     return sorted(result, key=lambda row: not row["focused"])

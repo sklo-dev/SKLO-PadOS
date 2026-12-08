@@ -58,7 +58,7 @@ Item {
             objectName: "dockAppTile"
             x: panel.tileX(index + 1); y: panel.panelY+panel.field; tileSize: panel.iconSize; corner: panel.iconRadius
             tileKind: "dock"; tileData: modelData; renderScale: panel.renderScale
-            externalSource: panel.iconSources[modelData.icon] || ""
+            externalSource: panel.iconSources["app:" + modelData.app_id] || ""
             asyncAssets: panel.theme.asyncAssets
             clickable: true
             holdEnabled: true

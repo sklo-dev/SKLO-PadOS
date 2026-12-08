@@ -10,7 +10,17 @@ Item {
     required property real renderScale
     property bool asyncAssets: true
     property string externalSource: ""
-    readonly property string builtinIcon: (tileKind === "dock" && tileData.icon === "grid") || ["house", "sunburst", "prompt", "shield", "server", "remote", "layers", "folder", "compass", "gear", "sklo-notes", "sklo-calculator", "sklo-clock"].includes(tileData.icon) ? tileData.icon : "prompt"
+    readonly property var ownIcons: ["house", "sunburst", "prompt", "shield", "server", "remote", "layers", "folder", "compass", "gear", "sklo-notes", "sklo-calculator", "sklo-clock", "sklo-video"]
+    readonly property string builtinIcon: tileKind === "dock" && tileData.icon === "grid" ? "grid" :
+        ownIcons.includes(tileData.fallback_icon) ? tileData.fallback_icon :
+        ownIcons.includes(tileData.icon) ? tileData.icon : "prompt"
+    // Shared local artwork and identical geometry in Apps, Dock and switcher.
+    readonly property var tilePalette: ({"gear":"#B9C1CA", "sklo-notes":"#F5F0DC",
+        "sklo-calculator":"#343B45", "sklo-clock":"#222831", "folder":"#F5F8FC",
+        "prompt":"#313C48", "sklo-video":"#305C65"})
+    readonly property bool redesigned: tilePalette[builtinIcon] !== undefined
+    readonly property color tileBackground: externalImage.status === Image.Ready ? "#F6F7F9" :
+        redesigned ? tilePalette[builtinIcon] : tileData.color
     property bool clickable: false
     signal activated()
     signal held()
@@ -43,7 +53,7 @@ Item {
     Rectangle {
         anchors.fill: parent
         radius: tile.corner
-        color: tile.tileData.color
+        color: tile.tileBackground
         antialiasing: true
     }
     // SVG strokes are centered on the outline. Keep the original stroke
@@ -58,7 +68,7 @@ Item {
     SvgArt {
         width: tile.width; height: tile.height
         cacheSmall: tile.tileKind === "app"
-        artwork: (tile.tileKind === "dock" &&
+        artwork: tile.redesigned ? "tile-" + tile.builtinIcon : (tile.tileKind === "dock" &&
                   ["grid", "house", "sunburst", "prompt", "folder", "compass"].indexOf(tile.builtinIcon) < 0
                   ? "app" : tile.tileKind) + "-" + tile.builtinIcon
         visible: externalImage.status !== Image.Ready
@@ -70,6 +80,7 @@ Item {
         readonly property bool loading: status === Image.Loading
         anchors.centerIn: parent
         width: tile.tileSize * 0.78; height: width
+        // The 78% inset square lies wholly within the common rounded tile.
         source: tile.visible ? tile.externalSource : ""
         sourceSize: Qt.size(Math.min(192, Math.ceil(width * tile.renderScale)),
                             Math.min(192, Math.ceil(height * tile.renderScale)))

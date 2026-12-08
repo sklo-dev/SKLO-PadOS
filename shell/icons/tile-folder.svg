@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <path d="M7 19Q7 14 12 14H26L31 19H51Q57 19 57 25V48Q57 53 51 53H12Q7 53 7 48Z" fill="#4B83B6" stroke="#2E6599" stroke-width="1.5"/>
+  <rect x="10" y="23" width="44" height="26" rx="4" fill="#D9EEFC"/>
+  <path d="M7 29Q7 25 12 25H52Q57 25 57 30L54 49Q53 53 49 53H12Q7 53 7 48Z" fill="#79B9E6" stroke="#408CC4" stroke-width="1.5"/>
+  <path d="M13 30H51" stroke="#B7E2FF" stroke-width="1.8" stroke-linecap="round"/>
+</svg>

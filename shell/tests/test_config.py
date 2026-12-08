@@ -95,6 +95,14 @@ class ConfigTests(unittest.TestCase):
     def test_invalid_icon_path(self):
         self.invalid(lambda c: c["apps"][0].update(icon="../bad"), "apps\\[0\\].icon:")
 
+    def test_fallback_icon_validation(self):
+        for value in ("prompt", "folder", "sklo-video"):
+            config=copy.deepcopy(self.example)
+            config["apps"][0]["fallback_icon"]=value
+            self.assertEqual(validate_config(config)["apps"][0]["fallback_icon"],value)
+        for value in ("google-chrome", "/tmp/file.png", "grid", None, [], True):
+            self.invalid(lambda c: c["apps"][0].update(fallback_icon=value), "apps\\[0\\].fallback_icon:")
+
     def test_invalid_color(self):
         self.invalid(lambda c: c["apps"][0].update(color="red"), "apps\\[0\\].color:")
 

@@ -54,7 +54,7 @@ Item {
                 objectName: "appTile"
                 x: (entry.width-76)/2; y: 0; tileSize: 76; corner: tileSize*panel.theme.iconCornerFraction
                 tileKind: "app"; tileData: entry.modelData; renderScale: panel.renderScale
-                externalSource: panel.iconSources[entry.modelData.icon] || ""
+                externalSource: panel.iconSources["app:" + entry.modelData.app_id] || ""
                 asyncAssets: panel.theme.asyncAssets
                 clickable: true
                 onActivated: {

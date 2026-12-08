@@ -59,7 +59,7 @@ def _color(value, path):
 def _tile(value, path, allowed, application=False):
     keys = ("name", "color", "icon")
     obj = _object(value, path, keys + ("command", "app_id") if application else keys,
-                  ("keyboard",) if application else ())
+                  ("keyboard", "fallback_icon") if application else ())
     _text(obj["name"], path + ".name")
     _color(obj["color"], path + ".color")
     icon = obj["icon"]
@@ -67,6 +67,8 @@ def _tile(value, path, allowed, application=False):
         raise ConfigError(f"{path}.icon: невідома іконка")
     if application:
         _text(obj["app_id"], path + ".app_id")
+        if "fallback_icon" in obj and (not isinstance(obj["fallback_icon"], str) or obj["fallback_icon"] not in APP_ICONS):
+            raise ConfigError(f"{path}.fallback_icon: потрібна власна іконка")
         command = obj["command"]
         if not isinstance(command, list) or not command or len(command) > 64:
             raise ConfigError(f"{path}.command: потрібен непорожній масив рядків (до 64)")

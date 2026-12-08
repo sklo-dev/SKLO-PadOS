@@ -52,7 +52,7 @@ FocusScope {
                         x: 12; y: 16; tileSize: 64; corner: tileSize*menu.theme.iconCornerFraction
                         tileKind: "app"; tileData: row.modelData
                         renderScale: menu.renderScale
-                        externalSource: menu.iconSources[row.modelData.icon] || ""
+                        externalSource: menu.iconSources["app:" + row.modelData.app_id] || ""
                         asyncAssets: menu.theme.asyncAssets
                     }
                     SettingText {

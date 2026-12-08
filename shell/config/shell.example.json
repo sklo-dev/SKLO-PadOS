@@ -11,21 +11,23 @@
     {
       "name": "Термінал",
       "color": "#15212B",
-      "icon": "prompt",
+      "icon": "qterminal",
       "command": [
         "qterminal"
       ],
       "app_id": "qterminal",
-      "keyboard": true
+      "keyboard": true,
+      "fallback_icon": "prompt"
     },
     {
       "name": "Файли",
       "color": "#327AA7",
-      "icon": "folder",
+      "icon": "pcmanfm-qt",
       "command": [
         "pcmanfm-qt"
       ],
-      "app_id": "pcmanfm-qt"
+      "app_id": "pcmanfm-qt",
+      "fallback_icon": "folder"
     }
   ],
   "dock": {
@@ -38,21 +40,23 @@
       {
         "name": "Термінал",
         "color": "#15212B",
-        "icon": "prompt",
+        "icon": "qterminal",
         "command": [
           "qterminal"
         ],
         "app_id": "qterminal",
-        "keyboard": true
+        "keyboard": true,
+        "fallback_icon": "prompt"
       },
       {
         "name": "Файли",
         "color": "#347DAA",
-        "icon": "folder",
+        "icon": "pcmanfm-qt",
         "command": [
           "pcmanfm-qt"
         ],
-        "app_id": "pcmanfm-qt"
+        "app_id": "pcmanfm-qt",
+        "fallback_icon": "folder"
       }
     ]
   }
