@@ -107,6 +107,12 @@ assert named("statusBatteryTarget")[0].parentItem().height()==30
 for name,x in (("statusSoundTarget",524),("statusBluetoothTarget",568),
                ("statusWifiTarget",612),("statusBatteryTarget",656)):
     assert position(named(name)[0])==(x,0)
+for target_name in ("statusSoundTarget","statusBluetoothTarget","statusWifiTarget"):
+    for asset in named(target_name)[0].childItems():
+        if asset.objectName()=="svgAsset":
+            assert near(asset.y()+asset.height()/2,15),(target_name,asset.property("artwork"))
+frame=named("batteryFrame")[0]
+assert near(frame.y()+frame.height()/2,15)
 small,large=named("statusClock")[0],named("homeClock")[0]
 assert not small.isVisible() and large.isVisible()
 assert near(small.property("anchorX"),384) and near(large.property("anchorX"),384)
@@ -214,8 +220,8 @@ assert set(status_assets)=={"status-muted","status-sound","status-bt","status-bt
 for suffix in ("","-day"):
     bounds={name:svg_ink_y(asset,suffix) for name,asset in status_assets.items()}
     for name,(top,bottom) in bounds.items():
-        assert 1<=top<bottom<=23,(name,suffix,top,bottom)
-    print(f"PASS remaining status SVG ink {suffix or 'night'} within y=1–23 pt")
+        assert 4<=top<bottom<=26,(name,suffix,top,bottom)
+    print(f"PASS remaining status SVG ink {suffix or 'night'} within y=4–26 pt")
 
 for n in (0,1,2,5):
     config=copy.deepcopy(full)

@@ -133,7 +133,7 @@ FocusScope {
                 n=>({id:n.id,label:n.label,toggle:icons[n.id],toggleEnabled:!!controller})))]
         }
         if (page==="gestures") {
-            const values=controller ? controller.gestures : ({tap2:true,swipe3_left:true,swipe3_right:true,swipe4_up:false})
+            const values=controller ? controller.gestures : ({tap2:true,swipe3_left:false,swipe3_right:false,swipe4_up:false})
             return [group([
                 {id:"tap2",label:"Дотик двома пальцями",detail:"Правий клік"},
                 {id:"swipe3_left",label:"Три пальці вліво",detail:"Наступна програма"},
