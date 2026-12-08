@@ -324,7 +324,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         notifications = NotificationModel(NotificationBus(log=lambda msg: print(msg, file=sys.stderr)), view)
         app.aboutToQuit.connect(notifications.stop)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
-                               "iconSources": icon_sources(config),
+                               "iconSources": icon_sources(user_dock.config if user_dock is not None else config),
                                "notificationModel": notifications,
                                "settingsModel": settings_model, "settingsPage": settings_page,
                                "dockModel": decorated_dock(config, [], pin_count=len(config["dock"]["apps"]) if user_dock else None), "asyncAssets": screenshot is None})
