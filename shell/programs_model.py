@@ -26,9 +26,12 @@ class ProgramsModel(QObject):
     _alarm_done = Signal(object)
 
     def __init__(self, parent=None, *, home=None, notify=None, sound=True,
-                 monotonic=None, countdown_clock=None, wall=None, zone=None):
+                 monotonic=None, countdown_clock=None, wall=None, zone=None, youtube_factory=None):
         super().__init__(parent)
         home = Path.home() if home is None else Path(home)
+        self._youtube_home = home
+        self._youtube_factory = youtube_factory
+        self._youtube = None
         self.notes = Notes(home)
         self.calc = Calculator()
         self.watch = Stopwatch(**({"clock": monotonic} if monotonic else {}))
@@ -104,6 +107,14 @@ class ProgramsModel(QObject):
             return True
         if self._app:
             return False
+        if app_id == "sklo-youtube":
+            if self._youtube is None:
+                if self._youtube_factory is None:
+                    from youtube_model import YoutubeModel
+                    self._youtube = YoutubeModel(self, home=self._youtube_home)
+                else:
+                    self._youtube = self._youtube_factory(self)
+            self._youtube.activate()
         self._app = app_id
         self._error = ""
         if app_id == "sklo-notes":
@@ -112,6 +123,10 @@ class ProgramsModel(QObject):
         self.update_display()
         self.changed.emit()
         return True
+
+    @Property(QObject, notify=changed)
+    def youtube(self):
+        return self._youtube
 
     @Slot(result=bool)
     def prepareClose(self):
@@ -133,6 +148,8 @@ class ProgramsModel(QObject):
 
     @Slot()
     def close(self):
+        if self._app == "sklo-youtube" and self._youtube is not None:
+            self._youtube.deactivate()
         self._autosave.stop()
         self._app = ""
         self._selected, self._text, self._query, self._notes = "", "", "", []
@@ -616,6 +633,8 @@ class ProgramsModel(QObject):
         if self.stopped:
             return
         self.stopped = True
+        if self._youtube is not None:
+            self._youtube.stop()
         self._timer.stop()
         self._display.stop()
         self._autosave.stop()
