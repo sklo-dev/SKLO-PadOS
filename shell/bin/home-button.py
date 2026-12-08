@@ -1,88 +1,101 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Handle both sway Home bindings without relying on the shell process."""
-import fcntl
+"""Read Home press and release from one ordered sway IPC subscription."""
 import os
 from pathlib import Path
-import subprocess
+import select
+import socket
 import sys
 import time
 
-HOLD_NS = 500_000_000
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from runtime_lock import acquire_lock, session_path
+from sway_ipc import BINDING_EVENT, HOME_TICK, RUN_COMMAND, SEND_TICK, SWITCHER_TICK
+from sway_ipc import _message, request, subscribe
+
+PRESS = "nop sklo-home-press"
+RELEASE = "exec /opt/sklo-shell/shell/bin/home-button-fallback.sh"
+HOME_WORKSPACE = 'workspace --no-auto-back-and-forth "дім"'
+HOLD_SECONDS = .5
 
 
-def swaymsg(*args):
-    try:
-        return subprocess.run(
-            ["swaymsg", "-q", *args], timeout=2, check=False,
-        ).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+class HomeButton:
+    def __init__(self):
+        self.deadline = None
+        self.fired = False
 
+    def wait_time(self, now):
+        return None if self.deadline is None else max(0, self.deadline - now)
 
-def go_home():
-    if swaymsg("workspace --no-auto-back-and-forth дім"):
-        # Also reset the shell UI when the workspace was already active.
-        swaymsg("-t", "send_tick", "sklo-home")
-
-
-def read_press(state):
-    state.seek(0)
-    value = state.read(32).strip()
-    return int(value) if value.isascii() and value.isdecimal() else None
-
-
-def write_press(state, stamp):
-    state.seek(0)
-    state.truncate()
-    if stamp is not None:
-        state.write(str(stamp))
-    state.flush()
-
-
-def handle(state, event, now):
-    fcntl.flock(state, fcntl.LOCK_EX)
-    if event == "press":
-        write_press(state, now)
-        fcntl.flock(state, fcntl.LOCK_UN)
-        remaining_ns = now + HOLD_NS - time.monotonic_ns()
-        if remaining_ns > 0:
-            time.sleep(remaining_ns / 1_000_000_000)
-        # A release or a newer press invalidates this timer.
-        fcntl.flock(state, fcntl.LOCK_EX)
-        if read_press(state) != now:
-            return None
-        # Keep a consumed marker so release cannot take the Home path.
-        write_press(state, 0)
-        return "switcher"
-
-    pressed_at = read_press(state)
-    write_press(state, None)
-    if pressed_at == 0:
+    def due(self, now):
+        if self.deadline is not None and now >= self.deadline:
+            self.deadline = None
+            self.fired = True
+            return SWITCHER_TICK
         return None
-    if pressed_at is not None and now - pressed_at >= HOLD_NS:
-        return "switcher"
-    return "home"
+
+    def binding(self, command, now):
+        if command == PRESS:
+            # A fresh press replaces a hold with a missing release.
+            self.deadline = now + HOLD_SECONDS
+            self.fired = False
+        elif command == RELEASE:
+            elapsed = self.due(now)
+            action = elapsed if self.fired else HOME_TICK
+            self.deadline = None
+            self.fired = False
+            return action
+        return self.due(now)
 
 
-def main(event):
-    now = time.monotonic_ns()
+def dispatch(action):
+    if action == HOME_TICK:
+        reply = request(RUN_COMMAND, HOME_WORKSPACE)
+        if not isinstance(reply, list) or not any(
+                isinstance(item, dict) and item.get("success") is True for item in reply):
+            raise OSError("sway rejected Home workspace")
+    # send_tick, unlike a command IPC nop, is observable by the shell.
+    request(SEND_TICK, action)
+
+
+def watch_bindings(sock, ready):
+    button = HomeButton()
+    fd = None
     try:
-        directory = Path(os.environ["XDG_RUNTIME_DIR"])
-        session = Path(os.environ["SWAYSOCK"]).name
-        state_path = directory / f"sklo-home-button.{session}"
-        fd = os.open(state_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "r+", encoding="ascii", errors="replace") as state:
-            action = handle(state, event, now)
-    except (KeyError, OSError):
-        action = "home" if event == "release" else None
-    if action == "home":
-        go_home()
-    elif action == "switcher":
-        swaymsg("-t", "send_tick", "sklo-switcher")
+        while True:
+            if select.select([sock], [], [], button.wait_time(time.monotonic()))[0]:
+                _, event = _message(sock, (BINDING_EVENT,), time.monotonic() + 2)
+                binding = event.get("binding") if isinstance(event, dict) and event.get("change") == "run" else None
+                command = binding.get("command") if isinstance(binding, dict) else None
+                now = time.monotonic()
+                if fd is None:
+                    # A reconnect must leave releases from the old subscriber
+                    # to the fallback until we have received our own press.
+                    if command != PRESS:
+                        continue
+                    fd = acquire_lock(ready)
+                action = button.binding(command, now)
+            else:
+                action = button.due(time.monotonic())
+            if action is not None:
+                dispatch(action)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def main():
+    ready = session_path("sklo-home-ready")
+    if ready is None:
+        return
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        subscribe(sock, '["binding"]')
+        watch_bindings(sock, ready)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 or sys.argv[1] not in ("press", "release"):
-        raise SystemExit("usage: home-button.py press|release")
-    main(sys.argv[1])
+    try:
+        main()
+    except (OSError, ValueError, RecursionError) as error:
+        print(f"Додому: підписка sway завершилась ({error})", file=sys.stderr)
+        raise SystemExit(1)

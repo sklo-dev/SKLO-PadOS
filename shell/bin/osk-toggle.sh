@@ -2,9 +2,17 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 osk_allowed() {
-    [ -z "${XDG_RUNTIME_DIR:-}" ] && return 0
-    state=$XDG_RUNTIME_DIR/sklo-osk-block.${SWAYSOCK##*/}
-    [ ! -e "$state" ] || flock -sn "$state" true
+    case ${XDG_RUNTIME_DIR:-} in
+        /*) ;;
+        *) return 0 ;;
+    esac
+    session=${SWAYSOCK##*/}
+    [ -n "$session" ] || return 0
+    state=$XDG_RUNTIME_DIR/sklo-osk-block.$session
+    if [ -f "$state" ] && [ ! -L "$state" ]; then
+        flock -sn -E 75 "$state" true
+        [ "$?" -ne 75 ]
+    fi
 }
 
 osk_call() {

@@ -10,9 +10,11 @@ import time
 RUN_COMMAND = 0
 SUBSCRIBE = 2
 GET_TREE = 4
+SEND_TICK = 10
 WORKSPACE_EVENT = 1 << 31
 TICK_EVENT = WORKSPACE_EVENT | 7
 WINDOW_EVENT = WORKSPACE_EVENT | 3
+BINDING_EVENT = WORKSPACE_EVENT | 5
 HOME_TICK = "sklo-home"
 SWITCHER_TICK = "sklo-switcher"
 OSK_TICK = "sklo-osk-toggle"
@@ -69,6 +71,16 @@ def request(message_type, payload=""):
         return _reply(sock, message_type, deadline)
 
 
+def subscribe(sock, events):
+    deadline = time.monotonic() + 2
+    sock.settimeout(2)
+    sock.connect(_socket_path())
+    _send(sock, SUBSCRIBE, events, deadline)
+    reply = _reply(sock, SUBSCRIBE, deadline)
+    if not isinstance(reply, dict) or reply.get("success") is not True:
+        raise ValueError("sway IPC subscription rejected")
+
+
 def watch_workspace_focus(stopped, changed, requested=None):
     """Deliver workspace changes and known shortcut ticks, reconnecting on failure."""
     events = '["workspace"]' if requested is None else '["workspace","tick","window"]'
@@ -76,15 +88,8 @@ def watch_workspace_focus(stopped, changed, requested=None):
                    (WORKSPACE_EVENT, TICK_EVENT, WINDOW_EVENT))
     while not stopped.is_set():
         try:
-            path = _socket_path()
-            deadline = time.monotonic() + 2
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                sock.settimeout(2)
-                sock.connect(path)
-                _send(sock, SUBSCRIBE, events, deadline)
-                reply = _reply(sock, SUBSCRIBE, deadline)
-                if not isinstance(reply, dict) or reply.get("success") is not True:
-                    raise ValueError("Workspace subscription rejected")
+                subscribe(sock, events)
                 while not stopped.is_set():
                     if not select.select([sock], [], [], .5)[0]:
                         continue

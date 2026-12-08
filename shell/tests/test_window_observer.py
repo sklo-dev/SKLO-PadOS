@@ -4,7 +4,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 from types import SimpleNamespace
 from test_launcher import Fixture, tree
 from dock_model import RunningOrder
@@ -12,6 +12,50 @@ from dock_model import RunningOrder
 
 @unittest.skipUnless(importlib.util.find_spec('PySide6'), 'Потрібний PySide6')
 class ObserverTests(unittest.TestCase):
+    def test_focus_hides_keep_only_latest_event_while_busy(self):
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtTest import QTest
+        from sway_ipc import OSK_HIDE_TICK
+        from window_observer import WindowObserver
+
+        app = QCoreApplication.instance() or QCoreApplication([])
+        launcher, executor = Mock(), Mock()
+        first, latest = Future(), Future()
+        executor.submit.side_effect = [first, latest]
+        observer = WindowObserver(launcher, executor, SimpleNamespace(launch_future=None),
+                                  RunningOrder([]))
+        self.addCleanup(observer.stop)
+        observer.shortcut_requested(OSK_HIDE_TICK, 1.0)
+        observer.shortcut_requested(OSK_HIDE_TICK, 1.1)
+        observer.shortcut_requested(OSK_HIDE_TICK, 1.2)
+        executor.submit.assert_called_once_with(launcher.hide_after_focus, 1.0)
+        first.set_result(None)
+        QTest.qWait(5)
+        self.assertEqual(executor.submit.call_args_list, [
+            call(launcher.hide_after_focus, 1.0), call(launcher.hide_after_focus, 1.2),
+        ])
+        latest.set_result(None)
+        QTest.qWait(5)
+        self.assertFalse(observer.focus_hide_busy)
+        self.assertIsNone(observer.latest_focus_hide)
+
+    def test_osk_toggle_tick_obeys_modal_flag(self):
+        from PySide6.QtCore import QCoreApplication
+        from sway_ipc import OSK_TICK
+        from window_observer import WindowObserver
+
+        app = QCoreApplication.instance() or QCoreApplication([])
+        launcher, executor = Mock(), Mock()
+        observer = WindowObserver(launcher, executor, SimpleNamespace(launch_future=None),
+                                  RunningOrder([]))
+        self.addCleanup(observer.stop)
+        observer.osk_blocked = True
+        observer.shortcut_requested(OSK_TICK)
+        executor.submit.assert_not_called()
+        observer.osk_blocked = False
+        observer.shortcut_requested(OSK_TICK)
+        executor.submit.assert_called_once_with(launcher.toggle_keyboard)
+
     def test_workspace_visible_keeps_latest_event_over_pending_snapshot(self):
         from PySide6.QtCore import QCoreApplication
         from PySide6.QtTest import QTest
