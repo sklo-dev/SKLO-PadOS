@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Run the sleep hook with synthetic sysfs, run state and link operations."""
+"""Exercise the sleep hook and resume service with a synthetic system."""
+from configparser import ConfigParser
 import os
 from pathlib import Path
 import shutil
@@ -9,6 +10,9 @@ import unittest
 
 SYSTEM = Path(__file__).resolve().parents[1]
 HOOK = SYSTEM / "usr/lib/systemd/system-sleep/sklo-sleep-xhci"
+RESUME = SYSTEM / "usr/lib/sklo/sklo-wifi-resume"
+UNIT = SYSTEM / "etc/systemd/system/sklo-wifi-resume.service"
+ACTIONS = ("suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate")
 IFACE = "wifi-test.2"
 BDF = "0000:01:00.0"
 XHCI = "0000:00:14.0"
@@ -21,6 +25,9 @@ printf 'ip %s %s\n' "$4" "$5" >> "$TEST_ROOT/events"
 case "$5" in
     down)
         printf '0x1002\n' > "$flags" || exit 99
+        if [ "${TEST_IP_FAILURE-}" = hang-down ]; then
+            exec "$TEST_REAL_SLEEP" 20
+        fi
         [ "${TEST_IP_FAILURE-}" != down ]
         ;;
     up)
@@ -40,7 +47,16 @@ case "$1:${TEST_ON_SLEEP-}" in
             mv "$TEST_ROOT/pending-netdev" "$TEST_ROOT/sys/class/net/wifi-test.2"
         fi
         ;;
-    1:nm-ready|2:nm-up)
+    1:nm-ready)
+        polls=0
+        while IFS= read -r event; do
+            [ "$event" != 'sleep 1' ] || polls=$((polls + 1))
+        done < "$TEST_ROOT/events"
+        if [ "$polls" -eq 20 ]; then
+            printf '0x1003\n' > "$TEST_ROOT/sys/class/net/wifi-test.2/flags"
+        fi
+        ;;
+    2:nm-up)
         printf '0x1003\n' > "$TEST_ROOT/sys/class/net/wifi-test.2/flags"
         ;;
     2:new-index)
@@ -90,12 +106,15 @@ class SleepWifiTests(unittest.TestCase):
             self.assertIsNotNone(executable, command)
             (self.root / "path" / command).symlink_to(executable)
         real_timeout = shutil.which("timeout")
+        real_sleep = shutil.which("sleep")
         self.assertIsNotNone(real_timeout)
+        self.assertIsNotNone(real_sleep)
         self.env = {
             "PATH": str(self.root / "path"),
             "SKLO_SLEEP_ROOT": str(self.root),
             "TEST_ROOT": str(self.root),
             "TEST_REAL_TIMEOUT": real_timeout,
+            "TEST_REAL_SLEEP": real_sleep,
         }
 
     def script(self, path, body):
@@ -116,18 +135,20 @@ class SleepWifiTests(unittest.TestCase):
         link.symlink_to(device)
         return device
 
-    def rfkill(self, soft=0, hard=0):
-        radio = self.wifi / "ieee80211/phy0/rfkill0"
+    def rfkill(self, soft=0, hard=0, kind="wlan", related=True):
+        parent = self.wifi / "ieee80211/phy0" if related else self.xhci
+        radio = parent / "rfkill0"
         radio.mkdir(parents=True)
-        (radio / "type").write_text("wlan\n")
+        (radio / "type").write_text(f"{kind}\n")
         (radio / "soft").write_text(f"{soft}\n")
         (radio / "hard").write_text(f"{hard}\n")
         rfkill_class = self.root / "sys/class/rfkill"
         rfkill_class.mkdir()
         (rfkill_class / "rfkill0").symlink_to(radio)
+        return radio
 
-    def call(self, phase="post", action="suspend", **env):
-        result = subprocess.run([str(HOOK), phase, action], env=self.env | env,
+    def call(self, *args, program=RESUME, **env):
+        result = subprocess.run([str(program), *args], env=self.env | env,
                                 capture_output=True, text=True, timeout=12)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "")
@@ -145,18 +166,19 @@ class SleepWifiTests(unittest.TestCase):
                                          f"ip {IFACE} up"])
 
     def assert_skipped_after_wait(self):
-        self.assertEqual(self.events(), ["sleep 1"] * 8)
+        self.assertEqual(self.events(), ["sleep 1"] * 30)
 
-    def test_pre_is_noop(self):
+    def test_hook_is_noop_before_and_after_sleep(self):
         netdev = self.netdev()
-        for action in ("suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate"):
-            with self.subTest(action=action):
-                self.assertEqual(self.call("pre", action), "")
-                self.assertEqual(self.events(), [])
-                self.assertFalse(self.state.parent.exists())
-                self.assertEqual((netdev / "flags").read_text(), "0x1003\n")
+        for phase in ("pre", "post"):
+            for action in ACTIONS:
+                with self.subTest(phase=phase, action=action):
+                    self.assertEqual(self.call(phase, action, program=HOOK), "")
+        self.assertEqual(self.events(), [])
+        self.assertFalse(self.state.parent.exists())
+        self.assertEqual((netdev / "flags").read_text(), "0x1003\n")
 
-    def test_post_cycles_renamed_wifi(self):
+    def test_resume_script_cycles_renamed_wifi(self):
         netdev = self.netdev()
         self.rfkill()
         self.assertIn("Wi-Fi administrative up confirmed", self.call())
@@ -169,12 +191,12 @@ class SleepWifiTests(unittest.TestCase):
         self.call(TEST_ON_SLEEP="register")
         self.assert_cycle("sleep 1")
 
-    def test_waits_until_networkmanager_raises_link(self):
+    def test_resume_script_waits_until_networkmanager_raises_link(self):
         self.netdev(flags="0x1002")
         self.call(TEST_ON_SLEEP="nm-ready")
-        self.assert_cycle("sleep 1")
+        self.assert_cycle(*(["sleep 1"] * 20))
 
-    def test_absent_interface(self):
+    def test_registration_timeout_without_interface(self):
         self.assertIn("cycle skipped", self.call())
         self.assert_skipped_after_wait()
 
@@ -209,11 +231,48 @@ class SleepWifiTests(unittest.TestCase):
         self.assert_skipped_after_wait()
         self.assertEqual((netdev / "flags").read_text(), "0x1002\n")
 
+    def test_invalid_wireless_name_blocks_other_candidate(self):
+        self.netdev()
+        for name in ("-bad", "wifi bad", "wifi;touch", "wifi-name-too-long"):
+            with self.subTest(name=name):
+                netdev = self.netdev(name=name)
+                self.assertIn("not uniquely identified", self.call())
+                self.assert_skipped_after_wait()
+                (self.root / "events").unlink()
+                (self.net_class / name).unlink()
+                shutil.rmtree(netdev)
+
     def test_rfkill_blocks_cycle_even_with_iff_up(self):
         self.netdev()
         self.rfkill(hard=1)
         self.assertIn("rfkill blocked", self.call())
         self.assertEqual(self.events(), [])
+
+    def test_soft_block_and_missing_rfkill_attributes(self):
+        self.netdev()
+        radio = self.rfkill(soft=1)
+        self.assertIn("rfkill blocked", self.call())
+        self.assertEqual(self.events(), [])
+        (radio / "soft").write_text("0\n")
+        for attr in ("type", "soft", "hard"):
+            with self.subTest(attr=attr):
+                value = (radio / attr).read_text()
+                (radio / attr).unlink()
+                self.assertIn("rfkill blocked or unknown", self.call())
+                self.assertEqual(self.events(), [])
+                (radio / attr).write_text(value)
+
+    def test_ignores_rfkill_from_other_pci_device(self):
+        self.netdev()
+        self.rfkill(soft=1, related=False)
+        self.call()
+        self.assert_cycle()
+
+    def test_ignores_non_wlan_rfkill(self):
+        self.netdev()
+        self.rfkill(soft=1, kind="bluetooth")
+        self.call()
+        self.assert_cycle()
 
     def test_rfkill_changes_during_pause(self):
         self.netdev()
@@ -236,6 +295,12 @@ class SleepWifiTests(unittest.TestCase):
         self.assertIn("down failed", self.call(TEST_IP_FAILURE="down"))
         self.assert_cycle()
 
+    def test_hung_ip_times_out_and_link_is_restored(self):
+        netdev = self.netdev()
+        self.assertIn("status 124", self.call(TEST_IP_FAILURE="hang-down"))
+        self.assert_cycle()
+        self.assertEqual((netdev / "flags").read_text(), "0x1003\n")
+
     def test_up_error_is_reported(self):
         self.netdev()
         diagnostic = self.call(TEST_IP_FAILURE="up")
@@ -250,7 +315,7 @@ class SleepWifiTests(unittest.TestCase):
         self.state.write_text(payload)
         os.utime(self.state, (0, 0))
         before = self.state.stat()
-        self.assertEqual(self.call("pre"), "")
+        self.assertEqual(self.call("post", "suspend", program=HOOK), "")
         self.assertIn("legacy xHCI state ignored", self.call())
         self.assert_cycle()
         self.assertEqual(self.state.stat().st_ino, before.st_ino)
@@ -258,11 +323,24 @@ class SleepWifiTests(unittest.TestCase):
         self.assertEqual(self.state.stat().st_mtime_ns, before.st_mtime_ns)
         self.assertEqual(self.state.read_text(), payload)
 
-    def test_unknown_phase_and_action(self):
+    def test_empty_legacy_directory_and_dangling_state(self):
         self.netdev()
-        self.assertEqual(self.call("other"), "sklo-sleep-xhci: unknown phase; skipped\n")
-        self.assertEqual(self.call(action="other"),
-                         "sklo-sleep-xhci: unknown sleep action; skipped\n")
+        self.state.parent.mkdir(parents=True)
+        self.assertNotIn("legacy xHCI state", self.call())
+        self.assert_cycle()
+        (self.root / "events").unlink()
+        self.state.symlink_to("missing")
+        self.assertIn("legacy xHCI state ignored", self.call())
+        self.assert_cycle()
+        self.assertEqual(self.state.readlink(), Path("missing"))
+
+    def test_hook_missing_or_unknown_arguments(self):
+        for args, argument in (((), "phase"), (("post",), "sleep action"),
+                               (("other", "suspend"), "phase"),
+                               (("pre", "other"), "sleep action")):
+            with self.subTest(args=args):
+                self.assertEqual(self.call(*args, program=HOOK),
+                                 f"sklo-sleep-xhci: unknown {argument}; skipped\n")
         self.assertEqual(self.events(), [])
 
     def test_unsafe_synthetic_roots_are_refused(self):
@@ -280,3 +358,24 @@ class SleepWifiTests(unittest.TestCase):
         (self.root / "bin/ip").unlink()
         self.assertIn("ip or timeout unavailable", self.call())
         self.assertEqual(self.events(), [])
+
+    def test_missing_timeout_skips_cycle(self):
+        self.netdev()
+        (self.root / "path/timeout").unlink()
+        self.assertIn("ip or timeout unavailable", self.call())
+        self.assertEqual(self.events(), [])
+
+
+class WifiResumeUnitTests(unittest.TestCase):
+    def test_oneshot_runs_after_each_sleep_target(self):
+        unit = ConfigParser(interpolation=None)
+        self.assertEqual(unit.read(UNIT), [str(UNIT)])
+        self.assertEqual(unit.sections(), ["Unit", "Service", "Install"])
+        targets = {f"{action}.target" for action in ACTIONS}
+        self.assertEqual(set(unit["Unit"]["After"].split()), targets)
+        self.assertEqual(set(unit["Install"]["WantedBy"].split()), targets)
+        service = unit["Service"]
+        self.assertEqual(service["Type"], "oneshot")
+        self.assertEqual(service["ExecStart"], "/usr/lib/sklo/sklo-wifi-resume")
+        self.assertEqual(service["TimeoutStartSec"], "50s")
+        self.assertFalse(service.getboolean("RemainAfterExit", fallback=False))
