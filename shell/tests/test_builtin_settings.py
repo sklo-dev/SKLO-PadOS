@@ -27,10 +27,15 @@ class BuiltinSettingsTests(unittest.TestCase):
                 quick_view = MagicMock(return_value=view)
                 view.status.return_value = quick_view.Status.Ready
                 settings = MagicMock()
+
+                def create_app(argv):
+                    self.assertNotIn("QT_WAYLAND_SHELL_INTEGRATION", os.environ)
+                    return app
+
                 modules = {
                     "PySide6.QtCore": MagicMock(),
                     "PySide6.QtGui": SimpleNamespace(
-                        QGuiApplication=MagicMock(return_value=app),
+                        QGuiApplication=create_app,
                         QFontDatabase=SimpleNamespace(families=lambda: [config["font"]]),
                     ),
                     "PySide6.QtQuick": SimpleNamespace(QQuickView=quick_view),
@@ -38,7 +43,8 @@ class BuiltinSettingsTests(unittest.TestCase):
                     "desktop_runtime": SimpleNamespace(DesktopRuntime=MagicMock()),
                     "settings_model": SimpleNamespace(SettingsModel=MagicMock(return_value=settings)),
                 }
-                with patch.dict(sys.modules, modules), patch.dict(os.environ):
+                env = {"QT_WAYLAND_SHELL_INTEGRATION": "layer-shell", "SKLO_LAYER_SHELL": "1"}
+                with patch.dict(sys.modules, modules), patch.dict(os.environ, env):
                     with self.assertRaises(KeyboardInterrupt):
                         run_qt(config, "settings", screenshot, fake_root=SHELL)
                 app.exec.assert_called_once_with()

@@ -286,8 +286,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     if can_launch:
         config = user_dock.effective()
     if os.environ.get("QT_WAYLAND_SHELL_INTEGRATION") == "layer-shell":
-        # Keep Main on the default xdg-shell integration until mixed roles
-        # are verified with the target KDE plugin. See the 016 README.
+        # KDE 6.3.4 uses per-window QML roles and rejects this global override.
         os.environ.pop("QT_WAYLAND_SHELL_INTEGRATION")
     app = QGuiApplication([sys.argv[0]])
     if config["font"].casefold() not in {f.casefold() for f in QFontDatabase.families()}:
@@ -430,12 +429,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             if layers is not None:
                 observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace", name == "дім"))
                 def layer_mode_changed():
-                    def update_layer_mode():
-                        launcher.layered = False
-                        if launcher.power_menu_active:
-                            launcher.show_power_menu(True)
-                    if not observer.stopped:
-                        executor.submit(update_layer_mode)
+                    if not observer.stopped and not root.property("layered"):
+                        executor.submit(launcher.leave_layer_mode)
                 root.layeredChanged.connect(layer_mode_changed)
             requests.completed = observer.operation_completed.emit
             observer.result.connect(received_windows)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Preference format, launcher policy, optional surface lifecycle."""
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 from desktop_state import DEFAULT_GESTURES,GesturePreferences
 from dock_model import RunningOrder
-from test_launcher import Fixture, HOME, TERM, TERMINAL, workspace, workspace_tree
+from test_launcher import Fixture, HOME, SWITCH_HOME, SWITCH_TERMINAL, TERM, TERMINAL, workspace, workspace_tree
 from launcher import windows
 
 SHELL=Path(__file__).resolve().parents[1]
@@ -86,6 +87,25 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(f.launcher.power_menu_active)
         self.assertEqual([call[-1] for call in f.calls], ["boolean:false"])
 
+    def test_leaving_layer_mode_with_open_power_menu_records_workspace_and_focus(self):
+        terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
+        terminal_other_focus = workspace(TERM["name"], *terminal_unfocused["floating_nodes"],
+                                         {"id": 43, "focused": True})
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME, terminal_unfocused),
+                     workspace_tree(terminal_other_focus)])
+        launcher = f.launcher
+        launcher.layered = True
+        launcher.show_power_menu(True)
+
+        launcher.leave_layer_mode()
+        launcher.leave_layer_mode()
+        self.assertFalse(launcher.layered)
+        self.assertTrue(launcher.power_menu_active)
+        self.assertEqual(launcher.power_menu_return, (TERM["name"], 42))
+        launcher.show_power_menu(False)
+        self.assertIsNone(launcher.power_menu_return)
+        self.assertEqual(f.commands, [SWITCH_HOME, SWITCH_TERMINAL, "[con_id=42] focus"])
+
     def test_layered_observe_uses_fresh_workspace_after_placing_pending_window(self):
         late = {"id": 42, "app_id": TERM["app_id"]}
         f = Fixture([workspace_tree(workspace("дім", *HOME["floating_nodes"], late)),
@@ -109,7 +129,8 @@ class PolicyTests(unittest.TestCase):
 SCRIPT=r'''
 import sys
 from pathlib import Path
-from PySide6.QtCore import QUrl,Qt
+from unittest.mock import patch
+from PySide6.QtCore import QCoreApplication,QEvent,QUrl,Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
@@ -215,12 +236,39 @@ try:
     reopened=layers.windows["modal"]
     assert reopened is not modal and named(reopened.contentItem(),"powerMenu")
     controller.closeMenu()
+    layers.sync()
+    assert isValid(reopened) and not reopened.isVisible()
+    controller.desktopSample(dict(volume=8,event=dict(seq=3,event="open")))
+    layers.sync()
+    replacement=layers.windows["modal"]
+    assert replacement is not reopened and replacement.isVisible()
+    assert isValid(reopened) and not reopened.isVisible()
+    QCoreApplication.sendPostedEvents(None,QEvent.Type.DeferredDelete)
+    assert not isValid(reopened) and isValid(replacement)
+    controller.closeMenu()
     check()
-    assert not isValid(reopened) and layers.windows=={"status":status}
-    layers.close()
+    assert not isValid(replacement) and layers.windows=={"status":status}
+
+    controller.desktopSample(dict(volume=9,event=None))
+    controller._popup_timer.stop()
+    check()
+    remaining=layers.windows["volume"]
+    component=layers.component
+    status.deleteLater()
+    QCoreApplication.sendPostedEvents(status,QEvent.Type.DeferredDelete)
+    assert not isValid(status)
+    controller.desktopSample(dict(volume=9,event=dict(seq=4,event="open")))
+    with patch.object(layers,"open_window",side_effect=RuntimeError):
+        layers.sync()
     layers.close()
     check()
-    assert not root.property("layered")
+    assert layers.closed and not layers.windows and not root.property("layered")
+    assert not isValid(remaining) and not isValid(component)
+    assert any("помилка поверхні" in message for message in logs),logs
+    assert any("помилка закриття status" in message for message in logs),logs
+    assert named(root,"powerMenu")
+    controller.closeMenu()
+    controller._hide_popup()
     root.setProperty("shadeOpen",True)
     check()
     assert hides==[True,False]
@@ -231,6 +279,7 @@ finally:
     view.close()
 '''
 
+@unittest.skipUnless(importlib.util.find_spec("PySide6"), "Потрібний PySide6")
 class SurfaceTests(unittest.TestCase):
     def test_layer_shell_request_requires_flag_and_wayland(self):
         from layer_surfaces import create_layers
@@ -244,35 +293,19 @@ class SurfaceTests(unittest.TestCase):
         ):
             with (self.subTest(env=env, platform=platform),
                   patch.dict(os.environ, env, clear=True),
-                  patch("layer_surfaces.has_layer_plugin", return_value=True) as probe):
+                  patch("layer_surfaces.LayerSurfaces") as surfaces):
+                view = Mock()
                 log = Mock()
-                self.assertIsNone(create_layers(None, platform, log=log))
-                self.assertEqual(probe.called, requested)
-                self.assertEqual(log.called, requested)
-
-    def test_layer_plugin_handles_invalid_metadata_and_io_errors(self):
-        from layer_surfaces import has_layer_plugin
-
-        valid = {"MetaData": {"Keys": ["layer-shell"]}}
-        invalid = [None, [], {"MetaData": None}, {"MetaData": []},
-                   {"MetaData": {"Keys": None}}, {"MetaData": {"Keys": "layer-shell"}},
-                   {"MetaData": {"Keys": ["xdg-shell"]}}, OSError()]
-        with (patch("layer_surfaces.QCoreApplication") as app,
-              patch("layer_surfaces.QLibraryInfo") as library,
-              patch("layer_surfaces.Path") as path,
-              patch("layer_surfaces.QPluginLoader") as loader):
-            app.libraryPaths.return_value = ["/plugins", None, 17]
-            library.path.return_value = None
-            glob = (path.return_value / "wayland-shell-integration").glob
-            loader.return_value.metaData.side_effect = invalid + invalid + [valid]
-            glob.return_value = range(len(invalid))
-            self.assertFalse(has_layer_plugin())
-            glob.return_value = range(len(invalid) + 1)
-            self.assertTrue(has_layer_plugin())
-            glob.side_effect = OSError()
-            self.assertFalse(has_layer_plugin())
-            app.libraryPaths.return_value = None
-            self.assertFalse(has_layer_plugin())
+                surfaces.return_value.enabled = True
+                result = create_layers(view, platform, log=log)
+                if requested:
+                    self.assertIs(result, surfaces.return_value)
+                    surfaces.assert_called_once_with(view, log=log)
+                    surfaces.return_value.enabled = False
+                    self.assertIsNone(create_layers(view, platform, log=log))
+                else:
+                    self.assertIsNone(result)
+                    surfaces.assert_not_called()
 
     def test_real_qml_with_stubbed_layer_role(self):
         result=subprocess.run([sys.executable,"-c",SCRIPT],cwd=SHELL,

@@ -380,6 +380,15 @@ class Launcher:
             return True
         return False
 
+    def leave_layer_mode(self):
+        if not self.layered:
+            return
+        self.layered = False
+        if self.power_menu_active:
+            # Reopen through the workspace path so it records where to return.
+            self.power_menu_active = False
+            self.show_power_menu(True)
+
     def show_power_menu(self, opened):
         """Switch workspaces on the same worker that controls app focus."""
         if self.stopping.is_set():

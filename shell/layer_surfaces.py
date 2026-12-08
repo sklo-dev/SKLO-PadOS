@@ -1,38 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Optional same-engine windows and their lifetimes."""
-from collections.abc import Mapping
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QLibraryInfo, QPluginLoader, QTimer, QUrl
+from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtQml import QQmlComponent
-
-
-def has_layer_plugin():
-    """Find a Qt Wayland shell integration with the layer-shell plugin key."""
-    try:
-        paths = QCoreApplication.libraryPaths()
-        default_path = QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath)
-    except OSError:
-        return False
-    if not isinstance(paths, (list, tuple)):
-        paths = ()
-    for directory in (*paths, default_path):
-        if not isinstance(directory, (str, os.PathLike)) or not directory:
-            continue
-        try:
-            for path in (Path(directory) / "wayland-shell-integration").glob("*.so"):
-                try:
-                    metadata = QPluginLoader(str(path)).metaData()
-                except OSError:
-                    continue
-                plugin = metadata.get("MetaData") if isinstance(metadata, Mapping) else None
-                keys = plugin.get("Keys") if isinstance(plugin, Mapping) else None
-                if isinstance(keys, (list, tuple)) and "layer-shell" in keys:
-                    return True
-        except (OSError, TypeError, ValueError):
-            continue
-    return False
 
 
 class LayerSurfaces:
@@ -112,23 +84,27 @@ class LayerSurfaces:
         if self.closed:
             return
         self.closed = True
-        self.timer.stop()
-        self.timer.deleteLater()
-        for signal in self.signals:
-            signal.disconnect(self.schedule)
-        self.signals.clear()
-        for kind in tuple(self.windows):
-            self.close_window(kind)
-        self.host.setProperty("layered", False)
+        try:
+            for kind in tuple(self.windows):
+                try:
+                    self.close_window(kind)
+                except Exception as error:
+                    self.log(f"Layer-shell: помилка закриття {kind} ({type(error).__name__})")
+            self.timer.stop()
+            self.timer.deleteLater()
+            for signal in self.signals:
+                signal.disconnect(self.schedule)
+            self.signals.clear()
+        finally:
+            try:
+                self.component.deleteLater()
+            finally:
+                self.host.setProperty("layered", False)
 
 
 def create_layers(view, platform, *, log=print):
     if not platform.startswith("wayland") or os.environ.get("SKLO_LAYER_SHELL") != "1":
         return None
-    if not has_layer_plugin():
-        log("Layer-shell: немає плагіна Wayland; звичайна оболонка")
-        return None
-    # Qt 6.8 selects the global integration before the first window. Confirm
-    # the 6.3.4 per-window roles before letting this path map any layer window.
-    log("Layer-shell: ролі Wayland для KDE 6.3.4 ще не підтверджено; звичайна оболонка")
-    return None
+    # KDE applies the role through the QML attached type on each window.
+    surfaces = LayerSurfaces(view, log=log)
+    return surfaces if surfaces.enabled else None
