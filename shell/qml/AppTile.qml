@@ -10,7 +10,7 @@ Item {
     required property real renderScale
     property bool asyncAssets: true
     property string externalSource: ""
-    readonly property string builtinIcon: (tileKind === "dock" && tileData.icon === "grid") || ["house", "sunburst", "prompt", "shield", "server", "remote", "layers", "folder", "compass", "gear"].includes(tileData.icon) ? tileData.icon : "prompt"
+    readonly property string builtinIcon: (tileKind === "dock" && tileData.icon === "grid") || ["house", "sunburst", "prompt", "shield", "server", "remote", "layers", "folder", "compass", "gear", "sklo-notes", "sklo-calculator", "sklo-clock"].includes(tileData.icon) ? tileData.icon : "prompt"
     property bool clickable: false
     signal activated()
     signal held()

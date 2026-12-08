@@ -21,6 +21,7 @@ from sources import Sources, Tone, clock_data
 from launcher import Launcher, installed_settings
 from dock_model import RunningOrder, dock_entries, decorated_dock
 from user_dock import UserDock
+from builtin_programs import BUILTIN_IDS, TILES
 
 HERE = Path(__file__).resolve().parent
 from app_icons import BUILTIN_ICONS as APP_ICONS, valid_icon, icon_sources
@@ -241,12 +242,13 @@ class LaunchRequests:
 
 
 def external_settings(config):
-    """The built-in settings tile cannot become an external process or pin."""
+    """Reserved built-in identities cannot become external processes or pins."""
     from copy import deepcopy
     result = deepcopy(config)
     def external(item):
         return (item["name"].strip().casefold() != "налаштування" and
-                item["app_id"] not in ("sklo-settings", "design-Налаштування"))
+                item["app_id"] not in ("sklo-settings", "design-Налаштування") and
+                item["app_id"] not in BUILTIN_IDS)
     result["apps"] = [item for item in result["apps"] if external(item)]
     result["dock"]["apps"] = [item for item in result["dock"]["apps"] if external(item)]
     return result
@@ -323,7 +325,16 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         from notification_model import NotificationModel
         notifications = NotificationModel(NotificationBus(log=lambda msg: print(msg, file=sys.stderr)), view)
         app.aboutToQuit.connect(notifications.stop)
+    # Only the real session may read/write personal program data or alert.
+    program_model = None
+    if can_launch:
+        from programs_model import ProgramsModel
+        notify = (lambda summary, body: notifications.bus.submit(
+            ("builtin-notify", summary, body))) if notifications is not None else None
+        program_model = ProgramsModel(view, notify=notify)
+        app.aboutToQuit.connect(program_model.stop)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
+                               "programModel": program_model, "programTiles": list(TILES),
                                "iconSources": icon_sources(user_dock.config if user_dock is not None else config),
                                "notificationModel": notifications,
                                "settingsModel": settings_model, "settingsPage": settings_page,
@@ -468,6 +479,11 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             observer.result.connect(lambda _ids: switcher.refresh())
             app.aboutToQuit.connect(switcher.stop)
             root.hideKeyboardRequested.connect(observer.hide_keyboard)
+            def show_program_keyboard():
+                if (root.property("screenName") == "program" and
+                        not root.property("oskBlocked") and root.property("homeWorkspace")):
+                    executor.submit(launcher.keyboard, True)
+            root.showKeyboardRequested.connect(show_program_keyboard)
             observer.home_arrived.connect(root.goHome, Qt.ConnectionType.QueuedConnection)
             if layers is not None:
                 observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace", name == "дім"))
@@ -511,6 +527,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             if layers is not None:
                 root.layeredChanged.disconnect(layer_mode_changed)
                 layers.close()
+            if program_model is not None:
+                program_model.stop()
             if notifications is not None:
                 notifications.stop()
             settings_model.stop()

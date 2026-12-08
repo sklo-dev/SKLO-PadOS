@@ -125,6 +125,14 @@ class NotificationBus:
                     if command[0] == "clear":
                         for ident, revision in command[1]:
                             store.ui("dismiss", ident, revision)
+                    elif command[0] == "builtin-notify":
+                        # Trusted in-process clock event: use the same bounded
+                        # Store and owner thread, never a blocking self D-Bus call.
+                        try:
+                            store.notify(connection.get_unique_name(), 0, "Годинник",
+                                         command[1], command[2], [], 0)
+                        except ValueError:
+                            self.log("Годинник: сервер відхилив сповіщення")
                     else:
                         store.ui(*command)
                 store.tick()

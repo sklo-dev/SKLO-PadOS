@@ -7,6 +7,7 @@ Item {
     width: 768; height: 1024
     required property var settings
     property var iconSources: ({})
+    property var programTiles: []
     required property var theme
     required property real renderScale
     property bool opened: false
@@ -14,13 +15,15 @@ Item {
     readonly property alias searchOpacity: searchField.opacity
     signal launchRequested(string appId)
     signal settingsRequested()
+    signal programRequested(string appId)
     // Legacy fixture/config entry is replaced, not executed. The built-in
     // tile exists even when no external commands are installed.
     readonly property var appTiles: settings.apps.filter(a =>
         a.name.trim().toLowerCase() !== "налаштування" && a.app_id !== "sklo-settings" &&
-        a.app_id !== "design-Налаштування").concat([
+        a.app_id !== "design-Налаштування" &&
+        !panel.programTiles.some(tile => tile.app_id === a.app_id)).concat([
             {name: "Налаштування", color: "#56636D", icon: "gear", app_id: "sklo-settings"}
-        ])
+        ]).concat(panel.programTiles)
     readonly property real cellWidth: (width-2*theme.screenMargin)/5
     Rectangle {
         x: 0; y: panel.theme.statusHeight; width: 768; height: 864
@@ -61,6 +64,8 @@ Item {
                 clickable: true
                 onActivated: {
                     if (entry.modelData.app_id === "sklo-settings") panel.settingsRequested()
+                    else if (panel.programTiles.some(t => t.app_id === entry.modelData.app_id))
+                        panel.programRequested(entry.modelData.app_id)
                     else panel.launchRequested(entry.modelData.app_id)
                 }
             }

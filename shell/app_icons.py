@@ -5,7 +5,8 @@ import re
 import stat
 
 BUILTIN_ICONS = frozenset({"house", "sunburst", "prompt", "shield", "server",
-                           "remote", "layers", "folder", "compass", "gear"})
+                           "remote", "layers", "folder", "compass", "gear",
+                           "sklo-notes", "sklo-calculator", "sklo-clock"})
 SYSTEM_ICON = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 MAX_FILE = 512 * 1024
 

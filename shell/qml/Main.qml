@@ -29,9 +29,18 @@ Item {
     }
     property var settingsModel: null
     property var notificationModel: null
+    property var programModel: null
+    property var programTiles: []
+    property string programId: ""
     property var switcherModel: null
     readonly property bool switcherOpen: !!switcherModel && switcherModel.opened
     readonly property bool oskBlocked: switcherOpen || shadeOpen || (!!settingsModel && settingsModel.menuOpen)
+    onOskBlockedChanged: {
+        if (oskBlocked && screenName === "program") {
+            Qt.inputMethod.hide()
+            if (!shadeOpen) hideKeyboardRequested(layered)
+        }
+    }
     readonly property bool bannerWanted: !!notificationModel && !!notificationModel.banner.id &&
                                           !shadeOpen && !switcherOpen && !(settingsModel && settingsModel.menuOpen)
     property bool layered: false
@@ -49,6 +58,7 @@ Item {
     signal forceRequested(string appId)
     signal pinRequested(string appId)
     signal hideKeyboardRequested(bool anyWorkspace)
+    signal showKeyboardRequested()
     property string requesting: ""
     property string requestKind: ""
     property alias dockMenuApp: dock.menuAppId
@@ -60,6 +70,7 @@ Item {
         else if (switcherLoader.item) switcherLoader.item.forceActiveFocus()
         else if (shadeLoader.item) shadeLoader.item.forceActiveFocus()
         else if (settingsLoader.item) settingsLoader.item.restoreFocus()
+        else if (programLoader.item) programLoader.item.restoreFocus()
         else root.forceActiveFocus()
     }
     function back() {
@@ -71,6 +82,10 @@ Item {
             if (settingsLoader.item) settingsLoader.item.back()
             else screenName = returnScreen
         }
+        else if (screenName === "program") {
+            if (programLoader.item) programLoader.item.back()
+            else closeProgram(returnScreen)
+        }
         else if (screenName === "apps") screenName = "home"
     }
     function goHome() {
@@ -78,6 +93,7 @@ Item {
         if (switcherOpen) switcherModel.close()
         shadeOpen = false
         if (dock.menuAppId !== "") dock.dismissMenu()
+        if (screenName === "program") { closeProgram("home"); return }
         returnScreen = "home"
         screenName = "home"
         root.forceActiveFocus()
@@ -98,6 +114,25 @@ Item {
             root.goHome()
             event.accepted = true
         }
+    }
+    function showProgram(appId) {
+        if (screenName !== "apps" || !programModel || oskBlocked ||
+                !programTiles.some(tile => tile.app_id === appId)) return
+        if (!programModel.open(appId)) return
+        returnScreen = "apps"
+        programId = appId
+        screenName = "program"
+    }
+    function closeProgram(target) {
+        if (screenName !== "program") return true
+        if (!programModel || !programModel.close()) return false
+        Qt.inputMethod.hide()
+        if (target !== "home") hideKeyboardRequested(false)
+        screenName = target === "home" ? "home" : "apps"
+        programId = ""
+        if (target === "home") returnScreen = "home"
+        restoreFocus()
+        return true
     }
     function showSettings() {
         if (screenName !== "settings") {
@@ -130,14 +165,16 @@ Item {
         Apps {
             settings: root.settings
             iconSources: root.iconSources
+            programTiles: root.programTiles
             theme: shellTheme
             renderScale: root.rasterScale
             opened: root.presentedScreen === "apps"
             animate: root.animateDesktop
-            visible: !settingsLoader.active && (opened || searchOpacity > 0)
+            visible: !settingsLoader.active && !programLoader.active && (opened || searchOpacity > 0)
             enabled: opened && !root.shadeOpen && !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             onLaunchRequested: function(appId) { root.launchRequested(appId) }
             onSettingsRequested: root.showSettings()
+            onProgramRequested: function(appId) { root.showProgram(appId) }
         }
         Loader {
             id: settingsLoader
@@ -153,6 +190,21 @@ Item {
                         root.screenName = root.returnScreen
                         root.forceActiveFocus()
                     }
+                }
+            }
+        }
+        Loader {
+            id: programLoader
+            objectName: "programLoader"
+            active: root.screenName === "program" && !!root.programModel
+            enabled: !root.oskBlocked
+            sourceComponent: Component {
+                ProgramPanel {
+                    settings: root.settings; theme: shellTheme
+                    controller: root.programModel; appId: root.programId
+                    onCloseRequested: root.closeProgram(root.returnScreen)
+                    onKeyboardRequested: if (!root.oskBlocked) root.showKeyboardRequested()
+                    onKeyboardHideRequested: root.hideKeyboardRequested(false)
                 }
             }
         }
@@ -181,7 +233,7 @@ Item {
             requestKind: root.requestKind
             theme: shellTheme
             renderScale: root.rasterScale
-            visible: root.screenName !== "settings"
+            visible: root.screenName !== "settings" && root.screenName !== "program"
             onLaunchRequested: function(appId) { root.launchRequested(appId) }
             onFocusRequested: function(appId) { root.focusRequested(appId) }
             onFocusWindowRequested: function(appId, conId) { root.focusWindowRequested(appId, conId) }

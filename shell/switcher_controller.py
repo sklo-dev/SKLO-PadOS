@@ -121,6 +121,14 @@ class SwitcherController(QObject):
         row = next((r for r in self._rows if r["app_id"] == app_id and r["conId"] == con_id), None)
         if row is None:
             return
+        if not close_window and self.host.property("screenName") == "program":
+            # A built-in is not a sway window. Release its QML before
+            # switching out, but never silently discard an unsaved note.
+            self.host.closeProgram("home")
+            if self.host.property("screenName") == "program":
+                self._error = "Спочатку збережіть нотатку"
+                self.changed.emit()
+                return
         def act():
             if self.launcher.stopping.is_set():
                 return None, "Перемикач зупиняється"

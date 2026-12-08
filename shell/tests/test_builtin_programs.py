@@ -1,0 +1,333 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Pure Python tests with temporary homes, fake clocks and no real services."""
+from datetime import datetime
+import os
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+from builtin_programs import (AlarmScheduler, AlarmStore, BUILTIN_IDS, TILES,
+    Calculator, Countdown, LocalZone, MAX_NOTES, MAX_TEXT, Notes, ProgramError,
+    Stopwatch, WakeAdapter, next_alarm)
+
+
+class CalculatorTests(unittest.TestCase):
+    def test_precedence_and_exact_decimal(self):
+        c = Calculator()
+        for expr, answer in (("2+3×4", "14"), ("(2+3)×4", "20"),
+                             ("8÷2÷2", "2"), ("0.1+0.2", "0.3"),
+                             ("−(2+3)", "-5"), ("2×−3", "-6"),
+                             ("50%", "0.5"), ("200×15%", "30"),
+                             ("1,5+2", "3.5"), ("-0", "0"),
+                             (".5 + 2.", "2.5")):
+            with self.subTest(expr=expr):
+                self.assertEqual(c.evaluate(expr), answer)
+
+    def test_invalid_input_and_limits(self):
+        c = Calculator()
+        for expr in ("", "1/0", "0/0", "2+", "(1+2", "1 2", "1..2", "2**3",
+                     "__import__('os')", "1e10", "3% %", "١+٢", "1\n+2",
+                     "("*17+"1"+")"*17, "1"*101, "1+"*80+"1", "9"*61+"×10"):
+            with self.subTest(expr=expr), self.assertRaises(ProgramError):
+                c.evaluate(expr)
+        self.assertEqual(c.history, [])
+
+    def test_history_bounded(self):
+        c = Calculator()
+        for i in range(40):
+            c.evaluate(str(i))
+        self.assertEqual(len(c.history), 30)
+        self.assertEqual(c.history[0], {"expression": "39", "result": "39"})
+
+    def test_registry(self):
+        self.assertEqual(BUILTIN_IDS, {"sklo-notes", "sklo-calculator", "sklo-clock"})
+        self.assertEqual(len({t["icon"] for t in TILES}), 3)
+        self.assertTrue(all("command" not in t for t in TILES))
+
+
+class TempHome(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+
+
+class NotesTests(TempHome):
+    def setUp(self):
+        super().setUp()
+        self.notes = Notes(self.home)
+        self.path = self.home/"Документи/Нотатки"
+
+    def test_permissions_order_and_search(self):
+        a = self.notes.create()
+        b = self.notes.create()
+        self.notes.save(a, "Перший\nТекст для пошуку")
+        self.notes.save(b, "Другий\nЩе текст")
+        pa, pb = self.path/(a+".txt"), self.path/(b+".txt")
+        os.utime(pa, ns=(100, 100))
+        os.utime(pb, ns=(200, 200))
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(pa.stat().st_mode), 0o600)
+        self.assertEqual([r["id"] for r in self.notes.list()], [b, a])
+        self.assertEqual([r["id"] for r in self.notes.list("ПОШУКУ")], [a])
+        self.assertEqual(self.notes.list("Другий")[0]["title"], "Другий")
+        self.assertEqual(self.notes.load(a), "Перший\nТекст для пошуку")
+
+    def test_atomic_replace_failure_preserves_previous(self):
+        ident = self.notes.create()
+        self.notes.save(ident, "старий")
+        with patch("builtin_programs.os.replace", side_effect=OSError("injected")):
+            with self.assertRaises(OSError):
+                self.notes.save(ident, "новий")
+        self.assertEqual(self.notes.load(ident), "старий")
+        self.assertEqual(os.listdir(self.path), [ident+".txt"])
+
+    def test_file_symlink_hardlink_and_path_traversal(self):
+        ident = self.notes.create()
+        target = self.home/"target"
+        target.write_text("secret")
+        target.chmod(0o600)
+        note = self.path/(ident+".txt")
+        note.unlink()
+        note.symlink_to(target)
+        for action in (lambda: self.notes.load(ident), lambda: self.notes.save(ident, "bad"),
+                       lambda: self.notes.trash(ident), self.notes.list):
+            with self.assertRaises((OSError, ProgramError)):
+                action()
+        note.unlink()
+        os.link(target, note)
+        with self.assertRaises(ProgramError):
+            self.notes.save(ident, "bad")
+        with self.assertRaises(ProgramError):
+            self.notes.load("../target")
+        self.assertEqual(target.read_text(), "secret")
+
+    def test_directory_symlink_and_insecure_mode(self):
+        outside = self.home/"elsewhere"
+        outside.mkdir(mode=0o700)
+        (self.home/"Документи").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(OSError):
+            self.notes.create()
+        self.assertEqual(list(outside.iterdir()), [])
+        (self.home/"Документи").unlink()
+        ident = self.notes.create()
+        self.path.chmod(0o755)
+        with self.assertRaises(ProgramError):
+            self.notes.load(ident)
+
+    def test_trash_preserves_contents_and_permissions(self):
+        ident = self.notes.create()
+        self.notes.save(ident, "залишити")
+        self.notes.trash(ident)
+        self.assertEqual(self.notes.list(), [])
+        trash = self.path/".Trash"
+        self.assertEqual(stat.S_IMODE(trash.stat().st_mode), 0o700)
+        entries = list(trash.iterdir())
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].read_text(), "залишити")
+        self.assertEqual(stat.S_IMODE(entries[0].stat().st_mode), 0o600)
+        self.assertTrue(entries[0].name.startswith(ident+"-"))
+
+    def test_note_size_and_bad_file_mode(self):
+        ident = self.notes.create()
+        with self.assertRaises(ProgramError):
+            self.notes.save(ident, "x"*(MAX_TEXT+1))
+        self.notes.save(ident, "x"*MAX_TEXT)
+        (self.path/(ident+".txt")).chmod(0o644)
+        with self.assertRaises(ProgramError):
+            self.notes.load(ident)
+
+    def test_limit_no_silent_overwrite(self):
+        with patch("builtin_programs.MAX_NOTES", 2):
+            self.notes.create()
+            self.notes.create()
+            with self.assertRaises(ProgramError):
+                self.notes.create()
+        self.assertEqual(len(self.notes.list()), 2)
+
+
+class FakeClock:
+    def __init__(self, value=0):
+        self.value = value
+
+    def __call__(self):
+        return self.value
+
+    def advance(self, delta):
+        self.value += delta
+
+
+class ClockTests(unittest.TestCase):
+    def test_stopwatch_pause_lap_resume_reset(self):
+        clock = FakeClock()
+        watch = Stopwatch(clock)
+        watch.toggle()
+        clock.advance(2.5)
+        watch.lap()
+        watch.toggle()
+        clock.advance(10)
+        self.assertEqual(watch.elapsed(), 2.5)
+        watch.toggle()
+        clock.advance(1.25)
+        watch.lap()
+        self.assertEqual(watch.laps, [2.5, 3.75])
+        watch.reset()
+        self.assertEqual(watch.elapsed(), 0)
+        self.assertEqual(watch.laps, [])
+
+    def test_timer_deadline_pause_and_one_shot(self):
+        clock = FakeClock()
+        timer = Countdown(clock)
+        timer.start(10)
+        clock.advance(3.2)
+        timer.toggle()
+        clock.advance(100)
+        self.assertAlmostEqual(timer.remaining(), 6.8)
+        self.assertFalse(timer.tick())
+        timer.toggle()
+        clock.advance(6.7)
+        self.assertFalse(timer.tick())
+        clock.advance(0.2)
+        self.assertTrue(timer.tick())
+        self.assertFalse(timer.tick())
+        self.assertEqual(timer.remaining(), 0)
+        timer.start(1)
+        timer.cancel()
+        clock.advance(2)
+        self.assertFalse(timer.tick())
+        for value in (0, -1, 86400, True, 1.5):
+            with self.assertRaises(ProgramError):
+                timer.start(value)
+
+    def test_laps_bounded(self):
+        watch = Stopwatch(FakeClock())
+        watch.toggle()
+        for _ in range(150):
+            watch.lap()
+        self.assertEqual(len(watch.laps), 100)
+
+
+def alarm(hour=7, minute=0, days=None, **kw):
+    return dict(id="1"*32, hour=hour, minute=minute, days=list(range(7)) if days is None else days,
+                enabled=True, last="") | kw
+
+
+class AlarmTests(TempHome):
+    def setUp(self):
+        super().setUp()
+        self.zone = ZoneInfo("Europe/Berlin")
+        self.store = AlarmStore(self.home)
+        self.path = self.home/".config/sklo-shell/alarms.json"
+
+    def stamp(self, y, m, d, h, minute, second=0, fold=0):
+        return datetime(y,m,d,h,minute,second,tzinfo=self.zone,fold=fold).timestamp()
+
+    def test_weekday_and_strictly_future(self):
+        row = alarm(days=[0])
+        sunday = self.stamp(2026,12,6,12,0)
+        monday = self.stamp(2026,12,7,7,0)
+        self.assertEqual(next_alarm(row,sunday,self.zone), monday)
+        self.assertEqual(next_alarm(row,monday,self.zone), self.stamp(2026,12,14,7,0))
+        self.assertIsNone(next_alarm(dict(row,enabled=False),sunday,self.zone))
+
+    def test_spring_gap_skipped(self):
+        before = self.stamp(2026,3,28,12,0)
+        self.assertEqual(next_alarm(alarm(2,30,[6]),before,self.zone), self.stamp(2026,4,5,2,30))
+        self.assertEqual(next_alarm(alarm(2,30),before,self.zone), self.stamp(2026,3,30,2,30))
+
+    def test_fall_first_fold_only(self):
+        row = alarm(2,30,[6])
+        first = self.stamp(2026,10,25,2,30,fold=0)
+        second = self.stamp(2026,10,25,2,30,fold=1)
+        self.assertEqual(second-first,3600)
+        self.assertEqual(next_alarm(row,first-1,self.zone),first)
+        self.assertEqual(next_alarm(row,first+1,self.zone),self.stamp(2026,11,1,2,30))
+        self.assertEqual(next_alarm(dict(row,last="2026-10-25"),first-1,self.zone),self.stamp(2026,11,1,2,30))
+
+    def test_persistence_permissions_and_invalid_rows(self):
+        self.assertEqual(self.store.load(), [])
+        row = alarm()
+        self.store.save([row])
+        self.assertEqual(self.store.load(), [row])
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.path.parent.stat().st_mode), 0o700)
+        for bad in ([row,row], [dict(row,days=[])], [dict(row,days=[True])],
+                    [dict(row,hour=24)], [dict(row,last="20261207")]):
+            with self.assertRaises((ProgramError, ValueError)):
+                self.store.save(bad)
+        self.assertEqual(self.store.load(), [row])
+
+    def test_store_rejects_symlink_and_does_not_replace(self):
+        self.store.save([])
+        target = self.home/"target"
+        target.write_text("private")
+        self.path.unlink()
+        self.path.symlink_to(target)
+        with self.assertRaises(OSError):
+            self.store.load()
+        with self.assertRaises(ProgramError):
+            self.store.save([alarm()])
+        self.assertEqual(target.read_text(), "private")
+
+    def test_scheduler_fires_once_persists_and_skips_missed(self):
+        due = self.stamp(2026,12,7,7,0)
+        wall = FakeClock(due-2)
+        self.store.save([alarm()])
+        s = AlarmScheduler(self.store, lambda:self.zone, wall, monotonic=wall)
+        wall.advance(1)
+        self.assertEqual(s.tick(), [])
+        wall.advance(1)
+        self.assertEqual(len(s.tick()), 1)
+        self.assertEqual(s.rows[0]["last"], "2026-12-07")
+        self.assertEqual(self.store.load(), s.rows)
+        wall.advance(1)
+        self.assertEqual(s.tick(), [])
+        wall.value = due-1
+        self.assertEqual(s.tick(), [])
+        wall.advance(2)
+        self.assertEqual(s.tick(), [])
+        restart = AlarmScheduler(self.store, lambda:self.zone, wall, monotonic=wall)
+        wall.advance(86400)
+        self.assertEqual(restart.tick(), [])
+
+    def test_short_suspend_skips_due_alarm(self):
+        due = self.stamp(2026,12,7,7,0)
+        wall, mono = FakeClock(due-2), FakeClock(10)
+        self.store.save([alarm()])
+        scheduler = AlarmScheduler(self.store,lambda:self.zone,wall,monotonic=mono)
+        wall.advance(10)
+        mono.advance(1)
+        self.assertEqual(scheduler.tick(), [])
+        self.assertEqual(self.store.load()[0]["last"], "")
+
+    def test_adapter_is_stub_and_future_contract(self):
+        class RecordingWake(WakeAdapter):
+            def replace(self, entries):
+                self.entries = entries
+                return False
+        wake = RecordingWake()
+        wall = FakeClock(self.stamp(2026,12,7,6,0))
+        scheduler = AlarmScheduler(self.store,lambda:self.zone,wall,wake)
+        scheduler.replace([alarm()])
+        self.assertEqual(wake.entries, [("1"*32,int(self.stamp(2026,12,7,7,0)))])
+        self.assertFalse(wake.available)
+        self.assertFalse(WakeAdapter().replace(wake.entries))
+
+    def test_local_zone_reads_rules_and_detects_replacement(self):
+        path = self.home/"localtime"
+        self.assertIsNone(LocalZone(path)())
+        path.write_bytes(Path("/usr/share/zoneinfo/Europe/Berlin").read_bytes())
+        provider = LocalZone(path)
+        first = provider()
+        self.assertIsNotNone(first)
+        self.assertIs(provider(), first)
+        other = self.home/"utc"
+        other.write_bytes(Path("/usr/share/zoneinfo/UTC").read_bytes())
+        os.replace(other,path)
+        self.assertNotEqual(datetime(2026,7,1,tzinfo=provider()).utcoffset(),datetime(2026,7,1,tzinfo=first).utcoffset())
+
+
+if __name__ == "__main__":
+    unittest.main()
