@@ -19,7 +19,8 @@ Item {
         "sklo-calculator":"#343B45", "sklo-clock":"#222831", "folder":"#F5F8FC",
         "prompt":"#313C48", "sklo-video":"#305C65"})
     readonly property bool redesigned: tilePalette[builtinIcon] !== undefined
-    readonly property color tileBackground: externalImage.status === Image.Ready ? "#F6F7F9" :
+    readonly property bool showFallback: !externalSource || externalImage.status === Image.Error
+    readonly property color tileBackground: !showFallback ? "#F6F7F9" :
         redesigned ? tilePalette[builtinIcon] : tileData.color
     property bool clickable: false
     signal activated()
@@ -71,7 +72,7 @@ Item {
         artwork: tile.redesigned ? "tile-" + tile.builtinIcon : (tile.tileKind === "dock" &&
                   ["grid", "house", "sunburst", "prompt", "folder", "compass"].indexOf(tile.builtinIcon) < 0
                   ? "app" : tile.tileKind) + "-" + tile.builtinIcon
-        visible: externalImage.status !== Image.Ready
+        visible: tile.showFallback
         renderScale: tile.renderScale
     }
     Image {

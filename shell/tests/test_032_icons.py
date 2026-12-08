@@ -4,22 +4,17 @@ import hashlib
 import os
 from pathlib import Path
 import sqlite3
-import struct
+import subprocess
+import sys
 import tempfile
 import unittest
-import zlib
-from app_icons import (MAX_FILE, cache_png, icon_sources, resolve_app, resolve_icon,
-                       safe_svg, valid_icon)
+from contextlib import closing, contextmanager
+from unittest.mock import patch
 
-SVG = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#456"/></svg>'
-
-
-def png(w=32, h=32):
-    def chunk(tag, data):
-        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag+data))
-    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0))
-            + chunk(b'IDAT', zlib.compress((b'\0'+b'\x45\x67\x89\xff'*w)*h)) + chunk(b'IEND', b''))
-
+import app_icons
+from app_icons import (MAX_FILE, MAX_SVG_USES, MIN_QTERMINAL_PACKAGE_PX, cache_png, icon_sources,
+                       resolve_app, resolve_icon, safe_svg, valid_icon)
+from icon_fixtures import SVG, png
 
 class LocalIcons(unittest.TestCase):
     def setUp(self):
@@ -146,14 +141,23 @@ class LocalIcons(unittest.TestCase):
         self.assertEqual(self.resolve(dict(app,command=app['command']+['--profile-directory=../Default'])),'')
         self.assertEqual(self.resolve(dict(app,command=['google-chrome','--app-id='+ident])),'')
 
-    def test_favicon_exact_page_readonly_and_private_cache(self):
-        self.profile.mkdir(parents=True)
-        db=self.profile/'Favicons'
-        image=png(192,192)
-        with sqlite3.connect(db) as conn:
+    def favicon_db(self, bitmaps):
+        self.profile.mkdir(parents=True, exist_ok=True)
+        db = self.profile / "Favicons"
+        with closing(sqlite3.connect(db)) as conn:
+            self.populate_favicons(conn, bitmaps)
+        return db
+
+    def populate_favicons(self, conn, bitmaps):
+        with conn:
             conn.executescript('CREATE TABLE icon_mapping(page_url TEXT,icon_id INTEGER);CREATE TABLE favicon_bitmaps(id INTEGER PRIMARY KEY,icon_id INTEGER,image_data BLOB,width INTEGER,height INTEGER);')
             conn.executemany('INSERT INTO icon_mapping VALUES(?,?)',[('https://www.youtube.com/',1),('https://other.example/',2)])
-            conn.executemany('INSERT INTO favicon_bitmaps VALUES(?,?,?,?,?)',[(1,1,png(32,32),32,32),(2,1,image,192,192),(3,2,png(256,256),256,256)])
+            conn.executemany('INSERT INTO favicon_bitmaps VALUES(?,?,?,?,?)', bitmaps)
+
+    def test_favicon_exact_page_readonly_and_private_cache(self):
+        image = png(192, 192)
+        db = self.favicon_db([(1, 1, png(), 32, 32), (2, 1, image, 192, 192),
+                              (3, 2, png(256, 256), 256, 256)])
         before=hashlib.sha256(db.read_bytes()).digest()
         target=self.runtime/'sklo-web-icons'/(hashlib.sha256(image).hexdigest()+'.png')
         self.assertEqual(self.resolve(self.web),target.as_uri())
@@ -165,6 +169,185 @@ class LocalIcons(unittest.TestCase):
         self.assertEqual(self.resolve(dict(self.web,command=self.web['command'][:-1]+['--app=https://www.youtube.com.evil/'])),'')
         self.runtime.chmod(0o755)
         self.assertEqual(self.resolve(self.web),'')
+
+    def test_desktop_bom_whitespace_and_double_quotes(self):
+        actual = self.icon('quoted')
+        self.write(self.root / 'applications/qterminal.desktop',
+                   b'\xef\xbb\xbf[Desktop Entry]\n Type = Application \n'
+                   b' Exec = "/usr/bin/qterminal" "a b" %F \n Icon = quoted \n')
+        self.assertEqual(self.resolve(), actual.as_uri())
+        self.desktop('qterminal', "'/usr/bin/qterminal' %F", 'quoted')
+        self.assertEqual(self.resolve(), '')
+        self.assertEqual(app_icons.option(['chrome', '--app', 1], '--app'), '')
+
+    def test_svg_limits_and_local_fragments(self):
+        def svg(body='', attrs=''):
+            return (f'<svg xmlns="http://www.w3.org/2000/svg" '
+                    f'xmlns:xlink="http://www.w3.org/1999/xlink" {attrs}>{body}</svg>').encode()
+
+        self.assertTrue(safe_svg(svg(
+            '<rect id="r"/><use xlink:href="#r"/><style>rect{fill:url("#r")}</style>',
+            'width="64px" height="48" viewBox="-32, -24, 64, 48"')))
+        invalid = (
+            svg('<style><x/>@import url(https://example.test/x);</style>'),
+            svg('<style><x/>rect{fill:url(https://example.test/x)}</style>'),
+            svg('<filter/>'), svg('<feGaussianBlur/>'), svg('<foreignObject/>'),
+            svg('<script/>'), svg('<rect onload="anything"/>'),
+            svg('<use xlink:href="https://example.test/x.svg#r"/>'),
+            svg('<rect id="r"/><use id="u" href="#r"/><use href="#u"/>'),
+            svg('<rect id="r"/><g id="g"><use href="#r"/></g><use href="#g"/>'),
+            svg('<g id="g"><use href="#g"/></g>'),
+            svg('<use href="#r"/>' * (MAX_SVG_USES + 1)),
+            svg('<rect/>' * 4096),
+            svg(attrs='width="4097"'), svg(attrs='height="100in"'),
+            svg(attrs='viewBox="0 0 1e100 64"'), svg(attrs='viewBox="-4097 0 64 64"'),
+            b'<!DOCTYPE svg>' + svg(), b'<!ENTITY x "x">' + svg(),
+        )
+        for data in invalid:
+            with self.subTest(svg=data[:160]):
+                self.assertFalse(safe_svg(data))
+
+    def test_qterminal_package_raster_threshold_with_configured_name(self):
+        app = dict(self.app, icon='qterminal', fallback_icon='prompt')
+        small = self.icon('qterminal', '64x64', png(64, 64), 'png')
+        self.desktop('qterminal', 'qterminal', 'qterminal')
+        self.assertEqual(self.resolve(app), '')
+        px = MIN_QTERMINAL_PACKAGE_PX
+        preferred = self.icon('qterminal', f'{px}x{px}', png(px, px), 'png')
+        self.assertEqual(self.resolve(app), preferred.as_uri())
+        self.assertEqual(self.resolve(dict(app, icon=str(small))), small.as_uri())
+
+    def test_io_caches_hicolor_and_skips_duplicate_candidates(self):
+        missing = dict(self.app, icon='qterminal')
+        other = self.icon('other')
+        config = {'apps': [missing, dict(self.app, app_id='other', icon='other')], 'dock': {'apps': []}}
+        self.icon('other', '256x256', png(256, 256), 'png')
+        with (patch('app_icons.entries', wraps=app_icons.entries) as scan,
+              patch('app_icons.resolve_icon', wraps=app_icons.resolve_icon) as lookup,
+              patch('app_icons.image_info', wraps=app_icons.image_info) as opened):
+            self.assertEqual(icon_sources(config, root=self.root, home=self.home, runtime=self.runtime),
+                             {'app:other': other.as_uri()})
+        hicolor = [args[0] for args, _ in scan.call_args_list if args[0].name == 'hicolor']
+        self.assertEqual(len(hicolor), 2)
+        self.assertEqual(len(set(hicolor)), 2)
+        self.assertEqual([args[0] for args, _ in lookup.call_args_list].count('qterminal'), 1)
+        self.assertFalse(any(args[0].name == 'other.png' for args, _ in opened.call_args_list))
+
+    def test_png_only_reads_header_once_and_manifest_precedes_favicons(self):
+        ident = 'a' * 32
+        app = dict(self.web, command=self.web['command'] + ['--app-id=' + ident])
+        path = self.write(self.profile / 'Web Applications/Manifest Resources' / ident /
+                          'Icons/192.png', png(192, 192))
+        read_sizes = []
+        open_local = app_icons.open_local
+
+        class ReadSpy:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def read(self, size):
+                read_sizes.append(size)
+                return self.stream.read(size)
+
+        @contextmanager
+        def spy(*args, **kwargs):
+            with open_local(*args, **kwargs) as (resolved, stream, info):
+                yield resolved, ReadSpy(stream), info
+
+        with (patch('app_icons.open_local', spy),
+              patch('app_icons.favicon_data') as favicons,
+              patch('app_icons.desktop_candidates') as desktop):
+            self.assertEqual(self.resolve(app), path.as_uri())
+            favicons.assert_not_called()
+            desktop.assert_not_called()
+        self.assertEqual(read_sizes, [24])
+
+    def test_file_replacement_during_open_and_fifo(self):
+        path = self.write(self.base / 'picked.svg', SVG)
+        target = self.write(self.base / 'other.svg', SVG)
+        open_fd = os.open
+
+        def replace_before_open(name, flags):
+            path.unlink()
+            path.symlink_to(target)
+            return open_fd(name, flags)
+
+        with patch('app_icons.os.open', replace_before_open):
+            self.assertEqual(resolve_icon(str(path), self.root), '')
+        path.unlink()
+        os.mkfifo(path)
+        self.assertEqual(resolve_icon(str(path), self.root), '')
+
+    def test_favicon_rejects_small_sql_dimensions_and_png_header(self):
+        image = png(64, 64)
+        self.favicon_db([(1, 1, image, 64, 63), (2, 1, png(96, 63), 96, 96)])
+        self.assertEqual(self.resolve(self.web), '')
+        with closing(sqlite3.connect(self.profile / 'Favicons')) as conn, conn:
+            conn.execute('INSERT INTO favicon_bitmaps VALUES (3,1,?,64,64)', (image,))
+        self.assertEqual(self.resolve(self.web),
+                         (self.runtime / 'sklo-web-icons' / (hashlib.sha256(image).hexdigest() + '.png')).as_uri())
+
+    def test_corrupt_favicon_database_retries_then_falls_back(self):
+        db = self.favicon_db([(1, 1, png(64, 64), 64, 64)])
+        db.write_bytes(db.read_bytes()[:100] + b'\0' * 4096)
+        before = db.read_bytes()
+        with patch('app_icons.time.sleep') as delay:
+            self.assertEqual(self.resolve(self.web), '')
+            delay.assert_called_once_with(0.025)
+        self.assertEqual(db.read_bytes(), before)
+        self.assertEqual(list(self.runtime.iterdir()), [])
+
+    def test_rollback_writer_lock_has_bounded_retry_and_never_touches_profile(self):
+        db = self.favicon_db([(1, 1, png(64, 64), 64, 64)])
+        script = ("import sqlite3, sys\n"
+                  "con = sqlite3.connect(sys.argv[1])\n"
+                  "con.execute('BEGIN EXCLUSIVE')\n"
+                  "con.execute('UPDATE favicon_bitmaps SET width = 65')\n"
+                  "print('locked', flush=True)\n"
+                  "sys.stdin.readline()\n"
+                  "con.rollback()\n")
+        with subprocess.Popen([sys.executable, '-B', '-c', script, str(db)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as writer:
+            try:
+                self.assertEqual(writer.stdout.readline().strip(), 'locked')
+                journal = db.with_name('Favicons-journal')
+                before = db.read_bytes(), journal.read_bytes()
+                self.assertEqual(self.resolve(self.web), '')
+                self.assertEqual((db.read_bytes(), journal.read_bytes()), before)
+
+                def release(_):
+                    writer.communicate(input='\n', timeout=5)
+
+                with patch('app_icons.time.sleep', side_effect=release) as delay:
+                    self.assertTrue(self.resolve(self.web))
+                    delay.assert_called_once_with(0.025)
+            finally:
+                if writer.poll() is None:
+                    writer.kill()
+                    writer.wait(timeout=5)
+
+    def test_wal_falls_back_without_creating_profile_sidecars(self):
+        db = self.favicon_db([(1, 1, png(64, 64), 64, 64)])
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute('PRAGMA journal_mode=wal').fetchone()[0], 'wal')
+        before = {p.name: p.read_bytes() for p in self.profile.iterdir()}
+        self.assertEqual(self.resolve(self.web), '')
+        self.assertEqual({p.name: p.read_bytes() for p in self.profile.iterdir()}, before)
+
+    def test_full_cache_admits_new_favicon_and_prunes_stale_files(self):
+        self.favicon_db([(1, 1, png(64, 64), 64, 64)])
+        folder = self.runtime / 'sklo-web-icons'
+        folder.mkdir(mode=0o700)
+        for i in range(app_icons.MAX_WEB_CACHE):
+            (folder / f'{i:064x}.png').write_bytes(png())
+        (folder / '.icon-interrupted').write_bytes(b'partial')
+        config = {'apps': [self.web], 'dock': {'apps': []}}
+        sources = icon_sources(config, root=self.root, home=self.home, runtime=self.runtime)
+        self.assertEqual(len(sources), 1)
+        self.assertEqual([p.as_uri() for p in folder.iterdir()], list(sources.values()))
+        config['apps'].clear()
+        icon_sources(config, root=self.root, home=self.home, runtime=self.runtime)
+        self.assertEqual(list(folder.iterdir()), [])
 
     def test_cache_refuses_symlink_and_invalid_data(self):
         target=self.base/'other';target.mkdir(mode=0o700)

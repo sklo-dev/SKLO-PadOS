@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from app_icons import valid_icon, resolve_icon, icon_sources
-from test_032_icons import SVG, png
+from icon_fixtures import SVG, png
 
 
 class IconTests(unittest.TestCase):

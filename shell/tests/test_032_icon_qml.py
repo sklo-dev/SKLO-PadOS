@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Real Main.qml offscreen: shared app/Dock icons and fallback, day/night."""
+"""Real Main.qml offscreen: shared app, Dock and switcher icons, day/night."""
 import importlib.util
 import os
 from pathlib import Path
@@ -17,6 +17,7 @@ from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
 from main import HERE, load_config
 from builtin_programs import TILES
+from switcher_policy import switcher_rows
 app = QGuiApplication([])
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)/"local.png"
@@ -63,13 +64,29 @@ with tempfile.TemporaryDirectory() as tmp:
             assert tile.property("builtinIcon")=="prompt"
             assert any(i.property("artwork")=="tile-prompt" and i.isVisible() for i in items(tile) if i.objectName()=="svgAsset")
         frame=view.grabWindow(); assert (frame.width(),frame.height())==(1536,2048)
+        ident = item["app_id"]
+        rows = switcher_rows({"type":"root","nodes":[{"type":"con","id":11,
+            "app_id":ident,"pid":999999}]}, {ident:{**item,"fallback_icon":"sklo-video"}}, Path(tmp))
+        assert len(rows)==1 and rows[0]["fallback_icon"]=="sklo-video", rows
+        root.setProperty("iconSources", {"app:"+ident:source})
+        root.setProperty("switcherModel", {"opened":True,"rows":rows,"busy":False,"error":""})
+        QTest.qWait(80)
+        switcher = named("appSwitcher")[0]
+        icon = next(i for i in items(switcher) if i.objectName()=="systemAppIcon")
+        tile = icon.parentItem()
+        assert icon.isVisible() and tile.property("externalSource")==source
+        root.setProperty("iconSources", {})
+        QTest.qWait(80)
+        assert tile.property("builtinIcon")=="sklo-video" and not icon.isVisible()
+        assert any(i.property("artwork")=="tile-sklo-video" and i.isVisible()
+                   for i in items(tile) if i.objectName()=="svgAsset")
         assert not warnings,warnings
         view.close();root=None;view.deleteLater();QTest.qWait(30)
 '''
 
 @unittest.skipUnless(importlib.util.find_spec('PySide6'),'Потрібний PySide6')
 class IconsQmlTests(unittest.TestCase):
-    def test_menu_dock_shared_local_source_and_fallback(self):
+    def test_menu_dock_switcher_shared_local_source_and_fallback(self):
         result=subprocess.run([sys.executable,'-B','-c',SCRIPT],cwd=SHELL,
             env={**os.environ,'QT_QPA_PLATFORM':'offscreen','QT_QUICK_BACKEND':'software',
                  'QT_SCALE_FACTOR':'1','QML_DISABLE_DISK_CACHE':'1'},
