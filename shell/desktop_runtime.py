@@ -20,6 +20,11 @@ class FileReader(QObject):
         self.sources=Sources(root)
     @Slot()
     def start(self):
+        try:
+            self.gesture_preferences.ensure_directory()
+        except (OSError, ValueError):
+            # The normal read and save paths handle unavailable preferences.
+            pass
         self.watcher=QFileSystemWatcher(self)
         self.watcher.directoryChanged.connect(self.schedule)
         self.watcher.fileChanged.connect(self.schedule)

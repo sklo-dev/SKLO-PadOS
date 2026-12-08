@@ -57,6 +57,8 @@ with tempfile.TemporaryDirectory() as tmp:
     runtime.start()
     try:
         wait(lambda:samples and states and saved and gestures and bus.callback is not None)
+        assert (root/"config").stat().st_mode & 0o777 == 0o700
+        assert not (root/"config/gestures.json").exists()
         assert gestures[-1]==(DEFAULT_GESTURES,"")
         assert bus.attempts==2
         assert samples[-1][0]["volume"]==11 and states[-1]=="on"

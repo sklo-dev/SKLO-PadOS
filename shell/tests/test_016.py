@@ -8,15 +8,26 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from desktop_state import DEFAULT_GESTURES,GesturePreferences
-from test_launcher import Fixture,TERMINAL,workspace_tree,TERM
+from dock_model import RunningOrder
+from test_launcher import Fixture, HOME, TERM, TERMINAL, workspace, workspace_tree
 from launcher import windows
 
 SHELL=Path(__file__).resolve().parents[1]
 
 
 class PolicyTests(unittest.TestCase):
+    def test_existing_preferences_directory_permissions_are_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sklo-shell"
+            path.mkdir()
+            path.chmod(0o755)
+            prefs = GesturePreferences(path / "gestures.json")
+            with self.assertRaises(ValueError):
+                prefs.ensure_directory()
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755)
+
     def test_preferences_0600_atomic_defaults_and_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"sklo-shell/gestures.json"
@@ -58,7 +69,7 @@ class PolicyTests(unittest.TestCase):
         conf=(SHELL/"config/sway.conf").read_text()
         self.assertNotIn("for_window [tiling] fullscreen enable",conf)
         self.assertIn('for_window [app_id="python3"] fullscreen enable',conf)
-        for line in ("default_border none","default_floating_border none","gaps inner 0","workspace_layout tabbed",
+        for line in ("default_border none","default_floating_border none","gaps inner 0","workspace_layout default",
                      'no_focus [window_type="notification"]',
                      'for_window [window_type="notification"] floating enable, fullscreen disable, border none'):
             self.assertIn(line,conf)
@@ -73,7 +84,26 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(f.launcher.focus_existing(TERM))
         f.launcher.show_power_menu(False)
         self.assertFalse(f.launcher.power_menu_active)
-        self.assertEqual(f.calls,[])
+        self.assertEqual([call[-1] for call in f.calls], ["boolean:false"])
+
+    def test_layered_observe_uses_fresh_workspace_after_placing_pending_window(self):
+        late = {"id": 42, "app_id": TERM["app_id"]}
+        f = Fixture([workspace_tree(workspace("дім", *HOME["floating_nodes"], late)),
+                     workspace_tree(TERMINAL)])
+        launcher = f.launcher
+        launcher.layered = True
+        launcher.pending[TERM["app_id"]] = (f.child, 60)
+        launcher.pending_apps[TERM["app_id"]] = TERM
+        launcher.foreground_until[TERM["app_id"]] = 5
+        order = RunningOrder([TERM["app_id"]])
+
+        self.assertEqual(launcher.observe(order), [TERM["app_id"]])
+        self.assertEqual(launcher.active_workspace, TERM["name"])
+        self.assertEqual(len([call for call in f.calls if "-t" in call]), 2)
+
+        f.trees = [workspace_tree(workspace("Порожній", {"focused": True}))]
+        self.assertEqual(launcher.observe(order), [])
+        self.assertEqual(launcher.active_workspace, "дім")
 
 
 SCRIPT=r'''
@@ -83,6 +113,7 @@ from PySide6.QtCore import QUrl,Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
+from shiboken6 import isValid
 from main import HERE,load_config
 from settings_model import SettingsModel
 from desktop_state import DEFAULT_GESTURES
@@ -122,6 +153,10 @@ try:
     assert controller.gestures["swipe4_up"] is True
     click(named(root,"settingToggle-tap2")[0])
     assert controller.gestures["tap2"] is False
+    controller.gesturesSaved(controller.gestures, "помилка")
+    assert controller.gestureError
+    controller.openPage("gestures")
+    assert not controller.gestureError
     root.setProperty("screenName","home")
     check()
     assert create_layers(view,"offscreen") is None
@@ -131,10 +166,10 @@ try:
     # Stub only the compositor adapter. Real QML windows and controller.
     layers=LayerSurfaces(view,component_path=HERE/"qml/Surface.qml",log=logs.append)
     assert layers.enabled,logs
-    status,modal,popup=layers.windows
+    status=layers.windows["status"]
     check()
     assert root.property("layered")
-    assert not status.isVisible() and not modal.isVisible() and not popup.isVisible()
+    assert not status.isVisible() and set(layers.windows)=={"status"}
     assert named(root,"homeClock")
     root.setProperty("homeWorkspace",False)
     check()
@@ -142,33 +177,53 @@ try:
     assert not named(root,"homeClock")
     assert named(status.contentItem(),"statusClock")
     assert status.flags() & Qt.WindowType.WindowDoesNotAcceptFocus
-    assert modal.property("reservedHeight")==-1 and popup.property("reservedHeight")==-1
-    assert popup.flags() & Qt.WindowType.WindowTransparentForInput
+    hides=[]
+    root.hideKeyboardRequested.connect(hides.append)
     root.setProperty("shadeOpen",True)
     check()
+    assert hides==[True]
+    modal=layers.windows["modal"]
+    assert modal.property("reservedHeight")==-1
     assert modal.isVisible() and named(modal.contentItem(),"quickShade")
     assert not named(root,"quickShade")
     controller.desktopSample(dict(volume=11,event=None))
     controller.desktopSample(dict(volume=8,event=None))
+    controller._popup_timer.stop()
     check()
+    popup=layers.windows["volume"]
+    assert popup.property("reservedHeight")==-1
+    assert popup.flags() & Qt.WindowType.WindowTransparentForInput
     assert popup.isVisible() and named(popup.contentItem(),"volumePercent")
     controller.desktopSample(dict(volume=8,event=dict(seq=1,event="open")))
     check()
     assert modal.isVisible() and named(modal.contentItem(),"powerMenu")
     assert not named(modal.contentItem(),"quickShade")
-    assert not popup.isVisible() and not named(root,"powerMenu")
+    assert "volume" not in layers.windows and not isValid(popup) and not named(root,"powerMenu")
     controller.closeMenu()
     check()
     assert named(modal.contentItem(),"quickShade")
+    resumed_popup=layers.windows["volume"]
+    assert resumed_popup is not popup and resumed_popup.isVisible()
+    controller._hide_popup()
     root.setProperty("shadeOpen",False)
     root.setProperty("homeWorkspace",True)
     check()
-    assert not modal.isVisible() and not status.isVisible() and named(root,"homeClock")
+    assert not isValid(modal) and not status.isVisible() and named(root,"homeClock")
+    assert not isValid(resumed_popup) and layers.windows=={"status":status}
+    controller.desktopSample(dict(volume=8,event=dict(seq=2,event="open")))
+    check()
+    reopened=layers.windows["modal"]
+    assert reopened is not modal and named(reopened.contentItem(),"powerMenu")
+    controller.closeMenu()
+    check()
+    assert not isValid(reopened) and layers.windows=={"status":status}
+    layers.close()
     layers.close()
     check()
     assert not root.property("layered")
     root.setProperty("shadeOpen",True)
     check()
+    assert hides==[True,False]
     assert named(root,"quickShade")
     print("PASS gesture switches, fallback, three stubbed surfaces, shared model, no duplicated status")
 finally:
@@ -177,6 +232,48 @@ finally:
 '''
 
 class SurfaceTests(unittest.TestCase):
+    def test_layer_shell_request_requires_flag_and_wayland(self):
+        from layer_surfaces import create_layers
+
+        for env, platform, requested in (
+            ({}, "wayland", False),
+            ({"SKLO_LAYER_SHELL": "0"}, "wayland", False),
+            ({"SKLO_LAYER_SHELL": "true"}, "wayland", False),
+            ({"SKLO_LAYER_SHELL": "1"}, "offscreen", False),
+            ({"SKLO_LAYER_SHELL": "1"}, "wayland", True),
+        ):
+            with (self.subTest(env=env, platform=platform),
+                  patch.dict(os.environ, env, clear=True),
+                  patch("layer_surfaces.has_layer_plugin", return_value=True) as probe):
+                log = Mock()
+                self.assertIsNone(create_layers(None, platform, log=log))
+                self.assertEqual(probe.called, requested)
+                self.assertEqual(log.called, requested)
+
+    def test_layer_plugin_handles_invalid_metadata_and_io_errors(self):
+        from layer_surfaces import has_layer_plugin
+
+        valid = {"MetaData": {"Keys": ["layer-shell"]}}
+        invalid = [None, [], {"MetaData": None}, {"MetaData": []},
+                   {"MetaData": {"Keys": None}}, {"MetaData": {"Keys": "layer-shell"}},
+                   {"MetaData": {"Keys": ["xdg-shell"]}}, OSError()]
+        with (patch("layer_surfaces.QCoreApplication") as app,
+              patch("layer_surfaces.QLibraryInfo") as library,
+              patch("layer_surfaces.Path") as path,
+              patch("layer_surfaces.QPluginLoader") as loader):
+            app.libraryPaths.return_value = ["/plugins", None, 17]
+            library.path.return_value = None
+            glob = (path.return_value / "wayland-shell-integration").glob
+            loader.return_value.metaData.side_effect = invalid + invalid + [valid]
+            glob.return_value = range(len(invalid))
+            self.assertFalse(has_layer_plugin())
+            glob.return_value = range(len(invalid) + 1)
+            self.assertTrue(has_layer_plugin())
+            glob.side_effect = OSError()
+            self.assertFalse(has_layer_plugin())
+            app.libraryPaths.return_value = None
+            self.assertFalse(has_layer_plugin())
+
     def test_real_qml_with_stubbed_layer_role(self):
         result=subprocess.run([sys.executable,"-c",SCRIPT],cwd=SHELL,
           env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software",

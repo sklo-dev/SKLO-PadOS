@@ -40,6 +40,19 @@ class PreferenceTests(unittest.TestCase):
         self.path.unlink()
         os.mkfifo(self.path,0o600)
         self.assertEqual(g.gesture_preferences(self.path),g.GESTURE_DEFAULTS)
+
+    def test_public_directory_and_directory_symlink_use_defaults(self):
+        enabled = dict(g.GESTURE_DEFAULTS, swipe4_up=True)
+        self.replace(enabled)
+        self.directory.chmod(0o755)
+        self.assertEqual(g.gesture_preferences(self.path), g.GESTURE_DEFAULTS)
+
+        self.directory.chmod(0o700)
+        alias = self.directory.with_name("alias")
+        alias.symlink_to(self.directory, target_is_directory=True)
+        self.assertEqual(g.gesture_preferences(alias / self.path.name), g.GESTURE_DEFAULTS)
+        self.assertEqual(g.gesture_preferences(self.path), enabled)
+
     def test_live_reload_default_home_off_and_independent_directions(self):
         f=Fixture()
         f.sway.preferences=lambda:g.gesture_preferences(self.path)

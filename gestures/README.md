@@ -210,15 +210,15 @@ swipe4_up — чотири JSON bool, типово true/true/true/false.
 Жодних нових координат/виводу в журналі, не записуємо цей файл
 зі служби жестів і не змінюємо кореневий --config.
 
-Встановлена служба за tablet-files.txt має ProtectHome=yes,
-тому без винятку користувацький файл недоступний. Пропозиція
-gestures/sklo-gestures-home.conf — не повний unit: ProtectHome=tmpfs
-і BindReadOnlyPaths=/home/andriy/.config/sklo-shell. Потрібна
-наявна тека 0700 andriy до запуску служби; bind саме каталогу,
-не inode gestures.json, інакше atomic replace не буде видимим.
-Відкриваємо лише цю теку на читання в namespace служби, не весь
-домашній каталог. Встановлює керівник після окремого дозволу,
-зберігши інші параметри встановленого юніта (і узгодивши 014б).
+Встановлена служба за tablet-files.txt має ProtectHome=yes.
+Drop-in `gestures/sklo-gestures-home.conf` задає `ProtectHome=tmpfs`
+і `BindReadOnlyPaths=-/home/andriy/.config/sklo-shell`. Монтування
+каталогу в namespace служби дає читання файлів після атомарної
+заміни. Оболонка створює відсутній каталог 0700 під час запуску.
+Префікс `-` дозволяє старт служби, якщо тека ще відсутня. У такому
+разі служба використовує типові значення до наступного запуску,
+коли теку вже можна змонтувати. Drop-in працює разом із
+`sklo-gestures.service.d/pressure.conf` із 014б.
 Потрібно перевірити на планшеті фактичний read-only mount,
 власника/режим, читання в namespace User=andriy та перемикання
 4↑ і решти без restart. У цьому виконанні лише підроблені файли,

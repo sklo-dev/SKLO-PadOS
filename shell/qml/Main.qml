@@ -23,7 +23,7 @@ Item {
         if (presentedScreen === screenName) return
         animateDesktop = (presentedScreen === "home" && screenName === "apps") ||
                          (presentedScreen === "apps" && screenName === "home")
-        if (presentedScreen !== "" && screenName === "home") hideKeyboardRequested()
+        if (presentedScreen !== "" && screenName === "home") hideKeyboardRequested(false)
         presentedScreen = screenName
     }
     property var settingsModel: null
@@ -32,7 +32,7 @@ Item {
     property bool shadeOpen: false
     onShadeOpenChanged: {
         if (settingsModel) settingsModel.quickOpen(shadeOpen)
-        if (shadeOpen) hideKeyboardRequested()
+        if (shadeOpen) hideKeyboardRequested(layered)
     }
     property string settingsPage: "root"
     signal launchRequested(string appId)
@@ -41,7 +41,7 @@ Item {
     signal quitRequested(string appId)
     signal forceRequested(string appId)
     signal pinRequested(string appId)
-    signal hideKeyboardRequested()
+    signal hideKeyboardRequested(bool anyWorkspace)
     property string requesting: ""
     property string requestKind: ""
     property alias dockMenuApp: dock.menuAppId

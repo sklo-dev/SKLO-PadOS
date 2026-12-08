@@ -285,6 +285,10 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     user_dock = UserDock(installed_settings(config)) if can_launch else None
     if can_launch:
         config = user_dock.effective()
+    if os.environ.get("QT_WAYLAND_SHELL_INTEGRATION") == "layer-shell":
+        # Keep Main on the default xdg-shell integration until mixed roles
+        # are verified with the target KDE plugin. See the 016 README.
+        os.environ.pop("QT_WAYLAND_SHELL_INTEGRATION")
     app = QGuiApplication([sys.argv[0]])
     if config["font"].casefold() not in {f.casefold() for f in QFontDatabase.families()}:
         print(f"Помилка: шрифт {config['font']} не знайдено", file=sys.stderr)
@@ -335,10 +339,12 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     root = view.rootObject()
     layers = None
     if can_launch and app.platformName().startswith("wayland"):
-        from layer_surfaces import create_layers
-        layers = create_layers(view, app.platformName(), log=lambda msg: print(msg,file=sys.stderr))
-        if layers is not None:
-            app.aboutToQuit.connect(layers.close)
+        try:
+            from layer_surfaces import create_layers
+            layers = create_layers(view, app.platformName(), log=lambda msg: print(msg, file=sys.stderr))
+        except Exception as error:
+            print(f"Layer-shell: помилка запуску ({type(error).__name__}); звичайна оболонка",
+                  file=sys.stderr)
     poller = SourcePoller(sources, view)
     app.aboutToQuit.connect(poller.stop)
     initial_ready = False
@@ -422,7 +428,15 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             root.hideKeyboardRequested.connect(observer.hide_keyboard)
             observer.home_arrived.connect(root.goHome, Qt.ConnectionType.QueuedConnection)
             if layers is not None:
-                observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace",name=="дім"))
+                observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace", name == "дім"))
+                def layer_mode_changed():
+                    def update_layer_mode():
+                        launcher.layered = False
+                        if launcher.power_menu_active:
+                            launcher.show_power_menu(True)
+                    if not observer.stopped:
+                        executor.submit(update_layer_mode)
+                root.layeredChanged.connect(layer_mode_changed)
             requests.completed = observer.operation_completed.emit
             observer.result.connect(received_windows)
             app.aboutToQuit.connect(observer.stop)
@@ -456,7 +470,9 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         try:
             return app.exec()
         finally:
-            if layers is not None: layers.close()
+            if layers is not None:
+                root.layeredChanged.disconnect(layer_mode_changed)
+                layers.close()
             settings_model.stop()
             if runtime is not None: runtime.stop()
             poller.stop()

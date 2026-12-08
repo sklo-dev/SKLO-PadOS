@@ -3,7 +3,8 @@ import importlib.util
 import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from unittest.mock import Mock
 from types import SimpleNamespace
 from test_launcher import Fixture, tree
 from dock_model import RunningOrder
@@ -11,6 +12,46 @@ from dock_model import RunningOrder
 
 @unittest.skipUnless(importlib.util.find_spec('PySide6'), 'Потрібний PySide6')
 class ObserverTests(unittest.TestCase):
+    def test_workspace_visible_keeps_latest_event_over_pending_snapshot(self):
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtTest import QTest
+        from window_observer import WindowObserver
+
+        app = QCoreApplication.instance() or QCoreApplication([])
+        launcher = Mock(active_workspace="Термінал")
+        initial, stale, event, failed, fresh = (Future() for _ in range(5))
+        executor = Mock()
+        executor.submit.side_effect = [initial, stale, event, failed, fresh]
+        observer = WindowObserver(launcher, executor, SimpleNamespace(launch_future=None),
+                                  RunningOrder(["qterminal"]))
+        visible = []
+        observer.workspace_visible.connect(visible.append)
+        try:
+            observer.collect()
+            initial.set_result((["qterminal"], 2000))
+            QTest.qWait(5)
+            self.assertEqual(visible, ["Термінал"])
+
+            observer.collect()
+            observer.workspace_changed("дім", 1.0)
+            self.assertLess(observer.snapshot_epoch, observer.workspace_epoch)
+            stale.set_result((["qterminal"], 2000))
+            QTest.qWait(5)
+            self.assertEqual(visible, ["Термінал", "дім"])
+
+            observer.collect()
+            failed.set_result((None, 2000))
+            QTest.qWait(5)
+            self.assertEqual(visible, ["Термінал", "дім"])
+
+            observer.collect()
+            self.assertEqual(observer.snapshot_epoch, observer.workspace_epoch)
+            fresh.set_result((["qterminal"], 2000))
+            QTest.qWait(5)
+            self.assertEqual(visible, ["Термінал", "дім", "Термінал"])
+        finally:
+            observer.stop()
+
     def test_ui_hide_queued_behind_launch_keeps_osk_on_application_workspace(self):
         from PySide6.QtCore import QCoreApplication
         from main import LaunchRequests
@@ -40,11 +81,15 @@ class ObserverTests(unittest.TestCase):
             observer.hide_keyboard()
             executor.submit(lambda: None).result(2)
             self.assertEqual([argv[-1] for argv in f.calls if argv[0] == "dbus-send"], ["boolean:true"])
+            observer.hide_keyboard(True)
+            executor.submit(lambda: None).result(2)
+            self.assertEqual([argv[-1] for argv in f.calls if argv[0] == "dbus-send"],
+                             ["boolean:true", "boolean:false"])
             f.trees = [workspace_tree(HOME)]
             observer.hide_keyboard()
             executor.submit(lambda: None).result(2)
             self.assertEqual([argv[-1] for argv in f.calls if argv[0] == "dbus-send"],
-                             ["boolean:true", "boolean:false"])
+                             ["boolean:true", "boolean:false", "boolean:false"])
             self.assertTrue(f.launcher.home_focused)
             observer.stop()
 

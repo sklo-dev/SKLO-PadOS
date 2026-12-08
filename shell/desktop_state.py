@@ -88,6 +88,9 @@ class IconPreferences:
         info=self.path.parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:
             raise ValueError("unsafe directory")
+    def ensure_directory(self):
+        self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.directory()
     def load(self):
         try:
             self.directory()
@@ -99,8 +102,7 @@ class IconPreferences:
     def save(self,obj):
         if type(obj) is not dict or obj.keys()!=self.defaults.keys() or not all(type(v) is bool for v in obj.values()):
             raise ValueError("invalid preferences")
-        self.path.parent.mkdir(parents=True,mode=0o700,exist_ok=True)
-        self.directory()
+        self.ensure_directory()
         try:
             info=self.path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid():

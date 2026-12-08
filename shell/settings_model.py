@@ -401,8 +401,8 @@ class SettingsModel(QObject):
         self._set_dialog({})
         self.power.pending=None
         self._set_error("")
-        if self._desktop_error:
-            self._desktop_error=""
+        if self._desktop_error or self._gesture_error:
+            self._desktop_error = self._gesture_error = ""
             self.desktopChanged.emit()
         self._pending_refresh="open"
         self._debounce.stop()

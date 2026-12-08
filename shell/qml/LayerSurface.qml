@@ -5,6 +5,7 @@ import QtQuick.Window
 import org.kde.layershell as LayerShell
 
 Surface {
+    LayerShell.Window.scope: "sklo-" + kind
     LayerShell.Window.layer: statusSurface ? LayerShell.Window.LayerTop : LayerShell.Window.LayerOverlay
     LayerShell.Window.anchors: statusSurface ?
         LayerShell.Window.AnchorTop | LayerShell.Window.AnchorLeft | LayerShell.Window.AnchorRight :

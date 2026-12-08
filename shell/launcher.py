@@ -388,6 +388,7 @@ class Launcher:
             self.power_menu_active = opened
             if opened:
                 self.foreground_until.clear()
+                self.keyboard(False)
             return
         if opened:
             was_open = self.power_menu_active
