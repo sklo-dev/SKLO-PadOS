@@ -84,7 +84,9 @@ def main(argv=None):
                     continue
                 try:
                     session.connect()
+                    guard.observe_session()
                 except (OSError, ValueError, RecursionError):
+                    guard.disconnected()
                     if not ipc_error:
                         print("sway IPC недоступний; очікуємо сеанс без закриття", flush=True)
                     ipc_error = True

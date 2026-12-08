@@ -107,7 +107,7 @@ def user_preferences(path, cfg, uid=None):
             return default, "missing"
         try:
             info = os.fstat(fd)
-            if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+            if info.st_uid != uid or stat.S_IMODE(info.st_mode) & 0o022:
                 raise ValueError("unsafe directory")
             try:
                 data = read_small(name, 4096, dir_fd=fd, uid=uid, mode=0o600)
@@ -181,19 +181,28 @@ def read_memory(proc="/proc"):
 
 class Pressure:
     def __init__(self):
-        self.active = False
+        self.reset()
+
+    def reset(self):
+        self.mem_swap_active = False
+        self.psi_some_active = False
+        self.psi_full_active = False
+
+    @property
+    def active(self):
+        return any((self.mem_swap_active, self.psi_some_active, self.psi_full_active))
 
     def update(self, memory, cfg, available_mib):
-        if self.active:
-            recovered = ((memory.available_kib >= (available_mib + cfg["recover_margin_mib"]) * 1024
-                          or memory.swap_percent >= cfg["swap_recover_percent"])
-                         and memory.some <= cfg["psi_some_recover"]
-                         and memory.full <= cfg["psi_full_recover"])
-            self.active = not recovered
-        else:
-            self.active = ((memory.available_kib < available_mib * 1024
-                            and memory.swap_percent < cfg["swap_free_percent"])
-                           or memory.some > cfg["psi_some"] or memory.full > cfg["psi_full"])
+        swap_limit = cfg["swap_free_percent"]
+        if self.mem_swap_active:
+            available_mib += cfg["recover_margin_mib"]
+            swap_limit = cfg["swap_recover_percent"]
+        self.mem_swap_active = (memory.available_kib < available_mib * 1024
+                                and memory.swap_percent < swap_limit)
+        some_limit = cfg["psi_some_recover"] if self.psi_some_active else cfg["psi_some"]
+        full_limit = cfg["psi_full_recover"] if self.psi_full_active else cfg["psi_full"]
+        self.psi_some_active = memory.some > some_limit
+        self.psi_full_active = memory.full > full_limit
         return self.active
 
 
@@ -327,11 +336,14 @@ class History:
             if change != "title":
                 self.epoch += 1
         elif kind == "workspace":
-            item = event.get("current")
             if change == "focus":
+                item = event.get("current")
                 if type(item) is not dict or type(item.get("name")) is not str:
                     raise ValueError("workspace event")
                 self.workspaces[item["name"]] = now
+                old = event.get("old")
+                if type(old) is dict and type(old.get("name")) is str:
+                    self.workspaces[old["name"]] = now
             self.epoch += 1
         for mapping in (self.windows, self.workspaces):
             while len(mapping) > MAX_NODES:

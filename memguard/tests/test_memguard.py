@@ -4,6 +4,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import stat
 import subprocess
@@ -30,20 +31,35 @@ def win(id, app="editor", pid=None, **extra):
                 sticky=False, scratchpad_state="none", nodes=[], floating_nodes=[], **extra)
 
 
-def ws(name, windows, visible=False, focused=False):
-    return dict(name=name, visible=visible, focused=focused), dict(
-        type="workspace", name=name, focused=focused, nodes=windows, floating_nodes=[])
+def ws(name, windows, visible=False, focused=False, output="eDP-1"):
+    if focused and windows:
+        windows = [{**windows[0], "focused": True}, *windows[1:]]
+    return dict(name=name, visible=visible, focused=focused, output=output), dict(
+        type="workspace", name=name, focused=focused and not windows,
+        nodes=windows, floating_nodes=[])
 
 
-def scene(*spaces):
-    metadata = workspace_state([a for a, _ in spaces])
-    return Snapshot(metadata, {"type": "root", "nodes": [b for _, b in spaces]})
+def sway_scene(*spaces, scratch=()):
+    metadata = []
+    outputs = {"__i3": [dict(type="workspace", name="__i3_scratch", focused=False,
+                             nodes=[], floating_nodes=list(scratch))]}
+    for data, node in spaces:
+        metadata.append(data)
+        outputs.setdefault(data["output"], []).append(node)
+    tree = dict(type="root", nodes=[dict(type="output", name=name, nodes=nodes)
+                                   for name, nodes in outputs.items()])
+    return metadata, tree
+
+
+def scene(*spaces, scratch=()):
+    metadata, tree = sway_scene(*spaces, scratch=scratch)
+    return Snapshot(workspace_state(metadata), tree)
 
 
 def ordinary(*hidden, current=None, other_visible=()):
     return scene(ws("current", [current or win(1, "chrome-chatgpt")], True, True),
                  ws("hidden", list(hidden)),
-                 ws("other-display", list(other_visible), True),
+                 ws("other-display", list(other_visible), True, output="HDMI-A-1"),
                  ws("дім", [win(99, "python3")]))
 
 
@@ -81,6 +97,8 @@ class ConfigMemoryTests(unittest.TestCase):
         directory.mkdir(mode=0o700)
         directory.chmod(0o700)
         self.assertEqual(user_preferences(path, self.cfg), (default, "missing"))
+        directory.chmod(0o755)
+        self.assertEqual(user_preferences(path, self.cfg), (default, "missing"))
         def replace(data, mode=0o600):
             tmp = directory / ".new"
             tmp.write_text(data)
@@ -98,9 +116,12 @@ class ConfigMemoryTests(unittest.TestCase):
         replace(json.dumps(default), 0o644)
         self.assertEqual(user_preferences(path, self.cfg)[1], "invalid")
         replace(json.dumps(default))
-        directory.chmod(0o755)
-        self.assertEqual(user_preferences(path, self.cfg)[1], "invalid")
+        self.assertEqual(user_preferences(path, self.cfg), (default, "valid"))
+        for mode in (0o775, 0o757):
+            directory.chmod(mode)
+            self.assertEqual(user_preferences(path, self.cfg)[1], "invalid")
         directory.chmod(0o700)
+        self.assertEqual(user_preferences(path, self.cfg, uid=os.getuid()+1)[1], "invalid")
         path.unlink()
         path.symlink_to(self.root / "other")
         self.assertEqual(user_preferences(path, self.cfg)[1], "invalid")
@@ -154,6 +175,20 @@ class ConfigMemoryTests(unittest.TestCase):
         self.assertTrue(p.update(memory(250, 0, 0, 0), c, 260))
         self.assertTrue(p.update(memory(100, 0, 0, 0, total=0), c, 200))
 
+    def test_pressure_triggers_recover_independently(self):
+        p = Pressure()
+        c = self.cfg
+        self.assertFalse(p.update(memory(240, 150, 0, 0), c, 200))
+        self.assertTrue(p.update(memory(240, 150, 22, 0), c, 200))
+        self.assertFalse(p.update(memory(240, 150, 0, 0), c, 200))
+        self.assertTrue(p.update(memory(240, 150, 22, 11), c, 200))
+        self.assertTrue(p.update(memory(240, 150, 10, 6), c, 200))
+        self.assertFalse(p.psi_some_active)
+        self.assertFalse(p.update(memory(240, 150, 11, 5), c, 200))
+        self.assertTrue(p.update(memory(199, 99, 22, 0), c, 200))
+        self.assertTrue(p.update(memory(240, 150, 0, 0), c, 200))
+        self.assertFalse(p.update(memory(240, 200, 0, 0), c, 200))
+
 
 class WindowTests(unittest.TestCase):
     def test_lru_multiple_outputs_sticky_scratch_shell_whitelist(self):
@@ -164,8 +199,10 @@ class WindowTests(unittest.TestCase):
                   win(9, None), win(10, "bad\napp"), win(11, "editor", pid=10005),
                   {**win(15), "fullscreen_mode": 2}]
         s = scene(ws("active", [win(1)], True, True), ws("hidden", hidden),
-                  ws("another visible", [win(12)], True),
-                  ws("дім", [win(13)]), ws("__i3_scratch", [win(14)]))
+                  ws("another visible", [win(12)], True, output="HDMI-A-1"),
+                  ws("дім", [win(13)]), scratch=[win(14)])
+        self.assertNotIn("__i3_scratch", s.workspaces)
+        self.assertEqual(s.windows[14].workspace, "__i3_scratch")
         self.assertEqual([w.id for w in s.windows.values() if s.eligible(w, c)], [3, 2])
         h = History()
         self.assertEqual(h.choose(s, c).id, 2)  # unknown order: numeric ID tie
@@ -180,6 +217,16 @@ class WindowTests(unittest.TestCase):
         h.event("window", {"change": "close", "container": {"id": 2}}, 40)
         self.assertNotIn(2, h.windows)
 
+    def test_workspace_focus_keeps_window_just_left_newer_than_long_hidden(self):
+        h = History()
+        h.event("window", {"change": "focus", "container": {"id": 3}}, 5)
+        h.event("workspace", {"change": "focus", "old": {"name": "just-left"},
+                              "current": {"name": "active"}}, 10)
+        snapshot = scene(ws("active", [win(1)], True, True),
+                         ws("just-left", [win(2)]), ws("long-hidden", [win(3)]))
+        self.assertEqual(h.last_used(snapshot.windows[2]), 10)
+        self.assertEqual(h.choose(snapshot, validate_config({})).id, 3)
+
     def test_invalid_visibility_tree_focus_and_duplicate_ids_rejected(self):
         for state in ([], [{"name": "x", "visible": True, "focused": False}],
                       [{"name": "x", "visible": False, "focused": True}],
@@ -190,10 +237,9 @@ class WindowTests(unittest.TestCase):
         a, t = ws("a", [win(1)], True, True)
         b, u = ws("b", [win(2)])
         meta = workspace_state([a,b])
-        for bad in ({"type": "root", "nodes": [t]},
-                    {"type": "root", "nodes": [t,{**u,"focused":True}]},
-                    {"type": "root", "nodes": [t,{**u,"nodes":[win(1)]}]},
-                    {"type": "root", "nodes": [t,{**u,"nodes":None}]}):
+        for nodes in ([t], [t, {**u, "focused": True}], [t, {**u, "nodes": [win(1)]}],
+                      [t, {**u, "nodes": None}]):
+            bad = {"type": "root", "nodes": [{"type": "output", "nodes": nodes}]}
             with self.assertRaises(ValueError):
                 Snapshot(meta, bad)
 
@@ -202,7 +248,7 @@ class WindowTests(unittest.TestCase):
         b, u = ws("b", [])
         u["floating_nodes"] = [{"type":"floating_con","sticky":True,"nodes":[win(2)]},
                                 {"type":"floating_con","nodes":[win(3)]}]
-        s = Snapshot(workspace_state([a,b]), {"type":"root","nodes":[t,u]})
+        s = scene((a, t), (b, u))
         self.assertFalse(s.eligible(s.windows[2], validate_config({})))
         self.assertTrue(s.eligible(s.windows[3], validate_config({})))
 
@@ -462,8 +508,63 @@ class GuardTests(unittest.TestCase):
         for value in ("User=andriy","After=sklo-shell.service","PartOf=sklo-shell.service",
                       "WantedBy=sklo-shell.service","OOMScoreAdjust=-500",
                       "RestrictAddressFamilies=AF_UNIX","ProtectHome=tmpfs",
-                      "BindReadOnlyPaths=/home/andriy/.config/sklo-shell"):
+                      "RestartPreventExitStatus=2",
+                      "BindReadOnlyPaths=-/home/andriy/.config/sklo-shell"):
             self.assertIn(value,unit)
+
+
+class MainTests(unittest.TestCase):
+    def test_main_seeds_history_on_connect_and_reconnect_in_normal_memory(self):
+        main = runpy.run_path(str(ROOT / "sklo-memguard"))["main"]
+        first = ordinary(win(2))
+        second = scene(ws("new", [win(10)], True, True), ws("hidden", [win(11)]))
+        connections = []
+        handlers = {}
+        now = 100
+
+        class ReconnectingSession:
+            events = None
+
+            def connect(self):
+                connections.append(History())
+                self.events = object()
+
+            def snapshot(self, history):
+                connections[-1] = history
+                return first if len(connections) == 1 else second
+
+            def pump(self, history, timeout):
+                if len(connections) == 1 and sampled:
+                    raise OSError("old subscription disconnected")
+                if len(connections) == 2 and len(sampled) == 2:
+                    handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+            def close(self):
+                self.events = None
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        sampled = []
+
+        def sample():
+            sampled.append(dict(connections[-1].windows))
+            return memory(800, 900, 0, 0)
+
+        session = ReconnectingSession()
+        with patch.dict(main.__globals__, {"Session": lambda *_: session, "read_memory": sample,
+                                          "Guard": lambda *args, **kwargs: Guard(
+                                              *args, clock=lambda: now, **kwargs),
+                                          "user_preferences": lambda *_: ({"enabled": True,
+                                              "available_mib": 200}, "valid")}), \
+             patch("time.monotonic", side_effect=lambda: now), patch("time.sleep", side_effect=sleep), \
+             patch("signal.signal", side_effect=handlers.__setitem__), \
+             patch("os.getuid", return_value=1000), patch("builtins.print"):
+            self.assertEqual(main(["--config", str(ROOT / "memguard.example.json"), "--dry-run"]), 0)
+        self.assertEqual(sampled, [{1: 100}, {10: 103}])
+        self.assertIsNot(connections[0], connections[1])
+        self.assertIsNone(session.events)
 
 
 class NotificationTests(unittest.TestCase):
@@ -471,19 +572,19 @@ class NotificationTests(unittest.TestCase):
         from guard import notify
         with tempfile.TemporaryDirectory() as tmp, \
              patch("guard.os.access",return_value=False), \
-             patch("subprocess.run") as run:
+             patch("guard.os.posix_spawn") as run:
             notify("editor","message",tmp)
             run.assert_not_called()
         with tempfile.TemporaryDirectory() as tmp, \
              patch("guard.os.access",return_value=True), \
              patch.dict(os.environ,{"DBUS_SESSION_BUS_ADDRESS":"tcp:host=invalid"},clear=True), \
-             patch("subprocess.run") as run:
+             patch("guard.os.posix_spawn") as run:
             notify("editor","message",tmp)
             run.assert_not_called()
         with tempfile.TemporaryDirectory() as tmp, \
              patch("guard.os.access",return_value=True), \
              patch.dict(os.environ,{},clear=True), \
-             patch("subprocess.run") as run:
+             patch("guard.os.posix_spawn") as run:
             notify("editor","message",tmp)
             run.assert_not_called()
 
@@ -492,14 +593,22 @@ class NotificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
              patch("guard.os.access",return_value=True), \
              patch.dict(os.environ,{"DBUS_SESSION_BUS_ADDRESS":"unix:path=/fixture/bus"},clear=True), \
-             patch("subprocess.run",side_effect=subprocess.TimeoutExpired("notify-send",1)) as run:
+             patch("guard.os.posix_spawn", return_value=123) as spawn, \
+             patch("guard.os.waitpid", side_effect=[(0, 0), (123, 0)]) as wait, \
+             patch("guard.time.monotonic", side_effect=[100, 101]), \
+             patch("guard.os.kill") as kill:
             notify("editor","message",tmp)
-            args,kwargs=run.call_args
-            self.assertEqual(args[0],["/usr/bin/notify-send","--app-name=SKLO Memguard",
+            args, kwargs = spawn.call_args
+            self.assertEqual(args[0], "/usr/bin/notify-send")
+            self.assertEqual(args[1],["/usr/bin/notify-send","--app-name=SKLO Memguard",
                 "--expire-time=3000","--","Сторож пам'яті","editor: message"])
-            self.assertEqual(kwargs["timeout"],1)
-            self.assertEqual(kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"],"unix:path=/fixture/bus")
-            self.assertFalse(kwargs.get("shell",False))
+            self.assertEqual(args[2]["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/fixture/bus")
+            self.assertEqual(kwargs["file_actions"], [
+                (os.POSIX_SPAWN_OPEN, fd, os.devnull, flags, 0)
+                for fd, flags in ((0, os.O_RDONLY), (1, os.O_WRONLY), (2, os.O_WRONLY))])
+            self.assertEqual([call.args for call in wait.call_args_list],
+                             [(123, os.WNOHANG), (123, 0)])
+            kill.assert_called_once_with(123, signal.SIGKILL)
 
 
 class ProcessTests(unittest.TestCase):

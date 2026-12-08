@@ -2,9 +2,12 @@
 """One serialized low-memory policy loop, no dependency on the shell."""
 import os
 import signal
+import stat
 import time
 
 from policy import History, Pressure, read_small, PROTECTED
+
+NOTIFY_PROGRAM = "/usr/bin/notify-send"
 
 
 def browser_name(value):
@@ -82,9 +85,7 @@ class ProcessSignals:
 
 def notify(label, message, runtime):
     """Best effort. Do not autolaunch a bus or an absent notification server."""
-    import stat
-    program = "/usr/bin/notify-send"
-    if not os.access(program,os.X_OK):
+    if not os.access(NOTIFY_PROGRAM, os.X_OK):
         return
     address = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
     if not address:
@@ -98,14 +99,25 @@ def notify(label, message, runtime):
     # No D-Bus TCP addresses, autolaunch or arbitrary inherited remote buses.
     if not (address.startswith("unix:path=") or address.startswith("unix:abstract=")) or ";" in address:
         return
-    import subprocess
+    argv = [NOTIFY_PROGRAM, "--app-name=SKLO Memguard", "--expire-time=3000",
+            "--", "Сторож пам'яті", f"{label}: {message}"]
+    env = {**os.environ, "DBUS_SESSION_BUS_ADDRESS": address}
+    file_actions = [(os.POSIX_SPAWN_OPEN, fd, os.devnull, flags, 0)
+                    for fd, flags in ((0, os.O_RDONLY), (1, os.O_WRONLY), (2, os.O_WRONLY))]
     try:
-        subprocess.run([program, "--app-name=SKLO Memguard", "--expire-time=3000",
-                        "--", "Сторож пам'яті", f"{label}: {message}"],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=1,
-                       env={**os.environ, "DBUS_SESSION_BUS_ADDRESS": address}, check=False)
-    except (OSError, ValueError, subprocess.SubprocessError):
+        pid = os.posix_spawn(NOTIFY_PROGRAM, argv, env, file_actions=file_actions)
+        deadline = time.monotonic() + 1
+        while os.waitpid(pid, os.WNOHANG)[0] == 0:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(pid, 0)
+                return
+            time.sleep(min(.05, left))
+    except (OSError, ValueError):
         pass
 
 
@@ -129,6 +141,11 @@ class Guard:
             self.signals.release(self.pending["token"])
             self.pending = None
 
+    def observe_session(self):
+        snapshot = self.session.snapshot(self.history)
+        if snapshot is not None:
+            self.history.observe(snapshot, self.clock())
+
     def disconnected(self):
         self.cancel()
         self.history = History()
@@ -146,7 +163,7 @@ class Guard:
         self.last_pref_state = state
         if not prefs["enabled"]:
             self.cancel()
-            self.pressure.active = False
+            self.pressure.reset()
             self.tried.clear()
             return None
         try:
@@ -156,7 +173,7 @@ class Guard:
                 self.log("Показники пам'яті недоступні; автоматичне закриття призупинено")
             self.last_sample_error = True
             self.cancel()
-            self.pressure.active = False
+            self.pressure.reset()
             return None
         self.last_sample_error = False
         if not self.pressure.update(memory, self.cfg, prefs["available_mib"]):

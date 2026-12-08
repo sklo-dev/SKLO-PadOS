@@ -9,7 +9,7 @@ import threading
 import time
 import unittest
 
-from test_memguard import ordinary, ws, win, History, validate_config
+from test_memguard import ordinary, sway_scene, ws, win, History, validate_config
 from ipc import (Session, HEADER, MAX_REPLY, GET_TREE, GET_WORKSPACES, SUBSCRIBE,
                  RUN_COMMAND, WINDOW_EVENT, WORKSPACE_EVENT, discover_socket)
 
@@ -41,10 +41,10 @@ def reply(sock, kind, value, fragment=False):
 
 
 class Server:
-    def __init__(self, test, script):
+    def __init__(self, test, script, path=None):
         self.test = test
-        self.temp = tempfile.TemporaryDirectory()
-        self.path = Path(self.temp.name) / "sway-ipc.fixture.sock"
+        self.temp = tempfile.TemporaryDirectory() if path is None else None
+        self.path = path if path is not None else Path(self.temp.name) / "sway-ipc.fixture.sock"
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(str(self.path))
         self.listener.listen(4)
@@ -65,9 +65,17 @@ class Server:
         test.addCleanup(self.close)
 
     def accept(self):
-        conn, _ = self.listener.accept()
-        conn.settimeout(4)
-        return conn
+        while True:
+            conn, _ = self.listener.accept()
+            conn.settimeout(4)
+            try:
+                # Socket discovery probes connect and close without sending IPC.
+                if conn.recv(1, socket.MSG_PEEK):
+                    return conn
+            except OSError:
+                conn.close()
+                raise
+            conn.close()
 
     def subscription(self):
         conn = self.accept()
@@ -83,19 +91,18 @@ class Server:
     def close(self):
         self.listener.close()
         self.thread.join(5)
-        self.temp.cleanup()
+        if self.temp is not None:
+            self.temp.cleanup()
         self.test.assertFalse(self.thread.is_alive(),"IPC fixture did not finish")
         if self.error:
             raise self.error
 
 
 def fixture():
-    spaces = [ws("поточна", [win(1,"chrome-chatgpt")], True, True),
-              ws("фон", [win(2,"chrome-claude.ai__-Default")]),
-              ws("інший дисплей", [win(3)], True)]
-    metadata = [a for a,_ in spaces]
-    tree = {"type":"root","nodes":[b for _,b in spaces]}
-    return metadata, tree
+    return sway_scene(ws("поточна", [win(1, "chrome-chatgpt")], True, True),
+                      ws("фон", [win(2, "chrome-claude.ai__-Default")]),
+                      ws("інший дисплей", [win(3)], True, output="HDMI-A-1"),
+                      scratch=[win(4)])
 
 
 class IpcTests(unittest.TestCase):
@@ -216,28 +223,33 @@ class IpcTests(unittest.TestCase):
         finally:
             release.set()
 
-    def test_subscription_disconnect_and_reconnect(self):
-        first_closed=threading.Event()
-        release=threading.Event()
-        def script(server):
+    def test_subscription_reconnects_to_new_path_with_stale_socket_present(self):
+        release = threading.Event()
+
+        def first(server):
             with server.subscription() as events:
-                reply(events,WINDOW_EVENT,{"change":"focus","container":{"id":2}})
-            first_closed.set()
+                reply(events, WINDOW_EVENT, {"change": "focus", "container": {"id": 2}})
+            server.listener.close()
+
+        def second(server):
             with server.subscription() as events:
-                reply(events,WINDOW_EVENT,{"change":"focus","container":{"id":3}})
+                reply(events, WINDOW_EVENT, {"change": "focus", "container": {"id": 3}})
                 release.wait(3)
-        server=Server(self,script)
-        s=self.make_session(server)
-        self.assertTrue(first_closed.wait(2))
-        h=History()
+
+        server = Server(self, first)
+        s = self.make_session(server)
+        self.assertTrue(server.finished.wait(2))
+        self.assertTrue(server.path.is_socket())
+        with self.assertRaises(OSError):
+            s.pump(History(), 1)
+
+        replacement = Server(self, second, server.path.with_name("sway-ipc.new.sock"))
         try:
-            with self.assertRaises(OSError):
-                s.pump(h,1)
-            s.close()
             s.connect()
-            h=History()
-            s.pump(h,1)
-            self.assertEqual(set(h.windows),{3})
+            self.assertEqual(s.path, str(replacement.path))
+            h = History()
+            s.pump(h, 1)
+            self.assertEqual(set(h.windows), {3})
         finally:
             release.set()
 
@@ -253,9 +265,12 @@ class IpcTests(unittest.TestCase):
             with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as first, \
                  socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as second:
                 first.bind(str(a))
+                first.listen(4)
                 path,identity=discover_socket(directory)
                 self.assertEqual(path,str(a))
                 second.bind(str(b))
+                self.assertEqual(discover_socket(directory), (str(a), identity))
+                second.listen(4)
                 with self.assertRaises(OSError):
                     discover_socket(directory)
                 self.assertEqual(discover_socket(directory,str(a)),(str(a),identity))

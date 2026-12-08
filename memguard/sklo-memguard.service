@@ -12,6 +12,7 @@ Environment=XDG_RUNTIME_DIR=/run/sklo-shell
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/bin/python3 -BS /opt/sklo-memguard/sklo-memguard --config /etc/sklo/memguard.json
 Restart=on-failure
+RestartPreventExitStatus=2
 RestartSec=3s
 TimeoutStopSec=15s
 OOMScoreAdjust=-500
@@ -19,7 +20,7 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=tmpfs
-BindReadOnlyPaths=/home/andriy/.config/sklo-shell
+BindReadOnlyPaths=-/home/andriy/.config/sklo-shell
 PrivateTmp=yes
 RestrictAddressFamilies=AF_UNIX
 UMask=0077

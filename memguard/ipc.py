@@ -28,20 +28,35 @@ def discover_socket(runtime, explicit=None):
     if explicit:
         path = os.fspath(explicit)
         return path, socket_identity(path)
-    paths = []
+    candidates = []
     with os.scandir(runtime) as entries:
         for entry in entries:
             if not (entry.name.startswith("sway-ipc.") and entry.name.endswith(".sock")):
                 continue
             try:
-                paths.append((entry.path, socket_identity(entry.path)))
+                candidates.append((entry.path, socket_identity(entry.path)))
             except OSError:
                 continue
-            if len(paths) > 1:
-                break
-    if len(paths) != 1:
-        raise OSError("ambiguous or missing sway socket")
-    return paths[0]
+    if len(candidates) == 1:
+        return candidates[0]
+
+    deadline = time.monotonic() + TIMEOUT
+    live = None
+    for path, identity in candidates:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            remaining(probe, deadline)
+            try:
+                probe.connect(path)
+            except (ConnectionRefusedError, FileNotFoundError):
+                continue
+        if socket_identity(path) != identity:
+            raise OSError("session changed during discovery")
+        if live is not None:
+            raise OSError("ambiguous sway socket")
+        live = path, identity
+    if live is None:
+        raise OSError("missing live sway socket")
+    return live
 
 
 def remaining(sock, deadline):

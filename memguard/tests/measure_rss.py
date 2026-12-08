@@ -52,7 +52,16 @@ def main():
             t.chmod(0o600);os.replace(t,user)
         settings(False)
         config=base/"config.json"
-        config.write_text('{"interval_s":1,"notify":false}')
+        config.write_text('{"interval_s":1,"notify":true}')
+        notifier = base / "notify-fixture"
+        invoked = base / "notify-invoked"
+        reaped = base / "notify-reaped"
+        notifier.write_text(f"#!{sys.executable}\n"
+                            "import sys\n"
+                            "assert sys.argv[1:4] == ['--app-name=SKLO Memguard', "
+                            "'--expire-time=3000', '--']\n"
+                            f"open({str(invoked)!r}, 'w').close()\n")
+        notifier.chmod(0o700)
         metadata=[];spaces=[]
         apps=["python3","chrome-chatgpt","chrome-claude.ai__-Default","chrome-gemini",
               "qterminal","pcmanfm-qt","org.kde.kate"]
@@ -65,11 +74,16 @@ def main():
                      pid=24000 if app.startswith("chrome") else 25000+index,
                      name="synthetic",focused=visible,sticky=False,scratchpad_state="none",
                      nodes=[],floating_nodes=[])],floating_nodes=[]))
-        tree={"type":"root","nodes":spaces}
+        tree = {"type": "root", "nodes": [
+            {"type": "output", "name": "__i3", "nodes": [
+                {"type": "workspace", "name": "__i3_scratch", "nodes": []}]},
+            {"type": "output", "name": "eDP-1", "nodes": spaces},
+        ]}
         path=runtime/"sway-ipc.fixture.sock"
         listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
         listener.bind(str(path));listener.listen(4);listener.settimeout(.2)
-        stop=threading.Event();subscribed=threading.Event();sampled=threading.Event()
+        stop = threading.Event()
+        seeded = threading.Event()
         requests=[];errors=[]
 
         def serve():
@@ -89,43 +103,57 @@ def main():
                             value={"success":True}
                         elif kind==1:value=metadata
                         elif kind==4:value=tree
-                        else:raise AssertionError("dry-run attempted a command")
+                        elif kind == 0:
+                            assert payload == "[con_id=102] kill"
+                            value = [{"success": True}]
+                        else:
+                            raise AssertionError(f"unexpected IPC request {kind}")
                         data=json.dumps(value,ensure_ascii=False).encode()
                         conn.sendall(HEADER.pack(b"i3-ipc",len(data),kind)+data)
                         if kind==2:
-                            events=conn;conn=None;subscribed.set()
-                        if sum(k==1 for k,_ in requests)>=4:sampled.set()
+                            events = conn
+                            conn = None
+                        if len(requests) == 4:
+                            seeded.set()
                     finally:
                         if conn:conn.close()
             except Exception as exc:errors.append(str(exc))
             finally:
                 if events:events.close()
         thread=threading.Thread(target=serve,daemon=True);thread.start()
-        # The real CLI and production Session/Guard; only /proc source is
-        # injected in the child. Compile the exact trusted local script,
-        # without importing runpy/pathlib in the measured process.
+        # Use the real CLI and spawn/wait path with fake /proc and an executable
+        # fixture. The wrapper marks the point at which notify has returned.
         code=("import sys; sys.path.insert(0,sys.argv[1]); import policy; "
               "original=policy.read_memory; root=sys.argv[2]; "
               "policy.read_memory=lambda: original(root); "
-              "sys.argv=sys.argv[3:]; "
+              "import guard; guard.NOTIFY_PROGRAM=sys.argv[3]; "
+              "notify, reaped = guard.notify, sys.argv[4]\n"
+              "def mark_notification(*args):\n"
+              "    notify(*args)\n"
+              "    open(reaped, 'w').close()\n"
+              "guard.notify = mark_notification\n"
+              "sys.argv=sys.argv[5:]; "
               "exec(compile(open(sys.argv[0],encoding='utf-8').read(),sys.argv[0],'exec'),"
               "{'__name__':'__main__','__file__':sys.argv[0]})")
         env={**os.environ,"HOME":str(base/"home"),"XDG_RUNTIME_DIR":str(runtime),
-             "PYTHONDONTWRITEBYTECODE":"1"}
+             "PYTHONDONTWRITEBYTECODE":"1",
+             "DBUS_SESSION_BUS_ADDRESS":f"unix:path={runtime / 'bus'}"}
         env.pop("SWAYSOCK",None)
         child=subprocess.Popen([sys.executable,"-BS","-c",code,str(ROOT),str(proc),
-            str(ROOT/"sklo-memguard"),"--config",str(config),"--dry-run"],
+            str(notifier),str(reaped),str(ROOT/"sklo-memguard"),"--config",str(config)],
             env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:
-            assert subscribed.wait(5),"subscription"
+            assert seeded.wait(5),"initial snapshot"
             time.sleep(.25)
             idle=measure(child.pid)
             settings(True)
-            assert sampled.wait(5),"pressure snapshot"
-            time.sleep(.25)
-            pressure=[measure(child.pid) for _ in range(3)]
+            deadline = time.monotonic() + 5
+            while not reaped.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(.05)
+            assert reaped.exists() and invoked.exists(), "first notification did not run"
+            after_notify = measure(child.pid)
             time.sleep(1.1)
-            pressure.append(measure(child.pid))
+            later = measure(child.pid)
         finally:
             # Only terminate this own test child, never a program in sway.
             if child.poll() is None:child.terminate()
@@ -133,10 +161,11 @@ def main():
             stop.set();thread.join(3);listener.close()
         assert child.returncode==0,(child.returncode,error)
         assert not errors,errors
-        assert "dry-run: закрив би фонове вікно" in output,output
-        assert not any(k==0 for k,_ in requests)
-        print("Python",sys.version.split()[0],"idle",idle,"pressure",pressure)
-        print("IPC requests",len(requests),"RUN_COMMAND=0")
+        assert "Запит м'якого закриття фонового вікна" in output, output
+        assert sum(kind == 0 for kind, _ in requests) == 1
+        print("Python", sys.version.split()[0], "idle", idle,
+              "after first notification", after_notify, "later", later, "(KiB)")
+        print("Fixture IPC requests", len(requests), "RUN_COMMAND=1; notify=true")
         print(output.strip())
         return 0
 
