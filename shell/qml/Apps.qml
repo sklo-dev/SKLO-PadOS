@@ -26,17 +26,12 @@ Item {
         ]).concat(panel.programTiles)
     readonly property real cellWidth: (width-2*theme.screenMargin)/5
     Rectangle {
-        x: 0; y: panel.theme.statusHeight; width: 768; height: 864
-        visible: panel.opened
-        color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity
-    }
-    Rectangle {
         id: searchField
         objectName: "searchField"
         x: panel.theme.screenMargin; y: 56; width: panel.width-2*x; height: 36
         opacity: panel.opened ? 1 : 0
         visible: opacity > 0
-        // Keep the large scrim and SVG tile grid out of the animated region.
+        // Only the search field fades. The tile grid appears immediately.
         Behavior on opacity {
             enabled: panel.animate
             NumberAnimation { duration: 100; easing.type: Easing.OutQuad }

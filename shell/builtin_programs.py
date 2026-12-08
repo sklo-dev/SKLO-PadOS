@@ -4,9 +4,11 @@ from contextlib import contextmanager
 from datetime import datetime, date, time as wall_time, timedelta, timezone
 from decimal import Decimal, DecimalException, Subnormal, localcontext
 import errno
+import grp
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import stat
 import time
@@ -38,10 +40,20 @@ class UnsafeLink(ProgramError):
     pass
 
 
+def is_private_group(uid, gid):
+    try:
+        return gid == pwd.getpwuid(uid).pw_gid and not grp.getgrgid(gid).gr_mem
+    except (KeyError, OSError):
+        return False
+
+
 def check_dir(fd, private=False):
     s = os.fstat(fd)
     mode = stat.S_IMODE(s.st_mode)
-    if s.st_uid != os.getuid() or mode & 0o022 or (private and mode != 0o700):
+    uid = os.getuid()
+    if s.st_uid != uid or mode & stat.S_IWOTH or (private and mode != 0o700):
+        raise ProgramError("Небезпечні права теки")
+    if mode & stat.S_IWGRP and not is_private_group(uid, s.st_gid):
         raise ProgramError("Небезпечні права теки")
 
 

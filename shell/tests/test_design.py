@@ -344,11 +344,10 @@ class DesignTests(unittest.TestCase):
         self.assertIn("metric: panel.theme.typeScale.caption1",apps)
         self.assertIn("iconCornerFraction: 0.224",qml("Theme"))
 
-    def test_overlay_and_toggle(self):
-        self.assertIn('x: 0; y: panel.theme.statusHeight; width: 768; height: 864',qml("Apps"))
-        self.assertIn('color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity',qml("Apps"))
-        self.assertEqual(palette("night")["overlay"],"#0B1722")
-        self.assertIn("overlayOpacity: .78 * (1-blend) + .68 * blend",qml("Theme"))
+    def test_shared_background_and_toggle(self):
+        self.assertEqual(qml("Main").count("Background {"),1)
+        self.assertNotIn('colorFor("overlay")',qml("Apps"))
+        self.assertNotIn("overlayOpacity",qml("Theme"))
         self.assertIn("width: 83.2; height: 89.6",qml("Dock"))
         self.assertIn('root.screenName === "home" ? "apps" : "home"',qml("Main"))
 

@@ -92,6 +92,8 @@ print(f"100% ink: {left}..{right}; gap to frame: {left-frame_right:.2f}pt")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_both_screens_and_tones_render_without_qml_warnings(self):
+        from PySide6.QtGui import QImage
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             battery = root / "sys/class/power_supply/tablet"
@@ -99,7 +101,8 @@ print(f"100% ink: {left}..{right}; gap to frame: {left-frame_right:.2f}pt")
             for name, value in (("type", "Battery"), ("scope", "System"),
                                 ("capacity", "100"), ("status", "Charging")):
                 (battery / name).write_text(value)
-            for screen, tone in (("home", "day"), ("apps", "night"), ("settings", "night")):
+            for screen, tone in (("home", "day"), ("apps", "day"),
+                                 ("home", "night"), ("apps", "night"), ("settings", "night")):
                 with self.subTest(screen=screen, tone=tone):
                     png = root / f"{screen}-{tone}.png"
                     result = subprocess.run(
@@ -114,6 +117,15 @@ print(f"100% ink: {left}..{right}; gap to frame: {left-frame_right:.2f}pt")
                     data = png.read_bytes()
                     self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
                     self.assertEqual(struct.unpack(">II", data[16:24]), (1536, 2048))
+            for tone in ("day", "night"):
+                with self.subTest(wallpaper=tone):
+                    home = QImage(str(root / f"home-{tone}.png"))
+                    apps = QImage(str(root / f"apps-{tone}.png"))
+                    self.assertFalse(home.isNull() or apps.isNull())
+                    # The margin is clear from below the status bar through the
+                    # former overlay edge above the Dock at y=1788.
+                    margin = (8, 64, 32, 1730)
+                    self.assertTrue(home.copy(*margin) == apps.copy(*margin))
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ from pathlib import Path
 import stat
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -126,6 +127,21 @@ class NotesTests(TempHome):
         self.path.chmod(0o755)
         with self.assertRaises(ProgramError):
             self.notes.load(ident)
+
+    def test_notes_under_group_writable_documents_with_private_group(self):
+        documents = self.path.parent
+        documents.mkdir()
+        documents.chmod(0o775)
+        gid = documents.stat().st_gid
+        with (patch("builtin_programs.pwd.getpwuid", return_value=SimpleNamespace(pw_gid=gid)),
+              patch("builtin_programs.grp.getgrgid", return_value=SimpleNamespace(gr_mem=[]))):
+            ident = self.notes.create()
+            self.notes.save(ident, "Текст")
+            self.assertEqual(self.notes.load(ident), "Текст")
+            self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o700)
+            self.path.chmod(0o775)
+            with self.assertRaises(ProgramError):
+                self.notes.trash(ident)
 
     def test_trash_preserves_contents_and_permissions(self):
         ident = self.notes.create()
@@ -312,6 +328,44 @@ class AlarmTests(TempHome):
             with self.assertRaises((ProgramError, ValueError)):
                 self.store.save(bad)
         self.assertEqual(self.store.load(), [row])
+
+    def test_alarm_config_accepts_only_private_primary_group_writes(self):
+        config = self.path.parent.parent
+        config.mkdir()
+        config.chmod(0o775)
+        gid = config.stat().st_gid
+        with (patch("builtin_programs.pwd.getpwuid", return_value=SimpleNamespace(pw_gid=gid)) as user,
+              patch("builtin_programs.grp.getgrgid", return_value=SimpleNamespace(gr_mem=[])) as group):
+            self.store.save([alarm()])
+            self.assertEqual(self.store.load(), [alarm()])
+            self.assertEqual(stat.S_IMODE(self.path.parent.stat().st_mode), 0o700)
+            user.assert_called_with(os.getuid())
+            group.assert_called_with(gid)
+
+            group.return_value = SimpleNamespace(gr_mem=["another-user"])
+            with self.assertRaises(ProgramError):
+                self.store.load()
+            group.return_value = SimpleNamespace(gr_mem=[])
+            user.return_value = SimpleNamespace(pw_gid=gid + 1)
+            with self.assertRaises(ProgramError):
+                self.store.load()
+            user.return_value = SimpleNamespace(pw_gid=gid)
+            group.side_effect = KeyError(gid)
+            with self.assertRaises(ProgramError):
+                self.store.load()
+            group.side_effect = None
+            user.side_effect = OSError("identity unavailable")
+            with self.assertRaises(ProgramError):
+                self.store.load()
+            user.side_effect = None
+
+            config.chmod(0o777)
+            with self.assertRaises(ProgramError):
+                self.store.load()
+            config.chmod(0o775)
+            self.path.parent.chmod(0o775)
+            with self.assertRaises(ProgramError):
+                self.store.load()
 
     def test_store_rejects_symlink_and_does_not_replace(self):
         self.store.save([])
