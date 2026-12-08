@@ -37,6 +37,10 @@ class ConfigError(ValueError):
     pass
 
 
+class RecognitionError(Exception):
+    """Failure within frame recognition or candidate handling."""
+
+
 def log(message):
     print(message, file=sys.stderr, flush=True)
 
@@ -241,7 +245,6 @@ class Recognizer:
         self.first_lift = None
         self.lift_points = {}
         self.peak = 0
-        self.invalid = False
         self.last = None
 
     def reject(self, reason):
@@ -252,13 +255,16 @@ class Recognizer:
         dx, dy = delta(a, b)
         return math.hypot(dx*self.t["width_mm"], dy*self.t["height_mm"])
 
+    def discard(self, active):
+        self.reset(blocked=bool(active))
+        self.reject("неоднозначна кількість або послідовність контактів")
+
     def frame(self, now, active, ended, bad=False):
         """active/ended: (slot, tracking id) -> normalized (x,y)."""
         if self.last is not None and now < self.last:
             self.reset(blocked=bool(active))
             self.reject("час подій змінився")
             return None
-        self.last = now
         if self.blocked:
             if not active:
                 self.reset()
@@ -267,24 +273,23 @@ class Recognizer:
             if not active:
                 return None
             self.first = now
-        if bad or len({key[1] for key in active}) != len(active):
-            self.invalid = True
+        self.last = now
         current = set(active)
+        if bad or len({key[1] for key in current}) != len(current):
+            return self.discard(current)
         new, lifted = current - self.previous, self.previous - current
-        if (new and lifted) or (new and self.first_lift is not None):
-            self.invalid = True
-        # Only the initial touchdown of a contact may create its identity.
+        # Reject changes to an already frozen set before creating contacts.
+        if new and (lifted or self.first_lift is not None or new & self.contacts.keys()):
+            return self.discard(current)
+        if len(self.contacts) + len(new) > 4:
+            return self.discard(current)
         for key in new:
-            if key in self.contacts:
-                self.invalid = True
-            else:
-                self.contacts[key] = Contact(now, active[key], active[key])
+            self.contacts[key] = Contact(now, active[key], active[key])
         # Include final positions from the frame that lifts a finger.
         for key, p in (active | ended).items():
             c = self.contacts.get(key)
             if c is None:
-                self.invalid = True
-                continue
+                return self.discard(current)
             c.current = p
             c.max_mm = max(c.max_mm, self.mm(c.start, p))
             # Retain only a few aggregate motion values, not the trajectory.
@@ -304,20 +309,20 @@ class Recognizer:
                     c.reversed_or_turned = True
                 c.projection_max = max(c.projection_max, projection)
         self.peak = max(self.peak, len(current))
-        if len(self.contacts) > 4:
-            self.invalid = True
         # Starting after existing fingers already moved is not a shared swipe.
         if new and any(self.contacts[k].max_mm >= self.t["swipe_direction_mm"]
                        for k in self.previous if k in self.contacts):
-            self.invalid = True
+            return self.discard(current)
         if lifted and self.first_lift is None:
             self.first_lift = now
             self.lift_points = {k: c.current for k, c in self.contacts.items()}
+        if self.first_lift is not None and self.lift_points.keys() != self.contacts.keys():
+            return self.discard(current)
         if self.first_lift is not None and len(self.contacts) > 2:
             # The swipe distance must already be reached at the first lift.
             # Allow brief coasting in that direction as the others lift.
             if now - self.first_lift > self.t["swipe_release_ms"]*1000:
-                self.invalid = True
+                return self.discard(current)
             for k, c in self.contacts.items():
                 p = self.lift_points[k]
                 dx, dy = delta(p, c.current)
@@ -328,13 +333,7 @@ class Recognizer:
                         or (length(coast) > self.t["swipe_reverse_mm"]
                             and not aligned(coast, axis, math.cos(math.radians(
                                 self.t["swipe_turn_angle_deg"]))))):
-                    self.invalid = True
-        if self.invalid:
-            # Drop the entire ambiguous cycle, including its accumulated
-            # contact identities. Do not retain an unbounded invalid history.
-            self.reset(blocked=bool(current))
-            self.reject("неоднозначна кількість або послідовність контактів")
-            return None
+                    return self.discard(current)
         self.previous = current
         if current:
             return None
@@ -344,7 +343,7 @@ class Recognizer:
 
     def finish(self, now):
         count = len(self.contacts)
-        if self.invalid or count not in (2, 3, 4) or self.peak != count or self.first_lift is None:
+        if count not in (2, 3, 4) or self.peak != count or self.first_lift is None:
             self.reject("неоднозначна кількість або послідовність контактів")
             return None
         duration = now - self.first
@@ -396,7 +395,9 @@ class EventStream:
     def resync(self, slot, slots):
         self.slot, self.slots = slot, slots
         self.previous = {}
-        self.recognizer.reset(blocked=any(v.tracking >= 0 for v in slots.values()))
+        occupied = any(s.tracking >= 0 for s in slots.values())
+        self.recognizer.reset(blocked=occupied)
+        self.pending_since = time.monotonic() if occupied else None
         self.buffer = b""
         self.dropped = False
         self.needs_snapshot = False
@@ -443,9 +444,16 @@ class EventStream:
             if typ == EV_SYN and code == SYN_REPORT:
                 self.report(sec * 1_000_000 + usec, 0 <= usec < 1_000_000)
         self.buffer = self.buffer[offset:]
+        # Time the unfinished cycle even when unrelated input keeps arriving.
+        if self.pending_since is None and (self.recognizer.blocked or
+                any(s.tracking >= 0 for s in self.slots.values())):
+            self.pending_since = time.monotonic()
 
     def report(self, now, valid_time):
         active, ended = {}, {}
+        occupied = any(s.tracking >= 0 for s in self.slots.values())
+        if not occupied:
+            self.pending_since = None
         try:
             for i, s in self.slots.items():
                 if s.tracking >= 0:
@@ -457,7 +465,7 @@ class EventStream:
                                   if s.tracking < 0 else prev)
         except (ValueError, TypeError):
             # Missing/invalid coordinates: do not infer them.
-            self.recognizer.reset(blocked=any(s.tracking >= 0 for s in self.slots.values()))
+            self.recognizer.reset(blocked=occupied)
             self.previous = {}
             self.changed.clear()
             self.bad = False
@@ -465,9 +473,12 @@ class EventStream:
         if not valid_time:
             self.recognizer.reset(blocked=bool(active))
         else:
-            candidate = self.recognizer.frame(now, active, ended, self.bad)
-            if candidate is not None:
-                self.callback(candidate)
+            try:
+                candidate = self.recognizer.frame(now, active, ended, self.bad)
+                if candidate is not None:
+                    self.callback(candidate)
+            except Exception as error:
+                raise RecognitionError from error
         self.previous = active
         self.changed.clear()
         self.bad = False
@@ -629,7 +640,6 @@ class Device:
         except (OSError, ValueError, UnicodeError, struct.error):
             os.close(self.fd)
             raise OSError("sensor initialization failed") from None
-        self.last_read = time.monotonic()
 
     def resnapshot(self):
         # Discard stale queued data before the read-only kernel snapshot.
@@ -647,7 +657,6 @@ class Device:
             state = snapshot(self.fd, self.stream.low, self.stream.high)
             if not select.select([self.fd], [], [], 0)[0]:
                 self.stream.resync(*state)
-                self.last_read = time.monotonic()
                 return
         raise OSError("sensor snapshot did not settle")
 
@@ -658,7 +667,6 @@ class Device:
             return
         if not data:
             raise OSError("device gone")
-        self.last_read = time.monotonic()
         self.stream.feed(data)
         if self.stream.needs_snapshot:
             log("втрата подій сенсора; відновлення стану")
@@ -670,6 +678,8 @@ class Device:
 
 def serve(cfg, dry_run=False, verbose=False):
     sway = Sway(cfg, dry_run, verbose)
+    thresholds = cfg["thresholds"]
+    snapshot_after = max(thresholds["tap_duration_ms"], thresholds["swipe_duration_ms"])/1000 + 0.25
     device, absent_logged = None, None
     log("sklo-gestures: запуск")
     if verbose:
@@ -711,14 +721,16 @@ def serve(cfg, dry_run=False, verbose=False):
                     log("відновлення після сну")
                     continue
                 if ready:
-                    device.read()
-                elif ((device.stream.recognizer.first is not None
-                       or device.stream.recognizer.blocked
-                       or any(s.tracking >= 0 for s in device.stream.slots.values()))
-                      and time.monotonic() - device.last_read >
-                      cfg["thresholds"]["swipe_duration_ms"]/1000 + 0.25):
-                    # An exclusive reader may have hidden a release while
-                    # the screen was off. Never keep a stale cycle indefinitely.
+                    try:
+                        device.read()
+                    except RecognitionError as error:
+                        log("помилка розпізнавання жесту "
+                            f"({type(error.__cause__).__name__}); відновлення стану")
+                        device.resnapshot()
+                        continue
+                pending_since = device.stream.pending_since
+                if pending_since is not None and time.monotonic() - pending_since > snapshot_after:
+                    # Check stale slots even if movement keeps the fd readable.
                     device.resnapshot()
             except (OSError, ValueError, struct.error):
                 device.close()
