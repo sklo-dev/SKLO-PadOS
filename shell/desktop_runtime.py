@@ -2,7 +2,7 @@
 """Independent file/event and BlueZ readers. No blocking I/O in QML/GUI."""
 from pathlib import Path
 from PySide6.QtCore import QObject,QThread,QTimer,QFileSystemWatcher,Signal,Slot,Qt
-from desktop_state import volume_level,power_event,IconPreferences,bluetooth_state
+from desktop_state import volume_level,power_event,IconPreferences,GesturePreferences,bluetooth_state
 from dbus_adapter import GioAdapter,BusError,BLUEZ
 from sources import Sources
 
@@ -10,10 +10,12 @@ from sources import Sources
 class FileReader(QObject):
     sample=Signal(dict)
     saved=Signal(dict,str)
-    def __init__(self,root,preferences):
+    gesturesSaved=Signal(dict,str)
+    def __init__(self,root,preferences,gesture_preferences):
         super().__init__()
         self.root=Path(root)
         self.preferences=preferences
+        self.gesture_preferences=gesture_preferences
         self.watcher=self.timer=self.debounce=None
         self.sources=Sources(root)
     @Slot()
@@ -27,6 +29,7 @@ class FileReader(QObject):
         self.timer.start()
         self.read()
         self.saved.emit(self.preferences.load(),"")
+        self.gesturesSaved.emit(self.gesture_preferences.load(),"")
     @Slot()
     def schedule(self):
         if not self.debounce.isActive():
@@ -50,6 +53,14 @@ class FileReader(QObject):
         try:self.preferences.save(obj)
         except (OSError,ValueError):error="Не вдалося зберегти смугу стану"
         self.saved.emit(self.preferences.load(),error)
+
+    @Slot(dict)
+    def saveGestures(self,obj):
+        if QThread.currentThread().isInterruptionRequested():return
+        error=""
+        try:self.gesture_preferences.save(obj)
+        except (OSError,ValueError):error="Не вдалося зберегти жести"
+        self.gesturesSaved.emit(self.gesture_preferences.load(),error)
 
 
 class BluetoothReader(QObject):
@@ -94,10 +105,12 @@ class DesktopRuntime(QObject):
     saved=Signal(dict,str)
     bluetooth=Signal(str)
     saveRequested=Signal(dict)
-    def __init__(self,parent=None,*,root=Path("/"),preferences=None,bus=None):
+    gesturesSaved=Signal(dict,str)
+    saveGesturesRequested=Signal(dict)
+    def __init__(self,parent=None,*,root=Path("/"),preferences=None,gesture_preferences=None,bus=None):
         super().__init__(parent)
         self.bus=bus or GioAdapter(services=(BLUEZ,))
-        self.files=FileReader(root,preferences or IconPreferences())
+        self.files=FileReader(root,preferences or IconPreferences(),gesture_preferences or GesturePreferences())
         self.bt=BluetoothReader(root,self.bus)
         self.fileThread=QThread(self);self.btThread=QThread(self)
         self.files.moveToThread(self.fileThread);self.bt.moveToThread(self.btThread)
@@ -106,6 +119,8 @@ class DesktopRuntime(QObject):
         self.files.sample.connect(self._sample,Qt.ConnectionType.QueuedConnection)
         self._rfkill=None
         self.files.saved.connect(self.saved,Qt.ConnectionType.QueuedConnection)
+        self.files.gesturesSaved.connect(self.gesturesSaved,Qt.ConnectionType.QueuedConnection)
+        self.saveGesturesRequested.connect(self.files.saveGestures,Qt.ConnectionType.QueuedConnection)
         self.bt.result.connect(self.bluetooth,Qt.ConnectionType.QueuedConnection)
         self.saveRequested.connect(self.files.save,Qt.ConnectionType.QueuedConnection)
         self.fileThread.finished.connect(self.files.deleteLater)

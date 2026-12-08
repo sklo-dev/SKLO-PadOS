@@ -88,7 +88,7 @@ class ObservationTests(unittest.TestCase):
         order=RunningOrder(["qterminal"])
         self.assertEqual(f.launcher.observe(order),["qterminal"])
         self.assertEqual(f.commands[-1],
-            '[con_id=42] move container to workspace "Термінал"; [con_id=42] border none; [con_id=42] fullscreen enable')
+            '[con_id=42] move container to workspace "Термінал"; [con_id=42] border none; [con_id=42] fullscreen disable; [con_id=42] floating disable')
         self.assertNotIn("qterminal",f.launcher.pending)
         # The timed-out launch returned home and hid the OSK. Late mapping
         # must not show it until this input app is explicitly focused.

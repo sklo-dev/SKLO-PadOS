@@ -170,7 +170,7 @@ def parser():
     cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3г")
     cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
     cli.add_argument("--screen", choices=("home", "apps", "settings"), default="home")
-    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown","volume","status"), default="root",
+    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown","volume","status","gestures"), default="root",
                      help="початкова сторінка лише для офлайн-знімка Налаштувань")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
     cli.add_argument("--fake-root", type=Path, help="корінь підроблених sys/proc для проб")
@@ -305,6 +305,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         runtime.sample.connect(settings_model.desktopSample)
         runtime.saved.connect(settings_model.iconsSaved)
         settings_model.saveIconsRequested.connect(runtime.saveRequested)
+        runtime.gesturesSaved.connect(settings_model.gesturesSaved)
+        settings_model.saveGesturesRequested.connect(runtime.saveGesturesRequested)
         settings_model.radioChanged.connect(runtime.refreshBluetooth)
         app.aboutToQuit.connect(runtime.stop)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
@@ -331,6 +333,12 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         return 1
 
     root = view.rootObject()
+    layers = None
+    if can_launch and app.platformName().startswith("wayland"):
+        from layer_surfaces import create_layers
+        layers = create_layers(view, app.platformName(), log=lambda msg: print(msg,file=sys.stderr))
+        if layers is not None:
+            app.aboutToQuit.connect(layers.close)
     poller = SourcePoller(sources, view)
     app.aboutToQuit.connect(poller.stop)
     initial_ready = False
@@ -360,7 +368,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         executor = None
         if can_launch:
             from concurrent.futures import ThreadPoolExecutor
-            launcher = Launcher()
+            launcher = Launcher(layered=layers is not None)
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sklo-launch")
             programs = {entry["app_id"]: entry for entry in config["apps"] + config["dock"]["apps"]}
             def notify_request(app_id, kind):
@@ -413,6 +421,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             settings_model.menuWorkspaceRequested.connect(observer.show_power_menu)
             root.hideKeyboardRequested.connect(observer.hide_keyboard)
             observer.home_arrived.connect(root.goHome, Qt.ConnectionType.QueuedConnection)
+            if layers is not None:
+                observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace",name=="дім"))
             requests.completed = observer.operation_completed.emit
             observer.result.connect(received_windows)
             app.aboutToQuit.connect(observer.stop)
@@ -446,6 +456,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         try:
             return app.exec()
         finally:
+            if layers is not None: layers.close()
             settings_model.stop()
             if runtime is not None: runtime.stop()
             poller.stop()

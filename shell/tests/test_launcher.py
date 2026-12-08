@@ -359,7 +359,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual([a["app_id"] for a in actual["dock"]["apps"]],["qterminal"])
         self.assertEqual(len(CONFIG["apps"]),2)
 
-    def test_new_terminal_argv_workspace_fullscreen_and_keyboard(self):
+    def test_new_terminal_argv_workspace_tiled_and_keyboard(self):
         f=Fixture([tree(),tree((42,"qterminal"))])
         f.launcher.home_focused=True
         app=copy.deepcopy(TERM)
@@ -370,7 +370,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(f.spawn.call_args.args[0],["/fixture/qterminal",*args])
         self.assertIs(f.spawn.call_args.kwargs["shell"],False)
         self.assertEqual(f.commands,[
-            '[con_id=42] move container to workspace "Термінал"; [con_id=42] border none; [con_id=42] fullscreen enable; [con_id=42] focus'])
+            '[con_id=42] move container to workspace "Термінал"; [con_id=42] border none; [con_id=42] fullscreen disable; [con_id=42] floating disable; [con_id=42] focus'])
         self.assertEqual(f.calls[-1],["dbus-send","--session","--print-reply","--reply-timeout=2000",
                          "--dest=sm.puri.OSK0","/sm/puri/OSK0","sm.puri.OSK0.SetVisible","boolean:true"])
 

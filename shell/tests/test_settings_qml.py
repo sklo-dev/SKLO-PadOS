@@ -146,6 +146,7 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
             "power": ("Живлення", False, True),
             "volume": ("Гучність", False, True),
             "status": ("Смуга стану", False, True),
+            "gestures": ("Жести", False, True),
         }
         for key,(title,has_switch,has_indicator) in expectations.items():
             row=one("settingRow-"+key)
@@ -195,7 +196,7 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         tap("settingToggle-airplane")
         ready()
         assert ("airplane",True) in calls
-        rows={key:one("settingRow-"+key) for key in ("airplane","wifi","bluetooth","power","volume","status")}
+        rows={key:one("settingRow-"+key) for key in ("airplane","wifi","bluetooth","power","volume","status","gestures")}
         changes=[]
         for key,row in rows.items():
             row.specChanged.connect(lambda key=key: changes.append(key))

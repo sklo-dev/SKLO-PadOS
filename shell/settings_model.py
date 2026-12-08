@@ -9,11 +9,11 @@ from dbus_adapter import GioAdapter,BusError,BLUEZ,NM
 from bluez_model import BluezModel
 from nm_model import NmModel,fallback_network,FALLBACK
 from bluez_agent import PairingPrompt
-from desktop_state import DEFAULT_ICONS, PowerMenuState, volume_level
+from desktop_state import DEFAULT_ICONS, DEFAULT_GESTURES, PowerMenuState, volume_level
 
 RADIO_PAGES=("root","wifi","bluetooth")
 POWER_PAGES=("power","battery","shutdown")
-PAGES=RADIO_PAGES+POWER_PAGES+("volume","status")
+PAGES=RADIO_PAGES+POWER_PAGES+("volume","status","gestures")
 RADIO_READ_ERROR="Стан радіомодулів недоступний"
 EMPTY={
     "radio":{"airplane":False,"airplaneAvailable":False,"wifi":False,"wifiAvailable":False,
@@ -52,6 +52,7 @@ class SettingsModel(QObject):
     desktopChanged=Signal()
     menuWorkspaceRequested=Signal(bool)
     saveIconsRequested=Signal(dict)
+    saveGesturesRequested=Signal(dict)
     radioChanged=Signal()
 
     def __init__(self,parent=None,*,fixture=False,radio=None,power=None,bluez=None,nm=None,bus=None,read_volume=volume_level):
@@ -60,6 +61,9 @@ class SettingsModel(QObject):
         self.read_volume=read_volume
         self._volume=11 if fixture else -1
         self._icons=dict(DEFAULT_ICONS)
+        self._gestures=dict(DEFAULT_GESTURES)
+        self._gestures_pending=not fixture
+        self._gesture_error=""
         self._popup=False
         self._popup_start_volume=-1
         self._quick=False
@@ -142,6 +146,12 @@ class SettingsModel(QObject):
     def volume(self):return self._volume
     @Property("QVariantMap",notify=desktopChanged)
     def icons(self):return self._icons
+    @Property("QVariantMap",notify=desktopChanged)
+    def gestures(self):return self._gestures
+    @Property(bool,notify=desktopChanged)
+    def gesturesPending(self):return self._gestures_pending
+    @Property(str,notify=desktopChanged)
+    def gestureError(self):return self._gesture_error
     @Property(bool,notify=desktopChanged)
     def popup(self):return self._popup
     @Property(int,notify=desktopChanged)
@@ -217,6 +227,24 @@ class SettingsModel(QObject):
             self._icons_pending=True
             self.desktopChanged.emit()
             self.saveIconsRequested.emit(obj)
+
+    @Slot(dict,str)
+    def gesturesSaved(self,values,error):
+        if self._closed:return
+        self._gestures=dict(values)
+        self._gestures_pending=False
+        self._gesture_error=error
+        self.desktopChanged.emit()
+
+    @Slot(str,bool)
+    def setGesture(self,key,enabled):
+        if self._closed or key not in DEFAULT_GESTURES or self._gestures_pending:return
+        values={**self._gestures,key:enabled}
+        if self.fixture:self.gesturesSaved(values,"")
+        else:
+            self._gestures_pending=True
+            self.desktopChanged.emit()
+            self.saveGesturesRequested.emit(values)
 
     @Slot(int)
     def setVolume(self,level):

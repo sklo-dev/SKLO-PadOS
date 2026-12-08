@@ -33,13 +33,21 @@ def installed_settings(config, which=shutil.which):
     return result
 
 
+def notification_window(node):
+    props=node.get("window_properties")
+    return (node.get("window_type")=="notification" or
+            (isinstance(props,dict) and (props.get("window_type")=="notification"
+                                       or props.get("window_role")=="notification")))
+
+
+
 def matching_windows(tree, app_id):
     """Walk both tiled and floating nodes; match exact Wayland app_id."""
     if not isinstance(tree, dict):
         return
     con_id = tree.get("id")
     if (tree.get("pid") != os.getpid() and tree.get("app_id") == app_id
-            and type(con_id) is int and con_id > 0):
+            and type(con_id) is int and con_id > 0 and not notification_window(tree)):
         yield tree
     for key in ("nodes", "floating_nodes"):
         children = tree.get(key, [])
@@ -91,7 +99,7 @@ def title_for(node, fallback):
 class Launcher:
     def __init__(self, run=subprocess.run, spawn=subprocess.Popen,
                  which=shutil.which, clock=time.monotonic, sleep=None,
-                 log=lambda message: print(message, file=sys.stderr), ipc_request=request):
+                 log=lambda message: print(message, file=sys.stderr), ipc_request=request, layered=False):
         self.run, self.spawn, self.which = run, spawn, which
         self.ipc_request = ipc_request
         self.last_ipc_error = False
@@ -103,8 +111,10 @@ class Launcher:
         self.closing = {}
         self.forcing = {}
         self.foreground_until = {}
+        self.layered = layered
         self.power_menu_active = False
         self.power_menu_return = None
+        self.active_workspace = None
         self.home_focused = False
         self._recent_home_signal = None
         self.snapshot = {"windows": {}, "states": {}}
@@ -189,7 +199,7 @@ class Launcher:
         criteria = f"[con_id={con_id}]"
         return self._focus_app(f"{criteria} move container to workspace {target}; "
                                f"{criteria} border none; "
-                               f"{criteria} fullscreen enable; {criteria} focus")
+                               f"{criteria} fullscreen disable; {criteria} floating disable; {criteria} focus")
 
     def _focus_app(self, command):
         if not self.command(command):
@@ -239,7 +249,7 @@ class Launcher:
                     placed = self.place(con_id, target)
                 else:
                     placed = self.command(f"{criteria} move container to workspace {target}; "
-                                          f"{criteria} border none; {criteria} fullscreen enable")
+                                          f"{criteria} border none; {criteria} fullscreen disable; {criteria} floating disable")
                 if placed:
                     moved = True
                     focused_app = focused_app or focus_app
@@ -248,10 +258,18 @@ class Launcher:
                     self.foreground_until.pop(app_id, None)
                     if focus_app and app.get("keyboard", False) and not self.stopping.is_set():
                         self.keyboard()
-        # A foreground placement already chose the workspace. A background
-        # move can empty a workspace, so use a fresh tree in that case.
-        if not focused_app:
-            self.return_home(self.checked_tree() if moved else tree)
+        # Reuse a fresh snapshot after placement. A stale snapshot must
+        # not override the confirmed transition to the empty workspace Home.
+        current = self.checked_tree() if moved and (self.layered or not focused_app) else tree
+        returned_home = not focused_app and self.return_home(current)
+        if self.layered:
+            self.active_workspace = None
+            if returned_home:
+                self.active_workspace = "дім"
+            else:
+                workspace = focused_workspace(current)
+                if workspace is not None and isinstance(workspace.get("name"), str):
+                    self.active_workspace = workspace["name"]
         self.publish(tree, order.app_ids)
         return order.update(tree)
 
@@ -365,6 +383,11 @@ class Launcher:
     def show_power_menu(self, opened):
         """Switch workspaces on the same worker that controls app focus."""
         if self.stopping.is_set():
+            return
+        if self.layered:
+            self.power_menu_active = opened
+            if opened:
+                self.foreground_until.clear()
             return
         if opened:
             was_open = self.power_menu_active

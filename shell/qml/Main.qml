@@ -27,6 +27,8 @@ Item {
         presentedScreen = screenName
     }
     property var settingsModel: null
+    property bool layered: false
+    property bool homeWorkspace: true
     property bool shadeOpen: false
     onShadeOpenChanged: {
         if (settingsModel) settingsModel.quickOpen(shadeOpen)
@@ -46,6 +48,7 @@ Item {
     property bool homeKeyPressed: false
     focus: true
     function restoreFocus() {
+        if (layered && (shadeOpen || (settingsModel && settingsModel.menuOpen))) return
         if (powerMenuLoader.item) powerMenuLoader.item.forceActiveFocus()
         else if (shadeLoader.item) shadeLoader.item.forceActiveFocus()
         else if (settingsLoader.item) settingsLoader.item.restoreFocus()
@@ -62,7 +65,7 @@ Item {
         else if (screenName === "apps") screenName = "home"
     }
     function goHome() {
-        if (powerMenuLoader.active) return
+        if (settingsModel && settingsModel.menuOpen) return
         shadeOpen = false
         if (dock.menuAppId !== "") dock.dismissMenu()
         returnScreen = "home"
@@ -99,7 +102,7 @@ Item {
 
     Rectangle {
         anchors.fill: parent
-        color: settingsModel && settingsModel.menuOpen ? "#000000" : shellTheme.colorFor("backdrop")
+        color: !root.layered && settingsModel && settingsModel.menuOpen ? "#000000" : shellTheme.colorFor("backdrop")
     }
     Item {
         id: scene
@@ -121,7 +124,7 @@ Item {
             opened: root.presentedScreen === "apps"
             animate: root.animateDesktop
             visible: !settingsLoader.active && (opened || searchOpacity > 0)
-            enabled: opened && !root.shadeOpen && !powerMenuLoader.active
+            enabled: opened && !root.shadeOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             onLaunchRequested: function(appId) { root.launchRequested(appId) }
             onSettingsRequested: root.showSettings()
         }
@@ -146,7 +149,8 @@ Item {
             settings: root.settings; renderScale: root.rasterScale; theme: shellTheme
             live: root.live; compactClock: root.presentedScreen !== "home"
             animateClock: root.animateDesktop
-            enabled: !powerMenuLoader.active
+            visible: !root.layered || root.homeWorkspace
+            enabled: !(root.settingsModel && root.settingsModel.menuOpen)
             volume: root.settingsModel ? root.settingsModel.volume : (root.live.volume === undefined ? -1 : root.live.volume)
             icons: root.settingsModel ? root.settingsModel.icons : ({volume:true,bluetooth:true,wifi:true,percent:true})
             onShadeRequested: {
@@ -158,7 +162,7 @@ Item {
         Dock {
             id: dock
             objectName: "shellDock"
-            enabled: !powerMenuLoader.active
+            enabled: !(root.settingsModel && root.settingsModel.menuOpen)
             settings: root.settings
             model: root.dockModel
             requesting: root.requesting
@@ -176,7 +180,7 @@ Item {
         }
         Loader {
             id: shadeLoader
-            active: root.shadeOpen
+            active: !root.layered && root.shadeOpen
             enabled: !powerMenuLoader.active
             onLoaded: root.restoreFocus()
             onActiveChanged: if (!active) Qt.callLater(root.restoreFocus)
@@ -190,7 +194,7 @@ Item {
         Loader {
             id: powerMenuLoader
             z: 1
-            active: root.settingsModel ? root.settingsModel.menuOpen : false
+            active: !root.layered && !!root.settingsModel && root.settingsModel.menuOpen
             onLoaded: root.restoreFocus()
             onActiveChanged: if (!active) Qt.callLater(root.restoreFocus)
             sourceComponent: Component {
@@ -204,7 +208,7 @@ Item {
             anchors.rightMargin: 12
             y: shellTheme.touchTarget + 8
             width: 82; height: 228
-            active: root.settingsModel ? root.settingsModel.popup : false
+            active: !root.layered && !!root.settingsModel && root.settingsModel.popup
             visible: active
             onLoaded: item.level = Qt.binding(() => root.settingsModel ? root.settingsModel.volume : -1)
             sourceComponent: Component {

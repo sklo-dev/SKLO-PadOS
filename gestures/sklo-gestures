@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import select
 import struct
+import stat
 import subprocess
 import sys
 import time
@@ -484,10 +485,44 @@ class EventStream:
         self.bad = False
 
 
+GESTURE_DEFAULTS = dict(tap2=True,swipe3_left=True,swipe3_right=True,swipe4_up=False)
+
+
+def gesture_preferences(path=None):
+    """Read the small user file at every candidate, never rewrite root config."""
+    path = Path(path) if path is not None else Path.home()/".config/sklo-shell/gestures.json"
+    try:
+        # Open the directory and then the leaf relative to its fd. Atomic
+        # replacement is visible on the next read, without restart/inotify.
+        fd = os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:
+                return dict(GESTURE_DEFAULTS)
+            leaf = os.open(path.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd)
+            with os.fdopen(leaf,"rb") as stream:
+                info=os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+                        or stat.S_IMODE(info.st_mode)!=0o600):
+                    return dict(GESTURE_DEFAULTS)
+                data=stream.read(4097)
+        finally:
+            os.close(fd)
+        if len(data)>4096:
+            return dict(GESTURE_DEFAULTS)
+        obj=json.loads(data,object_pairs_hook=unique_pairs,parse_constant=invalid_constant)
+        if type(obj) is dict and obj.keys()==GESTURE_DEFAULTS.keys() and all(type(v) is bool for v in obj.values()):
+            return obj
+    except (OSError,ValueError,RecursionError):
+        pass
+    return dict(GESTURE_DEFAULTS)
+
+
 class Sway:
-    def __init__(self, cfg, dry_run=False, verbose=False, runner=subprocess.run, logger=log):
+    def __init__(self, cfg, dry_run=False, verbose=False, runner=subprocess.run, logger=log, preferences=gesture_preferences):
         self.cfg, self.dry_run, self.verbose = cfg, dry_run, verbose
         self.runner, self.log = runner, logger
+        self.preferences = preferences
 
     def request(self, args):
         try:
@@ -522,9 +557,10 @@ class Sway:
 
     def handle(self, candidate):
         t = self.cfg["thresholds"]
-        if candidate.tap and "tap2" not in self.cfg["actions"]:
+        enabled = self.preferences()
+        if candidate.tap and ("tap2" not in self.cfg["actions"] or not enabled["tap2"]):
             return
-        if not candidate.tap and not any(k.startswith(f"swipe{candidate.count}_") for k in self.cfg["actions"]):
+        if not candidate.tap and not any(k.startswith(f"swipe{candidate.count}_") and enabled.get(k,True) for k in self.cfg["actions"]):
             return
         geometry = self.geometry()
         if geometry is None:
@@ -547,6 +583,8 @@ class Sway:
                     self.log("відкинуто: недостатній або неоднозначний свайп")
                 return
             name = f"swipe{candidate.count}_{direct}"
+        if not enabled.get(name,True):
+            return
         self.log(name)
         action = self.cfg["actions"].get(name)
         if action is None:

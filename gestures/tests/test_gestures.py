@@ -37,7 +37,7 @@ class Fixture:
             "transform": transform, "rect": {"x": offset[0], "y": offset[1],
                                              "width": round(w/scale), "height": round(h/scale)}
         }]
-        self.sway = g.Sway(self.cfg, dry_run, True, self.run, self.logs.append)
+        self.sway = g.Sway(self.cfg, dry_run, True, self.run, self.logs.append, preferences=lambda:dict(g.GESTURE_DEFAULTS,swipe4_up=True))
         self.rec = g.Recognizer(self.cfg, True, self.logs.append)
         self.stream = g.EventStream(axes, 0, 4, self.rec, self.sway.handle)
 

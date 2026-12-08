@@ -22,7 +22,7 @@ FocusScope {
     readonly property bool busy: controller ? controller.busy : false
     readonly property var dialog: controller ? controller.dialog : ({})
     readonly property bool modal: !!dialog.source
-    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",shutdown:"Вимкнення",volume:"Гучність",status:"Смуга стану"})
+    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",shutdown:"Вимкнення",volume:"Гучність",status:"Смуга стану",gestures:"Жести"})
     function navigate(target) {
         if (!titles[target] || modal) return
         // Explicit deactivation destroys the old page, including delegates.
@@ -71,6 +71,7 @@ FocusScope {
     function toggle(entry,value) {
         if (!controller) return
         if (panel.page==="status") controller.setIcon(entry.id,value)
+        else if (panel.page==="gestures") controller.setGesture(entry.id,value)
         else if (entry.id==="perm") controller.charge(value?"perm":"default")
         else if (entry.id==="adapter") controller.bluetoothPower(value)
         else controller.radioToggle(entry.id,value)
@@ -93,7 +94,8 @@ FocusScope {
                    radioRow("bluetooth","Bluetooth",snapshot.radio.bluetoothHard?"Апаратно заблоковано":"","bluetooth")]),
             group([{id:"power",label:"Живлення",action:"page",target:"power",chevron:true}]),
             group([{id:"volume",label:"Гучність",action:"page",target:"volume",chevron:true},
-                   {id:"status",label:"Смуга стану",action:"page",target:"status",chevron:true}])]
+                   {id:"status",label:"Смуга стану",action:"page",target:"status",chevron:true},
+                   {id:"gestures",label:"Жести",action:"page",target:"gestures",chevron:true}])]
         if (page==="wifi") {
             let groups=[group([radioRow("wifi","Wi-Fi",snapshot.radio.wifiHard?"Апаратно заблоковано":""),
                        {id:"current",label:"Поточна мережа",detail:w.current+(w.ip?" · IP "+w.ip:"")}])]
@@ -129,6 +131,15 @@ FocusScope {
             return [group([{id:"volume",label:"Гучність"},{id:"bluetooth",label:"Bluetooth"},
                            {id:"wifi",label:"Wi-Fi"},{id:"percent",label:"Відсоток батареї"}].map(
                 n=>({id:n.id,label:n.label,toggle:icons[n.id],toggleEnabled:!!controller})))]
+        }
+        if (page==="gestures") {
+            const values=controller ? controller.gestures : ({tap2:true,swipe3_left:true,swipe3_right:true,swipe4_up:false})
+            return [group([
+                {id:"tap2",label:"Дотик двома пальцями",detail:"Правий клік"},
+                {id:"swipe3_left",label:"Три пальці вліво",detail:"Наступна програма"},
+                {id:"swipe3_right",label:"Три пальці вправо",detail:"Попередня програма"},
+                {id:"swipe4_up",label:"Чотири пальці вгору",detail:"Додому"}
+            ].map(n=>({id:n.id,label:n.label,detail:n.detail,toggle:values[n.id],toggleEnabled:!!controller})))]
         }
         if (page==="power") return [group([
             {id:"battery",label:"Акумулятор",action:"page",target:"battery",chevron:true},
@@ -185,6 +196,7 @@ FocusScope {
         metric: theme.typeScale.footnote; role: "muted"
         text: {
             if (!panel.controller) return ""
+            if (panel.page==="gestures") return panel.controller.gestureError
             if (panel.page==="volume" || panel.page==="status") return panel.controller.desktopError
             const radioError = ["root","wifi","bluetooth"].includes(panel.page) ? panel.controller.radioError : ""
             return [radioError,panel.controller.error].filter(Boolean).join("\n")
@@ -218,7 +230,8 @@ FocusScope {
                 theme: panel.theme; typeface: panel.typeface
                 groups: panel.groupsForPage()
                 busy: panel.busy || panel.modal ||
-                      (panel.page === "status" && !!panel.controller && panel.controller.iconsPending)
+                      (panel.page === "status" && !!panel.controller && panel.controller.iconsPending) ||
+                      (panel.page === "gestures" && !!panel.controller && panel.controller.gesturesPending)
                 onActivated: function(entry) { panel.action(entry) }
                 onToggled: function(entry,value) { panel.toggle(entry,value) }
                 onExtraActivated: function(entry) { panel.extra(entry) }

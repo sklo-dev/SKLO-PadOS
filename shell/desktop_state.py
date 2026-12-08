@@ -9,6 +9,7 @@ import tempfile
 from user_dock import unique_pairs
 
 DEFAULT_ICONS=dict(volume=True,bluetooth=True,wifi=True,percent=True)
+DEFAULT_GESTURES=dict(tap2=True,swipe3_left=True,swipe3_right=True,swipe4_up=False)
 EVENTS=frozenset(("open","up","down","confirm","close"))
 
 
@@ -78,8 +79,11 @@ class PowerMenuState:
 
 
 class IconPreferences:
+    defaults=DEFAULT_ICONS
+    filename="status.json"
+    prefix=".status-"
     def __init__(self,path=None):
-        self.path=Path(path) if path is not None else Path.home()/".config/sklo-shell/status.json"
+        self.path=Path(path) if path is not None else Path.home()/".config/sklo-shell"/self.filename
     def directory(self):
         info=self.path.parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:
@@ -88,12 +92,12 @@ class IconPreferences:
         try:
             self.directory()
             obj=json.loads(read_regular(self.path,4096,os.getuid(),0o600),object_pairs_hook=unique_pairs)
-            if type(obj) is dict and obj.keys()==DEFAULT_ICONS.keys() and all(type(v) is bool for v in obj.values()):
+            if type(obj) is dict and obj.keys()==self.defaults.keys() and all(type(v) is bool for v in obj.values()):
                 return obj
         except (OSError,ValueError,RecursionError):pass
-        return dict(DEFAULT_ICONS)
+        return dict(self.defaults)
     def save(self,obj):
-        if type(obj) is not dict or obj.keys()!=DEFAULT_ICONS.keys() or not all(type(v) is bool for v in obj.values()):
+        if type(obj) is not dict or obj.keys()!=self.defaults.keys() or not all(type(v) is bool for v in obj.values()):
             raise ValueError("invalid preferences")
         self.path.parent.mkdir(parents=True,mode=0o700,exist_ok=True)
         self.directory()
@@ -102,7 +106,7 @@ class IconPreferences:
             if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid():
                 raise ValueError("unsafe target")
         except FileNotFoundError:pass
-        fd,tmp=tempfile.mkstemp(prefix=".status-",dir=self.path.parent)
+        fd,tmp=tempfile.mkstemp(prefix=self.prefix,dir=self.path.parent)
         try:
             with os.fdopen(fd,"w",encoding="ascii") as f:
                 os.fchmod(f.fileno(),0o600)
@@ -119,6 +123,12 @@ class IconPreferences:
                     os.unlink(tmp)
                 except OSError:
                     pass
+
+
+class GesturePreferences(IconPreferences):
+    defaults=DEFAULT_GESTURES
+    filename="gestures.json"
+    prefix=".gestures-"
 
 
 def bluetooth_state(rfkill,objects):

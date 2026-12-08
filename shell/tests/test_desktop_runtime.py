@@ -9,7 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtTest import QTest
 from desktop_runtime import DesktopRuntime
-from desktop_state import IconPreferences,DEFAULT_ICONS
+from desktop_state import IconPreferences,GesturePreferences,DEFAULT_ICONS,DEFAULT_GESTURES
 from dbus_adapter import BLUEZ
 app=QCoreApplication([])
 gui=threading.get_ident()
@@ -44,18 +44,20 @@ with tempfile.TemporaryDirectory() as tmp:
     volume.write_text("11")
     event.write_text('{"seq":1,"event":"open"}\n')
     bus=Bus()
-    runtime=DesktopRuntime(root=root,preferences=IconPreferences(root/"config/status.json"),bus=bus)
-    samples=[];states=[];saved=[]
+    runtime=DesktopRuntime(root=root,preferences=IconPreferences(root/"config/status.json"),gesture_preferences=GesturePreferences(root/"config/gestures.json"),bus=bus)
+    samples=[];states=[];saved=[];gestures=[]
     runtime.sample.connect(lambda obj:samples.append((obj,threading.get_ident())))
     runtime.bluetooth.connect(states.append)
     runtime.saved.connect(lambda icons,error:saved.append((icons,error)))
+    runtime.gesturesSaved.connect(lambda values,error:gestures.append((values,error)))
     def replace(path,data):
         t=path.with_name(".new")
         t.write_text(data)
         os.replace(t,path)
     runtime.start()
     try:
-        wait(lambda:samples and states and saved and bus.callback is not None)
+        wait(lambda:samples and states and saved and gestures and bus.callback is not None)
+        assert gestures[-1]==(DEFAULT_GESTURES,"")
         assert bus.attempts==2
         assert samples[-1][0]["volume"]==11 and states[-1]=="on"
         assert samples[-1][0]["event"]==dict(seq=1,event="open")
@@ -86,6 +88,11 @@ with tempfile.TemporaryDirectory() as tmp:
         changed=dict(DEFAULT_ICONS,volume=False)
         runtime.saveRequested.emit(changed)
         wait(lambda:saved[-1]==(changed,""))
+        assert IconPreferences(root/"config/status.json").load()==changed
+        choice=dict(DEFAULT_GESTURES,swipe4_up=True,tap2=False)
+        runtime.saveGesturesRequested.emit(choice)
+        wait(lambda:gestures[-1]==(choice,""))
+        assert GesturePreferences(root/"config/gestures.json").load()==choice
         assert IconPreferences(root/"config/status.json").load()==changed
         assert all(t==gui for _,t in samples)
         assert bus.calls and all(t!=gui for t in bus.calls)

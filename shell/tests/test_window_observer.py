@@ -165,7 +165,8 @@ class ObserverTests(unittest.TestCase):
             f.trees=[tree((42,"qterminal"))]
             until(lambda:not f.launcher.pending)
             until(lambda:observer.timer.interval()==2000)
-            self.assertIn("fullscreen enable",f.commands[-1])
+            self.assertIn("fullscreen disable",f.commands[-1])
+            self.assertIn("floating disable",f.commands[-1])
         finally:
             observer.stop()
             executor.shutdown(wait=True,cancel_futures=True)

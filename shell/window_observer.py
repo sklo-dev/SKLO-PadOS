@@ -13,6 +13,7 @@ class WindowObserver(QObject):
     _workspace_changed = Signal(str, float)
     _shortcut_requested = Signal(str, float)
     home_arrived = Signal()
+    workspace_visible = Signal(str)
 
     def __init__(self, launcher, executor, requests, order, parent=None, *, workspace_watch=None):
         super().__init__(parent)
@@ -21,6 +22,8 @@ class WindowObserver(QObject):
         self.busy = False
         self.stopped = False
         self.refresh_pending = False
+        self.workspace_epoch = 0
+        self.snapshot_epoch = 0
         self.workspace_thread = (Thread(target=workspace_watch,
                                         args=(launcher.stopping,
                                               lambda name: self._workspace_changed.emit(name, launcher.clock()),
@@ -54,6 +57,8 @@ class WindowObserver(QObject):
     @Slot(str, float)
     def workspace_changed(self, name, received_at=None):
         if not self.stopped:
+            self.workspace_epoch += 1
+            self.workspace_visible.emit(name)
             def focus_changed():
                 if self.launcher.workspace_focus_changed(name, received_at):
                     self.home_arrived.emit()
@@ -85,6 +90,7 @@ class WindowObserver(QObject):
         if self.stopped or self.busy or (launch is not None and not launch.done()):
             return
         self.busy = True
+        self.snapshot_epoch = self.workspace_epoch
         def observe():
             ids = self.launcher.observe(self.order)
             return ids, self.launcher.observation_interval()
@@ -103,6 +109,10 @@ class WindowObserver(QObject):
         else:
             self.timer.setInterval(interval)
             self.result.emit(ids)
+            workspace = getattr(self.launcher,"active_workspace",None)
+            if (ids is not None and self.snapshot_epoch == self.workspace_epoch
+                    and isinstance(workspace,str)):
+                self.workspace_visible.emit(workspace)
         if self.refresh_pending:
             self.refresh_pending = False
             self.collect()
