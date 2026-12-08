@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO background window memory guard
+After=sklo-shell.service
+Requisite=sklo-shell.service
+PartOf=sklo-shell.service
+
+[Service]
+Type=simple
+User=andriy
+Environment=XDG_RUNTIME_DIR=/run/sklo-shell
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -BS /opt/sklo-memguard/sklo-memguard --config /etc/sklo/memguard.json
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+OOMScoreAdjust=-500
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=/home/andriy/.config/sklo-shell
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=sklo-shell.service

@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""SKLO Pad OS: session-local background window memory guard."""
+import os
+import signal
+import sys
+import time
+
+from guard import Guard, notify
+from ipc import Session
+from policy import load_config, read_memory, user_preferences
+
+
+USAGE = "Використання: sklo-memguard --config FILE [--check | --dry-run]"
+
+
+def parse_args(argv):
+    config = None
+    check = dry_run = False
+    iterator = iter(argv)
+    for value in iterator:
+        if value == "--config" or value.startswith("--config="):
+            if config is not None:
+                raise ValueError("duplicate config")
+            config = next(iterator, "") if value == "--config" else value.split("=", 1)[1]
+            if not config or config.startswith("--"):
+                raise ValueError("missing config")
+        elif value == "--check" and not check:
+            check = True
+        elif value == "--dry-run" and not dry_run:
+            dry_run = True
+        else:
+            raise ValueError("arguments")
+    if config is None or (check and dry_run):
+        raise ValueError("arguments")
+    return config, check, dry_run
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv in (["--help"], ["-h"]):
+        print(USAGE)
+        return 0
+    try:
+        config, check, dry_run = parse_args(argv)
+    except ValueError:
+        print(USAGE, file=sys.stderr)
+        return 2
+    try:
+        cfg = load_config(config)
+    except (OSError, ValueError, RecursionError):
+        print("Помилка: невалідний конфіг memguard", file=sys.stderr)
+        return 2
+    if check:
+        print("налаштування: OK")
+        return 0
+    if os.getuid() == 0:
+        print("Помилка: служба не повинна працювати від root", file=sys.stderr)
+        return 2
+
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "/run/sklo-shell")
+    prefs = os.path.join(os.path.expanduser("~"),".config/sklo-shell/memguard.json")
+    session = Session(runtime, os.environ.get("SWAYSOCK"))
+    stopping = False
+    guard = Guard(cfg, session, read_memory, lambda: user_preferences(prefs, cfg),
+                  dry_run=dry_run, notifier=lambda label, action: notify(label, action, runtime),
+                  log=lambda message: print(message, flush=True), stopped=lambda: stopping)
+
+    def stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    next_sample = 0.0
+    retry_at = 0.0
+    ipc_error = False
+    try:
+        while not stopping:
+            now = time.monotonic()
+            if session.events is None:
+                if now < retry_at:
+                    time.sleep(min(.25, retry_at - now))
+                    continue
+                try:
+                    session.connect()
+                except (OSError, ValueError, RecursionError):
+                    if not ipc_error:
+                        print("sway IPC недоступний; очікуємо сеанс без закриття", flush=True)
+                    ipc_error = True
+                    retry_at = time.monotonic() + cfg["interval_s"]
+                    continue
+                if ipc_error:
+                    print("sway IPC відновлено", flush=True)
+                ipc_error = False
+                next_sample = time.monotonic()
+            try:
+                session.pump(guard.history, min(.25, max(0, next_sample - time.monotonic())))
+                if stopping:
+                    break
+                if time.monotonic() >= next_sample:
+                    guard.step()
+                    next_sample = time.monotonic() + cfg["interval_s"]
+            except (OSError, ValueError, RecursionError):
+                # If a command was sent but its reply lost, do not replay it.
+                guard.disconnected()
+                if not ipc_error:
+                    print("sway IPC перервано/невалідний; закриття призупинено", flush=True)
+                ipc_error = True
+                retry_at = time.monotonic() + cfg["interval_s"]
+    finally:
+        guard.disconnected()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
