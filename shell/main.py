@@ -482,6 +482,14 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                 observer.show_power_menu(opened)
             settings_model.menuWorkspaceRequested.connect(power_changed)
             observer.switcher_requested.connect(switcher.toggle)
+            from back_button import close_focused, modal_blocked
+            def back_notice(message):
+                if notifications is None or not notifications.bus.submit(("back-notify", message)):
+                    print("Назад: " + message, file=sys.stderr)
+            def back_close(action):
+                if not observer.stopped and not root.property("oskBlocked"):
+                    executor.submit(close_focused, launcher, programs, action, modal_blocked, back_notice)
+            observer.back_close_requested.connect(back_close)
             observer.home_shortcut.connect(switcher.close_for_home)
             observer.result.connect(lambda _ids: switcher.refresh())
             app.aboutToQuit.connect(switcher.stop)

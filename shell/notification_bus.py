@@ -133,6 +133,12 @@ class NotificationBus:
                                          command[1], command[2], [], 0)
                         except ValueError:
                             self.log("Годинник: сервер відхилив сповіщення")
+                    elif command[0] == "back-notify":
+                        try:
+                            store.notify(connection.get_unique_name(), 0, "SKLO Pad OS",
+                                         command[1], "", [], 3000)
+                        except ValueError:
+                            self.log("Назад: сервер відхилив сповіщення")
                     else:
                         store.ui(*command)
                 store.tick()

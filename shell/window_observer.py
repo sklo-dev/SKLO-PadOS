@@ -4,6 +4,7 @@ import sys
 from threading import Thread
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
 from sway_ipc import HOME_TICK, OSK_TICK, SWITCHER_TICK, OSK_HIDE_TICK, CHROME_NEW_TICK
+from back_button import PREFIX
 
 
 class WindowObserver(QObject):
@@ -16,6 +17,7 @@ class WindowObserver(QObject):
     home_arrived = Signal()
     home_shortcut = Signal()
     switcher_requested = Signal()
+    back_close_requested = Signal(str)
     workspace_visible = Signal(str)
 
     def __init__(self, launcher, executor, requests, order, parent=None, *, workspace_watch=None):
@@ -94,6 +96,9 @@ class WindowObserver(QObject):
                 self.latest_focus_hide = received_at
             else:
                 self.queue_focus_hide(received_at)
+        elif action.startswith(PREFIX):
+            if not self.osk_blocked:
+                self.back_close_requested.emit(action)
         elif action == CHROME_NEW_TICK:
             self.refresh_pending = self.busy
             self.collect()
