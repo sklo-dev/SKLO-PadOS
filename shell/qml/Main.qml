@@ -111,11 +111,18 @@ Item {
         else if (screenName === "apps") screenName = "home"
     }
     function goHome() {
+        homeArrived(false)
+    }
+    function homeArrived(returning) {
         if (settingsModel && settingsModel.menuOpen) return
         if (switcherOpen) switcherModel.close()
         shadeOpen = false
         if (dock.menuAppId !== "") dock.dismissMenu()
-        if (screenName === "program") { closeProgram("home"); return }
+        if (screenName === "program") {
+            if (returning && programId === "sklo-terminal") restoreFocus()
+            else closeProgram("home")
+            return
+        }
         returnScreen = "home"
         screenName = "home"
         root.forceActiveFocus()

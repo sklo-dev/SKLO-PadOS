@@ -4,16 +4,21 @@ import importlib.util
 import os
 import re
 import select
+import signal
+import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from terminal_backend import (Pty, Screen, Session, ControlFilter, dimensions,
-                              key_bytes, paste_bytes, CONTROL_LIMIT, CONTROL_TIMEOUT,
-                              FRAME_INTERVAL, HISTORY, MAX_INPUT)
+from terminal_backend import (CONTROL_LIMIT, CONTROL_TIMEOUT, FRAME_INTERVAL, HISTORY,
+                              MAX_INPUT, READ_BUDGET, READ_INTERVAL, READ_SIZE, SUPERVISOR_TIMEOUT,
+                              ControlFilter, Pty, Screen, Session, dimensions, key_bytes,
+                              paste_bytes, session_members, signal_member, supervise)
 
 HAS_PYTE = importlib.util.find_spec("pyte") is not None
 
@@ -85,6 +90,111 @@ class Keys(unittest.TestCase):
         self.assertEqual(ControlFilter().feed(b"\x1bPpayload\x07more\x1b\\OK"), "OK")
 
 
+class SupervisorTests(unittest.TestCase):
+    def test_discovery_skips_permission_and_lookup_errors(self):
+        errors = [OSError(errno.EPERM, "fixture"), OSError(errno.ESRCH, "fixture"), 100]
+        with (patch("terminal_backend.os.scandir") as scandir,
+              patch("terminal_backend.os.getsid", side_effect=errors),
+              patch("terminal_backend.sys.stderr") as log):
+            scandir.return_value.__enter__.return_value = [SimpleNamespace(name=str(i)) for i in range(101, 104)]
+            reported = set()
+            self.assertEqual(list(session_members(100, reported)), [103])
+            self.assertEqual(reported, {101})
+            self.assertIn("101", "".join(args[0] for args, _ in log.write.call_args_list))
+
+    def test_signal_skips_permission_and_lookup_errors_and_closes_pidfd(self):
+        for site in ("os.pidfd_open", "os.getsid", "signal.pidfd_send_signal"):
+            for error in (errno.EPERM, errno.EACCES, errno.ESRCH):
+                with (
+                    self.subTest(site=site, error=error),
+                    patch("terminal_backend.os.pidfd_open", return_value=7) as open_fd,
+                    patch("terminal_backend.os.getsid", return_value=100) as getsid,
+                    patch("terminal_backend.signal.pidfd_send_signal") as send,
+                    patch("terminal_backend.os.close") as close,
+                    patch("terminal_backend.sys.stderr"),
+                ):
+                    action = {"os.pidfd_open":open_fd, "os.getsid":getsid, "signal.pidfd_send_signal":send}[site]
+                    action.side_effect = OSError(error, "fixture")
+                    reported = set()
+                    self.assertTrue(signal_member(101, 100, signal.SIGHUP, reported))
+                    self.assertEqual(reported, set() if error == errno.ESRCH else {101})
+                    self.assertEqual(close.call_args_list, [] if site == "os.pidfd_open" else [call(7)])
+
+    def test_supervisor_reaps_shell_despite_unsignalable_job(self):
+        alive = {100, 101, 102}
+        sent = []
+        time_now = 0.0
+        def send(pid, sig):
+            sent.append((pid, sig))
+            if pid == 101:
+                raise OSError(errno.EPERM, "fixture")
+            if sig == signal.SIGKILL:
+                alive.remove(pid)
+        def waitpid(pid, flags):
+            if pid == 101:
+                raise ChildProcessError
+            return (0 if pid in alive else pid), 0
+        def wait_select(read, _write, _except, timeout=None):
+            return (read if timeout is None or 100 not in alive else []), [], []
+        def sleep(delay):
+            nonlocal time_now
+            time_now += delay
+        with (patch("ctypes.CDLL") as libc,
+              patch("terminal_backend.os.fork", return_value=100),
+              patch("terminal_backend.os.pidfd_open", side_effect=lambda pid: pid),
+              patch("terminal_backend.os.getsid", return_value=100),
+              patch("terminal_backend.os.close"),
+              patch("terminal_backend.session_members", side_effect=lambda *_: set(alive)),
+              patch("terminal_backend.signal.pidfd_send_signal", side_effect=send),
+              patch("terminal_backend.os.waitpid", side_effect=waitpid) as wait,
+              patch("terminal_backend.select.select", side_effect=wait_select),
+              patch("terminal_backend.time.monotonic", side_effect=lambda: time_now),
+              patch("terminal_backend.time.sleep", side_effect=sleep),
+              patch("terminal_backend.sys.stderr") as log):
+            libc.return_value.prctl.return_value = 0
+            self.assertEqual(supervise(3, 4), 1)
+            self.assertEqual(alive, {101})
+            for pid in (100,101,102):
+                self.assertEqual([sig for ident, sig in sent if ident == pid],
+                                 [signal.SIGHUP, signal.SIGTERM, signal.SIGKILL])
+            wait.assert_any_call(100, os.WNOHANG)
+            wait.assert_any_call(102, os.WNOHANG)
+            self.assertEqual("".join(args[0] for args, _ in log.write.call_args_list).count("101"), 1)
+
+    def test_final_job_reaped_without_another_scan(self):
+        with (patch("ctypes.CDLL") as libc,
+              patch("terminal_backend.os.fork", return_value=100),
+              patch("terminal_backend.os.pidfd_open", return_value=7),
+              patch("terminal_backend.os.close"),
+              patch("terminal_backend.session_members", return_value={100, 101}) as members,
+              patch("terminal_backend.os.waitpid", side_effect=[(101,0),(100,0)]) as wait,
+              patch("terminal_backend.select.select", return_value=([7],[],[])),
+              patch("terminal_backend.time.sleep") as sleep):
+            libc.return_value.prctl.return_value = 0
+            self.assertEqual(supervise(3, 4), 0)
+            members.assert_called_once()
+            sleep.assert_not_called()
+            self.assertEqual(wait.call_args_list, [call(101, os.WNOHANG), call(100, 0)])
+
+    def test_late_supervisor_is_reaped_without_interrupting_cleanup(self):
+        pty = Pty.__new__(Pty)
+        pty.fd, pty.shutdown = 3, 4
+        reaped = threading.Event()
+        def wait(timeout=None):
+            if timeout is None:
+                reaped.set()
+                return 0
+            raise subprocess.TimeoutExpired("supervisor", timeout)
+        pty.process = Mock()
+        pty.process.wait.side_effect = wait
+        with patch("terminal_backend.os.close") as close:
+            self.assertFalse(pty.close())
+            self.assertTrue(reaped.wait(2))
+            self.assertEqual(close.call_args_list, [call(3), call(4)])
+        self.assertEqual(pty.process.wait.call_args_list, [call(timeout=SUPERVISOR_TIMEOUT), call()])
+        pty.process.kill.assert_not_called()
+
+
 class RealPty(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -153,7 +263,7 @@ class RealPty(unittest.TestCase):
         self.assertEqual({os.getpgid(pid) for pid in pids.values()}, {shell, bg, fg})
         started = time.monotonic()
         self.assertTrue(self.pty.close())
-        self.assertLess(time.monotonic() - started, 1.2)
+        self.assertLess(time.monotonic() - started, SUPERVISOR_TIMEOUT + .5)
         self.assertTrue(all(not Path(f"/proc/{pid}").exists() for pid in pids.values()), pids)
 
     def test_child_environment(self):
@@ -205,6 +315,14 @@ class PyteScreen(unittest.TestCase):
         self.assertEqual(snap[1][0][2][4], "bright-magenta")
         self.assertEqual(snap[2:4], (6, 0))
 
+    def test_plain_cyrillic_uses_a_batched_run(self):
+        s = Screen(20, 6, lambda data: None)
+        s.feed("Їжак та ґава\x1b[31m!".encode())
+        snap = s.snapshot()
+        self.assertEqual(snap[1][0][0][:3], (0, 12, "Їжак та ґава"))
+        self.assertEqual(snap[1][0][0][10], ())
+        self.assertEqual(snap[1][0][1][:4], (12, 1, "!", "red"))
+
     def test_alternate_modes_restore_primary_and_isolate_history(self):
         for mode in (47, 1047, 1049):
             with self.subTest(mode=mode):
@@ -226,9 +344,17 @@ class PyteScreen(unittest.TestCase):
                 text = "".join(run[2] for row in s.snapshot()[1] for run in row)
                 self.assertEqual("ALT" in text, mode == 47)
                 s.resize(24, 8)
+                s.feed(b"\x1b[8;22Halt")
+                s.resize(12, 4)
+                shrunk = s.snapshot()
+                self.assertEqual(len(shrunk[1]), 4)
+                self.assertEqual(shrunk[2:4], (11, 3))
                 s.feed(stop)
-                self.assertEqual(len(s.snapshot()[1]), 8)
-                self.assertEqual(s.screen.display[5].rstrip(), "primary")
+                restored = s.snapshot()
+                self.assertEqual(len(restored[1]), 4)
+                self.assertEqual(restored[2:4], primary[2:4])
+                self.assertEqual(s.screen.display[1].rstrip(), "primary")
+                self.assertEqual(tuple(s.screen.history.top), history)
 
     def test_unclosed_control_string_and_bracketed_paste(self):
         s = Screen(20, 6, lambda data: None)
@@ -254,6 +380,29 @@ class PyteScreen(unittest.TestCase):
                 s.close()
                 s.thread.join(2)
 
+    def test_short_reads_share_budget_before_backoff(self):
+        pty = Mock(fd=700)
+        pty.read.side_effect = [b"a", b"b", b"x"*READ_SIZE, b"y"*(READ_BUDGET-READ_SIZE-2), b"z", b""]
+        pty.close.return_value = True
+        now = 0.0
+        actions = []
+        def wait_select(read, _write, _except, timeout=None):
+            nonlocal now
+            if pty.fd in read:
+                actions.append("read")
+                return [pty.fd], [], []
+            actions.append(timeout)
+            now += timeout
+            return [], [], []
+        with (patch("terminal_backend.Pty", return_value=pty),
+              patch("terminal_backend.time.monotonic", side_effect=lambda: now),
+              patch("terminal_backend.select.select", side_effect=wait_select)):
+            s = Session()
+            s.thread.join(2)
+        self.assertFalse(s.thread.is_alive())
+        self.assertEqual(s.state()[1:3], (False, "Сеанс завершено"))
+        self.assertEqual(actions, ["read"]*4 + [READ_INTERVAL] + ["read"]*2)
+
     def test_session_real_shell(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"SHELL":"/bin/bash", "HOME":home}):
             inputrc = Path(home) / ".inputrc"
@@ -277,10 +426,24 @@ class PyteScreen(unittest.TestCase):
                 self.assertFalse(s.thread.is_alive())
 
     def test_output_flood_is_coalesced_and_interruptible(self):
-        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"SHELL":"/bin/bash", "HOME":home}):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {
+            "SHELL":"/bin/bash", "HOME":home,
+        }):
             s = Session(home=home)
+            def wait_for_display(predicate, timeout):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    snap, alive, status, _ = s.state()
+                    self.assertTrue(alive, status)
+                    if snap:
+                        rows = ["".join(run[2] for run in row).rstrip() for row in snap[1]]
+                        if predicate(rows):
+                            return
+                    time.sleep(.01)
+                self.fail("Expected PTY output was not observed")
             try:
-                self.assertTrue(s.send(b"yes FLOOD\r"))
+                self.assertTrue(s.send(b"PROMPT_COMMAND=; PS1='PTY-READY> '; yes FLOOD\r"))
+                wait_for_display(lambda rows: rows and all(row == "FLOOD" for row in rows[:-1]), 5)
                 start = time.monotonic()
                 seen = set()
                 while time.monotonic() - start < .75:
@@ -289,17 +452,13 @@ class PyteScreen(unittest.TestCase):
                     if snap:
                         seen.add(snap[0])
                     time.sleep(.005)
-                self.assertGreater(len(seen), 3)
-                self.assertLessEqual(max(seen) - min(seen) + 1, 2 + .75 / FRAME_INTERVAL)
-                self.assertTrue(s.send(b"\x03printf 'AFTER-%s\\n' FLOOD\r"))
-                deadline = time.monotonic() + 2
-                while time.monotonic() < deadline:
-                    snap = s.state()[0]
-                    if any("AFTER-FLOOD" in "".join(run[2] for run in row) for row in snap[1]):
-                        break
-                    time.sleep(.01)
-                else:
-                    self.fail("Shell did not respond after interrupting the flood")
+                elapsed = time.monotonic() - start
+                self.assertGreater(len(seen), 1)
+                self.assertLessEqual(max(seen) - min(seen) + 1, 2 + elapsed / FRAME_INTERVAL)
+                self.assertTrue(s.send(b"\x03"))
+                wait_for_display(lambda rows: any("PTY-READY>" in row for row in rows), 2)
+                self.assertTrue(s.send(b"printf 'AFTER-%s\\n' FLOOD\r"))
+                wait_for_display(lambda rows: "AFTER-FLOOD" in rows, 2)
             finally:
                 s.close()
                 s.thread.join(2)

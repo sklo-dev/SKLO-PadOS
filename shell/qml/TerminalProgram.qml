@@ -191,6 +191,47 @@ Item {
                     "bright-brown":"#f2cd84", "bright-blue":"#a8c6ff", "bright-magenta":"#efacf4",
                     "bright-cyan":"#8ee2e9", "bright-white":"#f5f8ff"
                 })
+                readonly property var neutralAnsi: ({black:"#000000", white:"#ffffff"})
+                function luminance(color) {
+                    const rgb = parseInt(color.slice(1), 16)
+                    function linear(channel) {
+                        const v = channel / 255
+                        return v <= 0.04045 ? v / 12.92 : Math.pow((v+0.055)/1.055, 2.4)
+                    }
+                    return 0.2126*linear(rgb >> 16) + 0.7152*linear((rgb >> 8) & 255) + 0.0722*linear(rgb & 255)
+                }
+                function runColors(fgName, bgName) {
+                    const colors = day ? dayAnsi : nightAnsi
+                    const backgrounds = day ? nightAnsi : dayAnsi
+                    const bg = neutralAnsi[bgName] || backgrounds[bgName] || bgName || paper
+                    let fg = colors[fgName] || fgName || ink
+                    if (bgName && neutralAnsi[fgName]) {
+                        const level = luminance(bg)
+                        const blackContrast = (level+0.05)/0.05
+                        const whiteContrast = 1.05/(level+0.05)
+                        fg = neutralAnsi[fgName]
+                        if (fgName !== bgName) {
+                            if (fgName === "black" && blackContrast < 4.5) fg = neutralAnsi.white
+                            if (fgName === "white" && whiteContrast < 4.5) fg = neutralAnsi.black
+                        }
+                    }
+                    return [fg, bg]
+                }
+                function fitsGrid(ctx, text, fit) {
+                    if (!/[^\x20-\x7e]/.test(text)) {
+                        if (!("latin" in fit))
+                            fit.latin = Math.abs(ctx.measureText("MMMMMMMMMM").width/10-step) < 0.001
+                        return fit.latin
+                    }
+                    // Font fallback can select a different font for Cyrillic.
+                    // Measure each distinct glyph once per font in this paint.
+                    for (const glyphText of text) {
+                        if (!(glyphText in fit))
+                            fit[glyphText] = Math.abs(ctx.measureText(glyphText).width-step) < 0.001
+                        if (!fit[glyphText]) return false
+                    }
+                    return Math.abs(ctx.measureText(text).width-text.length*step) < 0.01
+                }
                 function queueRows(first, last) {
                     if (!fullPaint)
                         for (let y = first; y <= last; ++y) pendingRows[y] = true
@@ -220,10 +261,9 @@ Item {
                     fullPaint = false
                     if (all) ctx.clearRect(0, 0, width, height)
                     if (!rowsModel) return
-                    const colors = day ? dayAnsi : nightAnsi
-                    const backgrounds = day ? nightAnsi : dayAnsi
                     const last = Math.min(rowsModel.count, Math.ceil(height / line))
                     const fits = ({})
+                    const resolved = ({})
                     let currentFont = ""
                     ctx.textAlign = "left"
                     ctx.textBaseline = "middle"
@@ -232,17 +272,21 @@ Item {
                         const top = y * line
                         if (!all) ctx.clearRect(0, top, width, line)
                         const runs = rowsModel.runsAt(y)
+                        const inks = []
                         for (const run of runs) {
-                            const bg = run[9] ? (colors[run[3]] || run[3] || ink)
-                                              : (backgrounds[run[4]] || run[4] || paper)
+                            const names = run[3] + "/" + run[4]
+                            if (!(names in resolved)) resolved[names] = runColors(run[3], run[4])
+                            const pair = resolved[names]
+                            const bg = pair[run[9] ? 0 : 1]
+                            inks.push(pair[run[9] ? 1 : 0])
                             if (bg === paper) continue
                             ctx.fillStyle = bg
                             ctx.fillRect(run[0]*step, top, run[1]*step, line)
                         }
-                        for (const run of runs) {
+                        for (let i = 0; i < runs.length; ++i) {
+                            const run = runs[i]
                             const x = run[0]*step, w = run[1]*step
-                            ctx.fillStyle = run[9] ? (backgrounds[run[4]] || run[4] || paper)
-                                                   : (colors[run[3]] || run[3] || ink)
+                            ctx.fillStyle = inks[i]
                             if (run[2].trim().length) {
                                 const font = (run[6] ? "italic " : "") + (run[5] ? "bold " : "") + pixels + "px monospace"
                                 if (currentFont !== font) {
@@ -253,17 +297,22 @@ Item {
                                 if (run[10].length) {
                                     for (const glyph of run[10]) {
                                         const gx = x + glyph[0]*step
-                                        ctx.save()
-                                        ctx.beginPath()
-                                        ctx.rect(gx, top, Math.min(glyph[2]*step, x+w-gx), line)
-                                        ctx.clip()
-                                        ctx.fillText(glyph[1], gx, baseline)
-                                        ctx.restore()
+                                        const text = glyph[1]
+                                        const complex = glyph[2] > 1 || text.length > (text.codePointAt(0) > 0xffff ? 2 : 1)
+                                        if (complex) {
+                                            ctx.save()
+                                            ctx.beginPath()
+                                            ctx.rect(gx, top, Math.min(glyph[2]*step, x+w-gx), line)
+                                            ctx.clip()
+                                            ctx.fillText(text, gx, baseline)
+                                            ctx.restore()
+                                        } else {
+                                            ctx.fillText(text, gx, baseline)
+                                        }
                                     }
                                 } else {
-                                    if (!(font in fits))
-                                        fits[font] = Math.abs(ctx.measureText("MMMMMMMMMM").width/10-step) < 0.001
-                                    if (fits[font])
+                                    if (!(font in fits)) fits[font] = ({})
+                                    if (fitsGrid(ctx, run[2], fits[font]))
                                         ctx.fillText(run[2], x, baseline)
                                     else
                                         for (let column = 0; column < run[2].length; ++column)

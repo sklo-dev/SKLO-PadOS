@@ -9,12 +9,18 @@ import sys
 import time
 import threading
 from copy import deepcopy
+from enum import Enum, auto
 
 from sway_ipc import request, GET_TREE, RUN_COMMAND
 from window_tree import notification_window, matching_windows, nodes
 
 
 HOME_PAIR_WINDOW = .5
+
+
+class HomeNavigation(Enum):
+    RETURNED = auto()
+    ALREADY_HOME = auto()
 
 
 def installed_settings(config, which=shutil.which):
@@ -346,24 +352,26 @@ class Launcher:
             return True
         return False
 
-    def go_home(self, received_at=None):
+    def go_home(self, received_at=None) -> HomeNavigation | None:
         if self.stopping.is_set() or self.power_menu_active:
-            return False
+            return None
         received_at = self.clock() if received_at is None else received_at
         if self._paired_home_signal("tick", received_at):
-            return False
+            return None
         self.foreground_until.clear()
         if self.confirmed_home():
+            # The physical button can move sway before its tick arrives.
+            result = HomeNavigation.ALREADY_HOME if self.home_focused else HomeNavigation.RETURNED
             self._recent_home_signal = "tick", received_at
             self.hide_home_keyboard()
-            return True
+            return result
         # A tick-only binding can itself cause a workspace event. Pair it
         # with the switch time even if the request waited in the queue.
         issued_at = self.clock()
         if self.switch_home(no_auto_back_and_forth=True):
             self._recent_home_signal = "tick", issued_at
-            return True
-        return False
+            return HomeNavigation.RETURNED
+        return None
 
     def switch_home(self, *, no_auto_back_and_forth=False):
         flag = " --no-auto-back-and-forth" if no_auto_back_and_forth else ""

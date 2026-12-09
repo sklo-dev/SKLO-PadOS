@@ -3,7 +3,7 @@
 import time
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QObject, Property, Signal, Slot, Qt, QTimer
 from PySide6.QtGui import QGuiApplication
-from terminal_backend import Session, dimensions, key_bytes, paste_bytes
+from terminal_backend import SUPERVISOR_TIMEOUT, Session, dimensions, key_bytes, paste_bytes
 
 
 class TerminalRows(QAbstractListModel):
@@ -161,7 +161,7 @@ class TerminalModel(QObject):
         self.deactivate()
         self._timer.stop()
         # Only at shell shutdown: bounded aggregate wait, not on page/tab close.
-        deadline = time.monotonic() + 1.3
+        deadline = time.monotonic() + SUPERVISOR_TIMEOUT + .2
         for session in self._retiring:
             session.thread.join(max(0, deadline - time.monotonic()))
 

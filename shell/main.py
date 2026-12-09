@@ -500,7 +500,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                         not root.property("oskBlocked") and root.property("homeWorkspace")):
                     executor.submit(show_keyboard_if_home)
             root.showKeyboardRequested.connect(show_program_keyboard)
-            observer.home_arrived.connect(root.goHome, Qt.ConnectionType.QueuedConnection)
+            observer.home_arrived.connect(root.homeArrived, Qt.ConnectionType.QueuedConnection)
             if layers is not None:
                 observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace", name == "дім"))
                 def layer_mode_changed():

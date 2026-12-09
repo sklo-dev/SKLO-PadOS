@@ -19,10 +19,11 @@ from pathlib import Path
 
 MAX_COLS, MAX_ROWS, HISTORY = 160, 80, 500
 MAX_INPUT = 65536
-READ_SIZE, READ_INTERVAL = 4096, .020
+READ_SIZE, READ_BUDGET, READ_INTERVAL = 4096, 8192, .020
 FRAME_INTERVAL = .050
 CONTROL_LIMIT, CONTROL_TIMEOUT = 4096, .500
 SHUTDOWN_INTERVAL = .250
+SUPERVISOR_TIMEOUT = 1.5
 KEYS = {"Esc": b"\x1b", "Tab": b"\t", "Enter": b"\r", "Backspace": b"\x7f",
         "Delete": b"\x1b[3~", "Home": b"\x1b[H", "End": b"\x1b[F",
         "PageUp": b"\x1b[5~", "PageDown": b"\x1b[6~"}
@@ -86,7 +87,13 @@ def child_shell():
     os.execv(shell, [shell, "-i"])
 
 
-def session_members(sid):
+def report_inaccessible(pid, reported):
+    if pid not in reported:
+        reported.add(pid)
+        print(f"Термінал: немає доступу до процесу {pid} під час завершення сеансу", file=sys.stderr)
+
+
+def session_members(sid, reported):
     with os.scandir("/proc") as entries:
         for entry in entries:
             if entry.name.isdecimal():
@@ -96,24 +103,27 @@ def session_members(sid):
                         yield pid
                 except ProcessLookupError:
                     pass
+                except PermissionError:
+                    report_inaccessible(pid, reported)
 
 
-def signal_member(pid, sid, sig):
+def signal_member(pid, sid, sig, reported):
+    """Return whether this signal attempt is finished for the current stage."""
     try:
         fd = os.pidfd_open(pid)
-    except ProcessLookupError:
-        return False
-    try:
-        # Recheck after opening the pidfd. A recycled PID must not receive
-        # the signal, even if a job exits between discovery and delivery.
-        if os.getsid(pid) == sid:
+        try:
+            # Recheck after opening the pidfd. A recycled PID must not receive
+            # the signal, even if a job exits between discovery and delivery.
+            if os.getsid(pid) != sid:
+                return False
             signal.pidfd_send_signal(fd, sig)
-            return True
+        finally:
+            os.close(fd)
     except ProcessLookupError:
         pass
-    finally:
-        os.close(fd)
-    return False
+    except PermissionError:
+        report_inaccessible(pid, reported)
+    return True
 
 
 def supervise(slave, shutdown):
@@ -138,24 +148,29 @@ def supervise(slave, shutdown):
     fd = os.pidfd_open(shell)
     try:
         select.select([shutdown, fd], [], [])
+        reported = set()
         # Keep the leader unreaped while scanning so its session ID cannot
         # be reused. Each stage reaches all process groups in that session.
         for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGKILL):
             deadline = time.monotonic() + SHUTDOWN_INTERVAL
-            signalled = set()
+            attempted = set()
             while True:
-                children = set(session_members(shell)) - {shell}
-                for pid in children:
+                children = set(session_members(shell, reported)) - {shell}
+                attempted.intersection_update(children | {shell})
+                for pid in tuple(children):
                     try:
-                        os.waitpid(pid, os.WNOHANG)
+                        reaped, _ = os.waitpid(pid, os.WNOHANG)
                     except ChildProcessError:
-                        pass
+                        continue
+                    if reaped:
+                        children.remove(pid)
+                        attempted.discard(pid)
                 if not children and select.select([fd], [], [], 0)[0]:
                     os.waitpid(shell, 0)
                     return 0
-                for pid in (children | {shell}) - signalled:
-                    if signal_member(pid, shell, sig):
-                        signalled.add(pid)
+                for pid in (children | {shell}) - attempted:
+                    if signal_member(pid, shell, sig, reported):
+                        attempted.add(pid)
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(.015)
@@ -180,7 +195,7 @@ class Pty:
             try:
                 self.process = subprocess.Popen(
                     [sys.executable, "-B", str(Path(__file__).resolve()), "--supervise", str(slave), str(shutdown)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     pass_fds=(slave, shutdown), start_new_session=True, env=env, cwd=home or Path.home())
             except BaseException:
                 os.close(self.shutdown)
@@ -217,19 +232,28 @@ class Pty:
         resize_fd(self.fd, cols, rows)
 
     def close(self):
-        if self.fd is not None:
-            os.close(self.shutdown)
-            os.close(self.fd)
-            self.fd = None
+        if self.fd is None:
+            return self.process.poll() == 0
+        fd, self.fd = self.fd, None
         try:
-            return self.process.wait(timeout=1.1) == 0
+            # The kernel can hang up the controlling terminal even if the
+            # supervisor lacks permission to signal a foreground process.
+            os.close(fd)
+        finally:
+            os.close(self.shutdown)
+        try:
+            return self.process.wait(timeout=SUPERVISOR_TIMEOUT) == 0
         except subprocess.TimeoutExpired:
+            # Leave cleanup to the supervisor. Retain its wait even after
+            # the tab and PTY are gone so a late exit gets reaped.
+            threading.Thread(target=self.process.wait, daemon=True, name="sklo-pty-reap").start()
             return False
 
 
 ANSI_NAMES = ("black", "red", "green", "brown", "blue", "magenta", "cyan", "white")
 ANSI = frozenset(ANSI_NAMES)
 HEX = re.compile(r"[0-9a-fA-F]{6}\Z")
+SIMPLE_RUN = re.compile(r"[ -~\u0400-\u0482\u048a-\u052f]+\Z")
 
 
 def color(value):
@@ -494,8 +518,8 @@ class Screen:
                 continue
             index = y - self.offset
             line = history[len(history)+index] if index < 0 else s.buffer[index]
-            # One batched draw for ASCII runs. Other glyphs keep their
-            # explicit cell offsets, including after a wide glyph's stub.
+            # Ordinary Latin and Cyrillic use the same run representation.
+            # Complex glyphs keep their cell offsets across wide-glyph stubs.
             runs = []
             start = 0
             for style, chars in groupby((line[x] for x in range(s.columns)), key=lambda c: c[1:]):
@@ -503,7 +527,7 @@ class Screen:
                 cells = [c.data[:16] for c in chars]
                 text = "".join(cells)
                 glyphs = ()
-                if not text.isascii() or len(text) != len(cells):
+                if len(text) != len(cells) or (not text.isascii() and not SIMPLE_RUN.fullmatch(text)):
                     glyphs = tuple((x, data, max(1, self.wcwidth(data[0])))
                                    for x, data in enumerate(cells) if data and data != " ")
                 runs.append((start, len(cells), text, color(fg), color(bg), *attrs, glyphs))
@@ -599,7 +623,8 @@ class Session:
             pty = Pty(cols, rows, home)
             with self.lock:
                 self.status = ""
-            next_frame = next_read = 0.0
+            next_frame = next_read = burst_expires = 0.0
+            burst_size = 0
             changed = True
             while not self.stop.is_set():
                 with self.lock:
@@ -649,12 +674,18 @@ class Session:
                     with self.lock:
                         del self.pending[:written]
                 if pty.fd in readable:
-                    chunk = pty.read(READ_SIZE)
+                    if time.monotonic() >= burst_expires:
+                        burst_size = 0
+                    chunk = pty.read(min(READ_SIZE, READ_BUDGET - burst_size))
                     if chunk == b"":
                         break
                     if chunk:
                         changed = screen.feed(chunk) or changed
-                        next_read = time.monotonic() + READ_INTERVAL
+                        burst_size += len(chunk)
+                        burst_expires = time.monotonic() + READ_INTERVAL
+                        if burst_size >= READ_BUDGET:
+                            next_read = burst_expires
+                            burst_size = 0
 
             if changed:
                 self.publish(screen)

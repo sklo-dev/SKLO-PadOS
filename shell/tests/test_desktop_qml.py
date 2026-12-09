@@ -118,7 +118,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert view.status()==QQuickView.Status.Ready,view.errors()
     root=view.rootObject()
     root.hideKeyboardRequested.connect(observer.hide_keyboard)
-    observer.home_arrived.connect(root.goHome,Qt.ConnectionType.QueuedConnection)
+    observer.home_arrived.connect(root.homeArrived,Qt.ConnectionType.QueuedConnection)
     view.show();QTest.qWait(80)
     def items(parent):
         yield parent

@@ -13,7 +13,6 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
 from types import SimpleNamespace
 from PySide6.QtCore import QUrl, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QInputMethodEvent
@@ -22,10 +21,13 @@ from PySide6.QtTest import QTest
 from shiboken6 import delete
 from builtin_programs import TILES
 from dock_model import decorated_dock
+from launcher import Launcher
 from main import load_config, external_settings, HERE
 from programs_model import ProgramsModel
+from sway_ipc import HOME_TICK
 from switcher_controller import SwitcherController
 from terminal_model import TerminalModel
+from window_observer import WindowObserver
 
 class Thread:
     def is_alive(self): return False
@@ -48,17 +50,31 @@ class FakeSession:
 def row(text, bg=''):
     return ((0, 60, text.ljust(60), '', bg, False, False, False, False, False, ()),)
 
-class Launcher:
+class TestLauncher(Launcher):
     def __init__(self):
-        self.stopping = Event()
+        super().__init__()
         self.focused = []
+        self.workspace = 'дім'
+        self.home_focused = True
 
-    def show_power_menu(self, opened): pass
-    def clear_power_menu(self): pass
-    def checked_tree(self): return {'type':'root','nodes':[{'id':11,'app_id':'qterminal','pid':999999}]}
-    def _focus_app(self, command):
-        self.focused.append(command)
+    def checked_tree(self):
+        return {'type':'root','nodes':[
+            {'type':'workspace','name':'дім','nodes':[
+                {'id':12,'app_id':'shell','focused':self.workspace=='дім'}]},
+            {'type':'workspace','name':'Термінал','nodes':[
+                {'id':11,'app_id':'qterminal','pid':999999,'focused':self.workspace=='Термінал'}]},
+        ]}
+
+    def command(self, command):
+        if command == '[con_id=11] focus':
+            self.workspace = 'Термінал'
+            self.focused.append(command)
+        else:
+            assert command == 'workspace --no-auto-back-and-forth "дім"', command
+            self.workspace = 'дім'
         return True
+
+    def keyboard(self, visible=True): pass
 
 app = QGuiApplication([])
 with tempfile.TemporaryDirectory() as home:
@@ -117,9 +133,13 @@ with tempfile.TemporaryDirectory() as home:
         assert terminal_tiles()[1]['state'] == 'opening'
         root.setProperty('dockModel', dock)
 
-        launcher = Launcher()
+        launcher = TestLauncher()
         switcher = SwitcherController(root, SimpleNamespace(menuOpen=False, dialog={}),
                                       launcher, worker, {'qterminal':config['apps'][0]}, view)
+        observer = WindowObserver(launcher, worker, SimpleNamespace(launch_future=None), None, view)
+        observer.home_shortcut.connect(switcher.close_for_home)
+        observer.home_arrived.connect(root.homeArrived, Qt.ConnectionType.QueuedConnection)
+        observer.workspace_visible.connect(lambda name: root.setProperty('homeWorkspace', name=='дім'))
         root.setProperty('switcherModel', switcher)
         root.showProgram('sklo-terminal')
         until(lambda:find('terminalProgram') is not None)
@@ -176,7 +196,7 @@ with tempfile.TemporaryDirectory() as home:
         grid_origin = canvas.mapToScene(canvas.boundingRect().topLeft())
         line = page.property('line')
         def sample(row):
-            return view.grabWindow().pixelColor(round(grid_origin.x()+100),
+            return view.grabWindow().pixelColor(round(grid_origin.x()+350),
                                                 round(grid_origin.y()+(row+.5)*line)).name()
         session.snap = (2, (row('test','#006040'),row('','#404060')),4,0,False,False)
         terminal.poll()
@@ -194,26 +214,62 @@ with tempfile.TemporaryDirectory() as home:
             for value in property_value(canvas, palette).values():
                 levels = sorted((luminance(value), luminance(paper)))
                 assert (levels[1]+.05)/(levels[0]+.05) >= 4.5, (palette, value)
+        for tone in ('day','night'):
+            root.setProperty('live', dict(live,tone=tone))
+            for fg, bg in (('black','white'), ('white','black'), ('black','red'), ('white','green')):
+                pair = canvas.runColors(fg,bg)
+                ink, paper = pair.toVariant() if hasattr(pair,'toVariant') else pair
+                levels = sorted((luminance(ink),luminance(paper)))
+                assert (levels[1]+.05)/(levels[0]+.05) >= 4.5, (tone, fg, bg, ink, paper)
+                if fg != bg and bg in ('black','white'):
+                    assert ink == ('#000000' if fg=='black' else '#ffffff')
 
         paints = []
         canvas.painted.connect(lambda: paints.append(time.monotonic()))
         start = time.monotonic()
-        updates = 0
-        while time.monotonic()-start < .7:
-            updates += 1
-            session.snap = (3+updates, (row(str(updates),'#006040'), session.snap[1][1]),4,0,False,False)
+        for update in range(1,81):
+            color = '#713030' if update==80 else '#006040'
+            session.snap = (3+update, (row(f'Український текст {update}',color), session.snap[1][1]),4,0,False,False)
             QTest.qWait(4)
-        assert updates >= 55 and 3 < len(paints) <= 19, (updates, len(paints))
+        until(lambda: sample(0)=='#713030')
+        assert 0 < len(paints) <= 3+(time.monotonic()-start)/.05, len(paints)
 
-        root.closeProgram('home')
-        assert terminal.confirmation=='exit'
-        switcher.toggle()
-        assert not terminal.confirmation and not root.property('programCloseTarget')
-        until(lambda: not switcher.busy)
-        switcher.select('qterminal','11',False)
-        until(lambda: launcher.focused == ['[con_id=11] focus'])
-        assert not switcher.opened and root.property('screenName')=='program'
-        assert terminal.current() is session and session.alive
+        arrivals = []
+        observer.home_arrived.connect(arrivals.append, Qt.ConnectionType.QueuedConnection)
+        for attempt, (layered, tick_first) in enumerate(((False,False),(True,False),(True,True)), 1):
+            root.setProperty('layered', layered)
+            launcher.layered = layered
+            root.closeProgram('home')
+            assert terminal.confirmation=='exit'
+            switcher.toggle()
+            assert not terminal.confirmation and not root.property('programCloseTarget')
+            until(lambda: not switcher.busy)
+            switcher.select('qterminal','11',False)
+            until(lambda: len(launcher.focused)==attempt)
+            assert launcher.focused[-1]=='[con_id=11] focus'
+            assert not switcher.opened and root.property('screenName')=='program'
+            assert terminal.current() is session and session.alive
+            arrived_at = attempt*10.0
+            observer.workspace_changed('Термінал', arrived_at-1)
+            if layered:
+                assert find('terminalProgram') is None
+            launcher.workspace = 'дім'
+            if tick_first:
+                observer.shortcut_requested(HOME_TICK, arrived_at)
+                until(lambda: len(arrivals)==attempt)
+                arrived_at += .1
+            observer.workspace_changed('дім', arrived_at)
+            worker.submit(lambda: None).result(timeout=3)
+            until(lambda: len(arrivals)>=attempt)
+            assert arrivals==[True]*attempt
+            assert find('terminalProgram') is page and page.isVisible()
+            assert terminal.current() is session and session.alive and not terminal.confirmation
+        observer.shortcut_requested(HOME_TICK, arrived_at+1)
+        until(lambda: terminal.confirmation=='exit')
+        assert arrivals[-1] is False and session.alive
+        terminal.cancel()
+        root.setProperty('layered', False)
+        launcher.layered = False
         for _ in range(5): terminal.add()
         assert len(terminal.tabs)==4 and not terminal.canAdd
         terminal.choose(0); assert terminal.current() is session
