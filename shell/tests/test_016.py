@@ -88,8 +88,8 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual([call[-1] for call in f.calls], ["boolean:false"])
 
     def test_leaving_layer_mode_with_open_power_menu_records_workspace_and_focus(self):
-        terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
-        terminal_other_focus = workspace(TERM["name"], *terminal_unfocused["floating_nodes"],
+        terminal_unfocused = workspace(TERMINAL["name"], {"id": 42, "app_id": TERM["app_id"]})
+        terminal_other_focus = workspace(TERMINAL["name"], *terminal_unfocused["floating_nodes"],
                                          {"id": 43, "focused": True})
         f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME, terminal_unfocused),
                      workspace_tree(terminal_other_focus)])
@@ -101,7 +101,7 @@ class PolicyTests(unittest.TestCase):
         launcher.leave_layer_mode()
         self.assertFalse(launcher.layered)
         self.assertTrue(launcher.power_menu_active)
-        self.assertEqual(launcher.power_menu_return, (TERM["name"], 42))
+        self.assertEqual(launcher.power_menu_return, (TERMINAL["name"], 42))
         launcher.show_power_menu(False)
         self.assertIsNone(launcher.power_menu_return)
         self.assertEqual(f.commands, [SWITCH_HOME, SWITCH_TERMINAL, "[con_id=42] focus"])
@@ -118,7 +118,7 @@ class PolicyTests(unittest.TestCase):
         order = RunningOrder([TERM["app_id"]])
 
         self.assertEqual(launcher.observe(order), [TERM["app_id"]])
-        self.assertEqual(launcher.active_workspace, TERM["name"])
+        self.assertEqual(launcher.active_workspace, TERMINAL["name"])
         self.assertEqual(len([call for call in f.calls if "-t" in call]), 2)
 
         f.trees = [workspace_tree(workspace("Порожній", {"focused": True}))]

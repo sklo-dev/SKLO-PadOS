@@ -103,7 +103,7 @@ class ObserverTests(unittest.TestCase):
         from window_observer import WindowObserver
 
         app = QCoreApplication.instance() or QCoreApplication([])
-        terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
+        terminal_unfocused = workspace(TERMINAL["name"], {"id": 42, "app_id": TERM["app_id"]})
         f = Fixture([workspace_tree(HOME, terminal_unfocused), workspace_tree(TERMINAL)])
         f.launcher.home_focused = True
         queued = threading.Event()

@@ -14,10 +14,15 @@ import sys
 import termios
 import threading
 import time
+from itertools import groupby
 from pathlib import Path
 
 MAX_COLS, MAX_ROWS, HISTORY = 160, 80, 500
 MAX_INPUT = 65536
+READ_SIZE, READ_INTERVAL = 4096, .020
+FRAME_INTERVAL = .050
+CONTROL_LIMIT, CONTROL_TIMEOUT = 4096, .500
+SHUTDOWN_INTERVAL = .250
 KEYS = {"Esc": b"\x1b", "Tab": b"\t", "Enter": b"\r", "Backspace": b"\x7f",
         "Delete": b"\x1b[3~", "Home": b"\x1b[H", "End": b"\x1b[F",
         "PageUp": b"\x1b[5~", "PageDown": b"\x1b[6~"}
@@ -25,6 +30,8 @@ ARROWS = {"↑": b"A", "↓": b"B", "→": b"C", "←": b"D"}
 
 
 def key_bytes(key, ctrl=False, alt=False, application=False):
+    if key in ("\n", "\r", "\r\n"):
+        key = "Enter"
     if key in ARROWS:
         code = ARROWS[key]
         if ctrl or alt:
@@ -70,14 +77,94 @@ def resize_fd(fd, cols, rows):
 
 
 def child_shell():
-    # Separate interpreter, never fork a multithreaded Qt process with a
-    # Python preexec_fn. Popen setsid() before exec; fd 0 is the PTY slave.
+    os.setsid()
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
     os.tcsetpgrp(0, os.getpgrp())
     shell = os.environ.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell or "/bin/bash"
-    if not os.path.isabs(shell) or not os.access(shell, os.X_OK):
+    if not os.path.isabs(shell) or not os.path.isfile(shell) or not os.access(shell, os.X_OK):
         shell = "/bin/bash"
     os.execv(shell, [shell, "-i"])
+
+
+def session_members(sid):
+    with os.scandir("/proc") as entries:
+        for entry in entries:
+            if entry.name.isdecimal():
+                pid = int(entry.name)
+                try:
+                    if os.getsid(pid) == sid:
+                        yield pid
+                except ProcessLookupError:
+                    pass
+
+
+def signal_member(pid, sid, sig):
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return False
+    try:
+        # Recheck after opening the pidfd. A recycled PID must not receive
+        # the signal, even if a job exits between discovery and delivery.
+        if os.getsid(pid) == sid:
+            signal.pidfd_send_signal(fd, sig)
+            return True
+    except ProcessLookupError:
+        pass
+    finally:
+        os.close(fd)
+    return False
+
+
+def supervise(slave, shutdown):
+    # This interpreter is single-threaded. As a Linux child subreaper, it
+    # adopts and reaps shell jobs that lose their parent during shutdown.
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "prctl")
+    shell = os.fork()
+    if shell == 0:
+        try:
+            os.close(shutdown)
+            for fd in (0, 1, 2):
+                os.dup2(slave, fd)
+            os.close(slave)
+            child_shell()
+        finally:
+            os._exit(127)
+    os.close(slave)
+    fd = os.pidfd_open(shell)
+    try:
+        select.select([shutdown, fd], [], [])
+        # Keep the leader unreaped while scanning so its session ID cannot
+        # be reused. Each stage reaches all process groups in that session.
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGKILL):
+            deadline = time.monotonic() + SHUTDOWN_INTERVAL
+            signalled = set()
+            while True:
+                children = set(session_members(shell)) - {shell}
+                for pid in children:
+                    try:
+                        os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        pass
+                if not children and select.select([fd], [], [], 0)[0]:
+                    os.waitpid(shell, 0)
+                    return 0
+                for pid in (children | {shell}) - signalled:
+                    if signal_member(pid, shell, sig):
+                        signalled.add(pid)
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(.015)
+        # The shell may have exited while an uninterruptible job remained.
+        os.waitpid(shell, os.WNOHANG)
+        return 1
+    finally:
+        os.close(fd)
+        os.close(shutdown)
 
 
 class Pty:
@@ -85,13 +172,21 @@ class Pty:
         self.fd, slave = os.openpty()
         try:
             resize_fd(slave, cols, rows)
-            env = dict(os.environ, TERM="xterm-256color")
-            env.pop("COLUMNS", None)
-            env.pop("LINES", None)
-            self.process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--child"],
-                stdin=slave, stdout=slave, stderr=slave, close_fds=True,
-                start_new_session=True, env=env, cwd=home or Path.home())
             os.set_blocking(self.fd, False)
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith(("QT_", "QML_", "SKLO_")) and key not in ("COLUMNS", "LINES")}
+            env["TERM"] = "xterm-256color"
+            shutdown, self.shutdown = os.pipe()
+            try:
+                self.process = subprocess.Popen(
+                    [sys.executable, "-B", str(Path(__file__).resolve()), "--supervise", str(slave), str(shutdown)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    pass_fds=(slave, shutdown), start_new_session=True, env=env, cwd=home or Path.home())
+            except BaseException:
+                os.close(self.shutdown)
+                raise
+            finally:
+                os.close(shutdown)
         except BaseException:
             os.close(self.fd)
             raise
@@ -113,74 +208,99 @@ class Pty:
             return os.write(self.fd, data)
         except BlockingIOError:
             return 0
+        except OSError as exc:
+            if exc.errno == errno.EIO:
+                return None
+            raise
 
     def resize(self, cols, rows):
         resize_fd(self.fd, cols, rows)
 
     def close(self):
-        # Closing the master sends hangup to the foreground PTY group. Only
-        # signal our direct child explicitly, never a PID read from output.
         if self.fd is not None:
+            os.close(self.shutdown)
             os.close(self.fd)
             self.fd = None
-        for sig, timeout in ((signal.SIGHUP, .35), (signal.SIGTERM, .35), (signal.SIGKILL, .35)):
-            if self.process.poll() is not None:
-                return
-            self.process.send_signal(sig)
-            try:
-                self.process.wait(timeout=timeout)
-                return
-            except subprocess.TimeoutExpired:
-                pass
-        # Uninterruptible sleep: no blocking wait, report still alive.
+        try:
+            return self.process.wait(timeout=1.1) == 0
+        except subprocess.TimeoutExpired:
+            return False
 
 
-ANSI = {"black":"#161616", "red":"#c44242", "green":"#408b46", "brown":"#b88a30",
-        "blue":"#527acf", "magenta":"#ad59b0", "cyan":"#319aa5", "white":"#d5d5d5"}
+ANSI_NAMES = ("black", "red", "green", "brown", "blue", "magenta", "cyan", "white")
+ANSI = frozenset(ANSI_NAMES)
 HEX = re.compile(r"[0-9a-fA-F]{6}\Z")
 
 
 def color(value):
-    return ANSI.get(value, "#"+value if HEX.fullmatch(value) else "")
+    if value in ANSI or value.startswith("bright-") and value[7:] in ANSI:
+        return value
+    return "#" + value if HEX.fullmatch(value) else ""
 
 
 class ControlFilter:
-    """Discard OSC/DCS/APC/PM/SOS, including clipboard/title commands.
+    """Discard OSC/DCS/APC/PM/SOS, including clipboard and title commands."""
+    STRINGS = "\x9d\x90\x9f\x9e\x98"
+    SPECIAL = re.compile(r"[\x1b\x90\x98\x9c-\x9f\udc80-\udcff]")
+    RAW_BYTE = re.compile(r"[\udc80-\udcff]")
 
-    Incremental UTF-8 decoding avoids interpreting continuation bytes as C1.
-    String control payloads never accumulate in the parser.
-    """
     def __init__(self):
-        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        # Surrogate escapes distinguish isolated C1 bytes from valid UTF-8
+        # continuation bytes, even when a multibyte character spans reads.
+        self.decoder = codecs.getincrementaldecoder("utf-8")("surrogateescape")
         self.state = "normal"
         self.osc = False
+        self.length = 0
+        self.deadline = None
 
-    def feed(self, data):
+    def reset(self):
+        self.state = "normal"
+        self.deadline = None
+
+    def expire(self, now):
+        if self.deadline is not None and now >= self.deadline:
+            self.reset()
+
+    def start_string(self, osc, now):
+        self.state, self.osc = "string", osc
+        self.length = 0
+        self.deadline = now + CONTROL_TIMEOUT
+
+    @staticmethod
+    def raw_byte(match):
+        byte = ord(match[0]) - 0xdc00
+        return chr(byte) if byte in (0x90, 0x98, 0x9c, 0x9d, 0x9e, 0x9f) else "\ufffd"
+
+    def feed(self, data, now=None):
+        now = time.monotonic() if now is None else now
+        self.expire(now)
+        decoded = self.decoder.decode(data)
+        if self.state == "normal" and not self.SPECIAL.search(decoded):
+            return decoded
         out = []
-        for c in self.decoder.decode(data):
-            if self.state == "string":
-                if c == "\x9c" or (self.osc and c == "\x07"):
-                    self.state = "normal"
-                elif c == "\x1b":
-                    self.state = "string-escape"
-            elif self.state == "string-escape":
-                if c == "\\" or c == "\x9c" or (self.osc and c == "\x07"):
-                    self.state = "normal"
-                elif c != "\x1b":
-                    self.state = "string"
+        for c in self.RAW_BYTE.sub(self.raw_byte, decoded):
+            if self.deadline is not None:
+                self.length += 1
+                if self.state == "string-escape" and c == "c":
+                    self.reset()
+                    out.append("\x1bc")  # RIS also resets the terminal itself.
+                elif (c in "\x18\x1a\x9c" or (self.osc and c == "\x07")
+                      or (self.state == "string-escape" and c == "\\")
+                      or self.length >= CONTROL_LIMIT):
+                    self.reset()
+                else:
+                    self.state = "string-escape" if c == "\x1b" else "string"
             elif self.state == "escape":
                 if c in "]P_^X":
-                    self.state, self.osc = "string", c == "]"
-                elif c == "\x1b":
-                    out.append("\x1b")
-                else:
+                    self.start_string(c == "]", now)
+                elif c != "\x1b":
                     out.extend(("\x1b", c))
                     self.state = "normal"
             elif c == "\x1b":
                 self.state = "escape"
-            elif c in "\x9d\x90\x9f\x9e\x98":
-                self.state, self.osc = "string", c == "\x9d"
-            else:
+            elif c in self.STRINGS:
+                self.start_string(c == "\x9d", now)
+            elif c != "\x9c":
                 out.append(c)
         return "".join(out)
 
@@ -188,16 +308,144 @@ class ControlFilter:
 class Screen:
     def __init__(self, cols, rows, reply):
         import pyte
+        from pyte import modes
+        from pyte.screens import Cursor
+
         class BoundedScreen(pyte.HistoryScreen):
+            alternate = False
+            other_buffer = None
+            saved_cursor_modes = None
+
             def write_process_input(self, data):
                 reply(data.encode("utf-8"))
+
             def set_title(self, title):
                 pass
+
             def set_icon_name(self, name):
                 pass
+
             def save_cursor(self):
                 if len(self.savepoints) < 16:
                     super().save_cursor()
+
+            def reset(self):
+                if self.alternate:
+                    self.swap_buffer()
+                self.alternate = False
+                self.other_buffer = None
+                self.saved_cursor_modes = None
+                self.savepoints.clear()
+                super().reset()
+
+            def swap_buffer(self):
+                if self.other_buffer is None:
+                    blank = self.buffer.copy()
+                    blank.clear()
+                    self.other_buffer = (blank, Cursor(0, 0), [], None,
+                                         self.g0_charset, self.g1_charset, self.charset)
+                state = (self.buffer, self.cursor, self.savepoints, self.margins,
+                         self.g0_charset, self.g1_charset, self.charset)
+                (self.buffer, self.cursor, self.savepoints, self.margins,
+                 self.g0_charset, self.g1_charset, self.charset) = self.other_buffer
+                self.other_buffer = state
+                self.dirty.update(range(self.lines))
+
+            def set_mode(self, *values, **kwargs):
+                for value in values:
+                    if kwargs.get("private") and value in (47, 1047, 1049):
+                        if not self.alternate:
+                            if value == 1049:
+                                self.other_buffer = None
+                            self.swap_buffer()
+                            self.alternate = True
+                            if value == 1049:
+                                self.saved_cursor_modes = self.mode & {modes.DECOM, modes.DECAWM}
+                    else:
+                        super().set_mode(value, **kwargs)
+
+            def reset_mode(self, *values, **kwargs):
+                for value in values:
+                    if kwargs.get("private") and value in (47, 1047, 1049):
+                        if self.alternate:
+                            self.swap_buffer()
+                            self.alternate = False
+                            if value in (1047, 1049):
+                                self.other_buffer = None
+                            if self.saved_cursor_modes is not None:
+                                self.mode.difference_update((modes.DECOM, modes.DECAWM))
+                                self.mode.update(self.saved_cursor_modes)
+                                self.saved_cursor_modes = None
+                    else:
+                        super().reset_mode(value, **kwargs)
+
+            def resize(self, lines=None, columns=None):
+                if self.other_buffer is not None:
+                    old_lines, old_columns = self.lines, self.columns
+                    self.swap_buffer()
+                    self.resize_buffer(lines, columns)
+                    self.lines, self.columns = old_lines, old_columns
+                    self.swap_buffer()
+                self.resize_buffer(lines, columns)
+
+            def resize_buffer(self, lines, columns):
+                # pyte uses save_cursor internally when shrinking the screen.
+                # Give it a temporary stack so the cap on DECSC can't pop a savepoint.
+                saved, self.savepoints = self.savepoints, []
+                super().resize(lines, columns)
+                self.savepoints = saved
+                self.ensure_hbounds()
+                self.ensure_vbounds()
+
+            def index(self):
+                if self.alternate:
+                    pyte.Screen.index(self)
+                else:
+                    super().index()
+
+            def reverse_index(self):
+                if self.alternate:
+                    pyte.Screen.reverse_index(self)
+                else:
+                    super().reverse_index()
+
+            def erase_in_display(self, how=0, private=False):
+                pyte.Screen.erase_in_display(self, how, private)
+                if how == 3 and not self.alternate:
+                    self._reset_history()
+
+            def select_graphic_rendition(self, *attrs, private=False):
+                # Private CSI ... m is an xterm query, not an SGR update.
+                if private:
+                    return
+                if not attrs:
+                    super().select_graphic_rendition()
+                    return
+                # Preserve the distinction pyte 0.8 collapses for SGR 90–107
+                # and route indexed colors 0–15 through the same theme palette.
+                index = 0
+                while index < len(attrs):
+                    code = attrs[index]
+                    end = index + 1
+                    if 90 <= code <= 97 or 100 <= code <= 107:
+                        role = "fg" if code < 100 else "bg"
+                        name = "bright-" + ANSI_NAMES[code % 10]
+                        self.cursor.attrs = self.cursor.attrs._replace(**{role: name})
+                    elif code in (38, 48) and end < len(attrs):
+                        kind = attrs[end]
+                        end = min(len(attrs), end + {5: 2, 2: 4}.get(kind, 1))
+                        if kind == 5 and index + 2 < end and attrs[index + 2] < 16:
+                            number = attrs[index + 2]
+                            name = ("bright-" if number >= 8 else "") + ANSI_NAMES[number % 8]
+                            role = "fg" if code == 38 else "bg"
+                            self.cursor.attrs = self.cursor.attrs._replace(**{role: name})
+                        else:
+                            super().select_graphic_rendition(*attrs[index:end])
+                    else:
+                        super().select_graphic_rendition(code)
+                    index = end
+
+        self.wcwidth = pyte.screens.wcwidth
         self.screen = BoundedScreen(cols, rows, history=HISTORY)
         self.stream = pyte.Stream(self.screen)
         self.filter = ControlFilter()
@@ -206,8 +454,11 @@ class Screen:
         self.seq = 0
 
     def feed(self, data):
-        self.bottom()
-        self.stream.feed(self.filter.feed(data))
+        decoded = self.filter.feed(data)
+        if decoded:
+            self.bottom()
+            self.stream.feed(decoded)
+        return bool(decoded)
 
     def resize(self, cols, rows):
         self.bottom()
@@ -216,13 +467,21 @@ class Screen:
 
     def page(self, direction):
         s = self.screen
-        self.offset = max(0, min(len(s.history.top), self.offset - direction * max(1, s.lines//2)))
+        if s.alternate:
+            return False
+        offset = max(0, min(len(s.history.top), self.offset - direction * max(1, s.lines//2)))
+        if offset == self.offset:
+            return False
+        self.offset = offset
         s.dirty.update(range(s.lines))
+        return True
 
     def bottom(self):
         if self.offset:
             self.offset = 0
             self.screen.dirty.update(range(self.screen.lines))
+            return True
+        return False
 
     def snapshot(self):
         s = self.screen
@@ -235,20 +494,23 @@ class Screen:
                 continue
             index = y - self.offset
             line = history[len(history)+index] if index < 0 else s.buffer[index]
-            # Store styled runs, not thousands of QML objects per row.
+            # One batched draw for ASCII runs. Other glyphs keep their
+            # explicit cell offsets, including after a wide glyph's stub.
             runs = []
-            for x in range(s.columns):
-                c = line[x]
-                fg, bg = color(c.fg), color(c.bg)
-                style = (fg, bg, bool(c.bold), bool(c.italics), bool(c.underscore),
-                         bool(c.strikethrough), bool(c.reverse))
-                data = c.data[:16]
-                if runs and runs[-1][3:] == style:
-                    start, width, text, *rest = runs[-1]
-                    runs[-1] = (start, width+1, text+data, *rest)
-                else:
-                    runs.append((x, 1, data, *style))
-            self.cache[y] = tuple(runs)
+            start = 0
+            for style, chars in groupby((line[x] for x in range(s.columns)), key=lambda c: c[1:]):
+                fg, bg, *attrs = style
+                cells = [c.data[:16] for c in chars]
+                text = "".join(cells)
+                glyphs = ()
+                if not text.isascii() or len(text) != len(cells):
+                    glyphs = tuple((x, data, max(1, self.wcwidth(data[0])))
+                                   for x, data in enumerate(cells) if data and data != " ")
+                runs.append((start, len(cells), text, color(fg), color(bg), *attrs, glyphs))
+                start += len(cells)
+            row = tuple(runs)
+            if row != self.cache[y]:
+                self.cache[y] = row
         s.dirty.clear()
         self.seq += 1
         return (self.seq, tuple(self.cache), min(s.columns-1, s.cursor.x), s.cursor.y,
@@ -260,93 +522,142 @@ class Session:
     def __init__(self, cols=80, rows=24, home=None):
         self.lock = threading.Lock()
         self.stop = threading.Event()
+        self.wake_read, self.wake_write = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
         self.pending = bytearray()
         self.size = dimensions(cols, rows)
         self.pages = 0
+        self.go_bottom = False
         self.latest = None
         self.modes = (False, False)
         self.status = "Запуск…"
         self.alive = True
         self.thread = threading.Thread(target=self._run, args=(home,), daemon=True, name="sklo-pty")
-        self.thread.start()
+        try:
+            self.thread.start()
+        except BaseException:
+            os.close(self.wake_read)
+            os.close(self.wake_write)
+            raise
+
+    def wake(self):
+        # Called under the lock shared with descriptor cleanup. A full
+        # pipe already guarantees that the worker will wake up.
+        if self.wake_write is not None:
+            try:
+                os.write(self.wake_write, b"\0")
+            except BlockingIOError:
+                pass
 
     def send(self, data):
         with self.lock:
-            if not self.alive or self.stop.is_set() or len(self.pending)+len(data)>MAX_INPUT:
+            if not self.alive or self.stop.is_set() or len(self.pending) + len(data) > MAX_INPUT:
                 return False
             self.pending.extend(data)
             self.pages = 0
+            self.go_bottom = True
+            self.wake()
             return True
 
     def resize(self, cols, rows):
         with self.lock:
             self.size = dimensions(cols, rows)
+            self.wake()
 
     def page(self, direction):
         with self.lock:
-            self.pages = max(-8, min(8, self.pages + direction)) if direction else 0
-            if not direction:
-                self.pages = 99
+            if direction:
+                self.pages = max(-8, min(8, self.pages + direction))
+            else:
+                self.pages = 0
+                self.go_bottom = True
+            self.wake()
 
     def state(self):
         with self.lock:
             return self.latest, self.alive, self.status, self.modes
 
     def close(self):
-        self.stop.set()
+        with self.lock:
+            self.stop.set()
+            self.wake()
+
+    def publish(self, screen):
+        snap = screen.snapshot()
+        modes = screen.screen.mode
+        with self.lock:
+            self.latest = snap
+            self.modes = ((1 << 5) in modes, (2004 << 5) in modes)
 
     def _run(self, home):
         pty = None
         status = "Сеанс завершено"
         try:
+            if self.stop.is_set():
+                return
             cols, rows = self.size
             screen = Screen(cols, rows, self.send)
             pty = Pty(cols, rows, home)
             with self.lock:
                 self.status = ""
-            last = 0
+            next_frame = next_read = 0.0
             changed = True
             while not self.stop.is_set():
                 with self.lock:
                     size = self.size
                     pages, self.pages = self.pages, 0
-                    data = bytes(self.pending[:8192])
+                    go_bottom, self.go_bottom = self.go_bottom, False
+                    data = bytes(self.pending[:READ_SIZE])
                 if size != (cols, rows):
                     cols, rows = size
                     screen.resize(cols, rows)
                     pty.resize(cols, rows)
                     changed = True
-                if pages == 99 or data:
-                    screen.bottom()
-                    changed = True
-                elif pages:
-                    for _ in range(abs(pages)):
-                        screen.page(-1 if pages < 0 else 1)
-                    changed = True
-                readable, writable, _ = select.select([pty.fd], [pty.fd] if data else [], [], .05)
+                if go_bottom:
+                    changed = screen.bottom() or changed
+                if pages:
+                    changed = screen.page(pages) or changed
+                now = time.monotonic()
+                screen.filter.expire(now)
+                if changed and now >= next_frame:
+                    self.publish(screen)
+                    next_frame = time.monotonic() + FRAME_INTERVAL
+                    changed = False
+
+                # Deliberately leave PTY backpressure in place until the
+                # next read slot. Input and other requests can wake us meanwhile.
+                now = time.monotonic()
+                read_fds = [self.wake_read]
+                deadlines = []
+                if now >= next_read:
+                    read_fds.append(pty.fd)
+                else:
+                    deadlines.append(next_read)
+                if changed:
+                    deadlines.append(next_frame)
+                if screen.filter.deadline is not None:
+                    deadlines.append(screen.filter.deadline)
+                timeout = max(0, min(deadlines) - now) if deadlines else None
+                readable, writable, _ = select.select(read_fds, [pty.fd] if data else [], [], timeout)
+                if self.wake_read in readable:
+                    os.read(self.wake_read, 8192)
+                if self.stop.is_set():
+                    break
                 if writable:
-                    n = pty.write(data)
+                    written = pty.write(data)
+                    if written is None:
+                        break
                     with self.lock:
-                        del self.pending[:n]
-                if readable:
-                    chunk = pty.read()
+                        del self.pending[:written]
+                if pty.fd in readable:
+                    chunk = pty.read(READ_SIZE)
                     if chunk == b"":
                         break
                     if chunk:
-                        screen.feed(chunk)
-                        changed = True
-                now = time.monotonic()
-                if changed and now-last >= .05:
-                    snap = screen.snapshot()
-                    with self.lock:
-                        self.latest = snap
-                        self.modes = ((1 << 5) in screen.screen.mode, (2004 << 5) in screen.screen.mode)
-                    changed, last = False, now
-                if not readable and pty.process.poll() is not None:
-                    break
-            snap = screen.snapshot()
-            with self.lock:
-                self.latest = snap
+                        changed = screen.feed(chunk) or changed
+                        next_read = time.monotonic() + READ_INTERVAL
+
+            if changed:
+                self.publish(screen)
         except ImportError:
             status = "Потрібен пакет python3-pyte"
         except Exception as exc:
@@ -354,15 +665,17 @@ class Session:
         finally:
             if pty:
                 try:
-                    pty.close()
-                    if pty.process.poll() is None:
-                        status = "Процес не підтвердив завершення"
+                    if not pty.close():
+                        status = "Процеси сеансу не підтвердили завершення"
                 except OSError:
                     status = "Помилка завершення PTY"
             with self.lock:
                 self.alive, self.status = False, status
                 self.pending.clear()
+                os.close(self.wake_read)
+                os.close(self.wake_write)
+                self.wake_write = None
 
 
-if __name__ == "__main__" and sys.argv[1:] == ["--child"]:
-    child_shell()
+if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--supervise":
+    sys.exit(supervise(int(sys.argv[2]), int(sys.argv[3])))

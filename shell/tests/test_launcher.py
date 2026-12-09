@@ -36,9 +36,9 @@ def workspace_tree(*workspaces):
 
 
 HOME = workspace("дім", {"id": 1, "app_id": "shell", "focused": True})
-TERMINAL = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"], "focused": True})
+TERMINAL = workspace("Термінал", {"id": 42, "app_id": TERM["app_id"], "focused": True})
 SWITCH_HOME = 'workspace --no-auto-back-and-forth "дім"'
-SWITCH_TERMINAL = f'workspace --no-auto-back-and-forth {workspace_name(TERM["name"])}'
+SWITCH_TERMINAL = 'workspace --no-auto-back-and-forth "Термінал"'
 
 
 class Fixture:
@@ -86,22 +86,22 @@ class Fixture:
 
 class LauncherTests(unittest.TestCase):
     def test_power_menu_restores_workspace_and_previous_focus(self):
-        terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
-        terminal_other_focus = workspace(TERM["name"], *terminal_unfocused["floating_nodes"],
+        terminal_unfocused = workspace(TERMINAL["name"], {"id": 42, "app_id": TERM["app_id"]})
+        terminal_other_focus = workspace(TERMINAL["name"], *terminal_unfocused["floating_nodes"],
                                          {"id": 43, "window": 101, "focused": True})
         f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME, terminal_unfocused),
                      workspace_tree(terminal_other_focus)])
         launcher = f.launcher
         launcher.show_power_menu(True)
         self.assertTrue(launcher.power_menu_active)
-        self.assertEqual(launcher.power_menu_return, (TERM["name"], 42))
+        self.assertEqual(launcher.power_menu_return, (TERMINAL["name"], 42))
         launcher.show_power_menu(False)
         self.assertFalse(launcher.power_menu_active)
         self.assertIsNone(launcher.power_menu_return)
         self.assertEqual(f.commands, [SWITCH_HOME, SWITCH_TERMINAL, "[con_id=42] focus"])
 
     def test_power_menu_does_not_restore_missing_empty_or_unreadable_workspace(self):
-        for after in (workspace_tree(HOME), workspace_tree(HOME, workspace(TERM["name"])), {}):
+        for after in (workspace_tree(HOME), workspace_tree(HOME, workspace(TERMINAL["name"])), {}):
             with self.subTest(after=after):
                 f = Fixture([workspace_tree(TERMINAL), after])
                 f.launcher.show_power_menu(True)
@@ -111,8 +111,8 @@ class LauncherTests(unittest.TestCase):
 
     def test_power_menu_restores_workspace_even_if_former_window_closed(self):
         other_window = {"id": 43, "window": 101}
-        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME, workspace(TERM["name"], other_window)),
-                     workspace_tree(workspace(TERM["name"], {**other_window, "focused": True}))])
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME, workspace(TERMINAL["name"], other_window)),
+                     workspace_tree(workspace(TERMINAL["name"], {**other_window, "focused": True}))])
         f.launcher.show_power_menu(True)
         f.launcher.show_power_menu(False)
         self.assertEqual(f.commands, [SWITCH_HOME, SWITCH_TERMINAL])
@@ -138,7 +138,7 @@ class LauncherTests(unittest.TestCase):
                          [("swaymsg", "get_tree"), ("dbus-send", "boolean:false")])
 
     def test_power_open_switches_home_before_hiding_osk_and_close_does_not_show_it(self):
-        terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
+        terminal_unfocused = workspace(TERMINAL["name"], {"id": 42, "app_id": TERM["app_id"]})
         f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME, terminal_unfocused),
                      workspace_tree(TERMINAL)])
         f.launcher.show_power_menu(True)
@@ -155,7 +155,7 @@ class LauncherTests(unittest.TestCase):
         launcher = f.launcher
         self.assertFalse(launcher.workspace_focus_changed("дім"))  # Stale focus notification.
         self.assertEqual(f.calls, [["swaymsg", "-t", "get_tree"]])
-        launcher.workspace_focus_changed(TERM["name"])
+        launcher.workspace_focus_changed(TERMINAL["name"])
         self.assertTrue(launcher.workspace_focus_changed("дім"))  # Four-finger swipe in the compositor.
         launcher.workspace_focus_changed("дім")
         launcher.return_home(workspace_tree(HOME))  # Regular observation of the same workspace.
@@ -172,13 +172,13 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual([a[-1] for a in f.calls if a[0]=="dbus-send"], ["boolean:false","boolean:false"])
 
     def test_late_home_tick_does_not_cancel_new_launch_or_focus(self):
-        terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
+        terminal_unfocused = workspace(TERMINAL["name"], {"id": 42, "app_id": TERM["app_id"]})
         f = Fixture([workspace_tree(HOME, terminal_unfocused), workspace_tree(TERMINAL)])
         launcher = f.launcher
         f.now = 12  # The worker is already delayed relative to the socket.
         self.assertTrue(launcher.workspace_focus_changed("дім", 10))
         self.assertTrue(launcher.begin_launch(TERM))
-        launcher.workspace_focus_changed(TERM["name"], 10.1)
+        launcher.workspace_focus_changed(TERMINAL["name"], 10.1)
         launcher.foreground_until["another-app"] = 20
         before = list(f.calls)
         f.now = 15
@@ -307,7 +307,7 @@ class LauncherTests(unittest.TestCase):
         f.launcher.foreground_until[FILES["app_id"]] = 8
         f.launcher.show_power_menu(True)
         self.assertEqual(f.commands, [SWITCH_HOME, SWITCH_HOME])
-        self.assertEqual(f.launcher.power_menu_return, (TERM["name"], 42))
+        self.assertEqual(f.launcher.power_menu_return, (TERMINAL["name"], 42))
         self.assertFalse(f.launcher.foreground_until)
 
     def test_power_menu_rejects_launch_and_focus_queued_behind_open(self):
@@ -363,6 +363,7 @@ class LauncherTests(unittest.TestCase):
         f=Fixture([tree(),tree((42,"qterminal"))])
         f.launcher.home_focused=True
         app=copy.deepcopy(TERM)
+        app["name"] = "Інша назва QTerminal"
         args=["a b","; touch /forbidden", "$(literal)", "'\"\\|&"]
         app["command"]=["qterminal",*args]
         self.assertTrue(f.launcher.launch(app))

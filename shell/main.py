@@ -18,7 +18,7 @@ sys.dont_write_bytecode = True
 os.environ["QML_DISABLE_DISK_CACHE"] = "1"
 
 from sources import Sources, Tone, clock_data
-from launcher import Launcher, installed_settings
+from launcher import Launcher, app_workspace, installed_settings
 from dock_model import RunningOrder, dock_entries, decorated_dock
 from user_dock import UserDock
 from builtin_programs import BUILTIN_IDS, TILES
@@ -146,9 +146,11 @@ def validate_config(value):
         identity = (app["name"], app["command"], app.get("keyboard", False))
         if app_id in by_id and by_id[app_id] != identity:
             raise ConfigError("apps/dock.apps: однаковий app_id має узгоджені name, command, keyboard")
-        if app["name"] in names and names[app["name"]] != app_id:
-            raise ConfigError("apps/dock.apps: назви робочих просторів мають бути різними")
-        by_id[app_id], names[app["name"]] = identity, app_id
+        for label in (name, app_workspace(app)):
+            if label in names and names[label] != app_id:
+                raise ConfigError("apps/dock.apps: назви робочих просторів мають бути різними")
+            names[label] = app_id
+        by_id[app_id] = identity
     return config
 
 

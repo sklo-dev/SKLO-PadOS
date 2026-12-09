@@ -17,8 +17,9 @@ Item {
     property int lastRow: -1
     readonly property color ink: theme.colorFor("primary")
     readonly property color paper: theme.colorFor("backdrop")
+    readonly property int rowCount: controller ? controller.rows.count : 0
     readonly property bool confirming: !!controller && controller.confirmation !== ""
-    readonly property real cell: Math.max(1, Math.ceil(metrics.advanceWidth("M")))
+    readonly property real cell: Math.max(1, metrics.advanceWidth("MMMMMMMMMM") / 10)
     readonly property real line: Math.max(1, Math.ceil(metrics.height+2))
     function clearSelection() { firstRow = -1; lastRow = -1 }
     function clearModifiers() { ctrl = false; alt = false }
@@ -73,11 +74,17 @@ Item {
         onTriggered: if (terminal.controller) terminal.controller.resize(
             Math.floor((display.width-12)/terminal.cell), Math.floor((display.height-12)/terminal.line))
     }
-    FontMetrics { id: metrics; font.family: "monospace"; font.pixelSize: terminal.fontSize }
+    FontMetrics { id: metrics; font.family: "monospace"; font.pixelSize: terminal.fontSize; font.kerning: false }
     Connections {
         target: terminal.controller ? terminal.controller.rows : null
-        function onDataChanged() { terminal.clearSelection() }
-        function onModelReset() { terminal.clearSelection() }
+        function onDataChanged(first, last) {
+            terminal.clearSelection()
+            grid.queueRows(first.row, last.row)
+        }
+        function onModelReset() {
+            terminal.clearSelection()
+            grid.repaintAll()
+        }
     }
     Item {
         id: layout
@@ -156,61 +163,129 @@ Item {
             clip: true
             onWidthChanged: terminal.dimensionsChanged()
             onHeightChanged: terminal.dimensionsChanged()
-            ListView {
-                id: rows
+            Canvas {
+                id: grid
+                objectName: "terminalGrid"
                 x: 6; y: 6; width: display.width-12; height: display.height-12
-                clip: true; interactive: false; cacheBuffer: 0
-                model: terminal.controller ? terminal.controller.rows : null
-                delegate: Item {
-                    id: row
-                    required property int index
-                    required property var runs
-                    width: rows.width; height: terminal.line
-                    Canvas {
-                        id: canvas
-                        anchors.fill: parent
-                        property var currentRuns: row.runs
-                        property color defaultInk: terminal.ink
-                        property color defaultPaper: terminal.paper
-                        property int pixels: terminal.fontSize
-                        property real step: terminal.cell
-                        onCurrentRunsChanged: requestPaint()
-                        onDefaultInkChanged: requestPaint()
-                        onDefaultPaperChanged: requestPaint()
-                        onPixelsChanged: requestPaint()
-                        onStepChanged: requestPaint()
-                        onWidthChanged: requestPaint()
-                        onHeightChanged: requestPaint()
-                        onPaint: {
-                            const ctx = getContext("2d")
-                            ctx.clearRect(0,0,width,height)
-                            if (!currentRuns) return
-                            ctx.textAlign = "left"
-                            ctx.textBaseline = "middle"
-                            for (let i=0;i<currentRuns.length;++i) {
-                                const run=currentRuns[i], x=run[0]*step, w=run[1]*step
-                                let fg=run[3] || defaultInk, bg=run[4] || defaultPaper
-                                if (run[9]) { const tmp=fg; fg=bg; bg=tmp }
-                                ctx.fillStyle=bg; ctx.fillRect(x,0,w,height)
-                                ctx.save(); ctx.beginPath(); ctx.rect(x,0,w,height); ctx.clip()
-                                ctx.fillStyle=fg
-                                ctx.font=(run[6]?"italic ":"")+(run[5]?"bold ":"")+pixels+"px monospace"
-                                ctx.fillText(run[2],x,height/2)
-                                if (run[7]) ctx.fillRect(x,height-2,w,1)
-                                if (run[8]) ctx.fillRect(x,height/2,w,1)
-                                ctx.restore()
-                            }
+                renderTarget: Canvas.Image
+                property var rowsModel: terminal.controller ? terminal.controller.rows : null
+                property bool day: terminal.theme.day
+                property color ink: terminal.ink
+                property color paper: terminal.paper
+                property real step: terminal.cell
+                property real line: terminal.line
+                property int pixels: terminal.fontSize
+                property bool fullPaint: true
+                property var pendingRows: ({})
+                readonly property var dayAnsi: ({
+                    black:"#171b22", red:"#922336", green:"#24602d", brown:"#654600",
+                    blue:"#244d98", magenta:"#79347d", cyan:"#126069", white:"#444e5c",
+                    "bright-black":"#465361", "bright-red":"#aa2c3c", "bright-green":"#27692b",
+                    "bright-brown":"#705000", "bright-blue":"#2756a4", "bright-magenta":"#8a388d",
+                    "bright-cyan":"#1d646c", "bright-white":"#354053"
+                })
+                readonly property var nightAnsi: ({
+                    black:"#858f9e", red:"#ed7580", green:"#7fcb86", brown:"#d4a961",
+                    blue:"#86adfa", magenta:"#d68bdd", cyan:"#67c7d2", white:"#d4ddeb",
+                    "bright-black":"#a1aabc", "bright-red":"#ffa0aa", "bright-green":"#a7e8a9",
+                    "bright-brown":"#f2cd84", "bright-blue":"#a8c6ff", "bright-magenta":"#efacf4",
+                    "bright-cyan":"#8ee2e9", "bright-white":"#f5f8ff"
+                })
+                function queueRows(first, last) {
+                    if (!fullPaint)
+                        for (let y = first; y <= last; ++y) pendingRows[y] = true
+                    if (visible && available) requestPaint()
+                }
+                function repaintAll() {
+                    fullPaint = true
+                    if (visible && available) requestPaint()
+                }
+                onRowsModelChanged: repaintAll()
+                onDayChanged: repaintAll()
+                onInkChanged: repaintAll()
+                onPaperChanged: repaintAll()
+                onStepChanged: repaintAll()
+                onLineChanged: repaintAll()
+                onPixelsChanged: repaintAll()
+                onWidthChanged: repaintAll()
+                onHeightChanged: repaintAll()
+                onAvailableChanged: if (available) repaintAll()
+                onVisibleChanged: if (visible) repaintAll()
+                onPaint: {
+                    if (!visible || !available) return
+                    const ctx = getContext("2d")
+                    const dirty = pendingRows
+                    const all = fullPaint
+                    pendingRows = ({})
+                    fullPaint = false
+                    if (all) ctx.clearRect(0, 0, width, height)
+                    if (!rowsModel) return
+                    const colors = day ? dayAnsi : nightAnsi
+                    const backgrounds = day ? nightAnsi : dayAnsi
+                    const last = Math.min(rowsModel.count, Math.ceil(height / line))
+                    const fits = ({})
+                    let currentFont = ""
+                    ctx.textAlign = "left"
+                    ctx.textBaseline = "middle"
+                    for (let y = 0; y < last; ++y) {
+                        if (!all && !dirty[y]) continue
+                        const top = y * line
+                        if (!all) ctx.clearRect(0, top, width, line)
+                        const runs = rowsModel.runsAt(y)
+                        for (const run of runs) {
+                            const bg = run[9] ? (colors[run[3]] || run[3] || ink)
+                                              : (backgrounds[run[4]] || run[4] || paper)
+                            if (bg === paper) continue
+                            ctx.fillStyle = bg
+                            ctx.fillRect(run[0]*step, top, run[1]*step, line)
                         }
-                    }
-                    Rectangle {
-                        anchors.fill: parent; color: "transparent"
-                        border.color: terminal.theme.colorFor("accent"); border.width: 1
-                        visible: terminal.firstRow >= 0 && row.index >= Math.min(terminal.firstRow,terminal.lastRow)
-                            && row.index <= Math.max(terminal.firstRow,terminal.lastRow)
+                        for (const run of runs) {
+                            const x = run[0]*step, w = run[1]*step
+                            ctx.fillStyle = run[9] ? (backgrounds[run[4]] || run[4] || paper)
+                                                   : (colors[run[3]] || run[3] || ink)
+                            if (run[2].trim().length) {
+                                const font = (run[6] ? "italic " : "") + (run[5] ? "bold " : "") + pixels + "px monospace"
+                                if (currentFont !== font) {
+                                    ctx.font = font
+                                    currentFont = font
+                                }
+                                const baseline = top + line/2
+                                if (run[10].length) {
+                                    for (const glyph of run[10]) {
+                                        const gx = x + glyph[0]*step
+                                        ctx.save()
+                                        ctx.beginPath()
+                                        ctx.rect(gx, top, Math.min(glyph[2]*step, x+w-gx), line)
+                                        ctx.clip()
+                                        ctx.fillText(glyph[1], gx, baseline)
+                                        ctx.restore()
+                                    }
+                                } else {
+                                    if (!(font in fits))
+                                        fits[font] = Math.abs(ctx.measureText("MMMMMMMMMM").width/10-step) < 0.001
+                                    if (fits[font])
+                                        ctx.fillText(run[2], x, baseline)
+                                    else
+                                        for (let column = 0; column < run[2].length; ++column)
+                                            if (run[2][column] !== " ")
+                                                ctx.fillText(run[2][column], x + column*step, baseline)
+                                }
+                            }
+                            if (run[7]) ctx.fillRect(x, top+line-2, w, 1)
+                            if (run[8]) ctx.fillRect(x, top+line/2, w, 1)
+                        }
                     }
                 }
             }
             Rectangle {
+                x: 6; width: grid.width
+                y: 6 + Math.min(terminal.firstRow, terminal.lastRow)*terminal.line
+                height: (Math.abs(terminal.firstRow-terminal.lastRow)+1)*terminal.line
+                color: "transparent"; border.color: terminal.theme.colorFor("accent"); border.width: 1
+                visible: terminal.firstRow >= 0
+            }
+            Rectangle {
+                objectName: "terminalCursor"
                 x: 6+(terminal.controller ? terminal.controller.cursorX : -1)*terminal.cell
                 y: 6+(terminal.controller ? terminal.controller.cursorY : -1)*terminal.line
                 width: terminal.cell; height: terminal.line
@@ -221,7 +296,7 @@ Item {
             SettingText {
                 anchors.centerIn: parent; width: parent.width-20
                 theme: terminal.theme; typeface: terminal.typeface; role: "muted"
-                horizontalAlignment: Text.AlignHCenter; visible: rows.count === 0
+                horizontalAlignment: Text.AlignHCenter; visible: terminal.rowCount === 0
                 text: terminal.controller && terminal.controller.message ? terminal.controller.message : "Немає сеансу. Натисніть +"
             }
             TapHandler {
@@ -233,13 +308,13 @@ Item {
                 onLongPressed: {
                     held = true
                     const i=Math.floor((point.position.y-6)/terminal.line)
-                    if (i>=0 && i<rows.count) { terminal.firstRow=i; terminal.lastRow=i }
+                    if (i>=0 && i<terminal.rowCount) { terminal.firstRow=i; terminal.lastRow=i }
                 }
                 onTapped: {
                     if (held) return
                     if (terminal.firstRow>=0) {
                         const i=Math.floor((point.position.y-6)/terminal.line)
-                        if (i>=0 && i<rows.count) terminal.lastRow=i
+                        if (i>=0 && i<terminal.rowCount) terminal.lastRow=i
                     } else terminal.focusInput()
                 }
             }
@@ -287,8 +362,10 @@ Item {
                         [Qt.Key_Left]:"←",[Qt.Key_Right]:"→",[Qt.Key_Home]:"Home",[Qt.Key_End]:"End",
                         [Qt.Key_PageUp]:"PageUp",[Qt.Key_PageDown]:"PageDown" }
                     let name=keys[event.key]
-                    if (!name && (ctrl || alt) && event.key>=32 && event.key<=126)
-                        name=String.fromCharCode(event.key)
+                    if (!name && (ctrl || alt) && event.key>=32 && event.key<=126) {
+                        name = String.fromCharCode(event.key)
+                        if (!ctrl && !shift) name = name.toLowerCase()
+                    }
                     if (name) { terminal.key(name,ctrl,alt); event.accepted=true }
                 }
             }

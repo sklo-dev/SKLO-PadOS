@@ -7,6 +7,7 @@ from terminal_backend import Session, dimensions, key_bytes, paste_bytes
 
 
 class TerminalRows(QAbstractListModel):
+    countChanged = Signal()
     Runs = Qt.ItemDataRole.UserRole + 1
     Text = Runs + 1
 
@@ -25,22 +26,39 @@ class TerminalRows(QAbstractListModel):
             return None
         row = self._rows[index.row()]
         if role == self.Runs:
-            return [list(run) for run in row]
+            return self.runsAt(index.row())
         if role in (self.Text, Qt.ItemDataRole.DisplayRole):
             return "".join(run[2] for run in row).rstrip()
         return None
+
+    @Property(int, notify=countChanged)
+    def count(self):
+        return len(self._rows)
+
+    @Slot(int, result="QVariantList")
+    def runsAt(self, row):
+        if not 0 <= row < len(self._rows):
+            return []
+        return [[*run[:10], [list(glyph) for glyph in run[10]]] for run in self._rows[row]]
 
     def update(self, rows):
         if len(rows) != len(self._rows):
             self.beginResetModel()
             self._rows = rows
             self.endResetModel()
+            self.countChanged.emit()
             return
         previous, self._rows = self._rows, rows
+        start = None
         for i, row in enumerate(rows):
             if row is not previous[i] and row != previous[i]:
-                index = self.index(i, 0)
-                self.dataChanged.emit(index, index, [self.Runs, self.Text])
+                if start is None:
+                    start = i
+            elif start is not None:
+                self.dataChanged.emit(self.index(start, 0), self.index(i - 1, 0), [self.Runs, self.Text])
+                start = None
+        if start is not None:
+            self.dataChanged.emit(self.index(start, 0), self.index(len(rows) - 1, 0), [self.Runs, self.Text])
 
 
 class TerminalModel(QObject):
@@ -121,12 +139,14 @@ class TerminalModel(QObject):
             self.add()
 
     def deactivate(self):
+        was_active = self._active
         self._active = False
         for _, session in self._sessions:
             session.close()
             self._retiring.append(session)
         self._sessions.clear()
         self._index = -1
+        self._tabs = []
         self._confirm = ""
         self._paste = None
         self._snapshot = None
@@ -134,6 +154,8 @@ class TerminalModel(QObject):
         self._cursor = (-1, -1, True, False)
         self.positionChanged.emit()
         self.poll()
+        if was_active:
+            self.changed.emit()
 
     def stop(self):
         self.deactivate()
@@ -150,8 +172,6 @@ class TerminalModel(QObject):
         if not self._active:
             if not self._retiring:
                 self._timer.stop()
-            self._tabs = []
-            self.changed.emit()
             return
         tabs = []
         for number, session in self._sessions:
@@ -234,7 +254,8 @@ class TerminalModel(QObject):
         if self._confirm or not session:
             return False
         _, _, _, modes = session.state()
-        return self._send(key_bytes(key, ctrl, alt, modes[0]))
+        data = key_bytes(key, ctrl, alt, modes[0])
+        return bool(data) and self._send(data)
 
     @Slot(int)
     def page(self, direction):
@@ -254,11 +275,15 @@ class TerminalModel(QObject):
 
     @Slot()
     def requestPaste(self):
-        if self._confirm or not self.current() or not self.current().state()[1]:
+        session = self.current()
+        if self._confirm or not session:
+            return
+        _, alive, _, modes = session.state()
+        if not alive:
             return
         text = QGuiApplication.clipboard().text()
         try:
-            paste_bytes(text)
+            paste_bytes(text, modes[1])
         except (ValueError, UnicodeError) as error:
             self._message = str(error)
             self.changed.emit()

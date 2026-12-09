@@ -24,9 +24,14 @@ Item {
         const index = base.items.findIndex((a, i) => i < base.pinnedCount && a.app_id === "qterminal")
         if (index < 0) return base
         const items = base.items.slice()
+        const backup = items[index]
         items[index] = Object.assign({}, tile, {running:false, state:"",
             menu:[{action:"open", label:"Відкрити", enabled:true, conId:""}]})
-        return {items:items, pinnedCount:base.pinnedCount, hasExtra:base.hasExtra}
+        const showBackup = backup.running === true || !!backup.state
+        if (showBackup) items.splice(base.pinnedCount, 0, Object.assign({}, backup, {
+            menu: (backup.menu || []).filter(row => row.action !== "pin")
+        }))
+        return {items:items, pinnedCount:base.pinnedCount, hasExtra:showBackup || base.hasExtra}
     }
     property string screenName: "home"
     property string returnScreen: "home"
@@ -238,7 +243,8 @@ Item {
             id: programLoader
             objectName: "programLoader"
             active: root.screenName === "program" && !!root.programModel
-            enabled: !root.oskBlocked
+            visible: !root.layered || root.homeWorkspace
+            enabled: visible && !root.oskBlocked
             sourceComponent: Component {
                 ProgramPanel {
                     settings: root.settings; theme: shellTheme

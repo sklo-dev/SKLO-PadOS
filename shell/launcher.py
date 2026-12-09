@@ -45,6 +45,12 @@ def workspace_name(name):
     return json.dumps(name, ensure_ascii=False)
 
 
+def app_workspace(app):
+    # Keep the existing QTerminal workspace across menu renames. The
+    # built-in terminal lives inside the shell on Home.
+    return "Термінал" if app["app_id"] == "qterminal" else app["name"]
+
+
 def focused_workspace(tree):
     workspaces = [node for node in nodes(tree) if node.get("type") == "workspace"
                   and any(n.get("focused") is True for n in nodes(node))]
@@ -245,7 +251,7 @@ class Launcher:
                 # even without a new tap, but do not steal focus from
                 # another workspace after the request.
                 criteria = f"[con_id={con_id}]"
-                target = workspace_name(app["name"])
+                target = workspace_name(app_workspace(app))
                 focus_app = not self.power_menu_active and (
                     node.get("focused") is True or self.clock() < self.foreground_until.get(app_id, -1))
                 if focus_app:
@@ -585,7 +591,7 @@ class Launcher:
             return False
         app_id = app["app_id"]
         if app_id in self.pending:
-            if not self.place(con_id, workspace_name(app["name"])):
+            if not self.place(con_id, workspace_name(app_workspace(app))):
                 return False
             self.pending.pop(app_id, None)
             self.pending_apps.pop(app_id, None)
@@ -623,7 +629,7 @@ class Launcher:
         if con_id is not None:
             # A late-mapped window from our own launch still needs placement.
             if app_id in self.pending:
-                if not self.place(con_id, workspace_name(app["name"])):
+                if not self.place(con_id, workspace_name(app_workspace(app))):
                     return False
                 self.pending.pop(app_id, None)
                 self.pending_apps.pop(app_id, None)
@@ -654,7 +660,7 @@ class Launcher:
             if executable is None:
                 self.log("Помилка запуску: програму не знайдено")
                 return False
-            target = workspace_name(app["name"])
+            target = workspace_name(app_workspace(app))
             child = self.spawn([executable, *app["command"][1:]],
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, start_new_session=True,
