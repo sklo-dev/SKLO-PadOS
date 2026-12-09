@@ -374,11 +374,15 @@ Item {
             renderScale: root.rasterScale
             visible: root.screenName !== "settings" && root.screenName !== "program"
             onLaunchRequested: function(appId) {
+                appsPanel.finishSearch()
                 if (appId === "sklo-settings") root.showSettings()
                 else if (root.programTiles.some(row => row.app_id === appId)) root.showProgram(appId)
                 else root.launchRequested(appId)
             }
-            onFocusRequested: function(appId) { root.focusRequested(appId) }
+            onFocusRequested: function(appId) {
+                appsPanel.finishSearch()
+                root.focusRequested(appId)
+            }
             onFocusWindowRequested: function(appId, conId) { root.focusWindowRequested(appId, conId) }
             onQuitRequested: function(appId) { root.quitRequested(appId) }
             onForceRequested: function(appId) { root.forceRequested(appId) }

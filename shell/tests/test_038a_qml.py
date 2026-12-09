@@ -140,7 +140,7 @@ with tempfile.TemporaryDirectory() as temp:
         def choose(key):
             item = row(key)
             assert item.property("actionEnabled"), key
-            tap(item)
+            tap_touch(center(item))
 
         def click(label):
             item = next(i for i in items(root) if i.isVisible() and i.isEnabled() and i.property("label") == label)
@@ -163,6 +163,17 @@ with tempfile.TemporaryDirectory() as temp:
         choose("pin")
         assert "sklo-notes" in pins.pins
         assert UserDock(config, path, builtin_tiles=TILES).pins == pins.pins
+        search = find("appsSearch")
+        tap_touch(center(search))
+        assert search.property("activeFocus") and keyboard_requests[-1] == "show"
+        search.setProperty("text", "Нотатки")
+        keyboard_requests.clear()
+        tap_touch(center(tile("dockAppTile", "sklo-notes")))
+        until(lambda: named("notesProgram") and not model.noteBusy)
+        assert keyboard_requests == ["hide"]
+        close_program()
+        assert find("appsSearch").property("text") == ""
+
         root.setProperty("screenName", "home")
         tap(tile("dockAppTile", "sklo-notes"))
         until(lambda: named("notesProgram") and not model.noteBusy)
@@ -182,10 +193,12 @@ with tempfile.TemporaryDirectory() as temp:
         hold(tile("appTile", unpinned), "dockContextMenu")
         assert not row("pin").property("actionEnabled")
         before = path.read_bytes()
-        tap(row("pin"))
+        tap_touch(center(row("pin")))
         assert before == path.read_bytes()
-        root.back()
+        assert named("dockContextMenu")
+        tap_touch(center(tile("dockAppTile", external)))
         assert root.property("screenName") == "apps" and not named("dockContextMenu")
+        assert not launches
 
         search = find("appsSearch")
         search.setProperty("text", "First note")
@@ -202,7 +215,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert search.property("text") == "" and QGuiApplication.clipboard().text() == "First note"
 
         hold(search, "textContextMenu")
-        tap(find("statusGestureTarget"))
+        tap_touch(center(find("statusGestureTarget")))
         assert not named("textContextMenu") and not root.property("shadeOpen")
         keyboard_requests.clear()
         hold(tile("dockAppTile", external), "dockContextMenu")
