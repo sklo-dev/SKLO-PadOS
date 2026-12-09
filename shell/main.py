@@ -263,6 +263,22 @@ def external_settings(config):
     return result
 
 
+def connect_shell_keyboard(root, observer, launcher, executor):
+    def keyboard_allowed():
+        return not (observer.stopped or observer.osk_blocked or launcher.stopping.is_set())
+
+    def show_keyboard_if_home():
+        if keyboard_allowed() and launcher.confirmed_home() and keyboard_allowed():
+            launcher.keyboard(True)
+
+    def show_shell_keyboard():
+        if (not observer.stopped and root.property("screenName") in ("program", "apps") and
+                not root.property("oskBlocked") and root.property("homeWorkspace")):
+            executor.submit(show_keyboard_if_home)
+
+    root.showKeyboardRequested.connect(show_shell_keyboard)
+
+
 def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, settings_page='root', *,
            preview_pipewire=False):
     # The standalone screenshot uses an actual native-sized Qt render target,
@@ -523,16 +539,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             observer.result.connect(lambda _ids: switcher.refresh())
             app.aboutToQuit.connect(switcher.stop)
             root.hideKeyboardRequested.connect(observer.hide_keyboard)
-            def keyboard_allowed():
-                return not (observer.stopped or observer.osk_blocked or launcher.stopping.is_set())
-            def show_keyboard_if_home():
-                if keyboard_allowed() and launcher.confirmed_home() and keyboard_allowed():
-                    launcher.keyboard(True)
-            def show_shell_keyboard():
-                if (not observer.stopped and root.property("screenName") in ("program", "apps") and
-                        not root.property("oskBlocked") and root.property("homeWorkspace")):
-                    executor.submit(show_keyboard_if_home)
-            root.showKeyboardRequested.connect(show_shell_keyboard)
+            connect_shell_keyboard(root, observer, launcher, executor)
             observer.home_arrived.connect(root.homeArrived, Qt.ConnectionType.QueuedConnection)
             observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace", name == "дім"))
             if layers is not None:

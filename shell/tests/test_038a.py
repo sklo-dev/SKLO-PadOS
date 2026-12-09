@@ -4,10 +4,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from builtin_programs import TILES
 from dock_model import app_menus, decorated_dock
+from main import connect_shell_keyboard
 from user_dock import UserDock
 
 SHELL = Path(__file__).resolve().parents[1]
@@ -15,6 +16,27 @@ CONFIG = json.loads((SHELL / "config/shell.example.json").read_text())
 
 
 class HoldTests(unittest.TestCase):
+    def test_shell_keyboard_request_from_apps(self):
+        state = dict(screenName="apps", oskBlocked=False, homeWorkspace=True)
+        root = Mock()
+        root.property.side_effect = state.__getitem__
+        observer = Mock(stopped=False, osk_blocked=False)
+        launcher = Mock()
+        launcher.stopping.is_set.return_value = False
+        launcher.confirmed_home.return_value = True
+        executor = Mock()
+        executor.submit.side_effect = lambda job: job()
+        connect_shell_keyboard(root, observer, launcher, executor)
+        request = root.showKeyboardRequested.connect.call_args.args[0]
+
+        request()
+        launcher.keyboard.assert_called_once_with(True)
+        executor.submit.reset_mock()
+        for overrides in (dict(screenName="home"), dict(oskBlocked=True), dict(homeWorkspace=False)):
+            with self.subTest(**overrides), patch.dict(state, overrides):
+                request()
+                executor.submit.assert_not_called()
+
     def test_builtin_pins_are_atomic_and_bounded(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "sklo-shell/user.json"

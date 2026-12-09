@@ -93,7 +93,11 @@ Item {
     Rectangle {
         anchors.fill: parent
         radius: tile.corner
-        color: "#30FFFFFF"
+        color: {
+            const base = tile.tileBackground
+            const brightness = 0.2126 * base.r + 0.7152 * base.g + 0.0722 * base.b
+            return brightness > 0.55 ? "#38000000" : "#38FFFFFF"
+        }
         visible: tile.holdEnabled && touch.pressed
     }
 }
