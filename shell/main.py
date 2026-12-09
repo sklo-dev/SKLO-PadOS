@@ -18,7 +18,7 @@ sys.dont_write_bytecode = True
 os.environ["QML_DISABLE_DISK_CACHE"] = "1"
 
 from sources import Sources, Tone, clock_data
-from launcher import Launcher, installed_settings
+from launcher import Launcher, app_workspace, installed_settings
 from dock_model import RunningOrder, dock_entries, decorated_dock
 from user_dock import UserDock
 from builtin_programs import BUILTIN_IDS, RETIRED_IDS, TILES
@@ -96,7 +96,8 @@ def validate_config(value):
     config = dict(_object(value, "config", (
         "font", "search", "apps", "dock",
     ), ("clock", "date", "batteryPercent", "tone", "day_lux", "night_lux", "hold_s",
-        "status", "renderer", "weather", "today", "home", "projects", "chrome_popups", "files_in_dock")))
+        "status", "renderer", "weather", "today", "home", "projects", "chrome_popups",
+        "files_in_dock", "terminal_in_dock")))
     for key in ("font", "search"):
         _text(config[key], key)
     # Accept old configurations, but never use their time or charge data.
@@ -115,8 +116,9 @@ def validate_config(value):
         config.setdefault(key, default)
     if not isinstance(config["renderer"], str) or config["renderer"] not in ("software", "gpu"):
         raise ConfigError("renderer: очікується software або gpu")
-    if "files_in_dock" in config and type(config["files_in_dock"]) is not bool:
-        raise ConfigError("files_in_dock: потрібне true/false")
+    for key in ("files_in_dock", "terminal_in_dock"):
+        if key in config and type(config[key]) is not bool:
+            raise ConfigError(f"{key}: потрібне true/false")
     if type(config["chrome_popups"]) is not bool:
         raise ConfigError("chrome_popups: потрібне true/false")
     if config["tone"] not in ("auto", "day", "night"):
@@ -146,9 +148,11 @@ def validate_config(value):
         identity = (app["name"], app["command"], app.get("keyboard", False))
         if app_id in by_id and by_id[app_id] != identity:
             raise ConfigError("apps/dock.apps: однаковий app_id має узгоджені name, command, keyboard")
-        if app["name"] in names and names[app["name"]] != app_id:
-            raise ConfigError("apps/dock.apps: назви робочих просторів мають бути різними")
-        by_id[app_id], names[app["name"]] = identity, app_id
+        for label in (name, app_workspace(app)):
+            if label in names and names[label] != app_id:
+                raise ConfigError("apps/dock.apps: назви робочих просторів мають бути різними")
+            names[label] = app_id
+        by_id[app_id] = identity
     return config
 
 
@@ -520,7 +524,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                         not root.property("oskBlocked") and root.property("homeWorkspace")):
                     executor.submit(show_keyboard_if_home)
             root.showKeyboardRequested.connect(show_program_keyboard)
-            observer.home_arrived.connect(root.goHome, Qt.ConnectionType.QueuedConnection)
+            observer.home_arrived.connect(root.homeArrived, Qt.ConnectionType.QueuedConnection)
             observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace", name == "дім"))
             if layers is not None:
                 def layer_mode_changed():

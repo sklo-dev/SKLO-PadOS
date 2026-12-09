@@ -9,12 +9,17 @@ FocusScope {
     required property var settings
     required property var controller
     required property string appId
+    property real availableHeight: 1024
     signal closeRequested()
     signal keyboardRequested()
     signal keyboardHideRequested()
     readonly property string typeface: settings.font
     readonly property bool filesOpen: appId === "sklo-files"
-    readonly property var titles: ({"sklo-notes":"Нотатки", "sklo-calculator":"Калькулятор", "sklo-stopwatch":"Секундомір", "sklo-timer":"Таймер", "sklo-alarm":"Будильник"})
+    readonly property bool terminalOpen: appId === "sklo-terminal"
+    readonly property var titles: ({
+        "sklo-notes": "Нотатки", "sklo-calculator": "Калькулятор", "sklo-stopwatch": "Секундомір",
+        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал"
+    })
     function restoreFocus() {
         Qt.inputMethod.hide()
         panel.forceActiveFocus()
@@ -56,11 +61,13 @@ FocusScope {
         id: page
         objectName: "programPageLoader"
         x: 24; y: panel.filesOpen ? panel.theme.statusHeight + 8 : 145
-        width: 720; height: 945 - y
+        width: 720
+        height: panel.terminalOpen ? Math.max(220, Math.min(800, panel.availableHeight - 160)) : 945 - y
         sourceComponent: panel.appId === "sklo-notes" ? notesPage :
                          panel.appId === "sklo-calculator" ? calcPage :
                          ["sklo-stopwatch", "sklo-timer", "sklo-alarm"].includes(panel.appId) ? clockPage :
-                         panel.filesOpen ? filesPage : null
+                         panel.filesOpen ? filesPage :
+                         panel.terminalOpen ? terminalPage : null
     }
     Component {
         id: notesPage
@@ -84,6 +91,14 @@ FocusScope {
         FilesProgram {
             theme: panel.theme; typeface: panel.typeface; controller: panel.controller ? panel.controller.files : null
             onBackRequested: panel.back()
+            onKeyboardRequested: panel.showKeyboard()
+            onKeyboardHideRequested: panel.hideKeyboard()
+        }
+    }
+    Component {
+        id: terminalPage
+        TerminalProgram {
+            theme: panel.theme; typeface: panel.typeface; controller: panel.controller ? panel.controller.terminal : null
             onKeyboardRequested: panel.showKeyboard()
             onKeyboardHideRequested: panel.hideKeyboard()
         }

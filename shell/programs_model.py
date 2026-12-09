@@ -34,6 +34,8 @@ class ProgramsModel(QObject):
         self._files_home = home
         self._files_provider = files_provider
         self._files = None
+        self._terminal_home = home
+        self._terminal = None
         self.notes = Notes(home)
         self.calc = Calculator()
         self._converter = ConverterModel(self, home=home, service=rate_service)
@@ -116,6 +118,12 @@ class ProgramsModel(QObject):
                 self._files = FilesModel(self, home=self._files_home, provider=self._files_provider)
                 self._files.noteRequested.connect(self.fileNoteRequested.emit)
             self._files.activate()
+        elif app_id == "sklo-terminal":
+            if self._terminal is None:
+                from terminal_model import TerminalModel
+                self._terminal = TerminalModel(self, home=self._terminal_home)
+                self._terminal.exitReady.connect(self.closeReady.emit)
+            self._terminal.activate()
         self._app = app_id
         self._error = ""
         if app_id == "sklo-notes":
@@ -129,10 +137,16 @@ class ProgramsModel(QObject):
     def files(self):
         return self._files
 
+    @Property(QObject, notify=changed)
+    def terminal(self):
+        return self._terminal
+
     @Slot(result=bool)
     def prepareClose(self):
         if self._app == "sklo-files":
             return True
+        if self._app == "sklo-terminal" and self._terminal is not None:
+            return self._terminal.prepareExit()
         if (not self.noteBusy and not self._dirty
                 and (self._note_job is None or self._note_job[0] != "save")):
             return True
@@ -144,6 +158,9 @@ class ProgramsModel(QObject):
 
     @Slot()
     def cancelClose(self):
+        if self._app == "sklo-terminal" and self._terminal is not None:
+            self._terminal.cancel()
+            return
         self._closing = False
         if self._dirty:
             self._autosave.start()
@@ -155,6 +172,8 @@ class ProgramsModel(QObject):
             self._files.deactivate()
         if self._app == "sklo-calculator":
             self._converter.deactivate()
+        if self._app == "sklo-terminal" and self._terminal is not None:
+            self._terminal.deactivate()
         self._autosave.stop()
         self._app = ""
         self._selected, self._text, self._query, self._notes = "", "", "", []
@@ -650,6 +669,8 @@ class ProgramsModel(QObject):
         if self._files is not None:
             self._files.stop()
         self._converter.stop()
+        if self._terminal is not None:
+            self._terminal.stop()
         self._timer.stop()
         self._display.stop()
         self._autosave.stop()

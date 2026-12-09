@@ -3,6 +3,7 @@
 import sys
 from threading import Thread
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
+from launcher import HomeNavigation
 from sway_ipc import HOME_TICK, OSK_TICK, SWITCHER_TICK, OSK_HIDE_TICK, CHROME_NEW_TICK
 from back_button import PREFIX, SHELL_BACK, close_focused, modal_blocked
 
@@ -15,7 +16,7 @@ class WindowObserver(QObject):
     _shortcut_requested = Signal(str, float)
     _focus_hide_completed = Signal()
     _back_close_started = Signal()
-    home_arrived = Signal()
+    home_arrived = Signal(bool)
     home_shortcut = Signal()
     long_back_requested = Signal()
     switcher_requested = Signal()
@@ -82,7 +83,7 @@ class WindowObserver(QObject):
             self.workspace_visible.emit(name)
             def focus_changed():
                 if self.launcher.workspace_focus_changed(name, received_at):
-                    self.home_arrived.emit()
+                    self.home_arrived.emit(True)
             self.executor.submit(focus_changed)
 
     @Slot(str, float)
@@ -92,8 +93,9 @@ class WindowObserver(QObject):
         if action == HOME_TICK:
             self.home_shortcut.emit()
             def go_home():
-                if self.launcher.go_home(received_at):
-                    self.home_arrived.emit()
+                navigation = self.launcher.go_home(received_at)
+                if navigation is not None:
+                    self.home_arrived.emit(navigation is HomeNavigation.RETURNED)
             self.executor.submit(go_home)
         elif action == OSK_TICK:
             if not self.osk_blocked:
@@ -116,7 +118,7 @@ class WindowObserver(QObject):
     def close_back(self, action):
         if close_focused(self.launcher, self.requests.programs, action,
                          lambda: self.osk_blocked or modal_blocked(), self.back_notice):
-            self.home_arrived.emit()
+            self.home_arrived.emit(True)
         self._back_close_started.emit()
 
     def queue_focus_hide(self, received_at):

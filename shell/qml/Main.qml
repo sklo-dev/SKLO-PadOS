@@ -14,24 +14,29 @@ Item {
     // Test/standalone QML callers may omit dockModel; production supplies
     // the Python model, not an independently computed running order.
     property var dockModel: ({items: settings.dock.apps, pinnedCount: settings.dock.apps.length, hasExtra: false})
-    // This is a presentation-only migration of the existing PCManFM pin.
-    // The launcher/pin store never receives the built-in ID as a command.
+    readonly property var dockReplacements: [
+        {externalId: "pcmanfm-qt", builtinId: "sklo-files", enabled: settings.files_in_dock === true},
+        {externalId: "qterminal", builtinId: "sklo-terminal", enabled: settings.terminal_in_dock === true}
+    ]
+    // Replace pinned tiles only in the displayed model. Keep the original stored pins.
     readonly property var displayDockModel: {
         const base = root.dockModel
-        if (!base || !root.programModel || root.settings.files_in_dock !== true) return base
-        const tile = root.programTiles.find(t => t.app_id === "sklo-files")
-        if (!tile) return base
-        const index = base.items.findIndex((a, i) => i < base.pinnedCount && a.app_id === "pcmanfm-qt")
-        if (index < 0) return base
-        const items = base.items.slice()
-        const backup = items[index]
-        items[index] = Object.assign({}, tile, {running:false, state:"",
-            menu:[{action:"open", label:"Відкрити", enabled:true, conId:""}]})
-        const showBackup = backup.running === true || !!backup.state
-        if (showBackup) items.splice(base.pinnedCount, 0, Object.assign({}, backup, {
-            menu: (backup.menu || []).filter(row => row.action !== "pin")
-        }))
-        return {items:items, pinnedCount:base.pinnedCount, hasExtra:showBackup || base.hasExtra}
+        if (!base || !root.programModel || !root.dockReplacements.some(row => row.enabled)) return base
+        const backups = []
+        const items = base.items.map((app, index) => {
+            if (index >= base.pinnedCount) return app
+            const replacement = root.dockReplacements.find(row => row.enabled && row.externalId === app.app_id)
+            if (!replacement) return app
+            const tile = root.programTiles.find(t => t.app_id === replacement.builtinId)
+            if (!tile) return app
+            if (app.running === true || !!app.state) backups.push(Object.assign({}, app, {
+                menu: (app.menu || []).filter(row => row.action !== "pin")
+            }))
+            return Object.assign({}, tile, {running: false, state: "",
+                menu: [{action: "open", label: "Відкрити", enabled: true, conId: ""}]})
+        })
+        items.splice(base.pinnedCount, 0, ...backups)
+        return {items: items, pinnedCount: base.pinnedCount, hasExtra: backups.length > 0 || base.hasExtra}
     }
     property string screenName: "home"
     property string returnScreen: "home"
@@ -141,11 +146,18 @@ Item {
         if (screenName !== "home" || shadeOpen || switcherOpen || dock.menuAppId !== "") goHome()
     }
     function goHome() {
+        homeArrived(false)
+    }
+    function homeArrived(returning) {
         if (settingsModel && settingsModel.menuOpen) return
         if (switcherOpen) switcherModel.close()
         shadeOpen = false
         if (dock.menuAppId !== "") dock.dismissMenu()
-        if (screenName === "program") { closeProgram("home"); return }
+        if (screenName === "program") {
+            if (returning && programId === "sklo-terminal") restoreFocus()
+            else closeProgram("home")
+            return
+        }
         returnScreen = "home"
         screenName = "home"
         root.forceActiveFocus()
@@ -168,7 +180,8 @@ Item {
         }
     }
     function showProgram(appId) {
-        if ((screenName !== "apps" && !(screenName === "home" && appId === "sklo-files" && settings.files_in_dock === true)) || !programModel || oskBlocked ||
+        const fromDock = screenName === "home" && dockReplacements.some(row => row.enabled && row.builtinId === appId)
+        if ((screenName !== "apps" && !fromDock) || !programModel || oskBlocked ||
                 !programTiles.some(tile => tile.app_id === appId)) return
         if (!programModel.open(appId)) return
         returnScreen = screenName
@@ -284,11 +297,13 @@ Item {
             id: programLoader
             objectName: "programLoader"
             active: root.screenName === "program" && !!root.programModel
-            enabled: !root.oskBlocked
+            visible: !root.layered || root.homeWorkspace
+            enabled: visible && !root.oskBlocked
             sourceComponent: Component {
                 ProgramPanel {
                     settings: root.settings; theme: shellTheme
                     controller: root.programModel; appId: root.programId
+                    availableHeight: Math.min(1024, root.height / Math.max(0.01, root.designScale))
                     onCloseRequested: Qt.callLater(root.closeProgram, root.returnScreen)
                     onKeyboardRequested: if (!root.oskBlocked) root.showKeyboardRequested()
                     onKeyboardHideRequested: root.hideKeyboardRequested(false)
@@ -323,7 +338,7 @@ Item {
             renderScale: root.rasterScale
             visible: root.screenName !== "settings" && root.screenName !== "program"
             onLaunchRequested: function(appId) {
-                if (appId === "sklo-files") root.showProgram(appId)
+                if (root.dockReplacements.some(row => row.builtinId === appId)) root.showProgram(appId)
                 else root.launchRequested(appId)
             }
             onFocusRequested: function(appId) { root.focusRequested(appId) }

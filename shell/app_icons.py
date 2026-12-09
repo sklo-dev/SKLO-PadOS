@@ -14,7 +14,8 @@ BUILTIN_ICONS = frozenset({"house", "sunburst", "prompt", "shield", "server",
                            "sklo-notes", "sklo-calculator", "sklo-clock", "sklo-video",
                            "sklo-stopwatch", "sklo-timer", "sklo-alarm"})
 BUILTIN_IDS = frozenset({"sklo-settings", "sklo-notes", "sklo-calculator", "sklo-clock",
-                         "design-Налаштування", "sklo-files", "sklo-stopwatch", "sklo-timer", "sklo-alarm"})
+                         "design-Налаштування", "sklo-files", "sklo-stopwatch", "sklo-timer",
+                         "sklo-alarm", "sklo-terminal"})
 SYSTEM_ICON = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 MAX_FILE = 512 * 1024
 MAX_DESKTOP = 64 * 1024

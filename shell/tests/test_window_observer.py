@@ -31,7 +31,7 @@ class ObserverTests(unittest.TestCase):
             observer = WindowObserver(fixture.launcher, executor, requests, fixture.order,
                                       back_notice=lambda *notice: fixture.notes.append(notice))
             observer.result.connect(lambda ids: results.append((threading.get_ident(), ids)))
-            observer.home_arrived.connect(lambda: arrivals.append(threading.get_ident()))
+            observer.home_arrived.connect(lambda returning: arrivals.append((threading.get_ident(), returning)))
             try:
                 # The idle timer is stopped. Back must request its own refresh.
                 observer.shortcut_requested(PREFIX + '31:4567:10000000000', 10)
@@ -39,7 +39,7 @@ class ObserverTests(unittest.TestCase):
                 while (not results or not arrivals) and time.monotonic() < deadline:
                     QTest.qWait(5)
                 self.assertEqual(results, [(gui, [])])
-                self.assertEqual(arrivals, [gui])
+                self.assertEqual(arrivals, [(gui, True)])
                 self.assertEqual(fixture.notes, [('Програму закрито', '')])
             finally:
                 observer.stop()
@@ -135,7 +135,7 @@ class ObserverTests(unittest.TestCase):
         from window_observer import WindowObserver
 
         app = QCoreApplication.instance() or QCoreApplication([])
-        terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
+        terminal_unfocused = workspace(TERMINAL["name"], {"id": 42, "app_id": TERM["app_id"]})
         f = Fixture([workspace_tree(HOME, terminal_unfocused), workspace_tree(TERMINAL)])
         f.launcher.home_focused = True
         queued = threading.Event()

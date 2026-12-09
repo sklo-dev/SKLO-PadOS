@@ -119,7 +119,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert view.status()==QQuickView.Status.Ready,view.errors()
     root=view.rootObject()
     root.hideKeyboardRequested.connect(observer.hide_keyboard)
-    observer.home_arrived.connect(root.goHome,Qt.ConnectionType.QueuedConnection)
+    observer.home_arrived.connect(root.homeArrived,Qt.ConnectionType.QueuedConnection)
     observer.long_back_requested.connect(root.longBack)
     root.backHomeRequested.connect(observer.return_home_from_overlay)
     view.show();QTest.qWait(80)

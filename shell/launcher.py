@@ -9,12 +9,18 @@ import sys
 import time
 import threading
 from copy import deepcopy
+from enum import Enum, auto
 
 from sway_ipc import request, GET_TREE, RUN_COMMAND
 from window_tree import notification_window, matching_windows, nodes
 
 
 HOME_PAIR_WINDOW = .5
+
+
+class HomeNavigation(Enum):
+    RETURNED = auto()
+    ALREADY_HOME = auto()
 
 
 def installed_settings(config, which=shutil.which):
@@ -43,6 +49,12 @@ def workspace_name(name):
     # Sway command language, not shell quoting. Quote separators and escape
     # embedded quotes/backslashes. Reserved names are rejected by validate_config.
     return json.dumps(name, ensure_ascii=False)
+
+
+def app_workspace(app):
+    # Keep the existing QTerminal workspace across menu renames. The
+    # built-in terminal lives inside the shell on Home.
+    return "Термінал" if app["app_id"] == "qterminal" else app["name"]
 
 
 def focused_workspace(tree):
@@ -249,7 +261,7 @@ class Launcher:
                 # even without a new tap, but do not steal focus from
                 # another workspace after the request.
                 criteria = f"[con_id={con_id}]"
-                target = workspace_name(app["name"])
+                target = workspace_name(app_workspace(app))
                 focus_app = not self.power_menu_active and (
                     node.get("focused") is True or self.clock() < self.foreground_until.get(app_id, -1))
                 if focus_app:
@@ -346,23 +358,27 @@ class Launcher:
             return True
         return False
 
-    def go_home(self, received_at=None, *, dismiss_overlay=False):
+    def go_home(self, received_at=None, *, dismiss_overlay=False) -> HomeNavigation | None:
         if self.stopping.is_set():
-            return False
+            return None
         if dismiss_overlay:
             # Back goes Home even when the overlay was opened over another workspace.
             self.clear_power_menu()
         received_at = self.clock() if received_at is None else received_at
         if self.power_menu_active or (not dismiss_overlay and self._paired_home_signal("tick", received_at)):
-            return False
+            return None
         self.foreground_until.clear()
         if self.confirmed_home():
+            # The physical button can move sway before its tick arrives.
+            result = HomeNavigation.ALREADY_HOME if self.home_focused else HomeNavigation.RETURNED
             self._recent_home_signal = "tick", received_at
             self.hide_home_keyboard()
-            return True
+            return result
         # A tick-only binding can itself cause a workspace event. Pair it
         # with the switch time even if the request waited in the queue.
-        return self.switch_home(no_auto_back_and_forth=True, home_signal_at=self.clock())
+        if self.switch_home(no_auto_back_and_forth=True, home_signal_at=self.clock()):
+            return HomeNavigation.RETURNED
+        return None
 
     def switch_home(self, *, no_auto_back_and_forth=False, home_signal_at=None):
         flag = " --no-auto-back-and-forth" if no_auto_back_and_forth else ""
@@ -603,7 +619,7 @@ class Launcher:
             return False
         app_id = app["app_id"]
         if app_id in self.pending:
-            if not self.place(con_id, workspace_name(app["name"])):
+            if not self.place(con_id, workspace_name(app_workspace(app))):
                 return False
             self.pending.pop(app_id, None)
             self.pending_apps.pop(app_id, None)
@@ -642,7 +658,7 @@ class Launcher:
         if con_id is not None:
             # A late-mapped window from our own launch still needs placement.
             if app_id in self.pending:
-                if not self.place(con_id, workspace_name(app["name"])):
+                if not self.place(con_id, workspace_name(app_workspace(app))):
                     return False
                 self.pending.pop(app_id, None)
                 self.pending_apps.pop(app_id, None)
@@ -674,7 +690,7 @@ class Launcher:
             if executable is None:
                 self.log("Помилка запуску: програму не знайдено")
                 return False
-            target = workspace_name(app["name"])
+            target = workspace_name(app_workspace(app))
             child = self.spawn([executable, *app["command"][1:]],
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, start_new_session=True,

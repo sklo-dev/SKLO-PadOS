@@ -61,6 +61,10 @@ class SwitcherController(QObject):
             return
         if self.settings.dialog.get("source"):
             return
+        if self.host.property("screenName") == "program" and self.host.property("programId") == "sklo-terminal":
+            # The panel remains open on Home. Discard a pending terminal
+            # confirmation before the switcher takes over input.
+            self.host.cancelProgramClose()
         self.generation += 1
         self._rows = []
         self._error = ""
@@ -126,7 +130,8 @@ class SwitcherController(QObject):
         row = next((r for r in self._rows if r["app_id"] == app_id and r["conId"] == con_id), None)
         if row is None:
             return
-        if not close_window and self.host.property("screenName") == "program":
+        if (not close_window and self.host.property("screenName") == "program"
+                and self.host.property("programId") != "sklo-terminal"):
             self._program_selection = row
             self._busy = True
             self.changed.emit()

@@ -34,6 +34,18 @@ class ConfigTests(unittest.TestCase):
         self.assertIs(validate_config(dict(config, chrome_popups=False))["chrome_popups"], False)
         self.invalid(lambda config: config.update(chrome_popups=1), "chrome_popups")
 
+    def test_terminal_in_dock_accepts_boolean_and_is_optional(self):
+        config = dict(self.example)
+        del config["terminal_in_dock"]
+        self.assertNotIn("terminal_in_dock", validate_config(config))
+        for value in (True, False):
+            self.assertIs(validate_config(dict(config, terminal_in_dock=value))["terminal_in_dock"], value)
+        self.invalid(lambda config: config.update(terminal_in_dock=1), "terminal_in_dock")
+
+    def test_qterminal_workspace_cannot_collide_after_display_rename(self):
+        self.invalid(lambda config: config["apps"][1].update(name="Термінал"),
+                     "назви робочих просторів мають бути різними")
+
     def test_missing_field(self):
         self.invalid(lambda c: c.pop("font"), "відсутнє поле font")
 
