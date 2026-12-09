@@ -84,15 +84,84 @@ with tempfile.TemporaryDirectory() as tmp:
         view.close();root=None;view.deleteLater();QTest.qWait(30)
 '''
 
+ASYNC_SCRIPT = r'''
+from threading import Event
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QGuiApplication, QImage
+from PySide6.QtQml import QQmlEngine, QQmlExpression
+from PySide6.QtQuick import QQuickImageProvider, QQuickView
+from PySide6.QtTest import QTest
+from main import HERE
+
+
+class DelayedFailure(QQuickImageProvider):
+    def __init__(self):
+        super().__init__(QQuickImageProvider.ImageType.Image,
+                         QQuickImageProvider.Flag.ForceAsynchronousImageLoading)
+        self.release = Event()
+
+    def requestImage(self, ident, size, requested):
+        self.release.wait(10)
+        return QImage()
+
+
+app = QGuiApplication([])
+view = QQuickView()
+provider = DelayedFailure()
+url = "image://test-tile/missing"
+warnings = []
+view.engine().warnings.connect(lambda errors: warnings.extend(e.toString() for e in errors))
+view.engine().addImageProvider("test-tile", provider)
+view.setInitialProperties(dict(tileSize=76, corner=16, tileKind="app", renderScale=2,
+    tileData={"name":"YouTube","icon":"sklo-video","color":"#243546"},
+    asyncAssets=True, externalSource=url))
+try:
+    view.setSource(QUrl.fromLocalFile(str(HERE/"qml/AppTile.qml")))
+    assert view.status()==QQuickView.Status.Ready, view.errors()
+    view.show()
+    tile = view.rootObject()
+    image = next(i for i in tile.childItems() if i.objectName()=="systemAppIcon")
+    fallback = next(i for i in tile.childItems() if i.property("artwork")=="tile-sklo-video")
+
+    def has_status(expected):
+        expression = QQmlExpression(QQmlEngine.contextForObject(image), image,
+                                    "status === Image." + expected)
+        result, undefined = expression.evaluate()
+        assert not expression.hasError(), expression.error().toString()
+        return not undefined and result
+
+    assert has_status("Loading")
+    assert tile.property("tileBackground").name().upper()=="#F6F7F9"
+    assert not image.isVisible() and not fallback.isVisible() and not fallback.property("loadNight")
+finally:
+    provider.release.set()
+for _ in range(100):
+    if has_status("Error"):
+        break
+    QTest.qWait(20)
+assert has_status("Error")
+assert tile.property("externalSource")==url
+assert tile.property("tileBackground").name().upper()=="#305C65"
+assert not image.isVisible() and fallback.isVisible() and fallback.property("loadNight")
+assert len(warnings)==1 and url in warnings[0], warnings
+view.close()
+'''
+
 @unittest.skipUnless(importlib.util.find_spec('PySide6'),'Потрібний PySide6')
 class IconsQmlTests(unittest.TestCase):
-    def test_menu_dock_switcher_shared_local_source_and_fallback(self):
-        result=subprocess.run([sys.executable,'-B','-c',SCRIPT],cwd=SHELL,
+    def run_qml(self, script):
+        result=subprocess.run([sys.executable,'-B','-c',script],cwd=SHELL,
             env={**os.environ,'QT_QPA_PLATFORM':'offscreen','QT_QUICK_BACKEND':'software',
                  'QT_SCALE_FACTOR':'1','QML_DISABLE_DISK_CACHE':'1'},
             capture_output=True,text=True,timeout=45)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-        self.assertNotIn('.qml:',result.stderr)
+        return result.stderr
+
+    def test_menu_dock_switcher_shared_local_source_and_fallback(self):
+        self.assertNotIn('.qml:', self.run_qml(SCRIPT))
+
+    def test_tile_stays_neutral_until_async_source_reports_error(self):
+        self.run_qml(ASYNC_SCRIPT)
 
 if __name__ == '__main__':
     unittest.main()

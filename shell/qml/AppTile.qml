@@ -78,7 +78,6 @@ Item {
     Image {
         id: externalImage
         objectName: "systemAppIcon"
-        readonly property bool loading: status === Image.Loading
         anchors.centerIn: parent
         width: tile.tileSize * 0.78; height: width
         // The 78% inset square lies wholly within the common rounded tile.

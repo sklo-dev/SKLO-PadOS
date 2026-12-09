@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from app_icons import valid_icon, resolve_icon, icon_sources
 from icon_fixtures import SVG, png
 
@@ -38,7 +39,13 @@ class IconTests(unittest.TestCase):
             self.assertEqual(resolve_icon(str(pix),root),"")
 
     def test_config_resolution_only_configured_icons(self):
-        self.assertEqual(icon_sources({"apps":[{"icon":"prompt"}],"dock":{"apps":[{"icon":"folder"}]}}),{})
+        config = {"apps": [{"icon": "prompt"}], "dock": {"apps": [{"icon": "folder"}]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            runtime = base / "runtime"
+            runtime.mkdir(mode=0o700)
+            with patch.dict("os.environ", {"XDG_RUNTIME_DIR": str(runtime)}):
+                self.assertEqual(icon_sources(config, root=base / "share", home=base / "home"), {})
 
     def test_config_accepts_real_icon_names(self):
         from main import load_config, validate_config, HERE
