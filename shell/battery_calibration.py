@@ -12,6 +12,8 @@ from builtin_programs import directory, read_file, atomic_write, ProgramError, u
 from power_model import MODES, PowerError
 
 DWELL = 7200
+TOP_UP_GRACE = 300
+CHARGE_READ_GRACE = 60
 REST = 18000
 INACTIVE = ("idle", "done", "cancelled")
 MIN_CHARGE_TEMP = 100
@@ -173,8 +175,10 @@ class Store:
 
 class Calibration:
     """Single worker owns state and helper. Intent is durable before a mode write."""
-    def __init__(self, store, power, read=sample_sysfs, clock=clocks, guard=guard_shutdown):
+    def __init__(self, store, power, read=sample_sysfs, clock=clocks, guard=guard_shutdown,
+                 *, monotonic=time.monotonic):
         self.store, self.power, self.read, self.clock, self.guard = store, power, read, clock, guard
+        self.monotonic = monotonic
         self.state = None
         self.sample = None
         self.status = None
@@ -182,8 +186,8 @@ class Calibration:
         self.power_error = ""
         self.dwell = 0.0
         self.full_since = None
-        self.missed_full = False
-        self.read_failures = 0
+        self.top_up_since = None
+        self.read_failed_at = None
         self.final_observed = False
         self.rest_window = 0
         self._recovering = False
@@ -192,6 +196,11 @@ class Calibration:
     @property
     def mode(self):
         return self.status["mode"] if self.status else ""
+
+    @property
+    def charging(self):
+        stage = self.state["stage"]
+        return stage in ("charge", "unplug") or (stage == "final" and self.final_observed)
 
     def change(self, **kw):
         next_state = dict(self.state, **kw)
@@ -207,7 +216,7 @@ class Calibration:
             self.power_error = str(exc)
             raise
 
-    def set_mode(self, mode):
+    def set_mode(self, mode, *, refresh_on_error=False):
         if not self._status_checked:
             try:
                 self._refresh_mode()
@@ -215,26 +224,26 @@ class Calibration:
                 # The write may still work when the status request fails.
                 pass
         if self.mode != mode:
+            previous = self.status
             self.status = None
             try:
                 self.status = self.power.charge(mode)
                 if self.mode != mode:
                     raise PowerError("Режим зарядки не підтверджено")
             except PowerError as exc:
+                if refresh_on_error:
+                    try:
+                        self._refresh_mode()
+                    except PowerError:
+                        self.status = previous
                 self.power_error = str(exc)
                 raise
         self.power_error = ""
 
     def _reset_dwell(self):
         self.full_since = None
-        self.missed_full = False
+        self.top_up_since = None
         self.dwell = 0.0
-
-    def _miss_full(self):
-        if self.missed_full:
-            self._reset_dwell()
-        elif self.full_since is not None:
-            self.missed_full = True
 
     def restore(self, reason):
         self._restore_reason = reason
@@ -301,7 +310,7 @@ class Calibration:
         # are independent of sysfs and cannot race a calibration command.
         if action == "mode" and self.state["stage"] in INACTIVE and mode in MODES:
             try:
-                self.set_mode(mode)
+                self.set_mode(mode, refresh_on_error=True)
             except PowerError as exc:
                 self._report_error(exc)
                 return self.snapshot()
@@ -315,13 +324,15 @@ class Calibration:
             now, uptime, boot = self.clock()
         except STATE_ERRORS as exc:
             self._report_error(exc)
-            self._miss_full()
-            self.read_failures += 1
-            if self.read_failures >= 2 and self.state["stage"] not in INACTIVE:
-                self._abort_on_error()
+            if self.charging:
+                failed_at = self.monotonic()
+                if self.read_failed_at is None:
+                    self.read_failed_at = failed_at
+                elif failed_at - self.read_failed_at >= CHARGE_READ_GRACE:
+                    self._abort_on_error()
             return self.snapshot()
 
-        self.read_failures = 0
+        self.read_failed_at = None
         try:
             self._advance(action, now, uptime, boot)
         except STATE_ERRORS as exc:
@@ -345,7 +356,7 @@ class Calibration:
                 self.change(stage="charge")
             return
 
-        charging = stage in ("charge", "unplug") or (stage == "final" and self.final_observed)
+        charging = self.charging
         if not sample.voltage_ok:
             self.restore("voltage")
         elif sample.temp > MAX_TEMP or (charging and sample.online and sample.temp < MIN_CHARGE_TEMP):
@@ -358,11 +369,19 @@ class Calibration:
             # The daemon can choose default on a cable transition, elapsed
             # unplug time, or startup. Other mode changes are external.
             self.restore("mode")
-        elif stage in ("starting", "final_wait", "final") and action == "resume":
+        elif action == "resume" and not charging and stage in ("starting", "final_wait", "final"):
             if sample.charge_block:
                 self.error = sample.charge_block
                 return
-            self.set_mode("travel")
+            try:
+                self.set_mode("travel")
+            except PowerError as exc:
+                # The write may have succeeded before confirmation failed.
+                self._recovering = True
+                self._status_checked = False
+                self._recover_mode()
+                self._report_error(exc)
+                return
             if stage == "starting":
                 self.change(stage="charge")
             else:
@@ -392,15 +411,18 @@ class Calibration:
     def _observe_full(self, uptime, boot):
         if self.full_since and (self.full_since[1] != boot or uptime < self.full_since[0]):
             self._reset_dwell()
+        if self.top_up_since is not None and uptime - self.top_up_since > TOP_UP_GRACE:
+            self._reset_dwell()
         if self.sample.full_now:
             if self.full_since is None:
                 self.full_since = (uptime, boot)
-            self.missed_full = False
+            self.top_up_since = None
             self.dwell = uptime - self.full_since[0]
             if self.dwell >= DWELL:
                 self.change(stage="unplug")
         elif self.sample.capacity >= 99 and self.sample.status in ("Full", "Charging", "Not charging"):
-            self._miss_full()
+            if self.full_since is not None and self.top_up_since is None:
+                self.top_up_since = uptime
         else:
             self._reset_dwell()
 

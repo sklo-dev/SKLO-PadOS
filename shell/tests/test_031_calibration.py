@@ -8,7 +8,9 @@ import os
 import tempfile
 import unittest
 from unittest.mock import patch
-from battery_calibration import Calibration, Store, guard_shutdown, sample_sysfs, DWELL, REST, NAME, PARTS
+from battery_calibration import (
+    Calibration, Store, guard_shutdown, sample_sysfs, CHARGE_READ_GRACE, DWELL, REST, TOP_UP_GRACE, NAME, PARTS,
+)
 from power_model import PowerError
 
 BOOT1 = "11111111-1111-4111-8111-111111111111"
@@ -72,7 +74,7 @@ class CalibrationTests(unittest.TestCase):
 
     def reopen(self):
         return Calibration(self.store, self.power, lambda:sample_sysfs(self.sysfs),
-                           lambda:(self.now,self.up,self.boot), self.guard)
+                           lambda:(self.now,self.up,self.boot), self.guard, monotonic=lambda: self.up)
 
     def advance(self, seconds):
         self.now += seconds
@@ -134,16 +136,34 @@ class CalibrationTests(unittest.TestCase):
         self.values(capacity=99, status="Charging")
         self.assertEqual(self.advance(15)["dwell"], 3630)
         self.values(capacity=100, status="Full")
-        self.assertEqual(self.advance(DWELL-3645)["stage"], "unplug")
+        self.assertEqual(self.advance(15)["dwell"], 3660)
+        self.assertEqual(self.advance(DWELL-3660)["stage"], "unplug")
 
-    def test_full_dwell_resets_after_repeated_nonfull_and_restores_on_unplug(self):
+    def test_top_up_grace_uses_elapsed_time_and_requires_full_to_finish(self):
+        self.start()
+        self.values(capacity=100, status="Full")
+        self.engine.run()
+        self.assertEqual(self.advance(DWELL-250)["dwell"], DWELL-250)
+        self.values(capacity=99, status="Charging")
+        self.advance(15)
+        self.values(status="Not charging")
+        self.assertEqual(self.advance(120)["dwell"], DWELL-250)
+        self.assertEqual(self.advance(TOP_UP_GRACE-135)["stage"], "charge")
+        self.values(capacity=100, status="Full")
+        self.assertEqual(self.advance(15)["stage"], "unplug")
+
+    def test_full_dwell_resets_after_long_top_up_or_drop_below_99(self):
         self.power.mode = "fast"
         self.start()
         self.values(capacity=100, status="Full")
         self.engine.run()
-        self.assertEqual(self.advance(900)["dwell"], 900)
+        self.advance(900)
         self.values(status="Not charging")
         self.assertEqual(self.advance(15)["dwell"], 900)
+        self.values(status="Full")
+        self.assertEqual(self.advance(TOP_UP_GRACE+1)["dwell"], 0)
+        self.assertEqual(self.advance(900)["dwell"], 900)
+        self.values(capacity=98, status="Charging")
         self.assertEqual(self.advance(15)["dwell"], 0)
         self.plug(False)
         self.assertEqual(self.advance(15)["result"], "interrupted")
@@ -261,7 +281,7 @@ class CalibrationTests(unittest.TestCase):
                 finally:
                     os.umask(previous)
 
-    def enter_final(self):
+    def enter_rest(self):
         self.start()
         self.full()
         self.discharge()
@@ -274,6 +294,9 @@ class CalibrationTests(unittest.TestCase):
         self.values(status="Charging",current_now=200000)
         self.engine=self.reopen()
         self.assertEqual(self.engine.run()["stage"],"rest")
+
+    def enter_final(self):
+        self.enter_rest()
         self.assertEqual(self.engine.run("rest_confirm")["stage"],"final_wait")
         self.assertEqual(self.engine.run("resume")["stage"],"final")
 
@@ -432,12 +455,104 @@ class CalibrationTests(unittest.TestCase):
         self.values(capacity=100, status="Full")
         self.assertEqual(self.engine.run()["stage"], "done")
 
-    def test_repeated_sensor_errors_restore_original(self):
+    def test_sustained_sensor_errors_during_final_charge_restore_original(self):
         self.enter_final()
         self.values(capacity=101)
         self.assertEqual(self.engine.run()["stage"], "final")
-        d = self.engine.run()
+        for _ in range(5):
+            self.assertTrue(self.advance(1)["finalObserved"])
+        self.assertEqual(self.advance(CHARGE_READ_GRACE-6)["stage"], "final")
+        d = self.advance(1)
         self.assertEqual((d["stage"], d["result"], d["mode"]), ("cancelled", "error", "default"))
+
+    def test_failed_reads_pause_discharge_rest_and_final_wait(self):
+        self.start()
+        self.full()
+        self.discharge()
+        good_read = self.engine.read
+        self.values(capacity=5, voltage_now=3606000)
+        with patch.object(self.engine, "read", side_effect=OSError):
+            for delay in (1, 1, CHARGE_READ_GRACE+1):
+                d = self.advance(delay)
+                self.assertEqual(d["stage"], "discharge")
+                self.assertTrue(d["error"])
+        self.engine.run()
+        self.now += REST + 600
+        self.boot, self.up = BOOT2, 60
+        self.plug(True)
+        self.values(status="Charging")
+        self.assertEqual(self.engine.run()["stage"], "rest")
+        for stage in ("rest", "final_wait"):
+            self.power.fail_refresh = True
+            for delay in (1, 1, CHARGE_READ_GRACE+1):
+                d = self.advance(delay)
+                self.assertEqual(d["stage"], stage)
+                self.assertTrue(d["error"])
+            self.power.fail_refresh = False
+            self.assertEqual(self.engine.run()["stage"], stage)
+            if stage == "rest":
+                self.assertEqual(self.engine.run("rest_confirm")["stage"], "final_wait")
+        self.assertIsNotNone(good_read())
+        self.assertEqual(self.engine.run("resume")["stage"], "final")
+
+    def test_failed_resume_on_saved_steps_restores_and_can_be_retried(self):
+        for paused in ("starting", "final_wait", "final"):
+            with self.subTest(stage=paused):
+                self.engine.run("cancel")
+                if paused == "starting":
+                    self.start()
+                    self.engine = self.reopen()
+                else:
+                    self.enter_rest()
+                    self.engine.run("rest_confirm")
+                    if paused == "final":
+                        self.engine.run("resume")
+                        self.engine = self.reopen()
+                self.assertEqual(self.engine.run()["stage"], paused)
+                # Set a distinct original so a partially successful write
+                # needs a rollback in every subtest.
+                self.assertEqual(self.power.mode, "default")
+                charge = self.power.charge
+                def partial_write(mode):
+                    if mode == "travel":
+                        self.power.mode = mode
+                        raise PowerError("Немає підтвердження")
+                    return charge(mode)
+                with patch.object(self.power, "charge", side_effect=partial_write):
+                    d = self.engine.run("resume")
+                    self.assertEqual((d["stage"], d["mode"]), (paused, "default"))
+                    self.assertEqual(self.store.load()["stage"], paused)
+                    self.assertIn("Немає підтвердження", d["error"])
+                self.assertEqual(self.engine.run("resume")["stage"],
+                                 "charge" if paused == "starting" else "final")
+                # The next subtest starts from a real charge sample.
+                self.values(capacity=50, status="Charging", voltage_now=3900000)
+                self.boot, self.up = BOOT1, 1000
+
+    def test_failed_resume_retries_rollback_before_polling_for_progress(self):
+        self.enter_rest()
+        self.engine.run("rest_confirm")
+        charge = self.power.charge
+        def partial_write_and_failed_rollback(mode):
+            if mode == "travel":
+                self.power.mode = mode
+            raise PowerError("Помилка помічника")
+        with patch.object(self.power, "charge", side_effect=partial_write_and_failed_rollback):
+            self.assertEqual(self.engine.run("resume")["stage"], "final_wait")
+            self.assertEqual(self.power.mode, "travel")
+            self.assertEqual(self.engine.run()["stage"], "final_wait")
+        self.assertEqual(self.engine.run()["mode"], "default")
+        self.assertEqual(self.engine.run("resume")["stage"], "final")
+
+    def test_manual_mode_error_preserves_confirmed_status_and_can_retry(self):
+        with patch.object(self.power, "refresh", side_effect=[{"mode": "default"}, PowerError("read")]):
+            self.power.fail = True
+            d = self.engine.run("mode", "fast")
+        self.assertFalse(d["locked"])
+        self.assertEqual(d["power"]["mode"], "default")
+        self.assertEqual(d["powerError"], "Помилка помічника")
+        self.power.fail = False
+        self.assertEqual(self.engine.run("mode", "fast")["power"]["mode"], "fast")
 
 
 if __name__=="__main__":
