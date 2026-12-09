@@ -99,7 +99,7 @@ def main(argv=None):
     sub.add_parser("status")
     sub.add_parser("volume").add_argument("level", type=int, choices=range(17))
     sub.add_parser("charge-mode").add_argument("mode", choices=MODES)
-    sub.add_parser("power").add_argument("action", choices=("poweroff", "reboot", "firmware"))
+    sub.add_parser("power").add_argument("action", choices=("poweroff", "reboot", "reboot-full", "firmware"))
     sub.add_parser("reboot-kernel").add_argument("id")
     obj = vars(parser.parse_args(argv))
     if obj["op"] == "reboot-kernel" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", obj["id"]):

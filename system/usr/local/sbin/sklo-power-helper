@@ -26,7 +26,11 @@ MAX_KERNELS = 16
 MAX_REPLY = 16384
 MODES = ("default", "travel", "fast", "perm")
 SYSTEMCTL = "/usr/bin/systemctl"
-REBOOT = (SYSTEMCTL, "reboot")
+SOFT_REBOOT = (SYSTEMCTL, "soft-reboot")
+# 257's logind may otherwise choose kexec or nextroot instead of a full reboot.
+# execute() deliberately resets env, so pass these fixed variables via env argv.
+REBOOT = ("/usr/bin/env", "SYSTEMCTL_SKIP_AUTO_SOFT_REBOOT=1",
+          "SYSTEMCTL_SKIP_AUTO_KEXEC=1", SYSTEMCTL, "reboot")
 FIRMWARE_SETUP = (
     "/usr/bin/busctl", "--system", "--allow-interactive-authorization=no", "call",
     "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
@@ -34,7 +38,8 @@ FIRMWARE_SETUP = (
 )
 COMMANDS = {
     "poweroff": (SYSTEMCTL, "poweroff"),
-    "reboot": REBOOT,
+    "reboot": SOFT_REBOOT,
+    "reboot-full": REBOOT,
     "firmware": (*FIRMWARE_SETUP, "true"),
 }
 BOOTCTL_ONESHOT = ("/usr/bin/bootctl", "set-oneshot")
@@ -364,6 +369,15 @@ def serve(conn, store=None, log=lambda message: print(message, file=sys.stderr),
                 command = REBOOT
             else:
                 command = COMMANDS[obj["action"]]
+                if command == SOFT_REBOOT:
+                    # We restart the current userspace, never a staged root.
+                    try:
+                        os.lstat(os.path.join(store.run, "nextroot"))
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        log("power soft-reboot refused; /run/nextroot exists")
+                        fail("command")
             try:
                 reply(conn, b"OK\n")
                 replied = True

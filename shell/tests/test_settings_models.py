@@ -12,7 +12,7 @@ import sys
 from unittest.mock import MagicMock,patch
 from types import SimpleNamespace
 from rfkill_model import RfkillModel,EVENT,MAX_STATE_BYTES,RadioError
-from power_model import PowerModel,PowerError,MODES
+from power_model import PowerModel,PowerError,MODES,action_allowed,FULL_REBOOT_WARNING
 from dbus_adapter import GioAdapter,BusError,BLUEZ,NM,DBUS,PROPERTIES,OBJECT_MANAGER
 from bluez_model import BluezModel,ADAPTER,DEVICE
 from bluez_agent import PairingPrompt,PairingAgent,PATH
@@ -188,16 +188,24 @@ class PowerTests(unittest.TestCase):
                 self.model.set_volume(5)
         call.assert_called_once_with("volume","5")
 
+    def test_power_actions_are_page_scoped(self):
+        for page in ("root","power","shutdown","advanced","other"):
+            for action in ("poweroff","reboot","reboot-full","firmware","kernel","arbitrary"):
+                expected=((page=="shutdown" and action in ("poweroff","reboot")) or
+                          (page=="advanced" and action in ("reboot-full","firmware","kernel")))
+                self.assertEqual(action_allowed(page,action),expected)
+
     def test_confirmation_all_actions_and_kernel_labels(self):
         s=self.model.refresh()
         self.assertEqual([x["id"] for x in s["kernels"]],["cp1","debian"])
         for action,ident,argv in (("poweroff","",["power","poweroff"]),("reboot","",["power","reboot"]),
-               ("firmware","",["power","firmware"]),("kernel","cp1",["reboot-kernel","cp1"]),
+               ("reboot-full","",["power","reboot-full"]),("firmware","",["power","firmware"]),("kernel","cp1",["reboot-kernel","cp1"]),
                ("kernel","debian",["reboot-kernel","debian"])):
             before=self.calls()
             self.assertFalse(self.model.confirm(True))
             title=self.model.prepare(action,ident)
             self.assertIn("?",title)
+            self.assertEqual(FULL_REBOOT_WARNING in title,action in ("reboot-full","firmware","kernel"))
             self.assertEqual(self.calls(),before)
             self.assertFalse(self.model.confirm(False))
             self.assertEqual(self.calls(),before)

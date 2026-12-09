@@ -2,7 +2,13 @@
 """Only the documented CLI. OK means acceptance, not shutdown."""
 import json,re,subprocess,threading
 MODES={"default":"За замовчуванням (до 80 %)","travel":"Перед дорогою (до 100 %)","fast":"Швидка (до 80 %)","perm":"Постійно на зарядці (тримати 60 %)"}
-ACTIONS={"poweroff":"Вимкнути?","reboot":"Перезапустити?","firmware":"Перезапустити в меню UEFI?"}
+FULL_REBOOT_WARNING="Може зависнути після сну. Тоді утримуйте живлення + гучність− 20 с."
+ACTIONS={"poweroff":"Вимкнути?","reboot":"Перезапустити?",
+         "reboot-full":"Повний перезапуск?","firmware":"Перезапустити в меню UEFI?"}
+ADVANCED_ACTIONS=("reboot-full","firmware","kernel")
+def action_allowed(page,action):
+    return ((page=="shutdown" and action in ("poweroff","reboot")) or
+            (page=="advanced" and action in ADVANCED_ACTIONS))
 IDENT=re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z")
 class PowerError(Exception):
     pass
@@ -103,6 +109,8 @@ class PowerModel:
             title=f'Перезапустити й разово запустити ядро „{match["label"]}“?'
         else:raise PowerError("Невідома дія живлення")
         self.pending=args
+        if action in ADVANCED_ACTIONS:
+            title += "\n\n" + FULL_REBOOT_WARNING
         return title
     def take_confirmation(self,accepted):
         args,self.pending=self.pending,None

@@ -506,7 +506,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert watchdog.isActive() and watchdog.isSingleShot() and watchdog.interval()==30000
         assert not controller._menu_timer.isActive()
         assert one("powerMenu") is original and visibility and all(visibility)
-        assert any(item.property("text")=="Вимикаю…" for item in items(original))
+        assert any(item.property("text")=="Виконую…" for item in items(original))
         assert not one("powerMenu-"+power_action).isEnabled()
         sample(0,26,"confirm")
         sample(0,27,"confirm")

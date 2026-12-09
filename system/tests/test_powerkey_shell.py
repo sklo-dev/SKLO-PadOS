@@ -545,10 +545,27 @@ class RequestTests(unittest.TestCase):
         self.assertFalse(perm.exists())
         self.assertFalse((self.charge/'perm_answer').exists())
 
+    def test_console_reboot_is_soft_and_never_falls_back(self):
+        self.assertNotIn("more",dict(pk.ITEMS))
+        self.assertNotIn("reboot_grub",dict(pk.ITEMS))
+        self.menu.active,self.menu.prev_graphics=True,False
+        self.menu.items=pk.ITEMS
+        self.menu.sel=next(i for i,(name,_) in enumerate(pk.ITEMS) if name=="reboot")
+        with patch.object(self.menu,"close"),patch.object(pk.os,"lstat",side_effect=FileNotFoundError), \
+             patch.object(pk.subprocess,"run",side_effect=subprocess.TimeoutExpired("systemctl",5)) as run:
+            self.menu.confirm()
+            run.assert_called_once_with(["/usr/bin/systemctl","soft-reboot"],check=True,timeout=5)
+        with patch.object(self.menu,"close"),patch.object(pk.os,"lstat",return_value=object()), \
+             patch.object(pk.subprocess,"run") as run:
+            self.menu.confirm()
+            run.assert_not_called()
+
     def test_graphical_stale_submenu_actions_are_refused(self):
         self.menu.active,self.menu.prev_graphics=True,True
-        for items,key in ((pk.ITEMS,'charge'),(pk.ITEMS,'more'),(pk.ITEMS,'airplane'),
-                          (pk.MORE_ITEMS,'reboot_grub'),(pk.CHARGE_ITEMS,'chg_fast'),
+        # Even a stale synthetic legacy menu must never execute a hard reboot.
+        legacy=[('more','legacy'),('reboot_grub','legacy')]
+        for items,key in ((pk.ITEMS,'charge'),(legacy,'more'),(pk.ITEMS,'airplane'),
+                          (legacy,'reboot_grub'),(pk.CHARGE_ITEMS,'chg_fast'),
                           (pk.PERM_ITEMS,'perm_yes')):
             self.menu.items=items
             self.menu.sel=next(i for i,(name,_) in enumerate(items) if name==key)

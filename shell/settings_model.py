@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor,wait
 from copy import deepcopy
 from PySide6.QtCore import QObject,Property,Signal,Slot,QTimer,Qt
 from rfkill_model import RfkillModel,RadioError
-from power_model import PowerModel,PowerError,MODES
+from power_model import PowerModel,PowerError,MODES,action_allowed
 from dbus_adapter import GioAdapter,BusError,BLUEZ,NM
 from bluez_model import BluezModel
 from nm_model import NmModel,fallback_network,FALLBACK
@@ -14,7 +14,7 @@ from bluez_agent import PairingPrompt
 from desktop_state import DEFAULT_ICONS, DEFAULT_GESTURES, PowerMenuState, volume_level
 
 RADIO_PAGES=("root","wifi","bluetooth")
-POWER_PAGES=("power","battery","shutdown")
+POWER_PAGES=("power","battery","shutdown","advanced")
 PAGES=RADIO_PAGES+POWER_PAGES+("volume","status","gestures")
 RADIO_READ_ERROR="Стан радіомодулів недоступний"
 EMPTY={
@@ -649,11 +649,11 @@ class SettingsModel(QObject):
 
     @Slot(str,str)
     def preparePower(self,action,ident):
-        if self._page!="shutdown" or self.busy or self._dialog or not self._data["power"]["available"]:return
+        if not action_allowed(self._page,action) or self.busy or self._dialog or not self._data["power"]["available"]:return
         try:
             # Only prepare on GUI; no I/O. Use last completed public status.
             self.power.status=self._data["power"] if self._data["power"]["available"] else None
-            self._set_dialog(dict(source="power",kind="confirm",message=self.power.prepare(action,ident)))
+            self._set_dialog(dict(source="power",kind="confirm",page=self._page,action=action,message=self.power.prepare(action,ident)))
         except PowerError as exc:
             self._set_error(str(exc))
 
@@ -709,7 +709,8 @@ class SettingsModel(QObject):
             if dialog.get("kind")=="display" and not accepted:self._pair.cancel()
             else:self._pair.respond(dialog["token"],accepted,value if accepted else "")
         elif source=="power":
-            args=self.power.take_confirmation(accepted and self._page=="shutdown")
+            args=self.power.take_confirmation(accepted and dialog.get("page")==self._page
+                                              and action_allowed(self._page,dialog.get("action")))
             if args is not None and not self.fixture:
                 self._submit(lambda:self._execute_power(args))
         elif source=="wifi" and accepted and value and self._page=="wifi":

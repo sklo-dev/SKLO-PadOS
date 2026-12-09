@@ -351,15 +351,28 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         page("power")
         tap("settingRow-shutdown")
         page("shutdown")
-        assert one("settingRow-currentKernel")
+        before=commands()
+        for action,ident in (("reboot-full",""),("firmware",""),("kernel","cp1")):
+            controller.preparePower(action,ident)
+            assert not controller.dialog and commands()==before
         for key,argv in (("poweroff",("fixture-power","power","poweroff")),
                          ("reboot",("fixture-power","power","reboot")),
+                         ("reboot-full",("fixture-power","power","reboot-full")),
                          ("firmware",("fixture-power","power","firmware")),
                          ("cp1",("fixture-power","reboot-kernel","cp1")),
                          ("debian",("fixture-power","reboot-kernel","debian"))):
+            if key=="reboot-full":
+                tap("settingRow-advanced")
+                page("advanced")
+                assert one("settingRow-currentKernel")
+                before=commands()
+                for action in ("reboot","poweroff"):
+                    controller.preparePower(action,"")
+                    assert not controller.dialog and commands()==before
             before=commands()
             tap("settingRow-"+key)
             assert controller.dialog["kind"]=="confirm"
+            assert ("Може зависнути після сну" in controller.dialog["message"])==(key not in ("poweroff","reboot"))
             assert commands()==before
             back()
             assert commands()==before and not controller.dialog
@@ -371,6 +384,8 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
             assert controller.error=="Запит прийнято"
             controller.refresh()
             assert controller.error=="Запит прийнято"
+        back()
+        page("shutdown")
         back()
         page("power")
         back()

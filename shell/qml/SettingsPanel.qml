@@ -22,7 +22,7 @@ FocusScope {
     readonly property bool busy: controller ? controller.busy : false
     readonly property var dialog: controller ? controller.dialog : ({})
     readonly property bool modal: !!dialog.source
-    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",shutdown:"Вимкнення",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести"})
+    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести"})
     function navigate(target) {
         if (!titles[target] || modal) return
         // Explicit deactivation destroys the old page, including delegates.
@@ -35,7 +35,7 @@ FocusScope {
     function back() {
         if (modal) { answer(false); return }
         if (page==="root") closeRequested()
-        else navigate(page==="battery" || page==="shutdown" ? "power" : "root")
+        else navigate(page==="advanced" ? "shutdown" : page==="battery" || page==="shutdown" ? "power" : "root")
     }
     function restoreFocus() {
         if (!panel.enabled) return
@@ -154,9 +154,13 @@ FocusScope {
         if (page==="shutdown") return [
             group([{id:"poweroff",label:"Вимкнути",action:"power",danger:true,enabled:p.available},
                 {id:"reboot",label:"Перезапустити",action:"power",enabled:p.available},
-                {id:"firmware",label:"Перезапустити в меню UEFI",action:"power",enabled:p.available}]),
+                {id:"advanced",label:"Додатково",action:"page",target:"advanced",chevron:true}])]
+        if (page==="advanced") return [
+            group([{id:"reboot-full",label:"Повний перезапуск",action:"power",danger:true,enabled:p.available},
+                {id:"firmware",label:"UEFI",action:"power",enabled:p.available}],
+                "Лише планово. Може зависнути після сну. Тоді утримуйте живлення + гучність− 20 с."),
             group(p.kernels.length?p.kernels.map(k=>({id:k.id,label:k.label,action:"kernel",chevron:true,enabled:p.available})):
-                [{id:"none",label:"Варіанти ядер недоступні"}],"Разово іншим ядром"),
+                [{id:"none",label:"Варіанти ядер недоступні"}],"Інше ядро (разово)"),
             group([{id:"currentKernel",label:"Зараз: "+(p.kernel||"Невідомо")}])]
         return []
     }

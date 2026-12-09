@@ -33,9 +33,15 @@ class GpuReleaseTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.log = self.root / "log"
+        self.jobs = self.root / "jobs"
+        self.jobs.write_text("42 reboot.target start waiting\n")
         self.env = dict(os.environ, SKLO_GPU_ROOT=str(self.root),
                         SKLO_GPU_WAIT_S="5", TEST_GPU_LOG=str(self.log),
                         PATH=str(self.bin)+os.pathsep+os.environ["PATH"])
+        self.tool("systemctl", f'''#!/bin/sh
+[ "$*" = "--system --no-pager --no-legend --full --plain list-jobs" ] || exit 1
+cat {shlex.quote(str(self.jobs))}
+''')
         self.tool("logger", '''#!/bin/sh
 [ "$1" = -t ] && [ "$2" = sklo-gpu-release ] && [ "$3" = -- ] || exit 1
 printf '%s\\n' "$4" >> "$TEST_GPU_LOG"
@@ -225,6 +231,52 @@ exit "$status"
         self.assertIn("PID=303 comm=?",log)
         self.assertIn("WARNING: i915 unbind write failed",log)
 
+    def test_hardware_targets_only(self):
+        self.holder(123,"unrelated","not-a-drm-node")
+        for target in ("reboot", "poweroff", "halt", "kexec"):
+            with self.subTest(target=target):
+                self.jobs.write_text(f"42 {target}.target start waiting\n")
+                self.call()
+                self.assertEqual(self.unbind.read_text(),BDF+"\n")
+                self.unbind.write_text("")
+
+    def test_soft_unknown_ambiguous_and_manual_stop_keep_driver(self):
+        self.holder(123,"unrelated","not-a-drm-node")
+        for jobs in ("42 soft-reboot.target start waiting\n",
+                     "42 systemd-soft-reboot.service start running\n",
+                     "42 reboot.target start waiting\n43 soft-reboot.target start waiting\n",
+                     "42 reboot.target start waiting\n43 poweroff.target start waiting\n",
+                     "42 reboot.target stop waiting\n",
+                     "42 reboot.target start unknown\n",
+                     "42 not-reboot.target start waiting\n",
+                     "bad reboot.target start waiting\n",
+                     "42 shutdown.target start waiting\n",
+                     ""):
+            with self.subTest(jobs=jobs):
+                self.jobs.write_text(jobs)
+                self.assertIn("keeping i915 attached", self.call())
+                self.assertEqual(self.unbind.read_text(),"")
+        self.tool("systemctl", "#!/bin/sh\nexit 1\n")
+        self.assertIn("keeping i915 attached",self.call())
+        self.assertEqual(self.unbind.read_text(),"")
+
+    def test_manager_timeout_keeps_driver(self):
+        self.tool("systemctl", "#!/bin/sh\ntrap '' TERM\nexec sleep 10\n")
+        started=time.monotonic()
+        self.assertIn("keeping i915 attached",self.call())
+        self.assertLess(time.monotonic()-started,4.5)
+        self.assertEqual(self.unbind.read_text(),"")
+
+    def test_rechecks_jobs_after_drm_wait(self):
+        link=self.holder(101,"sway","card0")
+        p=self.start()
+        time.sleep(.5)
+        self.assertIsNone(p.poll())
+        self.jobs.write_text("42 soft-reboot.target start waiting\n")
+        link.unlink()
+        self.assertIn("hardware shutdown no longer confirmed",self.complete(p))
+        self.assertEqual(self.unbind.read_text(),"")
+
     def test_service_order_only(self):
         sections={}
         for line in UNIT.read_text().splitlines():
@@ -237,7 +289,7 @@ exit "$status"
                 sections[section].setdefault(key,[]).append(value)
         unit=sections["Unit"]
         self.assertEqual(set(" ".join(unit["Before"]).split()),
-                         {"sklo-shell.service", "seatd.service",
+                         {"sklo-shell.service", "seatd.service", "shutdown.target",
                           "plymouth-poweroff.service", "plymouth-reboot.service",
                           "plymouth-halt.service", "plymouth-kexec.service"})
         self.assertEqual(unit["After"],["systemd-modules-load.service"])

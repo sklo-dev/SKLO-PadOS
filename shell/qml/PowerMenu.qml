@@ -23,7 +23,7 @@ FocusScope {
             metric: ({size: 36, line: 44, tracking: theme.typeScale.title1.tracking, weight: 600})
             color: "#FFFFFF"
             horizontalAlignment: Text.AlignHCenter
-            text: menu.controller.menuRunning ? "Вимикаю…" : "Живлення"
+            text: menu.controller.menuRunning ? "Виконую…" : "Живлення"
         }
         Column {
             x: 24; y: 116; width: 512; spacing: 16
