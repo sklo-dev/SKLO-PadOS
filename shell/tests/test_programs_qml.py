@@ -70,6 +70,8 @@ def exercise(view, model, launcher, worker, fake, alerts):
     requested, keyboard, destroyed, clock_loads = [], [], [], []
     root.launchRequested.connect(requested.append)
     root.showKeyboardRequested.connect(lambda: keyboard.append(True))
+    home_moves = []
+    root.backHomeRequested.connect(lambda: home_moves.append(True))
 
     def items(parent):
         yield parent
@@ -195,8 +197,9 @@ def exercise(view, model, launcher, worker, fake, alerts):
     closed("calculatorProgram", 1)
     open_program("sklo-calculator", "calculatorProgram")
     assert model.history[0]["result"] == "5"
-    QTest.keyClick(view, Qt.Key.Key_Escape)
-    closed("calculatorProgram", 2)
+    root.longBack()
+    closed("calculatorProgram", 2, "home")
+    root.setProperty("screenName", "apps")
 
     for index, tone in enumerate(("night", "day"), 1):
         root.setProperty("live", dict(root.property("live").toVariant(), tone=tone))
@@ -224,8 +227,12 @@ def exercise(view, model, launcher, worker, fake, alerts):
         click("Зберегти")
         until(lambda: len(model.alarms) == index and len(named("alarmRow")) == index)
         before = model.store.load()
-        root.back()
-        closed("alarmProgram", index)
+        if tone == "night":
+            root.back()
+            closed("alarmProgram", index)
+        else:
+            root.longBack()
+            closed("alarmProgram", index, "home")
         assert model.store.load() == before
     root.setProperty("screenName", "apps")
     open_program("sklo-calculator", "calculatorProgram")
@@ -256,6 +263,27 @@ def exercise(view, model, launcher, worker, fake, alerts):
     root.back()
     closed("calculatorProgram", 3)
     assert not model.converter.active
+    root.setProperty("screenName", "apps")
+    open_program("sklo-notes", "notesProgram")
+    until(lambda: row(first) is not None)
+    tap(row(first))
+    until(lambda: model.selectedNote == first)
+    write_note("Saved by long Back")
+    click("До кошика")
+    assert find("notesProgram").property("confirmation")
+    root.longBack()
+    closed("notesProgram", 3, "home")
+    assert model.notes.load(first) == "Saved by long Back"
+    assert not home_moves
+
+    root.setProperty("screenName", "apps")
+    open_program("sklo-calculator", "calculatorProgram")
+    switcher.toggle()
+    until(lambda: named("switcherRow") and not switcher.busy)
+    root.longBack()
+    closed("calculatorProgram", 4, "home")
+    assert not switcher.opened and home_moves == [True]
+    root.setProperty("screenName", "apps")
     due = datetime.fromtimestamp(model.scheduler.wall() + 2, timezone.utc)
     assert model.alarmSave("", due.hour, due.minute, [due.weekday()])
     until(lambda: not model.alarmSaving)

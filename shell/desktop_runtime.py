@@ -6,6 +6,7 @@ from audio_backend import read_state, STATE
 from PySide6.QtCore import QObject,QThread,QTimer,QFileSystemWatcher,Signal,Slot,Qt
 from desktop_state import volume_level,power_event,IconPreferences,GesturePreferences,bluetooth_state
 from dbus_adapter import GioAdapter,BusError,BLUEZ
+from polling import SourcePoller
 from sources import Sources
 
 
@@ -21,7 +22,6 @@ class FileReader(QObject):
         self.preferences=preferences
         self.gesture_preferences=gesture_preferences
         self.watcher=self.timer=self.debounce=None
-        self.sources=Sources(root)
     @Slot()
     def start(self):
         try:
@@ -55,7 +55,7 @@ class FileReader(QObject):
         if existing-candidates:self.watcher.removePaths(sorted(existing-candidates))
         if candidates-existing:self.watcher.addPaths(sorted(candidates-existing))
         audio=read_state(self.audio_runtime) if self.audio_enabled else None
-        sample=dict(volume=audio["volume"] if audio is not None else volume_level(self.root),event=power_event(self.root),rfkill=self.sources.bluetooth())
+        sample=dict(volume=audio["volume"] if audio is not None else volume_level(self.root),event=power_event(self.root))
         if audio is not None:sample["audio"]=audio
         self.sample.emit(sample)
     @Slot(dict)
@@ -76,11 +76,11 @@ class FileReader(QObject):
 
 
 class BluetoothReader(QObject):
-    result=Signal(str)
+    result=Signal(dict)
     refreshRequested=Signal()
-    def __init__(self,root,bus):
+    def __init__(self,bus):
         super().__init__()
-        self.sources=Sources(root);self.bus=bus
+        self.bus=bus
         self.refreshRequested.connect(self.schedule,Qt.ConnectionType.QueuedConnection)
         self.timer=self.retry=None
     @Slot()
@@ -107,9 +107,9 @@ class BluetoothReader(QObject):
         self.watch()
         try:
             self.bus.begin(4)
-            self.result.emit(bluetooth_state(self.sources.bluetooth(),self.bus.managed(BLUEZ)))
+            self.result.emit(self.bus.managed(BLUEZ))
         except BusError:
-            self.result.emit("absent")
+            self.result.emit({})
 
 
 class DesktopRuntime(QObject):
@@ -123,35 +123,52 @@ class DesktopRuntime(QObject):
         super().__init__(parent)
         self.bus=bus or GioAdapter(services=(BLUEZ,))
         self.files=FileReader(root,preferences or IconPreferences(),gesture_preferences or GesturePreferences())
-        self.bt=BluetoothReader(root,self.bus)
+        self.bt=BluetoothReader(self.bus)
         self.fileThread=QThread(self);self.btThread=QThread(self)
         self.files.moveToThread(self.fileThread);self.bt.moveToThread(self.btThread)
         self.fileThread.started.connect(self.files.start)
         self.btThread.started.connect(self.bt.start)
         self.files.sample.connect(self._sample,Qt.ConnectionType.QueuedConnection)
         self._rfkill=None
+        self.rfkill=SourcePoller({"rfkill": Sources(root).bluetooth}, self)
+        self.rfkill.result.connect(self._rfkill_read)
+        self.rfkill_timer=QTimer(self)
+        self.rfkill_timer.setInterval(2000)
+        self.rfkill_timer.timeout.connect(self._read_rfkill)
         self.files.saved.connect(self.saved,Qt.ConnectionType.QueuedConnection)
         self.files.gesturesSaved.connect(self.gesturesSaved,Qt.ConnectionType.QueuedConnection)
         self.saveGesturesRequested.connect(self.files.saveGestures,Qt.ConnectionType.QueuedConnection)
-        self.bt.result.connect(self.bluetooth,Qt.ConnectionType.QueuedConnection)
+        self.bt.result.connect(self._bluetooth_read,Qt.ConnectionType.QueuedConnection)
         self.saveRequested.connect(self.files.save,Qt.ConnectionType.QueuedConnection)
         self.fileThread.finished.connect(self.files.deleteLater)
         self.btThread.finished.connect(self.bt.deleteLater)
         self.stopped=False
     @Slot(dict)
     def _sample(self,values):
-        if self.stopped:return
-        if values["rfkill"]!=self._rfkill:
-            self._rfkill=values["rfkill"];self.refreshBluetooth()
-        self.sample.emit(values)
+        if not self.stopped:self.sample.emit(values)
+    def _read_rfkill(self):
+        self.rfkill.request(("rfkill",))
+    @Slot(str, object)
+    def _rfkill_read(self, name, value):
+        if value != self._rfkill:
+            self._rfkill = value
+            self.refreshBluetooth()
+    @Slot(dict)
+    def _bluetooth_read(self, objects):
+        if not self.stopped and (self._rfkill is not None or not objects):
+            self.bluetooth.emit(bluetooth_state(self._rfkill or "unknown", objects))
     def start(self):
         self.fileThread.start();self.btThread.start()
+        self.rfkill_timer.start()
+        self._read_rfkill()
     def refreshBluetooth(self):
         if not self.stopped:self.bt.refreshRequested.emit()
     @Slot()
     def stop(self):
         if self.stopped:return
         self.stopped=True
+        self.rfkill_timer.stop()
+        self.rfkill.stop()
         for thread in (self.fileThread,self.btThread):
             thread.requestInterruption();thread.quit()
         self.bus.stop()

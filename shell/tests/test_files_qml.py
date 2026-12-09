@@ -11,7 +11,7 @@ SHELL=Path(__file__).resolve().parents[1]
 SCRIPT=r'''
 from pathlib import Path
 import tempfile,time
-from PySide6.QtCore import QUrl,Qt
+from PySide6.QtCore import QPointF,QUrl,Qt
 from PySide6.QtGui import QGuiApplication,QImage,QInputMethodEvent
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
@@ -29,9 +29,10 @@ def until(test):
         assert time.monotonic()<deadline,'deadline'
         QTest.qWait(10)
 with tempfile.TemporaryDirectory() as tmp:
-    home=Path(tmp); (home/'example.txt').write_text('Привіт',encoding='utf-8'); (home/'folder').mkdir()
+    home=Path(tmp); folder=home/'Тест-Файли'; folder.mkdir()
+    (folder/'приклад.txt').write_text('Перший рядок\nДругий рядок\nОсь і текст.',encoding='utf-8')
     photo=QImage(24,16,QImage.Format.Format_RGB32); photo.fill(0xff224466)
-    assert photo.save(str(home/'image.png'))
+    assert photo.save(str(folder/'image.png'))
     notes=Notes(home); ident=notes.create(); notes.save(ident,'Стара нотатка')
     config=external_settings(load_config(HERE/'config/shell.example.json')); config['files_in_dock']=True
     view=QQuickView(); provider=PreviewProvider(); view.engine().addImageProvider('sklo-files',provider)
@@ -49,6 +50,15 @@ with tempfile.TemporaryDirectory() as tmp:
             yield parent
             for child in parent.childItems(): yield from items(child)
         def named(name): return [x for x in items(root) if x.objectName()==name and x.isVisible()]
+        def tap(item):
+            point=item.mapToScene(item.boundingRect().center()).toPoint()
+            QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
+        def check_header(title, back_label):
+            assert named('filesTitle')[0].property('text')==title
+            buttons=[x for x in items(root) if x.isVisible() and str(x.property('label')).startswith('‹')
+                     and x.property('label')!='‹ Попереднє']
+            assert buttons==named('filesBack') and len(buttons)==1
+            assert buttons[0].property('label')==back_label
         def display_dock():
             return root.property('displayDockModel').toVariant()
         assert any(tile['app_id']=='sklo-files' for tile in display_dock()['items'])
@@ -68,12 +78,13 @@ with tempfile.TemporaryDirectory() as tmp:
         for tone in ('night','day'):
             root.setProperty('live',dict(live,tone=tone))
             root.showProgram('sklo-files'); until(lambda: named('filesProgram') and model.files and not model.files.busy)
-            assert named('filesList') and any(r['name']=='example.txt' for r in model.files.rows)
+            assert named('filesList') and any(r['name']==folder.name for r in model.files.rows)
+            check_header('Файли','‹ Назад')
             page=named('filesProgram')[0]
             if tone=='night':
                 page.beginDialog('mkdir')
                 field=named('filesNameField')[0]
-                assert field.parentItem().parentItem().y()==40
+                assert field.parentItem().parentItem().mapToScene(QPointF()).y()==185
                 field.setProperty('text','Через Enter')
                 field.forceActiveFocus()
                 QTest.keyClick(view,Qt.Key.Key_Return)
@@ -98,18 +109,16 @@ with tempfile.TemporaryDirectory() as tmp:
                 until(lambda:not model.files.busy)
                 assert visible_at_commit==[True]
                 assert (home/'Тека').is_dir() and not (home/'Тек').exists()
-                model.files.navigate(str(home/'folder'))
-                until(lambda:not model.files.busy)
-                page.setProperty('choosing',True)
-                next(x for x in items(page) if x.property('label')=='Вгору').clicked.emit()
-                until(lambda:not model.files.busy)
-                assert not page.property('choosing') and model.files.path==str(home)
-                model.files.navigate(str(home/'folder'))
+                model.files.open(folder.name)
                 until(lambda:not model.files.busy)
                 page.setProperty('choosing',True)
                 next(x for x in items(page) if x.property('label')=='Домівка ›').clicked.emit()
                 until(lambda:not model.files.busy)
                 assert not page.property('choosing') and model.files.path==str(home)
+            model.files.open(folder.name); until(lambda:not model.files.busy)
+            check_header(folder.name,'‹ Назад')
+            assert named('filesFolderPathEnd')[0].property('text')==folder.name
+            assert named('filesList') and not named('filesDocumentSheet')
             page.setProperty('gridMode',True); until(lambda:named('filesGrid'))
             thumb=next(r['thumb'] for r in model.files.rows if r['name']=='image.png')
             def thumb_hides_icon():
@@ -121,16 +130,40 @@ with tempfile.TemporaryDirectory() as tmp:
                                    and sibling.property('source').fileName()=='file-image.svg')
                 return False
             until(thumb_hides_icon)
-            model.files.open('example.txt'); until(lambda:model.files.preview=='text')
-            assert model.files.previewText=='Привіт'; root.back(); until(lambda:not model.files.preview)
+            model.files.open('приклад.txt'); until(lambda:model.files.preview=='text')
+            check_header('приклад.txt','‹ Тест-Файли')
+            assert named('filesDocumentDetails')[0].property('text')=='Текст · 69 Б'
+            assert named('filesDocumentSheet') and not named('filesGrid') and not named('filesFolderPathEnd')
+            assert model.files.previewText.startswith('Перший рядок')
+            tap(named('filesBack')[0]); until(lambda:not model.files.preview)
+            check_header(folder.name,'‹ Назад')
+            assert named('filesGrid') and model.files.path==str(folder)
             model.files.open('image.png'); until(lambda:model.files.preview=='image')
             assert model.files.previewSource.startswith('image://sklo-files/')
-            QTest.qWait(80); root.back(); until(lambda:not model.files.preview)
+            check_header('image.png','‹ Тест-Файли')
+            assert named('filesDocumentDetails')[0].property('text')==f'Зображення · {(folder/"image.png").stat().st_size} Б'
+            QTest.qWait(80); QTest.keyClick(view,Qt.Key.Key_Back); until(lambda:not model.files.preview)
+            check_header(folder.name,'‹ Назад')
+            QTest.keyClick(view,Qt.Key.Key_Back); until(lambda:not model.files.busy)
+            check_header('Файли','‹ Назад')
             model.files.navigate(str(home/'Документи/Нотатки')); until(lambda:not model.files.busy)
             model.files.open(ident+'.txt'); until(lambda:root.property('programId')=='sklo-notes' and model.selectedNote==ident)
             assert model.noteText=='Стара нотатка'; root.back(); until(lambda:root.property('screenName')=='home')
             assert not named('filesProgram') and not model.files.rows
             assert len(provider.cache)<=24
+
+        root.showProgram('sklo-files'); until(lambda:named('filesProgram') and not model.files.busy)
+        model.files.open(folder.name); until(lambda:not model.files.busy)
+        model.files.open('приклад.txt'); until(lambda:model.files.preview=='text')
+        root.longBack()
+        assert root.property('screenName')=='home' and not model.files.preview
+        root.showProgram('sklo-files'); until(lambda:named('filesProgram') and not model.files.busy)
+        named('filesProgram')[0].beginDialog('mkdir')
+        field=named('filesNameField')[0]
+        field.setProperty('text','Не створювати')
+        field.forceActiveFocus()
+        root.longBack()
+        assert root.property('screenName')=='home' and not (home/'Не створювати').exists()
     finally:
         model.stop(); view.close(); view.setSource(QUrl()); app.processEvents(); delete(view)
     assert not warnings,warnings

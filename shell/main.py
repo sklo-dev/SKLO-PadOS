@@ -182,7 +182,7 @@ def parser():
     cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown","volume","status","gestures"), default="root",
                      help="початкова сторінка лише для офлайн-знімка Налаштувань")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
-    cli.add_argument("--fake-root", type=Path, help="корінь підроблених sys/proc для проб")
+    cli.add_argument("--fake-root", type=Path, help="корінь підроблених sys/proc/run для проб")
     cli.add_argument("--preview-pipewire", action="store_true", help="показати стан PipeWire в офлайн-прев’ю")
     group = cli.add_mutually_exclusive_group()
     group.add_argument("--screenshot", type=Path, metavar="PNG",
@@ -382,26 +382,36 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         except Exception as error:
             print(f"Layer-shell: помилка запуску ({type(error).__name__}); звичайна оболонка",
                   file=sys.stderr)
-    poller = SourcePoller(sources, view)
+    readers = {"battery": sources.battery, "wifi": sources.wifi}
+    if not can_launch:
+        readers["bluetooth"] = sources.bluetooth
+    if tone.mode == "auto":
+        readers["ambient_lux"] = sources.ambient_lux
+    poller = SourcePoller(readers, view)
     app.aboutToQuit.connect(poller.stop)
-    initial_ready = False
+    initial_pending = set(readers)
 
     def update(values):
         if any(live.get(k) != v for k, v in values.items()):
             live.update(values)
             root.setProperty("live", dict(live))
 
-    def received(values):
-        nonlocal initial_ready
-        if "lux" in values:
-            values["tone"] = tone.update(values.pop("lux"))
-        update(values)
-        initial_ready = True
+    def received(name, value):
+        if name == "ambient_lux":
+            update({"tone": tone.update(value)})
+        else:
+            update({name: value})
+        initial_pending.discard(name)
+
+    def source_failed(name, message):
+        print(f"Помилка джерела ({name}): {message}", file=sys.stderr)
+        if name == "ambient_lux":
+            received(name, None)
+        initial_pending.discard(name)
 
     poller.result.connect(received)
-    poller.failed.connect(lambda message: print(f"Помилка джерела: {message}", file=sys.stderr))
-    initial_sources = ("battery", "wifi") + (("bluetooth",) if not can_launch else ()) + (("lux",) if tone.mode == "auto" else ())
-    poller.request(initial_sources)
+    poller.failed.connect(source_failed)
+    poller.request(readers)
     if runtime is not None:
         runtime.bluetooth.connect(lambda value: update({"bluetooth":value}))
         runtime.start()
@@ -493,6 +503,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             settings_model.menuWorkspaceRequested.connect(power_changed)
             observer.switcher_requested.connect(switcher.toggle)
             observer.home_shortcut.connect(switcher.close_for_home)
+            observer.long_back_requested.connect(root.longBack)
+            root.backHomeRequested.connect(observer.return_home_from_overlay)
             observer.result.connect(lambda _ids: switcher.refresh())
             app.aboutToQuit.connect(switcher.stop)
             root.hideKeyboardRequested.connect(observer.hide_keyboard)
@@ -507,8 +519,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                     executor.submit(show_keyboard_if_home)
             root.showKeyboardRequested.connect(show_program_keyboard)
             observer.home_arrived.connect(root.goHome, Qt.ConnectionType.QueuedConnection)
+            observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace", name == "дім"))
             if layers is not None:
-                observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace", name == "дім"))
                 def layer_mode_changed():
                     if not observer.stopped and not root.property("layered"):
                         executor.submit(launcher.leave_layer_mode)
@@ -541,7 +553,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         if not can_launch:
             poll(30000, lambda: poller.request(("bluetooth",)))
         if tone.mode == "auto":
-            poll(2000, lambda: poller.request(("lux",)))
+            poll(2000, lambda: poller.request(("ambient_lux",)))
         view.showFullScreen()
         try:
             return app.exec()
@@ -577,7 +589,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         root = view.rootObject()
         assets = [obj for obj in root.findChildren(QObject) if obj.objectName() == "svgAsset"]
         icons = [obj for obj in root.findChildren(QObject) if obj.objectName() == "systemAppIcon"]
-        if (not initial_ready or not view.isExposed() or not assets
+        if (initial_pending or not view.isExposed() or not assets
                 or not all(obj.property("ready") for obj in assets)
                 or any(obj.property("loading") for obj in icons)):
             if attempts < 50:

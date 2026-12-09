@@ -383,6 +383,18 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         assert (bus.starts,bus.stops)==(2,2) and bus.callback is None
         assert root.findChild(type(root),"settingsPanel") is None
         assert not named("settingsPanel")
+        root.showSettings()
+        page("root")
+        tap("settingRow-power")
+        page("power")
+        tap("settingRow-shutdown")
+        page("shutdown")
+        before=commands()
+        tap("settingRow-poweroff")
+        assert controller.dialog["kind"]=="confirm"
+        root.longBack()
+        wait(lambda:root.property("screenName")=="home" and not controller.dialog)
+        assert not named("settingsPanel") and commands()==before
         assert not warnings,warnings
 
         class SlowBus(Bus):

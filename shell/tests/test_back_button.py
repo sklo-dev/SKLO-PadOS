@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from back_button import (Focus, Gesture, PREFIX, close_focused, decode, modal_blocked,
+from back_button import (Focus, Gesture, PREFIX, SHELL_BACK, close_focused, decode, modal_blocked,
                          protected, safe_process, snapshot)
 from runtime_lock import acquire_lock
 from dock_model import RunningOrder
@@ -55,9 +55,15 @@ class GestureTests(unittest.TestCase):
         self.g.cancel_long()
         self.assertEqual(self.g.release(10.2, snapshot(tree(window()), True)), 'short')
 
-    def test_long_home_modal_and_protected_is_short(self):
+    def test_long_home_and_shell_overlays_route_to_shell(self):
         for target in (Focus('дім',31,4567,'python3'), snapshot(tree(window()),True),
-                       snapshot(tree(window(app='squeekboard'))), Focus('')):
+                       Focus('дім'), Focus('', modal=True)):
+            for elapsed in (1.5, 11):
+                self.g.press(10,target)
+                self.assertEqual(self.g.release(10+elapsed,target),SHELL_BACK)
+
+    def test_long_protected_external_and_unknown_focus_fall_back_to_short(self):
+        for target in (snapshot(tree(window(app='squeekboard'))), Focus('')):
             self.g.press(10,target)
             self.assertEqual(self.g.release(12,target),'short')
 

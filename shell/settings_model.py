@@ -227,7 +227,7 @@ class SettingsModel(QObject):
     @Property(str,notify=desktopChanged)
     def desktopError(self):return self._desktop_error
     @Property(bool,notify=desktopChanged)
-    def menuOpen(self):return self._menu.opened or self._menu_running
+    def menuOpen(self):return self._menu.opened
     @Property(int,notify=desktopChanged)
     def menuSelected(self):return self._menu.selected
     @Property(bool,notify=desktopChanged)
@@ -264,7 +264,7 @@ class SettingsModel(QObject):
         if self._menu_running:
             if event is not None and event["seq"] > previous:
                 self._menu.seq=event["seq"]
-                if event["event"] == "open":
+                if event["event"] == "open" and self.menuOpen:
                     self.menuWorkspaceRequested.emit(True)
         else:
             was_open = self.menuOpen
@@ -343,7 +343,12 @@ class SettingsModel(QObject):
 
     @Slot()
     def closeMenu(self):
-        if self._menu_running or not self.menuOpen:return
+        if not self._menu_running:
+            self.closeMenuForHome()
+
+    @Slot()
+    def closeMenuForHome(self):
+        if not self.menuOpen:return
         self._menu.opened=False
         self._menu_timer.stop()
         self._menu_changed(True)
@@ -390,7 +395,7 @@ class SettingsModel(QObject):
     def _menu_failed(self,message):
         self._menu_error=message
         self._menu_running=False
-        self._menu_timer.start()
+        if self.menuOpen:self._menu_timer.start()
         self.desktopChanged.emit()
 
     @Slot(bool)

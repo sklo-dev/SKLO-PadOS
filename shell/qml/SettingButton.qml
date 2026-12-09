@@ -13,7 +13,7 @@ Rectangle {
     property alias elide: caption.elide
     readonly property alias pressed: hit.pressed
     signal clicked()
-    width: Math.max(44,caption.implicitWidth+24)
+    implicitWidth: Math.max(44,caption.implicitWidth+24)
     height: 44
     radius: 12
     color: filled || pressed ? theme.colorFor("accentSoft") : "transparent"

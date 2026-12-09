@@ -3,13 +3,20 @@
 from datetime import datetime
 from fnmatch import fnmatchcase
 import math
+import os
 from pathlib import Path
+import re
+import stat
 import time
 
 DAYS = ("Понеділок", "Вівторок", "Середа", "Четвер", "П’ятниця", "Субота", "Неділя")
 MONTHS = ("січня", "лютого", "березня", "квітня", "травня", "червня",
           "липня", "серпня", "вересня", "жовтня", "листопада", "грудня")
 STATUSES = {"Charging", "Discharging", "Not charging", "Full", "Unknown"}
+AMBIENT_STATE = "run/sklo-autobright/state"
+AMBIENT_MAX_AGE = 10
+AMBIENT_MAX_BYTES = 128
+AMBIENT_RECORD = re.compile(rb"lux=([0-9]+\.[0-9]) want=[0-9]+ cur=[0-9]+\n")
 
 
 def clock_data(now=None):
@@ -31,14 +38,6 @@ def integer(path, low, high):
         val = int(text(path))
         return val if low <= val <= high else None
     except (ValueError, TypeError):
-        return None
-
-
-def floating(path):
-    try:
-        val = float(text(path))
-        return val if math.isfinite(val) else None
-    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -160,20 +159,24 @@ class Sources:
             return "off"
         return "unknown"
 
-    def lux(self):
+    def ambient_lux(self):
+        """Read the smoothed lux published by sklo-autobright in /run."""
         try:
-            devices = [p for p in entries(self.root / "sys/bus/iio/devices", "iio:device*")
-                       if exists(p / "in_illuminance_raw") and exists(p / "in_illuminance_scale")]
+            fd = os.open(self.root / AMBIENT_STATE,
+                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(fd, "rb", buffering=0) as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > AMBIENT_MAX_BYTES:
+                    return None
+                if self.root == Path("/") and info.st_uid != 0:
+                    return None
+                data = stream.read(AMBIENT_MAX_BYTES + 1)
         except OSError:
             return None
-        if len(devices) != 1:
+        if len(data) > AMBIENT_MAX_BYTES or not 0 <= time.time() - info.st_mtime <= AMBIENT_MAX_AGE:
             return None
-        raw = floating(devices[0] / "in_illuminance_raw")
-        scale = floating(devices[0] / "in_illuminance_scale")
-        if raw is None or scale is None or raw < 0 or scale <= 0:
-            return None
-        lux = raw * scale
-        return lux if math.isfinite(lux) else None
+        record = AMBIENT_RECORD.fullmatch(data)
+        return float(record[1]) if record else None
 
 
 class Tone:

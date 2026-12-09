@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Read-only hardware-source tests with temporary synthetic sysfs/procfs."""
 from datetime import datetime, timedelta
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -9,7 +10,7 @@ from unittest.mock import patch
 
 SHELL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SHELL))
-from sources import Sources, Tone, clock_data, entries
+from sources import AMBIENT_MAX_AGE, AMBIENT_STATE, Sources, Tone, clock_data, entries
 
 
 class Fixture(unittest.TestCase):
@@ -125,7 +126,6 @@ class Fixture(unittest.TestCase):
                 self.assertEqual(self.sources.battery()["state"], "unknown")
                 self.assertEqual(self.sources.wifi()["state"], "unknown")
                 self.assertEqual(self.sources.bluetooth(), "unknown")
-                self.assertIsNone(self.sources.lux())
         with patch.object(Path, "iterdir", side_effect=FileNotFoundError("missing")):
             self.assertEqual(entries(self.root), [])
             self.assertEqual(self.sources.bluetooth(), "absent")
@@ -198,39 +198,44 @@ class Fixture(unittest.TestCase):
         (self.root / "sys/class/rfkill/rfkill-unclassified/type").unlink()
         self.assertEqual(self.sources.bluetooth(), "unknown")
 
-    def test_multiple_iio_sensors_and_invalid_ranges(self):
+    def test_ambient_uses_only_service_state_even_with_iio_present(self):
         prefix = "sys/bus/iio/devices/iio:device17/"
         self.put(prefix + "in_illuminance_raw", 40000)
         self.put(prefix + "in_illuminance_scale", .001)
-        # Other IIO sensor types do not make the ALS ambiguous.
-        self.put("sys/bus/iio/devices/iio:device2/in_accel_x_raw", 1)
-        self.assertEqual(self.sources.lux(), 40)
-        for raw, scale in ((-1, .001), (1, 0), (1e308, 1e308)):
-            with self.subTest(raw=raw, scale=scale):
-                self.put(prefix + "in_illuminance_raw", raw)
-                self.put(prefix + "in_illuminance_scale", scale)
-                self.assertIsNone(self.sources.lux())
-        self.put(prefix + "in_illuminance_raw", 40000)
-        self.put(prefix + "in_illuminance_scale", .001)
-        self.put("sys/bus/iio/devices/iio:device8/in_illuminance_raw", 100)
-        self.put("sys/bus/iio/devices/iio:device8/in_illuminance_scale", 1)
-        self.assertIsNone(self.sources.lux())
+        self.assertIsNone(self.sources.ambient_lux())
+        self.put(AMBIENT_STATE, "lux=616.6 want=242 cur=235\n")
+        self.assertEqual(self.sources.ambient_lux(), 616.6)
+        self.put(AMBIENT_STATE, "lux=0.0 want=1 cur=2\n")
+        self.assertEqual(self.sources.ambient_lux(), 0)
 
-    def test_lux_scaled_and_missing(self):
-        self.assertIsNone(self.sources.lux())
-        raw = self.put("sys/bus/iio/devices/iio:device17/in_illuminance_raw",40000)
-        self.assertIsNone(self.sources.lux())
-        scale = self.put("sys/bus/iio/devices/iio:device17/in_illuminance_scale",0.001)
-        self.assertEqual(self.sources.lux(),40)
-        raw.write_text("0")
-        self.assertEqual(self.sources.lux(),0)
-        raw.write_text("NaN")
-        self.assertIsNone(self.sources.lux())
-        raw.write_text("40000")
-        scale.write_text("-1")
-        self.assertIsNone(self.sources.lux())
-        scale.unlink()
-        self.assertIsNone(self.sources.lux())
+    def test_ambient_state_rejects_malformed_and_oversized_records(self):
+        for data in (b"", b"lux=616.6 want=242", b"lux=616.6 want=242 cur=235",
+                     b"lux=NaN want=242 cur=235\n", b"lux=-1.0 want=242 cur=235\n",
+                     b"lux=1.0 want=? cur=235\n", b"lux=1.0 want=2 cur=3\n\xff",
+                     b"lux=" + b"9" * 130 + b".0 want=242 cur=235\n"):
+            with self.subTest(data=data):
+                path = self.put(AMBIENT_STATE, "")
+                path.write_bytes(data)
+                self.assertIsNone(self.sources.ambient_lux())
+
+    def test_ambient_state_rejects_stale_and_future_mtimes(self):
+        path = self.put(AMBIENT_STATE, "lux=616.6 want=242 cur=235\n")
+        mtime = path.stat().st_mtime
+        with patch("sources.time.time", return_value=mtime + AMBIENT_MAX_AGE):
+            self.assertEqual(self.sources.ambient_lux(), 616.6)
+        for now in (mtime - 1, mtime + AMBIENT_MAX_AGE + 1):
+            with self.subTest(now=now), patch("sources.time.time", return_value=now):
+                self.assertIsNone(self.sources.ambient_lux())
+
+    def test_ambient_state_refuses_symlink_and_fifo(self):
+        target = self.put("run/elsewhere", "lux=616.6 want=242 cur=235\n")
+        state = self.root / AMBIENT_STATE
+        state.parent.mkdir()
+        state.symlink_to(target)
+        self.assertIsNone(self.sources.ambient_lux())
+        state.unlink()
+        os.mkfifo(state)
+        self.assertIsNone(self.sources.ambient_lux())
 
 
 class ToneTests(unittest.TestCase):

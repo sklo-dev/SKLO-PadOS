@@ -27,6 +27,7 @@ class BuiltinSettingsTests(unittest.TestCase):
                 quick_view = MagicMock(return_value=view)
                 view.status.return_value = quick_view.Status.Ready
                 settings = MagicMock()
+                poller_class = MagicMock()
 
                 def create_app(argv):
                     self.assertNotIn("QT_WAYLAND_SHELL_INTEGRATION", os.environ)
@@ -39,7 +40,7 @@ class BuiltinSettingsTests(unittest.TestCase):
                         QFontDatabase=SimpleNamespace(families=lambda: [config["font"]]),
                     ),
                     "PySide6.QtQuick": SimpleNamespace(QQuickView=quick_view),
-                    "polling": SimpleNamespace(SourcePoller=MagicMock()),
+                    "polling": SimpleNamespace(SourcePoller=poller_class),
                     "desktop_runtime": SimpleNamespace(DesktopRuntime=MagicMock()),
                     "settings_model": SimpleNamespace(SettingsModel=MagicMock(return_value=settings)),
                 }
@@ -49,6 +50,9 @@ class BuiltinSettingsTests(unittest.TestCase):
                         run_qt(config, "settings", screenshot, fake_root=SHELL)
                 app.exec.assert_called_once_with()
                 settings.stop.assert_called_once_with()
+                readers = poller_class.call_args.args[0]
+                self.assertEqual(set(readers), {"battery", "wifi", "bluetooth", "ambient_lux"})
+                self.assertEqual(readers["ambient_lux"].__name__, "ambient_lux")
 
     def test_legacy_and_reserved_settings_removed_without_mutating_config(self):
         config=load_config(SHELL/"tests/full-tiles.json")

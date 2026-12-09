@@ -4,6 +4,7 @@ import os,subprocess,sys,unittest
 from pathlib import Path
 SHELL=Path(__file__).resolve().parents[1]
 SCRIPT=r'''
+from back_button import SHELL_BACK
 import json,os,sys,tempfile,threading,time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -119,6 +120,8 @@ with tempfile.TemporaryDirectory() as tmp:
     root=view.rootObject()
     root.hideKeyboardRequested.connect(observer.hide_keyboard)
     observer.home_arrived.connect(root.goHome,Qt.ConnectionType.QueuedConnection)
+    observer.long_back_requested.connect(root.longBack)
+    root.backHomeRequested.connect(observer.return_home_from_overlay)
     view.show();QTest.qWait(80)
     def items(parent):
         yield parent
@@ -535,11 +538,34 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not named("quickShade")
         assert all(tile.isEnabled() for tile in apps_tiles) and commands()==expected
 
-        watchdog.setInterval(30000)
+        radio.release.set()
+        root.setProperty("homeWorkspace",False)
+        root.setProperty("shadeOpen",True)
+        observer.shortcut_requested(SHELL_BACK)
+        wait(lambda:sway.workspace=="дім" and root.property("screenName")=="home")
+        assert not named("quickShade") and commands()==expected
+        root.setProperty("homeWorkspace",True)
+        launch_worker.submit(lambda:None).result(2)
+        before_back=list(sway.commands),len(osk_calls)
+        observer.shortcut_requested(SHELL_BACK)
+        launch_worker.submit(lambda:None).result(2)
+        assert (sway.commands,len(osk_calls))==before_back
+
+        sway.workspace,sway.focus="Термінал",42
         sample(0,29,"open")
+        wait(lambda:sway.workspace=="дім")
+        observer.shortcut_requested(SHELL_BACK)
+        launch_worker.submit(lambda:None).result(2)
+        assert sway.workspace=="дім" and not observer.launcher.power_menu_active
+        assert not controller.menuOpen and commands()==expected
+
+        watchdog.setInterval(30000)
+        sample(0,30,"open")
         controller.menuAction(power_action)
         wait(watchdog.isActive)
-        radio.release.set()
+        observer.shortcut_requested(SHELL_BACK)
+        assert not controller.menuOpen and controller.menuRunning and watchdog.isActive()
+        assert commands()==expected+[["power",power_action]]
         controller.stop()
         assert not watchdog.isActive()
         assert not warnings,warnings
@@ -552,7 +578,6 @@ with tempfile.TemporaryDirectory() as tmp:
 '''
 
 BT_RETRY_SCRIPT=r'''
-import tempfile
 import time
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtTest import QTest
@@ -577,18 +602,17 @@ class Bus:
         return {}
 
 app = QCoreApplication([])
-with tempfile.TemporaryDirectory() as root:
-    bus = Bus()
-    reader = BluetoothReader(root, bus)
-    reader.start()
-    assert bus.attempts == 1 and bus.callback is None
-    assert reader.retry.isActive() and reader.retry.interval() == 30000
-    reader.retry.start(20)
-    deadline = time.monotonic() + 2
-    while bus.callback is None and time.monotonic() < deadline:
-        QTest.qWait(10)
-    reader.retry.stop()
-    assert bus.callback is not None and bus.reads == 1
+bus = Bus()
+reader = BluetoothReader(bus)
+reader.start()
+assert bus.attempts == 1 and bus.callback is None
+assert reader.retry.isActive() and reader.retry.interval() == 30000
+reader.retry.start(20)
+deadline = time.monotonic() + 2
+while bus.callback is None and time.monotonic() < deadline:
+    QTest.qWait(10)
+reader.retry.stop()
+assert bus.callback is not None and bus.reads == 1
 '''
 
 class DesktopQmlTests(unittest.TestCase):

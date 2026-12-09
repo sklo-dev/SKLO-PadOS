@@ -81,6 +81,7 @@ Item {
     signal pinRequested(string appId)
     signal hideKeyboardRequested(bool anyWorkspace)
     signal showKeyboardRequested()
+    signal backHomeRequested()
     property string requesting: ""
     property string requestKind: ""
     property alias dockMenuApp: dock.menuAppId
@@ -109,6 +110,13 @@ Item {
             else closeProgram(returnScreen)
         }
         else if (screenName === "apps") screenName = "home"
+    }
+    function longBack() {
+        if (!homeWorkspace && !oskBlocked) return
+        // Queue the workspace move before overlay dismissal can restore its previous workspace.
+        if (oskBlocked) backHomeRequested()
+        if (settingsModel && settingsModel.menuOpen) settingsModel.closeMenuForHome()
+        if (screenName !== "home" || shadeOpen || switcherOpen || dock.menuAppId !== "") goHome()
     }
     function goHome() {
         if (settingsModel && settingsModel.menuOpen) return
