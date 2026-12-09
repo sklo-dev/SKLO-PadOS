@@ -13,7 +13,7 @@ FocusScope {
     signal keyboardRequested()
     signal keyboardHideRequested()
     readonly property string typeface: settings.font
-    readonly property var titles: ({"sklo-notes":"Нотатки", "sklo-calculator":"Калькулятор", "sklo-clock":"Годинник"})
+    readonly property var titles: ({"sklo-notes":"Нотатки", "sklo-calculator":"Калькулятор", "sklo-stopwatch":"Секундомір", "sklo-timer":"Таймер", "sklo-alarm":"Будильник"})
     function restoreFocus() {
         Qt.inputMethod.hide()
         panel.forceActiveFocus()
@@ -55,7 +55,7 @@ FocusScope {
         x: 24; y: 145; width: 720; height: 800
         sourceComponent: panel.appId === "sklo-notes" ? notesPage :
                          panel.appId === "sklo-calculator" ? calcPage :
-                         panel.appId === "sklo-clock" ? clockPage : null
+                         ["sklo-stopwatch", "sklo-timer", "sklo-alarm"].includes(panel.appId) ? clockPage : null
     }
     Component {
         id: notesPage
@@ -65,8 +65,15 @@ FocusScope {
             onKeyboardHideRequested: panel.hideKeyboard()
         }
     }
-    Component { id: calcPage; CalculatorProgram { theme: panel.theme; typeface: panel.typeface; controller: panel.controller } }
-    Component { id: clockPage; ClockProgram { theme: panel.theme; typeface: panel.typeface; controller: panel.controller } }
+    Component {
+        id: calcPage
+        CalculatorProgram {
+            theme: panel.theme; typeface: panel.typeface; controller: panel.controller
+            onKeyboardRequested: panel.showKeyboard()
+            onKeyboardHideRequested: panel.hideKeyboard()
+        }
+    }
+    Component { id: clockPage; ClockProgram { kind: panel.appId; theme: panel.theme; typeface: panel.typeface; controller: panel.controller } }
     SettingText {
         x: 24; y: 950; width: 720; height: 52
         theme: panel.theme; typeface: panel.typeface; role: "criticalFill"; metric: theme.typeScale.callout

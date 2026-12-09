@@ -12,6 +12,8 @@ SCRIPT = r'''
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path("tests").resolve()))
 import tempfile
 from threading import Event
 import time
@@ -23,6 +25,8 @@ from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
 from shiboken6 import delete
 from builtin_programs import TILES
+from converter import RateService
+from test_converter import raw
 from main import load_config, external_settings, HERE
 from programs_model import ProgramsModel
 from switcher_controller import SwitcherController
@@ -189,23 +193,50 @@ def exercise(view, model, launcher, worker, fake, alerts):
 
     for index, tone in enumerate(("night", "day"), 1):
         root.setProperty("live", dict(root.property("live").toVariant(), tone=tone))
-        open_program("sklo-clock", "clockProgram")
+        open_program("sklo-stopwatch", "stopwatchProgram")
         assert named("stopwatchPage")
         click("Старт")
         click("Коло")
         assert model.laps
         click("Скинути")
-        click("Таймер")
+        root.back()
+        closed("stopwatchProgram", index)
+        open_program("sklo-timer", "timerProgram")
         assert named("timerPage")
         click("Старт")
         assert model.timerRunning
+        root.back()
+        closed("timerProgram", index * 2 - 1)
+        open_program("sklo-timer", "timerProgram")
+        assert model.timerRunning
         click("Скасувати")
-        click("Будильник")
+        root.back()
+        closed("timerProgram", index * 2)
+        open_program("sklo-alarm", "alarmProgram")
         assert named("alarmPage") and not model.wakeAvailable
         click("Зберегти")
         until(lambda: len(model.alarms) == index and len(named("alarmRow")) == index)
+        before = model.store.load()
         root.back()
-        closed("clockProgram", index)
+        closed("alarmProgram", index)
+        assert model.store.load() == before
+    root.setProperty("screenName", "apps")
+    open_program("sklo-calculator", "calculatorProgram")
+    click("Конвертер")
+    until(lambda: named("converterProgram"))
+    until(lambda: not model.converter.busy)
+    model.converter.setCategory("Температура")
+    model.converter.setAmount("100")
+    until(lambda: find("converterResult").property("text") == "212")
+    model.converter.setCategory("Валюти")
+    model.converter.setAmount("2")
+    until(lambda: find("converterResult").property("text") == "96")
+    tap(find("converterSource"))
+    until(lambda: named("converterCurrencySearch"))
+    root.back()
+    root.back()
+    root.back()
+    closed("calculatorProgram", 3)
     model.timerStart(2)
     fake[0] = 3.0
     model.tick()
@@ -227,7 +258,8 @@ def run(app, tmp):
     def notify(summary,body):
         alerts.append((summary,body)); return True
     model=ProgramsModel(view,home=Path(tmp),sound=False,notify=notify,
-                        countdown_clock=lambda:fake[0],wall=lambda:1796623198.0)
+                        countdown_clock=lambda:fake[0],wall=lambda:1796623198.0,
+                        rate_service=RateService(Path(tmp), fetch=raw))
     live={'clock':'12:34','date':'Субота','tone':'night','battery':{'state':'battery','percent':84,'severity':'normal'},'wifi':{'state':'up','arcs':3},'bluetooth':'on','volume':10}
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     view.resize(768,1024)

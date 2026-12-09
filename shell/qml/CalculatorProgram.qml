@@ -7,60 +7,43 @@ Item {
     required property var theme
     required property string typeface
     required property var controller
-    Rectangle {
-        x: 0; y: 0; width: calc.width; height: 132; radius: theme.cardRadius
-        color: theme.colorFor("card")
-        SettingText {
-            x: 20; y: 10; width: parent.width - 40; height: 48
-            theme: calc.theme; typeface: calc.typeface; metric: theme.typeScale.title2; role: "muted"
-            text: calc.controller.expression || "0"; horizontalAlignment: Text.AlignRight
-            wrapMode: Text.NoWrap; elide: Text.ElideLeft
-        }
-        SettingText {
-            x: 20; y: 60; width: parent.width - 40; height: 60
-            theme: calc.theme; typeface: calc.typeface; metric: theme.typeScale.largeTitle
-            text: calc.controller.result || ""; horizontalAlignment: Text.AlignRight
-            wrapMode: Text.NoWrap; elide: Text.ElideLeft
-        }
+    signal keyboardRequested()
+    signal keyboardHideRequested()
+    property int tab: 0
+    function back() {
+        if (page.item && page.item.back && page.item.back()) return true
+        if (tab !== 0) { keyboardHideRequested(); tab = 0; return true }
+        return false
     }
-    Grid {
-        id: keys
-        x: 0; y: 150; width: 440; columns: 4; spacing: 10
+    Row {
+        width: parent.width; spacing: 12
         Repeater {
-            model: ["AC","(",")","⌫", "7","8","9","÷", "4","5","6","×", "1","2","3","−", "±","0",".","+", "%","="]
+            model: ["Калькулятор", "Конвертер"]
             SettingButton {
+                required property int index
                 required property string modelData
-                width: 102; height: 92; radius: 24; filled: true
+                width: (calc.width - 12) / 2; height: 52
                 theme: calc.theme; typeface: calc.typeface; label: modelData
-                metric: theme.typeScale.title1
-                role: ["AC","⌫","÷","×","−","+","=","%","±"].includes(modelData) ? "accent" : "primary"
-                onClicked: calc.controller.calcKey(modelData)
+                filled: calc.tab === index; role: filled ? "accent" : "primary"
+                onClicked: { calc.keyboardHideRequested(); calc.tab = index }
             }
         }
     }
-    SettingText {
-        x: 466; y: 150; width: 254; height: 44
-        theme: calc.theme; typeface: calc.typeface; metric: theme.typeScale.title2; text: "Історія"
+    Loader {
+        id: page
+        x: 0; y: 64; width: parent.width; height: parent.height - y
+        sourceComponent: calc.tab === 0 ? keysPage : converterPage
     }
-    ListView {
-        id: history
-        x: 466; y: 204; width: 254; height: calc.height - y
-        model: calc.controller.history; clip: true; spacing: 8
-        delegate: Rectangle {
-            id: historyRow
-            required property var modelData
-            width: history.width; height: 84; radius: 14; color: calc.theme.colorFor("card")
-            SettingText {
-                x: 12; y: 6; width: parent.width - 24; height: 32
-                theme: calc.theme; typeface: calc.typeface; role: "muted"; metric: theme.typeScale.callout
-                text: historyRow.modelData.expression; elide: Text.ElideLeft; wrapMode: Text.NoWrap
-            }
-            SettingText {
-                x: 12; y: 40; width: parent.width - 24; height: 36
-                theme: calc.theme; typeface: calc.typeface; metric: theme.typeScale.title2
-                text: historyRow.modelData.result; elide: Text.ElideLeft; wrapMode: Text.NoWrap
-            }
-            TapHandler { onTapped: calc.controller.recall(historyRow.modelData.result) }
+    Component {
+        id: keysPage
+        CalculatorKeys { theme: calc.theme; typeface: calc.typeface; controller: calc.controller }
+    }
+    Component {
+        id: converterPage
+        ConverterProgram {
+            theme: calc.theme; typeface: calc.typeface; controller: calc.controller.converter
+            onKeyboardRequested: calc.keyboardRequested()
+            onKeyboardHideRequested: calc.keyboardHideRequested()
         }
     }
 }

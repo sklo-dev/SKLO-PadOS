@@ -21,7 +21,7 @@ from sources import Sources, Tone, clock_data
 from launcher import Launcher, installed_settings
 from dock_model import RunningOrder, dock_entries, decorated_dock
 from user_dock import UserDock
-from builtin_programs import BUILTIN_IDS, TILES
+from builtin_programs import BUILTIN_IDS, RETIRED_IDS, TILES
 
 HERE = Path(__file__).resolve().parent
 from app_icons import BUILTIN_ICONS as APP_ICONS, valid_icon, icon_sources
@@ -251,7 +251,7 @@ def external_settings(config):
     def external(item):
         return (item["name"].strip().casefold() != "налаштування" and
                 item["app_id"] not in ("sklo-settings", "design-Налаштування") and
-                item["app_id"] not in BUILTIN_IDS)
+                item["app_id"] not in BUILTIN_IDS | RETIRED_IDS)
     result["apps"] = [item for item in result["apps"] if external(item)]
     result["dock"]["apps"] = [item for item in result["dock"]["apps"] if external(item)]
     return result

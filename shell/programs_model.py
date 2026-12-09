@@ -11,7 +11,8 @@ import uuid
 from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer, QProcess, QSocketNotifier, Qt
 from builtin_programs import (Notes, Calculator, Stopwatch, Countdown, AlarmStore,
                               AlarmScheduler, LocalZone, ProgramError, MAX_ALARMS,
-                              BUILTIN_IDS)
+                              BUILTIN_IDS, CLOCK_IDS)
+from converter_model import ConverterModel
 
 
 class ProgramsModel(QObject):
@@ -26,11 +27,12 @@ class ProgramsModel(QObject):
     _alarm_done = Signal(object)
 
     def __init__(self, parent=None, *, home=None, notify=None, sound=True,
-                 monotonic=None, countdown_clock=None, wall=None, zone=None):
+                 monotonic=None, countdown_clock=None, wall=None, zone=None, rate_service=None):
         super().__init__(parent)
         home = Path.home() if home is None else Path(home)
         self.notes = Notes(home)
         self.calc = Calculator()
+        self._converter = ConverterModel(self, home=home, service=rate_service)
         self.watch = Stopwatch(**({"clock": monotonic} if monotonic else {}))
         self.countdown = Countdown(**({"clock": countdown_clock} if countdown_clock else {}))
         self._timer_fd = None
@@ -109,6 +111,8 @@ class ProgramsModel(QObject):
         if app_id == "sklo-notes":
             self._list_requested = True
             self._schedule_notes()
+        if app_id == "sklo-calculator":
+            self._converter.refresh()
         self.update_display()
         self.changed.emit()
         return True
@@ -142,9 +146,13 @@ class ProgramsModel(QObject):
         self.noteChanged.emit()
         self.changed.emit()
 
+    @Property(QObject, constant=True)
+    def converter(self):
+        return self._converter
+
     @Property(str, notify=changed)
     def error(self):
-        if self._app == "sklo-clock":
+        if self._app == "sklo-alarm":
             return self._error or self._alarm_edit_error or self.alarm_error
         return self._error or self._notes_warning
 
@@ -368,7 +376,7 @@ class ProgramsModel(QObject):
             self.changed.emit()
 
     def update_display(self):
-        if self._app == "sklo-clock" and self.watch.started is not None:
+        if self._app == "sklo-stopwatch" and self.watch.started is not None:
             self._display.start()
         else:
             self._display.stop()
@@ -608,7 +616,7 @@ class ProgramsModel(QObject):
         if available != self._zone_available:
             self._zone_available = available
             self.alarmsChanged.emit()
-        if self._app == "sklo-clock":
+        if self._app in CLOCK_IDS:
             self.clockChanged.emit()
 
     @Slot()
@@ -616,6 +624,7 @@ class ProgramsModel(QObject):
         if self.stopped:
             return
         self.stopped = True
+        self._converter.stop()
         self._timer.stop()
         self._display.stop()
         self._autosave.stop()

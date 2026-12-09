@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert tile.property("externalSource")==source
             assert tile.property("tileBackground").name().upper()=="#F6F7F9"
             assert icon.property("paintedWidth")>icon.property("paintedHeight")
-        assert {i.property("builtinIcon") for i in named("appTile")} >= {"gear","sklo-notes","sklo-calculator","sklo-clock","folder","prompt"}
+        assert {i.property("builtinIcon") for i in named("appTile")} >= {"gear","sklo-notes","sklo-calculator","sklo-stopwatch","sklo-timer","sklo-alarm","folder","prompt"}
         root.setProperty("iconSources", {}); QTest.qWait(80)
         for tile in tiles:
             assert tile.property("externalSource")==""
