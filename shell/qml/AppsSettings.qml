@@ -39,7 +39,7 @@ Item {
         width:parent.width;spacing:8
         visible:!page.current.app_id
         SettingText {width:parent.width;height:36;theme:page.theme;typeface:page.typeface;text:"Дані програм · відомі шляхи, не розмір пакета";role:"muted"}
-        SettingText {width:parent.width;height:visible?implicitHeight+8:0;visible:!!page.manager&&!!page.manager.error;theme:page.theme;typeface:page.typeface;text:page.manager?page.manager.error:"";role:"muted"}
+        SettingText {width:parent.width;bottomPadding:8;visible:!!page.manager&&!!page.manager.error;theme:page.theme;typeface:page.typeface;text:page.manager?page.manager.error:"";role:"muted"}
         SettingButton {objectName:"appsRefresh";width:parent.width;height:52;theme:page.theme;typeface:page.typeface;label:page.busy?"Перевіряємо…":"Оновити розміри";enabled:!!page.manager&&!page.busy;onClicked:page.manager.refresh(true)}
     }
     ListView {
@@ -88,11 +88,11 @@ Item {
                 }
             }
             SettingText {width:parent.width;height:36;theme:page.theme;typeface:page.typeface;text:"Дані: "+page.bytesText(page.current,"dataBytes")+"    Кеш: "+page.bytesText(page.current,"cacheBytes")}
-            SettingText {width:parent.width;height:implicitHeight+8;theme:page.theme;typeface:page.typeface;role:"muted";text:"Розмір відомих файлів, без пакетів, посилань і носіїв. Невідомо — якщо немає безпечної повної оцінки."}
+            SettingText {width:parent.width;bottomPadding:8;theme:page.theme;typeface:page.typeface;role:"muted";text:"Розмір відомих файлів, без пакетів, посилань і носіїв. Невідомо — якщо немає безпечної повної оцінки."}
             SettingButton {objectName:"managedOpen";width:parent.width;height:52;theme:page.theme;typeface:page.typeface;label:"Відкрити";enabled:!page.busy&&!page.confirmation.kind;onClicked:page.openApp(page.current.app_id)}
             SettingButton {objectName:"managedPin";width:parent.width;height:52;theme:page.theme;typeface:page.typeface;label:page.current.pinned?"Прибрати з Dock":page.current.storedPin?"Прибрати з Dock (замінено вбудованою)":page.current.canPin?"Додати до Dock":"Dock заповнений";enabled:!page.busy&&!page.confirmation.kind&&!!page.current.canPin;onClicked:page.manager.togglePin()}
             SettingButton {objectName:"managedHide";width:parent.width;height:52;theme:page.theme;typeface:page.typeface;visible:!page.current.builtin;label:page.current.hidden?"Показати в меню":"Сховати з меню";enabled:!page.busy&&!page.confirmation.kind&&!!page.current.visibilityAllowed;onClicked:page.manager.toggleHidden()}
-            SettingText {width:parent.width;height:implicitHeight+8;theme:page.theme;typeface:page.typeface;role:"muted";visible:!page.current.builtin;text:"Приховування не деінсталює програму, не закриває її та не прибирає з Dock."}
+            SettingText {width:parent.width;bottomPadding:8;theme:page.theme;typeface:page.typeface;role:"muted";visible:!page.current.builtin;text:"Приховування не деінсталює програму, не закриває її та не прибирає з Dock."}
             SettingText {width:parent.width;height:38;theme:page.theme;typeface:page.typeface;metric:theme.typeScale.headline;text:"Дозволи (інформація)"}
             Repeater {
                 model:page.permissions(page.current)
@@ -100,16 +100,16 @@ Item {
                     required property var modelData
                     width:body.width
                     SettingText {width:parent.width;height:32;theme:page.theme;typeface:page.typeface;text:modelData.name;metric:theme.typeScale.headline}
-                    SettingText {width:parent.width;height:implicitHeight+8;theme:page.theme;typeface:page.typeface;role:"muted";text:modelData.value}
+                    SettingText {width:parent.width;bottomPadding:8;theme:page.theme;typeface:page.typeface;role:"muted";text:modelData.value}
                 }
             }
             SettingText {width:parent.width;height:38;theme:page.theme;typeface:page.typeface;metric:theme.typeScale.headline;text:"Сховище"}
             SettingButton {objectName:"managedClearCache";width:parent.width;height:52;theme:page.theme;typeface:page.typeface;role:"criticalFill";label:page.current.canCache?"Очистити кеш…":"Очистити кеш — недоступно";enabled:!page.busy&&!page.confirmation.kind&&!!page.current.canCache;onClicked:page.manager.prepare("cache")}
             SettingButton {objectName:"managedDeleteData";width:parent.width;height:52;theme:page.theme;typeface:page.typeface;role:"criticalFill";label:page.current.canData?"Видалити дані…":"Видалити дані — недоступно";enabled:!page.busy&&!page.confirmation.kind&&!!page.current.canData;onClicked:page.manager.prepare("data")}
-            SettingText {width:parent.width;height:implicitHeight+8;theme:page.theme;typeface:page.typeface;role:"muted";text:page.current.canData?"Нотатки з чинного списку переміщуються в системний кошик. Власний кошик Нотаток лишається. Для звільнення місця перевірте кошик окремо.":page.current.canCache?"Видаляється тільки файл відновлюваних курсів. Курси можна отримати знову.":"Немає підтвердженого безпечного способу очищення цих даних."}
+            SettingText {width:parent.width;bottomPadding:8;theme:page.theme;typeface:page.typeface;role:"muted";text:page.current.canData?"Нотатки з чинного списку переміщуються в системний кошик. Власний кошик Нотаток лишається. Для звільнення місця перевірте кошик окремо.":page.current.canCache?"Видаляється тільки файл відновлюваних курсів. Курси можна отримати знову.":"Немає підтвердженого безпечного способу очищення цих даних."}
             SettingButton {objectName:"managedPackage";width:parent.width;height:52;theme:page.theme;typeface:page.typeface;role:"criticalFill";label:"Видалити програму…";visible:!!page.current.package;enabled:!page.busy&&!page.confirmation.kind;onClicked:page.packageInfo=!page.packageInfo}
-            SettingText {width:parent.width;height:visible?implicitHeight+10:0;visible:page.packageInfo;theme:page.theme;typeface:page.typeface;text:"Пакет "+(page.current.package||"")+" — системний помічник ще недоступний. Запит не відправлено. Програму не видалено."}
-            SettingText {width:parent.width;height:visible?implicitHeight+12:0;visible:!!page.manager&&!!page.manager.error;theme:page.theme;typeface:page.typeface;text:page.manager?page.manager.error:"";role:"muted"}
+            SettingText {width:parent.width;bottomPadding:10;visible:page.packageInfo;theme:page.theme;typeface:page.typeface;text:"Пакет "+(page.current.package||"")+" — системний помічник ще недоступний. Запит не відправлено. Програму не видалено."}
+            SettingText {width:parent.width;bottomPadding:12;visible:!!page.manager&&!!page.manager.error;theme:page.theme;typeface:page.typeface;text:page.manager?page.manager.error:"";role:"muted"}
             SettingButton {width:parent.width;height:52;theme:page.theme;typeface:page.typeface;label:"Оновити розміри";enabled:!page.busy&&!page.confirmation.kind;onClicked:page.manager.refresh(true)}
         }
     }

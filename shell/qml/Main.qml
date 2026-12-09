@@ -208,7 +208,8 @@ Item {
             event.accepted = true
         }
     }
-    function showProgram(appId, fromManagement=false) {
+    function showProgram(appId) { openProgram(appId, false) }
+    function openProgram(appId, fromManagement) {
         const fromDock = screenName === "home" && displayDockModel.items.some(row => row.app_id === appId)
         if ((screenName !== "apps" && !fromDock && !(fromManagement && screenName==="settings")) || !programModel || oskBlocked ||
                 !programTiles.some(tile => tile.app_id === appId)) return
@@ -283,7 +284,7 @@ Item {
     }
     function openManagedApp(appId) {
         if (!appManager || appManager.busy || !appManager.contains(appId) || screenName!=="settings" || oskBlocked) return
-        if (programTiles.some(t=>t.app_id===appId)) showProgram(appId,true)
+        if (programTiles.some(t=>t.app_id===appId)) openProgram(appId,true)
         else {
             screenName=returnScreen
             launchRequested(appId)
