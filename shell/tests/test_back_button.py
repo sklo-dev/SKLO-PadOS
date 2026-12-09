@@ -2,12 +2,14 @@
 import os
 from pathlib import Path
 import tempfile
-import threading
 import unittest
 from unittest.mock import patch
 from back_button import (Focus, Gesture, PREFIX, close_focused, decode, modal_blocked,
                          protected, safe_process, snapshot)
 from runtime_lock import acquire_lock
+from dock_model import RunningOrder
+from launcher import Launcher
+from sway_ipc import GET_TREE
 
 
 def window(ident=31, pid=4567, app='qterminal', focused=True):
@@ -41,14 +43,17 @@ class GestureTests(unittest.TestCase):
         self.g.press(51, self.target)
         self.assertEqual(self.g.release(51.1, self.target), 'short')
 
-    def test_changed_focus_or_modal_cancels(self):
+    def test_changed_focus_or_modal_cancels_only_long_gesture(self):
         self.g.press(10, self.target)
         self.assertIsNone(self.g.release(12, snapshot(tree(window(32)))))
         self.g.press(10, self.target)
-        self.g.cancel()
+        self.g.cancel_long()
         self.assertIsNone(self.g.release(12, self.target))
         self.g.press(10, self.target)
         self.assertIsNone(self.g.release(12, snapshot(tree(window()), True)))
+        self.g.press(10, self.target)
+        self.g.cancel_long()
+        self.assertEqual(self.g.release(10.2, snapshot(tree(window()), True)), 'short')
 
     def test_long_home_modal_and_protected_is_short(self):
         for target in (Focus('дім',31,4567,'python3'), snapshot(tree(window()),True),
@@ -71,7 +76,31 @@ class GestureTests(unittest.TestCase):
         for name in ('/usr/bin/python3.13','sway','sklo-shell','squeekboard','systemd-logind','pipewire','sshd'):
             self.assertTrue(protected(name))
         self.assertFalse(protected('/usr/bin/qterminal'))
-        self.assertFalse(safe_process(1))
+
+    def test_safe_process_proc_owner_and_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            pid = max(os.getpid(), os.getppid()) + 1
+            process = proc / str(pid)
+            process.mkdir()
+            exe = process / 'exe'
+            exe.symlink_to('/opt/google/chrome/chrome')
+            uid = process.stat().st_uid
+            if uid != 0:
+                self.assertTrue(safe_process(pid, proc, uid))
+            for value in (True, 1, 0, -2, str(pid), float(pid), os.getpid(), os.getppid()):
+                self.assertFalse(safe_process(value, proc, uid), value)
+            self.assertFalse(safe_process(pid, proc, uid + 1))
+            self.assertFalse(safe_process(pid, proc, 0))
+            if uid != 0:
+                for target, expected in (('/usr/bin/google-chrome-stable', True),
+                                         ('/opt/google/chrome/chrome (deleted)', False),
+                                         ('/usr/bin/squeekboard', False)):
+                    exe.unlink()
+                    exe.symlink_to(target)
+                    self.assertEqual(safe_process(pid, proc, uid), expected, target)
+            exe.unlink()
+            self.assertFalse(safe_process(pid, proc, uid))
 
     def test_modal_lock(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'XDG_RUNTIME_DIR':tmp,'SWAYSOCK':'/tmp/sway.sock'}):
@@ -86,78 +115,183 @@ class GestureTests(unittest.TestCase):
 
 
 class Child:
-    pid=4567
-    def __init__(self, owner):self.owner=owner;self.signals=[];self.code=None
-    def poll(self):return self.code
+    pid = 4567
+
+    def __init__(self, fixture):
+        self.fixture = fixture
+        self.signals = []
+        self.code = None
+
+    def poll(self):
+        return self.code
+
     def terminate(self):
         self.signals.append('TERM')
-        if self.owner.mode=='term':self.owner.closed=True;self.code=0
+        if self.fixture.mode == 'term':
+            self.fixture.windows.clear()
+            self.code = 0
+
     def kill(self):
-        self.signals.append('KILL');self.owner.closed=True;self.code=-9
+        self.signals.append('KILL')
+        self.fixture.windows.clear()
+        self.code = -9
 
 
-class Launcher:
-    def __init__(self,mode='kill',owned=True):
-        self.mode=mode;self.closed=False;self.changed=False;self.shared=False;self.fail=False
-        self.t=10;self.stopping=threading.Event();self.power_menu_active=False
-        self.commands=[];self.home=0;self.foreground_until={'qterminal':99}
-        self.child=Child(self);self.children=[self.child] if owned else []
-        self.owned={'qterminal':list(self.children)}
-    def clock(self):return self.t
-    def sleep(self,s):self.t+=s
-    def reap(self):pass
-    def checked_tree(self):
-        if self.fail:return None
-        wins=[] if self.closed else [window(32 if self.changed else 31)]
-        if self.shared:wins.append(window(33,focused=False))
-        return tree(*wins)
-    def command(self,c):
-        self.commands.append(c)
-        if self.mode=='graceful':self.closed=True
-        if self.mode=='reject':return False
-        return True
-    def switch_home(self,**kwargs):self.home+=1;return True
+class CloseFixture:
+    def __init__(self, mode='kill', app='qterminal', owner=None, owned=True, extra=()):
+        self.mode = mode
+        self.app = app
+        self.windows = [window(app=app), *extra]
+        self.commands = []
+        self.notes = []
+        self.now = 10
+        self.at_home = False
+        self.fail_ipc = False
+        self.modal = False
+        self.order = RunningOrder([app])
+        self.launcher = Launcher(ipc_request=self.ipc, clock=lambda: self.now, sleep=self.fail_sleep)
+        self.launcher.keyboard = lambda visible: None
+        self.child = Child(self)
+        if owned:
+            self.launcher.children.append(self.child)
+            self.launcher.owned[owner or app] = [self.child]
+
+    def fail_sleep(self, seconds):
+        raise AssertionError(f'launcher worker slept for {seconds}')
+
+    def ipc(self, kind, value):
+        if kind == GET_TREE:
+            if self.fail_ipc:
+                raise OSError('fixture IPC error')
+            app_tree = tree(*self.windows)
+            if self.at_home:
+                app_tree['nodes'].append(dict(type='workspace', name='дім', focused=True))
+            return app_tree
+        self.commands.append(value)
+        if value == '[con_id=31] kill':
+            if self.mode == 'reject':
+                return [{'success': False}]
+            if self.mode == 'graceful':
+                self.windows.pop(0)
+        elif value == 'workspace --no-auto-back-and-forth "дім"':
+            self.at_home = True
+            for node in self.windows:
+                node['focused'] = False
+        return [{'success': True}]
+
+    def start(self, programs=None, process_ok=lambda pid: True):
+        action = PREFIX + '31:4567:10000000000'
+        if programs is None:
+            programs = {self.app: {'command': [self.app]}}
+        return close_focused(self.launcher, programs, action, lambda: self.modal,
+                             lambda *note: self.notes.append(note), process_ok)
+
+    def advance(self, now):
+        self.now = now
+        return self.launcher.observe(self.order)
 
 
 class CloseTests(unittest.TestCase):
-    def run_close(self,launcher,programs=None,blocked=lambda:False,process_ok=lambda p:True):
-        notes=[]
-        result=close_focused(launcher,{'qterminal':{'command':['qterminal']}} if programs is None else programs,
-                             PREFIX+'31:4567:10000000000',blocked,notes.append,process_ok)
-        self.assertEqual(notes,[] if result is None else [result]);return result
+    def test_graceful_refresh_and_home_event_is_paired_even_when_processed_later(self):
+        f = CloseFixture('graceful')
+        self.assertTrue(f.start())
+        self.assertEqual(f.commands, ['[con_id=31] kill', 'workspace --no-auto-back-and-forth "дім"'])
+        self.assertEqual(f.launcher.observation_interval(), 200)
+        self.assertFalse(f.notes)
+        f.advance(14)
+        self.assertFalse(f.launcher.workspace_focus_changed('дім', 10.1))
+        self.assertEqual(f.notes, [('Програму закрито', '')])
+        self.assertEqual(f.child.signals, [])
+        self.assertEqual(f.launcher.snapshot['windows']['qterminal'], [])
+        self.assertEqual(f.launcher.observation_interval(), 2000)
 
-    def test_graceful(self):
-        l=Launcher('graceful');self.assertEqual(self.run_close(l),'Програму закрито')
-        self.assertEqual(l.commands,['[con_id=31] kill']);self.assertEqual(l.child.signals,[]);self.assertEqual(l.home,1)
+    def test_chrome_one_window_and_notification_use_the_owned_process(self):
+        notice = dict(window(32, app='some-notification', focused=False), window_type='notification')
+        f = CloseFixture('term', app='google-chrome', extra=[notice])
+        self.assertTrue(f.start())
+        self.assertEqual(f.now, 10)
+        self.assertEqual(f.child.signals, [])
+        self.assertEqual(f.advance(11.9), ['google-chrome'])
+        self.assertEqual(f.child.signals, [])
+        f.advance(12)
+        self.assertEqual(f.child.signals, ['TERM'])
+        f.advance(12.2)
+        self.assertEqual(f.notes, [('Програму закрито примусово', '')])
 
-    def test_term_and_kill(self):
-        for mode,signals in [('term',['TERM']),('kill',['TERM','KILL'])]:
-            l=Launcher(mode);self.assertEqual(self.run_close(l),'Програму закрито примусово')
-            self.assertEqual(l.child.signals,signals);self.assertGreaterEqual(l.t,12)
-            self.assertEqual(l.home,1)
+    def test_chrome_same_app_windows_with_different_launch_key_and_modal_after_home(self):
+        extra = window(32, app='google-chrome', focused=False)
+        f = CloseFixture(app='google-chrome', owner='chrome-A', extra=[extra])
+        self.assertTrue(f.start())
+        self.assertFalse(f.start())
+        f.modal = True
+        f.launcher.power_menu_active = True
+        f.advance(12)
+        self.assertEqual(f.child.signals, ['TERM'])
+        f.windows.pop(0)  # Main window closes; the popup still needs escalation.
+        f.advance(12.5)
+        self.assertFalse(f.notes)
+        self.assertEqual(f.child.signals, ['TERM'])
+        f.advance(13)
+        self.assertEqual(f.child.signals, ['TERM', 'KILL'])
+        f.advance(13.2)
+        self.assertEqual(f.notes, [('Програму закрито примусово', 'Закрито всі вікна цього процесу.')])
+        self.assertFalse(f.launcher.back_closes)
 
-    def test_foreign_shared_never_signal(self):
-        for shared,owned in ((False,False),(True,True)):
-            l=Launcher(owned=owned);l.shared=shared
-            self.assertIn('небезпечне',self.run_close(l));self.assertEqual(l.child.signals,[])
-            self.assertEqual(l.commands,['[con_id=31] kill'])
+    def test_foreign_or_mixed_app_pid_marks_dock_without_automatic_signals(self):
+        cases = ((False, []), (True, [window(32, app='chrome-B', focused=False)]),
+                 (True, [window(32, app=None, focused=False)]))
+        for owned, extra in cases:
+            with self.subTest(owned=owned, extra=extra):
+                f = CloseFixture(app='google-chrome', owned=owned, extra=extra)
+                self.assertTrue(f.start())
+                f.advance(12)
+                self.assertEqual(f.notes[0][0], 'Запит закриття надіслано')
+                self.assertEqual(f.child.signals, [])
+                self.assertEqual(f.launcher.snapshot['states']['google-chrome'], 'closing')
+                f.advance(15)
+                self.assertEqual(f.launcher.snapshot['states']['google-chrome'], 'force')
 
-    def test_focus_change_protected_unknown_modal(self):
-        l=Launcher();l.changed=True;self.assertIsNone(self.run_close(l));self.assertEqual(l.commands,[])
-        for programs,ok,blocked in (({},lambda p:True,lambda:False),
-            ({'qterminal':{'command':['python3']}},lambda p:True,lambda:False),
-            (None,lambda p:False,lambda:False),(None,lambda p:True,lambda:True)):
-            l=Launcher();self.run_close(l,programs,blocked,ok);self.assertEqual(l.commands,[])
+    def test_other_app_opens_after_term_so_kill_is_skipped(self):
+        f = CloseFixture()
+        self.assertTrue(f.start())
+        f.advance(12)
+        f.windows.append(window(32, app='another-app', focused=False))
+        f.advance(13)
+        self.assertEqual(f.child.signals, ['TERM'])
+        self.assertEqual(f.notes[0][0], 'Завершення не підтверджено')
+
+    def test_protected_unknown_modal_or_changed_focus_or_pid(self):
+        f = CloseFixture()
+        self.assertFalse(f.start(programs={}))
+        self.assertFalse(f.start(programs={'qterminal': {'command': ['python3']}}))
+        self.assertFalse(f.start(process_ok=lambda pid: False))
+        f.modal = True
+        self.assertFalse(f.start())
+        f.modal = False
+        f.launcher.power_menu_active = True
+        self.assertFalse(f.start())
+        f.launcher.power_menu_active = False
+        f.windows[0]['id'] = 32
+        self.assertFalse(f.start())
+        f.windows[0].update(id=31, pid=4568)
+        self.assertFalse(f.start())
+        self.assertEqual(f.commands, [])
 
     def test_refused_command_and_tree_failure(self):
-        l=Launcher('reject');self.assertIn('Не вдалося',self.run_close(l));self.assertEqual(l.home,0)
-        l=Launcher();l.fail=True;self.assertIsNone(self.run_close(l));self.assertEqual(l.child.signals,[])
+        f = CloseFixture('reject')
+        self.assertFalse(f.start())
+        self.assertEqual(f.notes[0][0], 'Помилка закриття')
+        self.assertFalse(f.at_home)
+        f = CloseFixture()
+        self.assertTrue(f.start())
+        f.fail_ipc = True
+        self.assertIsNone(f.advance(12))
+        self.assertEqual(f.notes[0][0], 'Запит закриття надіслано')
+        self.assertEqual(f.child.signals, [])
 
-    def test_revalidate_before_escalation(self):
-        l=Launcher();calls=[]
-        def process_ok(pid):
-            calls.append(pid);return len(calls)<3
-        self.assertIn('небезпечне',self.run_close(l,process_ok=process_ok));self.assertEqual(l.child.signals,[])
-
-
-if __name__=='__main__':unittest.main()
+    def test_revalidate_process_before_escalation(self):
+        f = CloseFixture()
+        self.assertTrue(f.start(process_ok=lambda pid: f.now < 12))
+        f.advance(12)
+        self.assertEqual(f.notes[0][0], 'Запит закриття надіслано')
+        self.assertEqual(f.child.signals, [])

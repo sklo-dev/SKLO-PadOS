@@ -4,7 +4,8 @@ import threading
 import time
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor
-from unittest.mock import Mock, call
+from functools import partial
+from unittest.mock import Mock, call, patch
 from types import SimpleNamespace
 from test_launcher import Fixture, tree
 from dock_model import RunningOrder
@@ -12,6 +13,37 @@ from dock_model import RunningOrder
 
 @unittest.skipUnless(importlib.util.find_spec('PySide6'), 'Потрібний PySide6')
 class ObserverTests(unittest.TestCase):
+    def test_back_close_refreshes_dock_on_gui_thread_without_waiting_for_idle_poll(self):
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtTest import QTest
+        from back_button import PREFIX, close_focused
+        from test_back_button import CloseFixture
+        from window_observer import WindowObserver
+
+        app = QCoreApplication.instance() or QCoreApplication([])
+        fixture = CloseFixture('graceful')
+        requests = SimpleNamespace(launch_future=None, programs={'qterminal': {'command': ['qterminal']}})
+        gui = threading.get_ident()
+        results, arrivals = [], []
+        with ThreadPoolExecutor(max_workers=1) as executor, \
+                patch('window_observer.modal_blocked', return_value=False), \
+                patch('window_observer.close_focused', partial(close_focused, process_ok=lambda pid: True)):
+            observer = WindowObserver(fixture.launcher, executor, requests, fixture.order,
+                                      back_notice=lambda *notice: fixture.notes.append(notice))
+            observer.result.connect(lambda ids: results.append((threading.get_ident(), ids)))
+            observer.home_arrived.connect(lambda: arrivals.append(threading.get_ident()))
+            try:
+                # The idle timer is stopped. Back must request its own refresh.
+                observer.shortcut_requested(PREFIX + '31:4567:10000000000', 10)
+                deadline = time.monotonic() + 1
+                while (not results or not arrivals) and time.monotonic() < deadline:
+                    QTest.qWait(5)
+                self.assertEqual(results, [(gui, [])])
+                self.assertEqual(arrivals, [gui])
+                self.assertEqual(fixture.notes, [('Програму закрито', '')])
+            finally:
+                observer.stop()
+
     def test_focus_hides_keep_only_latest_event_while_busy(self):
         from PySide6.QtCore import QCoreApplication
         from PySide6.QtTest import QTest

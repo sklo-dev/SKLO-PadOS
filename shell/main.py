@@ -456,8 +456,13 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
 
             pin_writer.result.connect(pins_saved)
             root.pinRequested.connect(pin_writer.toggle)
+
+            def back_notice(summary, body):
+                if notifications is None or not notifications.bus.submit(("back-notify", summary, body)):
+                    print("Назад:", summary, body, file=sys.stderr)
+
             observer = WindowObserver(launcher, executor, requests, order, view,
-                                      workspace_watch=watch_workspace_focus)
+                                      workspace_watch=watch_workspace_focus, back_notice=back_notice)
             from switcher_controller import SwitcherController
             switcher = SwitcherController(root, settings_model, launcher, executor, programs, view)
             root.setProperty("switcherModel", switcher)
@@ -482,14 +487,6 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                 observer.show_power_menu(opened)
             settings_model.menuWorkspaceRequested.connect(power_changed)
             observer.switcher_requested.connect(switcher.toggle)
-            from back_button import close_focused, modal_blocked
-            def back_notice(message):
-                if notifications is None or not notifications.bus.submit(("back-notify", message)):
-                    print("Назад: " + message, file=sys.stderr)
-            def back_close(action):
-                if not observer.stopped and not root.property("oskBlocked"):
-                    executor.submit(close_focused, launcher, programs, action, modal_blocked, back_notice)
-            observer.back_close_requested.connect(back_close)
             observer.home_shortcut.connect(switcher.close_for_home)
             observer.result.connect(lambda _ids: switcher.refresh())
             app.aboutToQuit.connect(switcher.stop)

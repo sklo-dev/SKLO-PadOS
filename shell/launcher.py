@@ -78,6 +78,7 @@ class Launcher:
         self.owned = {}  # direct Popen objects, never arbitrary PIDs
         self.closing = {}
         self.forcing = {}
+        self.back_closes = {}
         self.foreground_until = {}
         self.layered = layered
         self.suppress_osk = suppress_osk
@@ -216,6 +217,9 @@ class Launcher:
         self.expire_pending()
         tree = self.ipc(["-t", "get_tree"], quiet=True)
         if not isinstance(tree, dict) or tree.get("type") != "root" or not isinstance(tree.get("nodes"), list):
+            tree = None
+        self.advance_back_closes(tree)
+        if tree is None:
             if not self.last_observation_error:
                 self.log("Спостереження: дерево вікон sway недоступне")
             self.last_observation_error = True
@@ -279,6 +283,8 @@ class Launcher:
     def observation_interval(self):
         if self.chrome_popups is not None and self.chrome_popups.retry_soon:
             return 100
+        if self.back_closes:
+            return 200
         return 250 if any(self.clock() < until for app_id, until in
                           self.foreground_until.items() if app_id in self.pending) else 2000
 
@@ -353,16 +359,14 @@ class Launcher:
             return True
         # A tick-only binding can itself cause a workspace event. Pair it
         # with the switch time even if the request waited in the queue.
-        issued_at = self.clock()
-        if self.switch_home(no_auto_back_and_forth=True):
-            self._recent_home_signal = "tick", issued_at
-            return True
-        return False
+        return self.switch_home(no_auto_back_and_forth=True, home_signal_at=self.clock())
 
-    def switch_home(self, *, no_auto_back_and_forth=False):
+    def switch_home(self, *, no_auto_back_and_forth=False, home_signal_at=None):
         flag = " --no-auto-back-and-forth" if no_auto_back_and_forth else ""
         if not self.command(f'workspace{flag} "дім"'):
             return False
+        if home_signal_at is not None:
+            self._recent_home_signal = "tick", home_signal_at
         self.hide_home_keyboard()
         return True
 
@@ -561,6 +565,11 @@ class Launcher:
             if not list(windows(tree, app_id)) and not self.owned.get(app_id):
                 self.closing.pop(app_id, None)
                 self.forcing.pop(app_id, None)
+
+    def advance_back_closes(self, tree):
+        for pid, close in list(self.back_closes.items()):
+            if close.advance(self, tree):
+                del self.back_closes[pid]
 
     def begin_launch(self, app):
         """GUI path: start once, leave mapping/late placement to the observer."""

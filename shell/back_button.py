@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Back gesture policy, independent of Qt and evdev."""
+"""Back gesture and close policy, independent of Qt and evdev."""
 import os
 import fcntl
 import re
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from window_tree import nodes, notification_window
@@ -73,27 +72,31 @@ class Gesture:
     def reset(self):
         self.started = None
         self.focus = None
-        self.cancelled = False
+        self.long_cancelled = False
 
     def press(self, now, focus):
         # --no-repeat: a second press means a fresh physical press (or
         # a missed release). Never inherit the old hold duration.
         self.started, self.focus = now, focus
-        self.cancelled = focus is None
+        self.long_cancelled = False
 
-    def cancel(self):
+    def cancel_long(self):
         if self.started is not None:
-            self.cancelled = True
+            self.long_cancelled = True
 
     def release(self, now, focus):
-        started, original, cancelled = self.started, self.focus, self.cancelled
+        started, original, cancelled = self.started, self.focus, self.long_cancelled
         self.reset()
-        if started is None or cancelled or original is None or original != focus:
+        if started is None or original is None or focus is None:
             return None
         elapsed = now - started
         if not 0 <= elapsed <= MAX_HOLD:
             return None
-        if elapsed >= HOLD and original.external:
+        if elapsed < HOLD:
+            return 'short'
+        if cancelled or original != focus:
+            return None
+        if original.external:
             return PREFIX + f'{original.con}:{original.pid}:{int(now * 1_000_000_000)}'
         return 'short'
 
@@ -133,7 +136,7 @@ def modal_blocked():
 def safe_process(pid, proc=Path('/proc'), uid=None):
     """Check actual process, not merely a client-supplied app_id."""
     uid = os.getuid() if uid is None else uid
-    if pid in (0, 1, os.getpid(), os.getppid()) or uid == 0:
+    if type(pid) is not int or pid <= 1 or pid in (os.getpid(), os.getppid()) or uid == 0:
         return False
     try:
         p = proc / str(pid)
@@ -151,86 +154,110 @@ def current_window(tree, target):
     return matches[0] if len(matches) == 1 else None
 
 
+def process_windows(tree, pid):
+    # Sway supplies a PID for views, including Wayland views without an app_id.
+    return [n for n in nodes(tree) if n.get('pid') == pid and not notification_window(n)]
+
+
 def shared_pid(tree, target):
-    return any(n.get('pid') == target.pid and n.get('id') != target.con
-               and (n.get('app_id') or n.get('window')) for n in nodes(tree))
+    return any(n.get('app_id') != target.app for n in process_windows(tree, target.pid))
+
+
+def owned_process(launcher, pid):
+    children = {c for group in launcher.owned.values() for c in group
+                if c.pid == pid and c in launcher.children and c.poll() is None}
+    return next(iter(children)) if len(children) == 1 else None
+
+
+@dataclass
+class BackClose:
+    """One snapshot per observer tick, on the serialized launcher worker."""
+
+    target: Focus
+    child: object
+    started: float
+    deadline: float
+    notify: object
+    process_ok: object
+    sent: str = ''
+    multiple_windows: bool = False
+
+    def advance(self, launcher, tree):
+        if launcher.stopping.is_set():
+            return True
+        target = self.target
+        now = launcher.clock()
+        windows = process_windows(tree, target.pid)
+        if tree is not None:
+            if not self.sent and current_window(tree, target) is None:
+                self.notify('Програму закрито', '')
+                return True
+            if self.sent and not windows:
+                body = 'Закрито всі вікна цього процесу.' if self.multiple_windows else ''
+                self.notify('Програму закрито примусово', body)
+                return True
+            if now < self.deadline:
+                return False
+        if self.sent == 'KILL':
+            self.notify('Завершення не підтверджено', 'Після SIGKILL не вдалося підтвердити закриття вікон.')
+            return True
+        if (tree is None or self.child is None or shared_pid(tree, target)
+                or owned_process(launcher, target.pid) is not self.child or not self.process_ok(target.pid)):
+            launcher.closing.setdefault(target.app, self.started)
+            if self.sent:
+                self.notify('Завершення не підтверджено', 'Після SIGTERM не вдалося підтвердити безпечність SIGKILL.')
+            else:
+                self.notify('Запит закриття надіслано',
+                            'Автоматичне завершення процесу пропущено. Стан закриття видно в Dock.')
+            return True
+        if launcher.stopping.is_set():
+            return True
+        try:
+            if self.sent == 'TERM':
+                self.child.kill()
+                self.sent = 'KILL'
+            else:
+                self.child.terminate()
+                self.sent = 'TERM'
+        except OSError:
+            launcher.closing.setdefault(target.app, self.started)
+            self.notify('Помилка завершення', 'Не вдалося надіслати сигнал процесу.')
+            return True
+        self.multiple_windows = self.multiple_windows or len(windows) > 1
+        self.deadline = launcher.clock() + 1
+        return False
 
 
 def close_focused(launcher, programs, action, blocked, notify, process_ok=safe_process):
-    """Serial launcher worker only. Never signal non-owned or shared processes."""
-    def report(message):
-        notify(message)
-        return message
-
-    def snapshot_now():
-        return launcher.checked_tree()
-
+    """Start a close on the launcher worker and report whether it switched Home."""
     parsed = decode(action, launcher.clock())
     if parsed is None or launcher.stopping.is_set() or launcher.power_menu_active or blocked():
-        return None
-    tree = snapshot_now()
-    target = snapshot(tree)
-    if (target is None or not target.external or (target.con, target.pid) != parsed):
-        return None
+        return False
+    target = snapshot(launcher.checked_tree())
+    if (target is None or not target.external or (target.con, target.pid) != parsed
+            or target.pid in launcher.back_closes):
+        return False
     app = programs.get(target.app)
     if (not app or not app.get('command') or protected(app['command'][0]) or
             not process_ok(target.pid)):
-        return report('Програму не закрито: захищена або невідома ціль')
+        notify('Програму не закрито', 'Захищена або невідома ціль.')
+        return False
     launcher.reap()
-    children = [c for c in launcher.owned.get(target.app, []) if c in launcher.children
-                and c.pid == target.pid and c.poll() is None]
-    child = children[0] if len(children) == 1 and not shared_pid(tree, target) else None
+    child = owned_process(launcher, target.pid)
     # Revalidate after proc/child lookup, before the exact container close.
-    if (snapshot(snapshot_now()) != target or decode(action, launcher.clock()) != parsed or
+    tree = launcher.checked_tree()
+    if (snapshot(tree) != target or decode(action, launcher.clock()) != parsed or
             blocked() or launcher.power_menu_active or
             launcher.stopping.is_set() or not process_ok(target.pid)):
-        return None
+        return False
+    if shared_pid(tree, target):
+        child = None
+    # Closing the last window can itself produce the workspace focus event.
+    issued_at = launcher.clock()
     if not launcher.command(f'[con_id={target.con}] kill'):
-        return report('Не вдалося надіслати запит закриття')
+        notify('Помилка закриття', 'Sway не підтвердив запит закриття вікна.')
+        return False
+    started = launcher.clock()
+    launcher.back_closes[target.pid] = BackClose(target, child, started, started + 2, notify, process_ok)
     launcher.foreground_until.clear()
-    launcher.switch_home(no_auto_back_and_forth=True)
-
-    def still_open():
-        tree = snapshot_now()
-        if tree is None:
-            return None, None
-        return tree, current_window(tree, target) is not None
-
-    def wait_window(seconds):
-        deadline = launcher.clock() + seconds
-        # Bound iteration count even with an injected clock.
-        for _ in range(int(seconds / .2) + 2):
-            if launcher.stopping.is_set():
-                return None, None
-            tree, opened = still_open()
-            if opened is not True or launcher.clock() >= deadline:
-                return tree, opened
-            launcher.sleep(min(.2, max(0, deadline - launcher.clock())))
-        return still_open()
-
-    def eligible(tree):
-        return (child is not None and child in launcher.children and
-                child in launcher.owned.get(target.app, []) and child.poll() is None and
-                not shared_pid(tree, target) and process_ok(target.pid) and
-                not launcher.stopping.is_set() and not blocked() and not launcher.power_menu_active)
-
-    tree, opened = wait_window(2)
-    if opened is False:
-        return report('Програму закрито')
-    if opened is None or not eligible(tree):
-        return report('Програмі надіслано запит закриття; примусове завершення небезпечне')
-    try:
-        child.terminate()
-    except OSError:
-        return report('Не вдалося завершити програму')
-    tree, opened = wait_window(1)
-    if opened is False:
-        return report('Програму закрито примусово')
-    if opened is None or not eligible(tree):
-        return report('Примусове завершення не підтверджено')
-    try:
-        child.kill()
-    except OSError:
-        return report('Не вдалося завершити програму')
-    _, opened = wait_window(1)
-    return report('Програму закрито примусово' if opened is False else 'Примусове завершення не підтверджено')
+    return launcher.switch_home(no_auto_back_and_forth=True, home_signal_at=issued_at)

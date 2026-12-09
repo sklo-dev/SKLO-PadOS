@@ -4,7 +4,7 @@ import sys
 from threading import Thread
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
 from sway_ipc import HOME_TICK, OSK_TICK, SWITCHER_TICK, OSK_HIDE_TICK, CHROME_NEW_TICK
-from back_button import PREFIX
+from back_button import PREFIX, close_focused, modal_blocked
 
 
 class WindowObserver(QObject):
@@ -14,16 +14,18 @@ class WindowObserver(QObject):
     _workspace_changed = Signal(str, float)
     _shortcut_requested = Signal(str, float)
     _focus_hide_completed = Signal()
+    _back_close_started = Signal()
     home_arrived = Signal()
     home_shortcut = Signal()
     switcher_requested = Signal()
-    back_close_requested = Signal(str)
     workspace_visible = Signal(str)
 
-    def __init__(self, launcher, executor, requests, order, parent=None, *, workspace_watch=None):
+    def __init__(self, launcher, executor, requests, order, parent=None, *, workspace_watch=None,
+                 back_notice=None):
         super().__init__(parent)
         self.launcher, self.executor = launcher, executor
         self.requests, self.order = requests, order
+        self.back_notice = back_notice
         self.busy = False
         self.stopped = False
         self.refresh_pending = False
@@ -45,6 +47,7 @@ class WindowObserver(QObject):
         self._workspace_changed.connect(self.workspace_changed, Qt.ConnectionType.QueuedConnection)
         self._shortcut_requested.connect(self.shortcut_requested, Qt.ConnectionType.QueuedConnection)
         self._focus_hide_completed.connect(self.focus_hide_completed, Qt.ConnectionType.QueuedConnection)
+        self._back_close_started.connect(self.refresh, Qt.ConnectionType.QueuedConnection)
 
     def start(self):
         if not self.stopped:
@@ -97,11 +100,16 @@ class WindowObserver(QObject):
             else:
                 self.queue_focus_hide(received_at)
         elif action.startswith(PREFIX):
-            if not self.osk_blocked:
-                self.back_close_requested.emit(action)
+            if not self.osk_blocked and self.back_notice is not None:
+                self.executor.submit(self.close_back, action)
         elif action == CHROME_NEW_TICK:
-            self.refresh_pending = self.busy
-            self.collect()
+            self.refresh()
+
+    def close_back(self, action):
+        if close_focused(self.launcher, self.requests.programs, action,
+                         lambda: self.osk_blocked or modal_blocked(), self.back_notice):
+            self.home_arrived.emit()
+        self._back_close_started.emit()
 
     def queue_focus_hide(self, received_at):
         self.focus_hide_busy = True
@@ -120,6 +128,12 @@ class WindowObserver(QObject):
         if self.stopped or future is not self.requests.launch_future:
             return
         self.requests.notify("", "")
+        self.refresh()
+
+    @Slot()
+    def refresh(self):
+        if self.stopped:
+            return
         self.refresh_pending = self.busy
         self.collect()
 
