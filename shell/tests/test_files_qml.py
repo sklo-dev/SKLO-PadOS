@@ -49,11 +49,54 @@ with tempfile.TemporaryDirectory() as tmp:
             yield parent
             for child in parent.childItems(): yield from items(child)
         def named(name): return [x for x in items(root) if x.objectName()==name and x.isVisible()]
+        def display_dock():
+            return root.property('displayDockModel').toVariant()
+        assert any(tile['app_id']=='sklo-files' for tile in display_dock()['items'])
+        assert all(tile['app_id']!='pcmanfm-qt' for tile in display_dock()['items'])
+        root.setProperty('dockModel', decorated_dock(config,['pcmanfm-qt']))
+        dock=display_dock()
+        backup=dock['items'][dock['pinnedCount']]
+        assert dock['hasExtra'] and backup['app_id']=='pcmanfm-qt' and backup['running']
+        assert any(row['action']=='close' for row in backup['menu'])
+        root.setProperty('dockModel', decorated_dock(config,[]))
+
         for tone in ('night','day'):
             root.setProperty('live',dict(live,tone=tone))
             root.showProgram('sklo-files'); until(lambda: named('filesProgram') and model.files and not model.files.busy)
             assert named('filesList') and any(r['name']=='example.txt' for r in model.files.rows)
-            page=named('filesProgram')[0]; page.setProperty('gridMode',True); until(lambda:named('filesGrid'))
+            page=named('filesProgram')[0]
+            if tone=='night':
+                page.beginDialog('mkdir')
+                field=named('filesNameField')[0]
+                assert field.parentItem().parentItem().y()==40
+                field.setProperty('text','Через Enter')
+                field.forceActiveFocus()
+                QTest.keyClick(view,Qt.Key.Key_Return)
+                until(lambda:(home/'Через Enter').is_dir() and not model.files.busy)
+                assert page.property('dialog')==''
+                model.files.navigate(str(home/'folder'))
+                until(lambda:not model.files.busy)
+                page.setProperty('choosing',True)
+                next(x for x in items(page) if x.property('label')=='Вгору').clicked.emit()
+                until(lambda:not model.files.busy)
+                assert not page.property('choosing') and model.files.path==str(home)
+                model.files.navigate(str(home/'folder'))
+                until(lambda:not model.files.busy)
+                page.setProperty('choosing',True)
+                next(x for x in items(page) if x.property('label')=='Домівка ›').clicked.emit()
+                until(lambda:not model.files.busy)
+                assert not page.property('choosing') and model.files.path==str(home)
+            page.setProperty('gridMode',True); until(lambda:named('filesGrid'))
+            thumb=next(r['thumb'] for r in model.files.rows if r['name']=='image.png')
+            def thumb_hides_icon():
+                for image in items(page):
+                    source=image.property('source')
+                    if isinstance(source,QUrl) and source.toString()==thumb:
+                        return any(not sibling.isVisible() for sibling in image.parentItem().childItems()
+                                   if isinstance(sibling.property('source'),QUrl)
+                                   and sibling.property('source').fileName()=='file-image.svg')
+                return False
+            until(thumb_hides_icon)
             model.files.open('example.txt'); until(lambda:model.files.preview=='text')
             assert model.files.previewText=='Привіт'; root.back(); until(lambda:not model.files.preview)
             model.files.open('image.png'); until(lambda:model.files.preview=='image')

@@ -24,9 +24,12 @@ Item {
         const index = base.items.findIndex((a, i) => i < base.pinnedCount && a.app_id === "pcmanfm-qt")
         if (index < 0) return base
         const items = base.items.slice()
+        const backup = items[index]
         items[index] = Object.assign({}, tile, {running:false, state:"",
             menu:[{action:"open", label:"Відкрити", enabled:true, conId:""}]})
-        return {items:items, pinnedCount:base.pinnedCount, hasExtra:base.hasExtra}
+        const showBackup = backup.running === true || !!backup.state
+        if (showBackup) items.splice(base.pinnedCount, 0, backup)
+        return {items:items, pinnedCount:base.pinnedCount, hasExtra:showBackup || base.hasExtra}
     }
     property string screenName: "home"
     property string returnScreen: "home"

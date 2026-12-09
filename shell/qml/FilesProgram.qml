@@ -12,12 +12,27 @@ Item {
     property bool gridMode: false
     property string dialog: ""
     property bool choosing: false
+    readonly property bool naming: dialog === "mkdir" || dialog === "rename"
     readonly property bool ready: !!controller && !controller.busy
     readonly property int count: controller ? controller.selected.length : 0
     readonly property bool hasSelection: count > 0
     function closeDialog() {
         dialog = ""
         keyboardHideRequested()
+    }
+    function submitDialog() {
+        const mode = dialog
+        const value = nameField.text
+        if (!ready) return
+        closeDialog()
+        choosing = false
+        if (mode === "trash") controller.trash()
+        else if (mode === "mkdir") controller.mkdir(value)
+        else if (mode === "rename") controller.rename(value)
+    }
+    function endSelection() {
+        choosing = false
+        controller.clearSelection()
     }
     function back() {
         if (dialog !== "") { closeDialog(); return true }
@@ -43,19 +58,18 @@ Item {
         if (kind === "rename" && hasSelection) nameField.text = controller.selected[0]
         else nameField.text = ""
     }
-    // Fixed layout and virtualized list/grid. No per-file raster thumbnails.
     Item {
         anchors.fill: parent
         enabled: page.dialog === "" && !!page.controller && page.controller.preview === ""
         Row {
             id: toolbar
             x: 0; y: 0; spacing: 6
-            SettingButton { width: 65; height: 48; theme: page.theme; typeface: page.typeface; label: "Вгору"; enabled: page.ready; onClicked: page.controller.up() }
+            SettingButton { width: 82; height: 48; theme: page.theme; typeface: page.typeface; label: "Вгору"; elide: Text.ElideRight; enabled: page.ready; onClicked: { page.endSelection(); page.controller.up() } }
             SettingButton { width: 86; height: 48; theme: page.theme; typeface: page.typeface; label: page.gridMode ? "Список" : "Сітка"; enabled: page.ready; onClicked: page.gridMode = !page.gridMode }
             SettingButton { width: 110; height: 48; theme: page.theme; typeface: page.typeface; label: !page.controller || page.controller.sort === "name" ? "Назва ▾" : page.controller.sort === "date" ? "Дата ▾" : "Розмір ▾"; enabled: page.ready; onClicked: page.beginDialog("sort") }
             SettingButton { width: 122; height: 48; theme: page.theme; typeface: page.typeface; label: page.controller && page.controller.hidden ? "Приховати" : "Приховані"; enabled: page.ready; onClicked: page.controller.toggleHidden() }
             SettingButton { width: 122; height: 48; theme: page.theme; typeface: page.typeface; label: page.choosing ? "Готово" : "Вибрати"; enabled: page.ready; onClicked: { page.choosing = !page.choosing; if (!page.choosing) page.controller.clearSelection() } }
-            SettingButton { width: 165; height: 48; theme: page.theme; typeface: page.typeface; label: page.controller && page.controller.busy ? "Скасувати" : "Оновити"; onClicked: { if (page.controller.busy) page.controller.cancel(); else page.controller.refresh() } }
+            SettingButton { width: 148; height: 48; theme: page.theme; typeface: page.typeface; label: page.controller && page.controller.busy ? "Скасувати" : "Оновити"; onClicked: { if (page.controller.busy) page.controller.cancel(); else page.controller.refresh() } }
         }
         Flickable {
             id: trail
@@ -70,7 +84,7 @@ Item {
                         required property var modelData
                         theme: page.theme; typeface: page.typeface; label: modelData.name + " ›"
                         width: Math.min(250,Math.max(80,modelData.name.length*11+32)); height: 44; elide: Text.ElideRight
-                        enabled: page.ready; onClicked: page.controller.navigate(modelData.path)
+                        enabled: page.ready; onClicked: { page.endSelection(); page.controller.navigate(modelData.path) }
                     }
                 }
             }
@@ -87,7 +101,7 @@ Item {
                     required property var modelData
                     width: ListView.view.width; height: 54; theme: page.theme; typeface: page.typeface
                     label: modelData.name; elide: Text.ElideRight; filled: page.controller.path === modelData.path
-                    enabled: page.ready; onClicked: { page.choosing = false; page.controller.navigate(modelData.path) }
+                    enabled: page.ready; onClicked: { page.endSelection(); page.controller.navigate(modelData.path) }
                 }
             }
         }
@@ -108,12 +122,12 @@ Item {
         }
         Row {
             x: 0; y: page.height-154; spacing: 4
-            SettingButton { width: 112; height: 50; theme: page.theme; typeface: page.typeface; label: "Нова тека"; enabled: page.ready && page.controller.writable; onClicked: page.beginDialog("mkdir") }
-            SettingButton { width: 112; height: 50; theme: page.theme; typeface: page.typeface; label: "Копіювати"; enabled: page.ready && page.hasSelection; onClicked: { page.controller.stage(false); page.choosing = false } }
-            SettingButton { width: 120; height: 50; theme: page.theme; typeface: page.typeface; label: "Перемістити"; enabled: page.ready && page.hasSelection && page.controller.writable; onClicked: { page.controller.stage(true); page.choosing = false } }
-            SettingButton { width: 108; height: 50; theme: page.theme; typeface: page.typeface; label: "Вставити"; filled: true; enabled: page.ready && page.controller.canPaste && page.controller.writable; onClicked: page.beginDialog("paste") }
-            SettingButton { width: 138; height: 50; theme: page.theme; typeface: page.typeface; label: "Перейменувати"; enabled: page.ready && page.count === 1 && page.controller.writable; onClicked: page.beginDialog("rename") }
-            SettingButton { width: 106; height: 50; theme: page.theme; typeface: page.typeface; label: "Кошик"; role: "criticalFill"; enabled: page.ready && page.hasSelection && page.controller.writable; onClicked: page.beginDialog("trash") }
+            SettingButton { width: 110; height: 50; theme: page.theme; typeface: page.typeface; label: "Нова тека"; elide: Text.ElideRight; enabled: page.ready && page.controller.writable; onClicked: page.beginDialog("mkdir") }
+            SettingButton { width: 110; height: 50; theme: page.theme; typeface: page.typeface; label: "Копіювати"; elide: Text.ElideRight; enabled: page.ready && page.hasSelection; onClicked: { page.controller.stage(false); page.choosing = false } }
+            SettingButton { width: 132; height: 50; theme: page.theme; typeface: page.typeface; label: "Перемістити"; elide: Text.ElideRight; enabled: page.ready && page.hasSelection && page.controller.writable; onClicked: { page.controller.stage(true); page.choosing = false } }
+            SettingButton { width: 100; height: 50; theme: page.theme; typeface: page.typeface; label: "Вставити"; elide: Text.ElideRight; filled: true; enabled: page.ready && page.controller.canPaste && page.controller.writable; onClicked: page.beginDialog("paste") }
+            SettingButton { width: 160; height: 50; theme: page.theme; typeface: page.typeface; label: "Перейменувати"; elide: Text.ElideRight; enabled: page.ready && page.count === 1 && page.controller.writable; onClicked: page.beginDialog("rename") }
+            SettingButton { width: 84; height: 50; theme: page.theme; typeface: page.typeface; label: "Кошик"; elide: Text.ElideRight; role: "criticalFill"; enabled: page.ready && page.hasSelection && page.controller.writable; onClicked: page.beginDialog("trash") }
         }
         Row {
             x: 0; y: page.height-100; spacing: 8
@@ -159,8 +173,10 @@ Item {
                 source: "../icons/"+page.artwork(entry.modelData.kind)
                 sourceSize: Qt.size(104,104); fillMode: Image.PreserveAspectFit
                 cache: true; asynchronous: true
+                visible: thumbImage.status !== Image.Ready || Math.max(thumbImage.implicitWidth, thumbImage.implicitHeight) <= 1
             }
             Image {
+                id: thumbImage
                 x: page.gridMode ? 37 : 8; y: page.gridMode ? 5 : 8
                 width: page.gridMode ? 52 : 50; height: width
                 source: entry.visible && entry.modelData.thumb ? entry.modelData.thumb : ""
@@ -178,7 +194,8 @@ Item {
             SettingText {
                 x: 68; y: 34; width: parent.width-110; height: 26
                 theme: page.theme; typeface: page.typeface; role: "muted"; metric: theme.typeScale.footnote
-                text: entry.modelData.date+(entry.modelData.size ? " · "+entry.modelData.size+" Б" : "")
+                text: entry.modelData.kind === "staging" ? "Можливий залишок копіювання" :
+                      entry.modelData.date+(entry.modelData.size ? " · "+entry.modelData.size+" Б" : "")
                 visible: !page.gridMode; elide: Text.ElideRight; wrapMode: Text.NoWrap
             }
             SettingText {
@@ -257,7 +274,9 @@ Item {
         anchors.fill: parent; z: 3; color: "#77000000"; visible: page.dialog !== ""
         TapHandler { onTapped: {} }
         Rectangle {
-            anchors.centerIn: parent; width: 640; height: 330; radius: page.theme.cardRadius
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: page.naming ? 40 : (parent.height-height)/2
+            width: 640; height: page.naming ? 220 : 330; radius: page.theme.cardRadius
             color: page.theme.colorFor("card")
             SettingText {
                 x: 20; y: 16; width: parent.width-40; height: 54; theme: page.theme; typeface: page.typeface; metric: theme.typeScale.title2
@@ -266,11 +285,12 @@ Item {
             Rectangle {
                 x: 20; y: 84; width: parent.width-40; height: 58; radius: 12
                 color: page.theme.colorFor("backdrop")
-                visible: page.dialog === "mkdir" || page.dialog === "rename"
+                visible: page.naming
                 TextInput {
                     id: nameField; objectName: "filesNameField"; anchors.fill: parent; anchors.margins: 12
                     color: page.theme.colorFor("primary"); font.family: page.typeface; font.pixelSize: 20
                     clip: true; maximumLength: 255; selectByMouse: true; activeFocusOnTab: false
+                    onAccepted: page.submitDialog()
                     TapHandler { onTapped: { nameField.forceActiveFocus(); page.keyboardRequested() } }
                 }
             }
@@ -292,18 +312,12 @@ Item {
                 }
             }
             Row {
-                x: 20; y: 266; spacing: 12
+                x: 20; y: parent.height-height-16; spacing: 12
                 SettingButton { width: 280; height: 48; theme: page.theme; typeface: page.typeface; label: "Скасувати"; onClicked: page.closeDialog() }
                 SettingButton {
                     width: 300; height: 48; theme: page.theme; typeface: page.typeface; filled: true
                     label: page.dialog === "trash" ? "До кошика" : "Готово"; visible: page.dialog !== "paste" && page.dialog !== "sort"
-                    onClicked: {
-                        let mode = page.dialog; let value = nameField.text
-                        page.closeDialog(); page.choosing = false
-                        if (mode === "trash") page.controller.trash()
-                        else if (mode === "mkdir") page.controller.mkdir(value)
-                        else if (mode === "rename") page.controller.rename(value)
-                    }
+                    onClicked: page.submitDialog()
                 }
             }
         }

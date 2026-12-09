@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Bounded file operations, Linux directory handles; never follow links."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import datetime
 import ctypes
 import mimetypes
@@ -12,6 +12,8 @@ import stat
 import subprocess
 import uuid
 from urllib.parse import quote_from_bytes
+
+from builtin_programs import is_private_group
 
 
 class FilesError(ValueError):
@@ -26,12 +28,16 @@ DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 LIMIT = 4096
 CHUNK = 256 * 1024
+IMAGE_SUFFIXES = frozenset(('.png', '.jpg', '.jpeg', '.webp', '.bmp'))
+STAGE_PREFIX = '.sklo-copy-'
+STAGE_MESSAGE = ('Можливий залишок копіювання. Перевірте його в запасному '
+                 'файловому менеджері після завершення копіювання.')
 
 
-def name_ok(name):
+def name_ok(name, *, existing=False):
     if (not isinstance(name, str) or name in ('', '.', '..') or '/' in name
             or any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in name)
-            or len(os.fsencode(name)) > 255 or name.startswith('.sklo-copy-')):
+            or len(os.fsencode(name)) > 255 or (not existing and name.startswith(STAGE_PREFIX))):
         raise FilesError('Некоректна назва')
     return name
 
@@ -51,8 +57,11 @@ def no_replace(a, b, src, dst):
 
 def checked_dir(fd, writable=False):
     s = os.fstat(fd)
-    if writable and (s.st_uid != os.getuid() or s.st_mode & 0o022):
-        raise FilesError('Тека не належить користувачу або доступна для чужого запису')
+    if writable:
+        uid = os.getuid()
+        if (s.st_uid != uid or s.st_mode & stat.S_IWOTH
+                or (s.st_mode & stat.S_IWGRP and not is_private_group(uid, s.st_gid))):
+            raise FilesError('Тека не належить користувачу або доступна для чужого запису')
     return s
 
 
@@ -99,6 +108,17 @@ def kind(s, name):
     if mime.startswith(('video/', 'audio/')): return 'media'
     if mime == 'application/pdf': return 'pdf'
     return 'file'
+
+
+def trash_name(name, suffix, limit):
+    if not suffix and len(os.fsencode(name)) <= limit:
+        return name
+    stem, ext = os.path.splitext(name)
+    remaining = limit - len(suffix)
+    # Keep the extension when possible, and never split a UTF-8 character.
+    ext = ext.encode('utf-8')[:remaining - 1].decode('utf-8', 'ignore')
+    stem = stem.encode('utf-8')[:remaining - len(ext.encode('utf-8'))].decode('utf-8', 'ignore')
+    return (stem or '_') + suffix + ext
 
 
 class FileStore:
@@ -178,14 +198,20 @@ class FileStore:
             for i, e in enumerate(entries):
                 checkpoint(cancel)
                 if i >= LIMIT: raise FilesError('Тека містить понад 4096 записів; відкрийте її запасним менеджером')
-                if e.name.startswith('.sklo-copy-') or (not hidden and e.name.startswith('.')): continue
+                staging = e.name.startswith(STAGE_PREFIX)
+                if not staging and not hidden and e.name.startswith('.'): continue
                 try:
-                    name_ok(e.name)
+                    name_ok(e.name, existing=True)
                     if (Path(path)/e.name).is_relative_to(self.trash_root): continue
                     s = e.stat(follow_symlinks=False)
                 except (OSError, ValueError): continue
-                rows.append(dict(name=e.name, kind=kind(s,e.name), size=str(s.st_size) if regular(s) else '',
-                                 mtime=s.st_mtime, date=datetime.fromtimestamp(s.st_mtime).strftime('%d.%m.%Y %H:%M'),
+                try:
+                    date = datetime.fromtimestamp(s.st_mtime).strftime('%d.%m.%Y %H:%M')
+                except (OSError, ValueError, OverflowError):
+                    date = '—'
+                rows.append(dict(name=e.name, kind='staging' if staging else kind(s,e.name),
+                                 size=str(s.st_size) if regular(s) else '',
+                                 mtime=s.st_mtime, date=date,
                                  token=':'.join(str(x) for x in identity(s))))
         key = {'name':lambda r:r['name'].casefold(), 'date':lambda r:-r['mtime'],
                'size':lambda r:-int(r['size'] or 0)}.get(sort)
@@ -203,12 +229,15 @@ class FileStore:
         return n,s
 
     def mkdir(self, path, name):
-        with self.directory(path, True) as d: os.mkdir(name_ok(name), 0o700, dir_fd=d)
+        name_ok(name)
+        self.location(Path(path)/name, True)
+        with self.directory(path, True) as d: os.mkdir(name, 0o700, dir_fd=d)
 
     def rename(self, path, row, new, cancel=lambda:False):
         with self.directory(path, True) as d:
             n,s=self.selected(d,row,True); name_ok(new)
             if self.trash_root.is_relative_to(Path(path)/n): raise FilesError('Не можна перейменувати теку з кошиком')
+            self.location(Path(path)/new, True)
             if n != new:
                 self._validate_move(d,n,s,cancel); same(d,n,s); no_replace(n,new,d,d); os.fsync(d)
 
@@ -225,8 +254,6 @@ class FileStore:
                 child=os.open(part,DIR,dir_fd=d); os.close(d); d=child
                 checked_dir(d,True)
                 if mount_id(d)!=base_mount: raise FilesError('Кошик на іншій файловій системі')
-            if stat.S_IMODE(os.fstat(d).st_mode)!=0o700: raise FilesError('Кошик має бути приватним (0700)')
-            from contextlib import ExitStack
             with ExitStack() as stack:
                 handles=[]
                 for part in ('files','info'):
@@ -235,7 +262,6 @@ class FileStore:
                     fd=os.open(part,DIR,dir_fd=d); stack.callback(os.close,fd)
                     checked_dir(fd,True)
                     if mount_id(fd)!=base_mount: raise FilesError('Кошик на іншій файловій системі')
-                    if stat.S_IMODE(os.fstat(fd).st_mode)!=0o700: raise FilesError('Кошик має бути приватним (0700)')
                     handles.append(fd)
                 yield handles
         finally: os.close(d)
@@ -251,17 +277,45 @@ class FileStore:
     def _trash_at(self,src,p,n,s):
         with self.trash_dirs() as (dst,meta):
             if s.st_dev != os.fstat(dst).st_dev or mount_id(src)!=mount_id(dst): raise FilesError('Кошик на іншій файловій системі')
-            ident=uuid.uuid4().hex; record=ident+'.trashinfo'
             data=('[Trash Info]\nPath='+quote_from_bytes(os.fsencode(p/n),safe='/')+'\nDeletionDate='+
                   datetime.now().strftime('%Y-%m-%dT%H:%M:%S')+'\n').encode('ascii')
-            with os.fdopen(os.open(record,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=meta),'wb') as f:
+            extension = '.trashinfo'
+            limit = min(255, os.fpathconf(dst, 'PC_NAME_MAX'), os.fpathconf(meta, 'PC_NAME_MAX') - len(extension))
+            for attempt in range(100):
+                suffix = f'.{uuid.uuid4().hex[:8]}' if attempt else ''
+                if limit <= len(suffix):
+                    raise FilesError('Назва для кошика задовга')
+                ident = trash_name(n, suffix, limit)
+                record = ident + extension
                 try:
-                    f.write(data); f.flush(); os.fsync(f.fileno()); os.fsync(meta)
-                    same(src,n,s); no_replace(n,ident,src,dst)
-                except BaseException:
-                    os.unlink(record,dir_fd=meta); raise
-            os.fsync(dst); os.fsync(src)
-            return ident
+                    info(dst, ident)
+                except FileNotFoundError:
+                    pass
+                else:
+                    continue
+                try:
+                    fd = os.open(record, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, 0o600, dir_fd=meta)
+                except FileExistsError:
+                    continue
+                moved = False
+                try:
+                    with os.fdopen(fd, 'wb') as f:
+                        f.write(data)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.fsync(meta)
+                    same(src,n,s)
+                    try:
+                        no_replace(n,ident,src,dst)
+                    except FileExistsError:
+                        continue
+                    moved = True
+                finally:
+                    if not moved:
+                        os.unlink(record, dir_fd=meta)
+                os.fsync(dst); os.fsync(src)
+                return ident
+            raise FilesError('Не вдалося підібрати вільну назву в кошику')
 
     def target(self,d,n,policy,s):
         try: old=info(d,n)
@@ -288,15 +342,17 @@ class FileStore:
             if folder(s) and Path(destination).is_relative_to(Path(source)/n):
                 raise FilesError('Не можна копіювати теку в саму себе')
             if self.trash_root.is_relative_to(Path(source)/n): raise FilesError('Не можна перемістити теку з кошиком')
+            self.location(Path(destination)/n, True)
             target,replace=self.target(dst,n,policy,s)
             if target is None: return False
+            self.location(Path(destination)/target, True)
             if move:
                 # Never remove source after a cross-filesystem copy.
                 if s.st_dev!=os.fstat(dst).st_dev or mount_id(src)!=mount_id(dst): raise FilesError('Переміщення між носіями не підтримується')
                 self._validate_move(src,n,s,cancel); same(src,n,s)
                 if replace: self._trash_at(dst,Path(destination),target,replace)
                 same(src,n,s); no_replace(n,target,src,dst); os.fsync(dst); os.fsync(src); return True
-            stage='.sklo-copy-'+uuid.uuid4().hex
+            stage=STAGE_PREFIX+uuid.uuid4().hex
             # Always stage inside a new private directory, publish only complete object.
             os.mkdir(stage,0o700,dir_fd=dst)
             tmp=os.open(stage,DIR,dir_fd=dst)
@@ -370,7 +426,8 @@ class FileStore:
                 try:
                     with os.scandir(a) as entries:
                         for e in entries:
-                            name_ok(e.name); self._copy(a,e.name,e.stat(follow_symlinks=False),b,e.name,depth+1,count,total,cancel,progress,device,mount)
+                            name_ok(e.name, existing=True)
+                            self._copy(a,e.name,e.stat(follow_symlinks=False),b,e.name,depth+1,count,total,cancel,progress,device,mount)
                     same(src,n,s); os.fsync(b)
                 finally: os.close(b)
             finally: os.close(a)
@@ -389,7 +446,7 @@ class FileStore:
     def image_data(self,path,row,maximum=16*1024*1024):
         with self.directory(path) as d:
             n,s=self.selected(d,row)
-            if not regular(s) or s.st_size>maximum or Path(n).suffix.lower() not in ('.png','.jpg','.jpeg','.webp','.bmp'):
+            if not regular(s) or s.st_size>maximum or Path(n).suffix.lower() not in IMAGE_SUFFIXES:
                 raise FilesError('Перегляд: PNG, JPEG, WebP або BMP до 16 МіБ')
             with os.fdopen(os.open(n,READ,dir_fd=d),'rb') as f:
                 if identity(os.fstat(f.fileno()))!=identity(s) or mount_id(f.fileno())!=mount_id(d): raise FilesError('Файл змінився або є точкою монтування')
