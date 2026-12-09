@@ -1,0 +1,350 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""One lazy, serial I/O worker; QML only sees bounded snapshots."""
+from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
+from pathlib import Path
+from threading import Event, Lock
+import re
+import time
+from PySide6.QtCore import QObject, Property, Signal, Slot, Qt, QByteArray, QBuffer, QIODevice, QSize
+from PySide6.QtGui import QGuiApplication, QImage, QImageReader
+from PySide6.QtQuick import QQuickImageProvider
+from files_backend import FileStore, FilesError, Cancelled, checkpoint
+from builtin_programs import Notes
+
+
+class PreviewProvider(QQuickImageProvider):
+    def __init__(self):
+        super().__init__(QQuickImageProvider.ImageType.Image)
+        self.lock = Lock()
+        self.image = QImage()
+        self.key = ''
+        self.thumbs = {}
+        self.cache = OrderedDict()
+
+    def set_rows(self, store, path, rows):
+        key = str(time.monotonic_ns())
+        thumbs = {}
+        for i, row in enumerate(rows):
+            if row['kind'] == 'image' and int(row['size'] or 0) <= 4*1024*1024 and Path(row['name']).suffix.lower() in ('.png','.jpg','.jpeg','.webp','.bmp'):
+                ident = 't/'+key+'/'+str(i)
+                row['thumb'] = 'image://sklo-files/'+ident
+                thumbs[ident] = (store, path, row.copy())
+            else: row['thumb'] = ''
+        with self.lock:
+            self.thumbs = thumbs
+            self.cache.clear()
+
+    def clear_rows(self):
+        with self.lock:
+            self.thumbs.clear()
+            self.cache.clear()
+
+    def set(self, key, image):
+        with self.lock:
+            self.key, self.image = key, image
+
+    def requestImage(self, ident, size, requestedSize):
+        with self.lock:
+            if ident == self.key:
+                image = QImage(self.image); target = None
+            elif ident in self.cache:
+                image = QImage(self.cache[ident]); self.cache.move_to_end(ident); target = None
+            else:
+                image = QImage(); target = self.thumbs.get(ident)
+        if target is not None:
+            # QML requests thumbnails with asynchronous:true, never GUI I/O.
+            store, path, row = target
+            try:
+                image = decode_image(store.image_data(path,row,4*1024*1024),104,4_000_000)
+            except (OSError,ValueError,RuntimeError):
+                image = QImage()
+            with self.lock:
+                if self.thumbs.get(ident) != target: image = QImage()
+                if image.isNull():
+                    image = QImage(1,1,QImage.Format.Format_ARGB32); image.fill(0)
+                if self.thumbs.get(ident) == target:
+                    self.cache[ident] = QImage(image)
+                    while len(self.cache) > 24: self.cache.popitem(last=False)
+        if image.isNull():
+            # Stale/unsupported thumbnail: transparent overlay over file type icon.
+            image = QImage(1,1,QImage.Format.Format_ARGB32); image.fill(0)
+        if size is not None:
+            size.setWidth(image.width()); size.setHeight(image.height())
+        return image
+
+
+def decode_image(data, max_side=1536, max_pixels=12_000_000):
+    buffer = QBuffer()
+    buffer.setData(QByteArray(data))
+    buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+    reader = QImageReader(buffer)
+    reader.setDecideFormatFromContent(True)
+    reader.setAutoTransform(True)
+    if bytes(reader.format()).lower() not in (b'png', b'jpeg', b'webp', b'bmp'):
+        raise FilesError('Формат зображення не підтримується')
+    size = reader.size()
+    if (not size.isValid() or size.width() > 8192 or size.height() > 8192
+            or size.width()*size.height() > max_pixels):
+        raise FilesError('Зображення завелике (межа 12 Мп)')
+    if max(size.width(),size.height()) > max_side:
+        size.scale(QSize(max_side,max_side), Qt.AspectRatioMode.KeepAspectRatio)
+    reader.setScaledSize(size)
+    image = reader.read()
+    if image.isNull() or image.sizeInBytes() > 12*1024*1024:
+        raise FilesError('Не вдалося прочитати зображення')
+    return image
+
+
+class FilesModel(QObject):
+    changed = Signal()
+    noteRequested = Signal(str)
+    _finished = Signal(object)
+    _progress = Signal(object)
+
+    def __init__(self, parent=None, *, home=None, provider=None, store=None):
+        super().__init__(parent)
+        self.store = store or FileStore(Path.home() if home is None else home)
+        self.provider = provider or PreviewProvider()
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='files')
+        self._finished.connect(self._complete, Qt.ConnectionType.QueuedConnection)
+        self._progress.connect(self._receive_progress, Qt.ConnectionType.QueuedConnection)
+        self.active = self.stopped = False
+        self.generation = 0
+        self.job = None
+        self._path = str(self.store.home)
+        self._rows, self._places, self.history, self._selected = [], [], [], []
+        self._hidden, self._sort = False, 'name'
+        self.clip = None
+        self._error = self._status = self._preview = self._text = self._source = ''
+        self._preview_name = ''
+        self._bytes = 0
+
+    @Property(str, notify=changed)
+    def path(self): return self._path
+    @Property('QVariantList', notify=changed)
+    def rows(self): return self._rows
+    @Property('QVariantList', notify=changed)
+    def places(self): return self._places
+    @Property('QVariantList', notify=changed)
+    def selected(self): return self._selected
+    @Property('QVariantList', notify=changed)
+    def crumbs(self):
+        p = Path(self._path)
+        root = self.store.home if p.is_relative_to(self.store.home) else self.store.media
+        return [dict(name='Домівка' if root==self.store.home else 'Носії',path=str(root))] + [dict(name=x.name,path=str(x)) for x in reversed(p.parents) if x!=root and x.is_relative_to(root)] + ([dict(name=p.name,path=str(p))] if p!=root else [])
+    @Property(bool, notify=changed)
+    def busy(self): return self.job is not None
+    @Property(bool, notify=changed)
+    def hidden(self): return self._hidden
+    @Property(str, notify=changed)
+    def sort(self): return self._sort
+    @Property(str, notify=changed)
+    def error(self): return self._error
+    @Property(str, notify=changed)
+    def status(self): return self._status
+    @Property(str, notify=changed)
+    def progress(self): return f'{self._bytes/1048576:.1f} МіБ' if self.job else ''
+    @Property(bool, notify=changed)
+    def canPaste(self): return self.clip is not None
+    @Property(bool, notify=changed)
+    def writable(self): return Path(self._path).is_relative_to(self.store.home)
+    @Property(str, notify=changed)
+    def preview(self): return self._preview
+    @Property(str, notify=changed)
+    def previewName(self): return self._preview_name
+    @Property(str, notify=changed)
+    def previewText(self): return self._text
+    @Property(str, notify=changed)
+    def previewSource(self): return self._source
+
+    def activate(self):
+        self.active = True
+        self.generation += 1
+        self._path = str(self.store.home)
+        self._error = self._status = ''
+        self.history = []
+        if not self.job: self._scan(self._path)
+        self.changed.emit()
+
+    def deactivate(self):
+        self.active = False
+        self.generation += 1
+        self.cancel()
+        self._rows, self._places, self._selected, self.history = [], [], [], []
+        self.clip = None
+        self.provider.clear_rows()
+        self.closePreview()
+        self.changed.emit()
+
+    def stop(self):
+        self.deactivate()
+        self.stopped = True
+        # No wait in the GUI callback. A pending disk syscall may finish later.
+        self.worker.shutdown(wait=False, cancel_futures=True)
+
+    def _submit(self, kind, work, extra=None):
+        if self.stopped or not self.active or self.job is not None: return False
+        cancel = Event(); generation = self.generation
+        self._error = self._status = ''; self._bytes = 0
+        # The worker does not access mutable UI state.
+        token = object()
+        self.job = (kind, generation, cancel, extra, token)
+        last = [0.0]
+        def progress(n):
+            now = time.monotonic()
+            if now-last[0] >= .1:
+                last[0] = now; self._progress.emit((token,n))
+        future = self.worker.submit(work,cancel.is_set,progress)
+        future.add_done_callback(self._finished.emit)
+        self.changed.emit(); return True
+
+    @Slot(object)
+    def _receive_progress(self, value):
+        if self.job and value[0] is self.job[4] and self.active and self.job[1]==self.generation:
+            self._bytes=value[1]; self.changed.emit()
+
+    @Slot()
+    def cancel(self):
+        if self.job: self.job[2].set()
+
+    @Slot(object)
+    def _complete(self, future):
+        if not self.job: return
+        kind, generation, cancel, extra, _ = self.job
+        self.job = None
+        if self.stopped: return
+        if not self.active or generation!=self.generation:
+            if self.active: self._scan(self._path)
+            self.changed.emit(); return
+        try:
+            result = future.result()
+            if cancel.is_set() and kind not in ('mutation','open'): raise Cancelled('Скасовано')
+        except Exception as error:
+            self._error = str(error) if isinstance(error, FilesError) else 'Не вдалося виконати дію; перевірте файл і права'
+            if kind=='mutation': self._status='Операція могла завершитися частково; перевірте список і кошик'
+        else:
+            if kind=='scan':
+                path,mode = extra
+                if mode=='push' and path!=self._path: self.history.append(self._path)
+                elif mode=='back' and self.history: self.history.pop()
+                self._path=path; self._rows,self._places=result; self._selected=[]
+                self.provider.set_rows(self.store,path,self._rows)
+            elif kind=='text':
+                self._preview='text'; self._preview_name=extra; self._text=result
+            elif kind=='image':
+                self._preview='image'; self._preview_name=extra
+                key=str(time.monotonic_ns()); self.provider.set(key,result)
+                self._source='image://sklo-files/'+key
+            elif kind=='note':
+                self.noteRequested.emit(result)
+            elif kind=='open': self._status='Передано програмі перегляду'
+            elif kind=='mutation': self._status=result
+        if kind=='mutation':
+            error,status=self._error,self._status
+            self._scan(self._path)
+            self._error,self._status=error,status
+        self.changed.emit()
+
+    def _scan(self, path, mode='same'):
+        hidden,sort=self._hidden,self._sort
+        return self._submit('scan',lambda c,p:(self.store.listing(path,hidden,sort,c),self.store.places()),(path,mode))
+
+    @Slot()
+    def refresh(self): self._scan(self._path)
+    @Slot(str)
+    def navigate(self,path):
+        if path!=self._path: self._scan(path,'push')
+    @Slot(result=bool)
+    def back(self):
+        if self._preview: self.cancel(); self.closePreview(); return True
+        if self.job: self.cancel(); return True
+        if self._selected: self.clearSelection(); return True
+        if self.history: self._scan(self.history[-1],'back'); return True
+        return False
+    @Slot()
+    def up(self):
+        p=Path(self._path)
+        if p not in (self.store.home,self.store.media): self.navigate(str(p.parent))
+    @Slot()
+    def toggleHidden(self):
+        if not self.busy:
+            self._hidden=not self._hidden; self.refresh(); self.changed.emit()
+    @Slot(str)
+    def setSort(self,sort):
+        if not self.busy and sort in ('name','date','size'):
+            self._sort=sort; self.refresh(); self.changed.emit()
+    def _row(self,name): return next((r for r in self._rows if r['name']==name),None)
+    def _selection(self): return [r.copy() for r in self._rows if r['name'] in self._selected]
+    @Slot(str)
+    def select(self,name):
+        if self.busy or not self._row(name): return
+        self._selected=[n for n in self._selected if n!=name] if name in self._selected else self._selected+[name]
+        self.changed.emit()
+    @Slot()
+    def clearSelection(self): self._selected=[]; self.changed.emit()
+    @Slot(str)
+    def open(self,name):
+        if self.busy: return
+        row=self._row(name)
+        if row is None: return
+        path=self._path
+        if row['kind']=='folder': self.navigate(str(Path(path)/name)); return
+        if row['kind']=='text':
+            if Path(path)==self.store.home/'Документи/Нотатки' and re.fullmatch('[0-9a-f]{32}\\.txt',name):
+                self._submit('note',lambda c,p: (self.store.read_text(path,row), Notes(self.store.home).load(name[:-4]),name[:-4])[2])
+            else: self._submit('text',lambda c,p:self.store.read_text(path,row),name)
+        elif row['kind']=='image': self._submit('image',lambda c,p:decode_image(self.store.image_data(path,row)),name)
+        else: self._submit('open',lambda c,p:self.store.open_external(path,row,c))
+    @Slot(int)
+    def stepImage(self,delta):
+        if self._preview!='image' or self.busy: return
+        names=[r['name'] for r in self._rows if r['kind']=='image']
+        if self._preview_name in names:
+            i=names.index(self._preview_name)+delta
+            if 0<=i<len(names): self.open(names[i])
+    @Slot()
+    def closePreview(self):
+        self._preview=self._preview_name=self._text=self._source=''
+        self.provider.set('',QImage()); self.changed.emit()
+    @Slot(bool)
+    def stage(self,move):
+        rows=self._selection()
+        if self.busy or not rows or (move and not self.writable): return
+        self.clip=(self._path,rows,move); self._selected=[]; self._status='Виберіть теку призначення'; self.changed.emit()
+    @Slot(str)
+    def paste(self,policy):
+        if self.busy or not self.clip or not self.writable: return
+        source,rows,move=self.clip; destination=self._path
+        def run(c,p):
+            done=skipped=0; base=0
+            for row in rows:
+                checkpoint(c)
+                latest=[0]
+                def advance(n): latest[0]=n; p(base+n)
+                if self.store.transfer(source,row,destination,move,policy,c,advance): done+=1
+                else: skipped+=1
+                base+=latest[0]
+            return f'Завершено: {done}; пропущено: {skipped}'
+        if self._submit('mutation',run): self.clip=None; self._selected=[]
+    @Slot(str)
+    def mkdir(self,name):
+        path=self._path
+        if self.writable: self._submit('mutation',lambda c,p:(checkpoint(c),self.store.mkdir(path,name),'Теку створено')[2])
+    @Slot(str)
+    def rename(self,name):
+        rows=self._selection(); path=self._path
+        if self.writable and len(rows)==1: self._submit('mutation',lambda c,p:(checkpoint(c),self.store.rename(path,rows[0],name,c),'Перейменовано')[2])
+    @Slot()
+    def trash(self):
+        rows=self._selection(); path=self._path
+        if not self.writable or not rows: return
+        def run(c,p):
+            for row in rows: checkpoint(c); self.store.trash(path,row,c)
+            return f'До кошика: {len(rows)}'
+        self._submit('mutation',run)
+    @Slot()
+    def share(self):
+        if self.busy: return
+        paths=[str(Path(self._path)/r['name']) for r in self._selection()]
+        if paths: QGuiApplication.clipboard().setText('\n'.join(paths)); self._status='Шлях скопійовано'; self.changed.emit()

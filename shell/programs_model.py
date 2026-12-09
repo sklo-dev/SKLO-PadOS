@@ -18,6 +18,7 @@ class ProgramsModel(QObject):
     changed = Signal()
     noteChanged = Signal()
     closeReady = Signal(bool)
+    fileNoteRequested = Signal(str)
     _note_done = Signal(object)
     clockChanged = Signal()
     alarmsChanged = Signal()
@@ -26,9 +27,12 @@ class ProgramsModel(QObject):
     _alarm_done = Signal(object)
 
     def __init__(self, parent=None, *, home=None, notify=None, sound=True,
-                 monotonic=None, countdown_clock=None, wall=None, zone=None):
+                 monotonic=None, countdown_clock=None, wall=None, zone=None, files_provider=None):
         super().__init__(parent)
         home = Path.home() if home is None else Path(home)
+        self._files_home = home
+        self._files_provider = files_provider
+        self._files = None
         self.notes = Notes(home)
         self.calc = Calculator()
         self.watch = Stopwatch(**({"clock": monotonic} if monotonic else {}))
@@ -104,6 +108,12 @@ class ProgramsModel(QObject):
             return True
         if self._app:
             return False
+        if app_id == "sklo-files":
+            if self._files is None:
+                from files_model import FilesModel
+                self._files = FilesModel(self, home=self._files_home, provider=self._files_provider)
+                self._files.noteRequested.connect(self.fileNoteRequested.emit)
+            self._files.activate()
         self._app = app_id
         self._error = ""
         if app_id == "sklo-notes":
@@ -113,8 +123,14 @@ class ProgramsModel(QObject):
         self.changed.emit()
         return True
 
+    @Property(QObject, notify=changed)
+    def files(self):
+        return self._files
+
     @Slot(result=bool)
     def prepareClose(self):
+        if self._app == "sklo-files":
+            return True
         if (not self.noteBusy and not self._dirty
                 and (self._note_job is None or self._note_job[0] != "save")):
             return True
@@ -133,6 +149,8 @@ class ProgramsModel(QObject):
 
     @Slot()
     def close(self):
+        if self._app == "sklo-files" and self._files is not None:
+            self._files.deactivate()
         self._autosave.stop()
         self._app = ""
         self._selected, self._text, self._query, self._notes = "", "", "", []
@@ -616,6 +634,8 @@ class ProgramsModel(QObject):
         if self.stopped:
             return
         self.stopped = True
+        if self._files is not None:
+            self._files.stop()
         self._timer.stop()
         self._display.stop()
         self._autosave.stop()

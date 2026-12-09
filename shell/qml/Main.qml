@@ -14,6 +14,20 @@ Item {
     // Test/standalone QML callers may omit dockModel; production supplies
     // the Python model, not an independently computed running order.
     property var dockModel: ({items: settings.dock.apps, pinnedCount: settings.dock.apps.length, hasExtra: false})
+    // This is a presentation-only migration of the existing PCManFM pin.
+    // The launcher/pin store never receives the built-in ID as a command.
+    readonly property var displayDockModel: {
+        const base = root.dockModel
+        if (!base || !root.programModel || root.settings.files_in_dock !== true) return base
+        const tile = root.programTiles.find(t => t.app_id === "sklo-files")
+        if (!tile) return base
+        const index = base.items.findIndex((a, i) => i < base.pinnedCount && a.app_id === "pcmanfm-qt")
+        if (index < 0) return base
+        const items = base.items.slice()
+        items[index] = Object.assign({}, tile, {running:false, state:"",
+            menu:[{action:"open", label:"Відкрити", enabled:true, conId:""}]})
+        return {items:items, pinnedCount:base.pinnedCount, hasExtra:base.hasExtra}
+    }
     property string screenName: "home"
     property string returnScreen: "home"
     property string presentedScreen: ""
@@ -119,10 +133,10 @@ Item {
         }
     }
     function showProgram(appId) {
-        if (screenName !== "apps" || !programModel || oskBlocked ||
+        if ((screenName !== "apps" && !(screenName === "home" && appId === "sklo-files" && settings.files_in_dock === true)) || !programModel || oskBlocked ||
                 !programTiles.some(tile => tile.app_id === appId)) return
         if (!programModel.open(appId)) return
-        returnScreen = "apps"
+        returnScreen = screenName
         programId = appId
         screenName = "program"
     }
@@ -160,6 +174,17 @@ Item {
     Connections {
         target: root.programModel || null
         function onCloseReady(success) { root.finishProgramClose(success) }
+        function onFileNoteRequested(ident) { Qt.callLater(root.openNoteFromFiles, ident) }
+    }
+    function openNoteFromFiles(ident) {
+        if (root.programId !== "sklo-files" || root.programCloseTarget !== "" || root.oskBlocked) return
+        const previous = root.returnScreen
+        root.releaseProgram("apps")
+        root.showProgram("sklo-notes")
+        if (root.programId === "sklo-notes") {
+            root.returnScreen = previous
+            root.programModel.selectNote(ident)
+        }
     }
     function showSettings() {
         if (screenName !== "settings") {
@@ -256,13 +281,16 @@ Item {
             enabled: !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             settings: root.settings
             iconSources: root.iconSources
-            model: root.dockModel
+            model: root.displayDockModel
             requesting: root.requesting
             requestKind: root.requestKind
             theme: shellTheme
             renderScale: root.rasterScale
             visible: root.screenName !== "settings" && root.screenName !== "program"
-            onLaunchRequested: function(appId) { root.launchRequested(appId) }
+            onLaunchRequested: function(appId) {
+                if (appId === "sklo-files") root.showProgram(appId)
+                else root.launchRequested(appId)
+            }
             onFocusRequested: function(appId) { root.focusRequested(appId) }
             onFocusWindowRequested: function(appId, conId) { root.focusWindowRequested(appId, conId) }
             onQuitRequested: function(appId) { root.quitRequested(appId) }

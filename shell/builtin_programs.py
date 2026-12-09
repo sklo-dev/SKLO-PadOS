@@ -19,6 +19,7 @@ TILES = (
     dict(name="Нотатки", color="#8A672C", icon="sklo-notes", app_id="sklo-notes"),
     dict(name="Калькулятор", color="#426275", icon="sklo-calculator", app_id="sklo-calculator"),
     dict(name="Годинник", color="#385D59", icon="sklo-clock", app_id="sklo-clock"),
+    dict(name="Файли", color="#327AA7", icon="folder", app_id="sklo-files"),
 )
 BUILTIN_IDS = frozenset(t["app_id"] for t in TILES)
 MAX_TEXT = 64 * 1024

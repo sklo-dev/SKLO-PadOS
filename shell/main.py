@@ -96,7 +96,7 @@ def validate_config(value):
     config = dict(_object(value, "config", (
         "font", "search", "apps", "dock",
     ), ("clock", "date", "batteryPercent", "tone", "day_lux", "night_lux", "hold_s",
-        "status", "renderer", "weather", "today", "home", "projects", "chrome_popups")))
+        "status", "renderer", "weather", "today", "home", "projects", "chrome_popups", "files_in_dock")))
     for key in ("font", "search"):
         _text(config[key], key)
     # Accept old configurations, but never use their time or charge data.
@@ -115,6 +115,8 @@ def validate_config(value):
         config.setdefault(key, default)
     if not isinstance(config["renderer"], str) or config["renderer"] not in ("software", "gpu"):
         raise ConfigError("renderer: очікується software або gpu")
+    if "files_in_dock" in config and type(config["files_in_dock"]) is not bool:
+        raise ConfigError("files_in_dock: потрібне true/false")
     if type(config["chrome_popups"]) is not bool:
         raise ConfigError("chrome_popups: потрібне true/false")
     if config["tone"] not in ("auto", "day", "night"):
@@ -336,7 +338,10 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         from programs_model import ProgramsModel
         notify = (lambda summary, body: notifications.bus.submit(
             ("builtin-notify", summary, body))) if notifications is not None else None
-        program_model = ProgramsModel(view, notify=notify)
+        from files_model import PreviewProvider
+        files_provider = PreviewProvider()
+        view.engine().addImageProvider("sklo-files", files_provider)
+        program_model = ProgramsModel(view, notify=notify, files_provider=files_provider)
         app.aboutToQuit.connect(program_model.stop)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
                                "programModel": program_model, "programTiles": list(TILES),

@@ -1,6 +1,7 @@
 {
   "renderer": "software",
   "chrome_popups": true,
+  "files_in_dock": false,
   "font": "Liberation Sans",
   "tone": "auto",
   "day_lux": 40,
@@ -20,7 +21,7 @@
       "fallback_icon": "prompt"
     },
     {
-      "name": "Файли",
+      "name": "Файли (запасні)",
       "color": "#327AA7",
       "icon": "pcmanfm-qt",
       "command": [
@@ -49,7 +50,7 @@
         "fallback_icon": "prompt"
       },
       {
-        "name": "Файли",
+        "name": "Файли (запасні)",
         "color": "#347DAA",
         "icon": "pcmanfm-qt",
         "command": [
