@@ -18,10 +18,14 @@ from zoneinfo import ZoneInfo
 TILES = (
     dict(name="Нотатки", color="#8A672C", icon="sklo-notes", app_id="sklo-notes"),
     dict(name="Калькулятор", color="#426275", icon="sklo-calculator", app_id="sklo-calculator"),
-    dict(name="Годинник", color="#385D59", icon="sklo-clock", app_id="sklo-clock"),
+    dict(name="Секундомір", color="#345663", icon="sklo-stopwatch", app_id="sklo-stopwatch"),
+    dict(name="Таймер", color="#53636A", icon="sklo-timer", app_id="sklo-timer"),
+    dict(name="Будильник", color="#895247", icon="sklo-alarm", app_id="sklo-alarm"),
     dict(name="Файли", color="#327AA7", icon="folder", app_id="sklo-files"),
 )
 BUILTIN_IDS = frozenset(t["app_id"] for t in TILES)
+CLOCK_IDS = frozenset({"sklo-stopwatch", "sklo-timer", "sklo-alarm"})
+RETIRED_IDS = frozenset({"sklo-clock"})
 MAX_TEXT = 64 * 1024
 MAX_NOTES = 256
 MAX_TRASH = 64

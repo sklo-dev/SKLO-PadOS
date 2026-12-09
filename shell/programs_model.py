@@ -11,7 +11,8 @@ import uuid
 from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer, QProcess, QSocketNotifier, Qt
 from builtin_programs import (Notes, Calculator, Stopwatch, Countdown, AlarmStore,
                               AlarmScheduler, LocalZone, ProgramError, MAX_ALARMS,
-                              BUILTIN_IDS)
+                              BUILTIN_IDS, CLOCK_IDS)
+from converter_model import ConverterModel
 
 
 class ProgramsModel(QObject):
@@ -27,7 +28,7 @@ class ProgramsModel(QObject):
     _alarm_done = Signal(object)
 
     def __init__(self, parent=None, *, home=None, notify=None, sound=True,
-                 monotonic=None, countdown_clock=None, wall=None, zone=None, files_provider=None):
+                 monotonic=None, countdown_clock=None, wall=None, zone=None, files_provider=None, rate_service=None):
         super().__init__(parent)
         home = Path.home() if home is None else Path(home)
         self._files_home = home
@@ -35,6 +36,7 @@ class ProgramsModel(QObject):
         self._files = None
         self.notes = Notes(home)
         self.calc = Calculator()
+        self._converter = ConverterModel(self, home=home, service=rate_service)
         self.watch = Stopwatch(**({"clock": monotonic} if monotonic else {}))
         self.countdown = Countdown(**({"clock": countdown_clock} if countdown_clock else {}))
         self._timer_fd = None
@@ -70,7 +72,7 @@ class ProgramsModel(QObject):
         self.sound_limit.setSingleShot(True)
         self.sound_limit.timeout.connect(self.sound.kill)
         self.sound.finished.connect(self.sound_limit.stop)
-        self._alert = ""
+        self._clock_alerts = {"sklo-timer": "", "sklo-alarm": ""}
         self._app = ""
         self._notes, self._query, self._selected, self._text = [], "", "", ""
         self._saved_text = self._notes_warning = ""
@@ -151,6 +153,8 @@ class ProgramsModel(QObject):
     def close(self):
         if self._app == "sklo-files" and self._files is not None:
             self._files.deactivate()
+        if self._app == "sklo-calculator":
+            self._converter.deactivate()
         self._autosave.stop()
         self._app = ""
         self._selected, self._text, self._query, self._notes = "", "", "", []
@@ -160,9 +164,13 @@ class ProgramsModel(QObject):
         self.noteChanged.emit()
         self.changed.emit()
 
+    @Property(QObject, constant=True)
+    def converter(self):
+        return self._converter
+
     @Property(str, notify=changed)
     def error(self):
-        if self._app == "sklo-clock":
+        if self._app == "sklo-alarm":
             return self._error or self._alarm_edit_error or self.alarm_error
         return self._error or self._notes_warning
 
@@ -386,7 +394,7 @@ class ProgramsModel(QObject):
             self.changed.emit()
 
     def update_display(self):
-        if self._app == "sklo-clock" and self.watch.started is not None:
+        if self._app == "sklo-stopwatch" and self.watch.started is not None:
             self._display.start()
         else:
             self._display.stop()
@@ -455,12 +463,12 @@ class ProgramsModel(QObject):
     def timerStart(self, seconds):
         try:
             if self.countdown.tick():
-                self.alert("Таймер", "Час вичерпано")
+                self._clock_alert("sklo-timer", "Час вичерпано")
             self.countdown.start(seconds)
             self._arm_countdown()
             self.clockChanged.emit()
             self._error = ""
-            self._alert = ""
+            self._clock_alerts["sklo-timer"] = ""
             self.changed.emit()
         except ProgramError as error:
             self.failure(error)
@@ -469,7 +477,7 @@ class ProgramsModel(QObject):
     def timerToggle(self):
         # Do not silently pause an already elapsed timer.
         if self.countdown.tick():
-            self.alert("Таймер", "Час вичерпано")
+            self._clock_alert("sklo-timer", "Час вичерпано")
         else:
             self.countdown.toggle()
         self._arm_countdown()
@@ -480,7 +488,7 @@ class ProgramsModel(QObject):
     def timerCancel(self):
         self.countdown.cancel()
         self._arm_countdown()
-        self._alert = ""
+        self._clock_alerts["sklo-timer"] = ""
         self.clockChanged.emit()
         self.changed.emit()
 
@@ -593,12 +601,17 @@ class ProgramsModel(QObject):
             self.save_alarms([r for r in self.scheduler.rows if r["id"] != ident], reset_form=True)
 
     @Property(str, notify=changed)
-    def lastAlert(self):
-        return self._alert
+    def timerAlert(self):
+        return self._clock_alerts["sklo-timer"]
 
-    def alert(self, summary, body):
+    @Property(str, notify=changed)
+    def alarmAlert(self):
+        return self._clock_alerts["sklo-alarm"]
+
+    def _clock_alert(self, app_id, body):
+        summary = {"sklo-timer": "Таймер", "sklo-alarm": "Будильник"}[app_id]
         sent = bool(self.notify and self.notify(summary, body))
-        self._alert = summary + ": " + body + ("" if sent else " · сервер сповіщень недоступний")
+        self._clock_alerts[app_id] = summary + ": " + body + ("" if sent else " · сервер сповіщень недоступний")
         if self.sound_enabled and self.sound.state() == QProcess.ProcessState.NotRunning:
             # Existing optional system utility/sound only. No shell, no installation.
             player = shutil.which("paplay") or shutil.which("aplay")
@@ -615,18 +628,18 @@ class ProgramsModel(QObject):
     @Slot()
     def tick(self):
         if self.countdown.tick():
-            self.alert("Таймер", "Час вичерпано")
+            self._clock_alert("sklo-timer", "Час вичерпано")
         if self.scheduler:
             due = self.scheduler.tick()
             if due:
                 self.alarmsChanged.emit()
-                self.alert("Будильник", ", ".join(f"{r['hour']:02d}:{r['minute']:02d}" for r in due))
+                self._clock_alert("sklo-alarm", ", ".join(f"{r['hour']:02d}:{r['minute']:02d}" for r in due))
             self._retry_alarm_write()
         available = self.alarmsAvailable
         if available != self._zone_available:
             self._zone_available = available
             self.alarmsChanged.emit()
-        if self._app == "sklo-clock":
+        if self._app in CLOCK_IDS:
             self.clockChanged.emit()
 
     @Slot()
@@ -636,6 +649,7 @@ class ProgramsModel(QObject):
         self.stopped = True
         if self._files is not None:
             self._files.stop()
+        self._converter.stop()
         self._timer.stop()
         self._display.stop()
         self._autosave.stop()

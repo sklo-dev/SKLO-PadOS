@@ -4,6 +4,7 @@ import importlib.util
 from contextlib import redirect_stderr
 from datetime import datetime
 from io import StringIO
+import json
 from pathlib import Path
 from queue import Queue
 import sys
@@ -14,6 +15,7 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
+from converter import RateService
 
 
 class BoundSignal:
@@ -103,6 +105,7 @@ def load_model():
     spec = importlib.util.spec_from_file_location("fakeqt_programs_model", Path(__file__).resolve().parents[1]/"programs_model.py")
     module = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, {"PySide6":pyside, "PySide6.QtCore":core}):
+        sys.modules.pop("converter_model", None)
         spec.loader.exec_module(module)
     return module.ProgramsModel
 
@@ -118,8 +121,10 @@ class ModelTests(unittest.TestCase):
         self.notifications = []
         self.model = load_model()(home=Path(self.tmp.name), sound=False, notify=self.notify,
                                  monotonic=lambda:self.mono, countdown_clock=lambda:self.boot, wall=lambda:self.wall,
-                                 zone=lambda:ZoneInfo("Europe/Berlin"))
+                                 zone=lambda:ZoneInfo("Europe/Berlin"),
+                                 rate_service=RateService(Path(self.tmp.name), fetch=lambda source, day: b"[]", zone=lambda:"Europe/Berlin"))
         self.addCleanup(self.model.stop)
+        self.addCleanup(lambda: self.model.converter.worker.shutdown(wait=True))
 
     def notify(self, summary, body):
         self.notifications.append((summary,body))
@@ -355,10 +360,38 @@ class ModelTests(unittest.TestCase):
             m.calcKey("±")
             self.assertEqual(m.expression, "20")
 
+    def test_existing_alarm_file_survives_three_programs(self):
+        home = Path(self.tmp.name)
+        rows = [dict(id="f"*32, hour=6, minute=45, days=[0, 2, 4], enabled=False, last="2026-12-07")]
+        path = home / ".config/sklo-shell/alarms.json"
+        path.parent.mkdir(parents=True, mode=0o700)
+        path.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+        path.chmod(0o600)
+        original, mtime = path.read_bytes(), path.stat().st_mtime_ns
+        m = load_model()(home=home, sound=False, monotonic=lambda: self.mono,
+                         countdown_clock=lambda: self.boot, wall=lambda: self.wall,
+                         zone=lambda: ZoneInfo("Europe/Berlin"))
+        try:
+            self.assertEqual(m.alarms, rows)
+            self.assertFalse(m.open("sklo-clock"))
+            for ident in ("sklo-stopwatch", "sklo-timer", "sklo-alarm"):
+                with self.subTest(program=ident):
+                    self.assertTrue(m.open(ident))
+                    m.close()
+                    self.assertEqual(m.alarms, rows)
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(path.stat().st_mtime_ns, mtime)
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        finally:
+            m.stop()
+
     def test_timer_in_background_and_one_notification(self):
         m=self.model
-        m.open("sklo-clock")
+        self.assertFalse(m.open("sklo-clock"))
+        m.open("sklo-stopwatch")
         m.stopwatchToggle()
+        m.close()
+        m.open("sklo-timer")
         m.timerStart(2)
         m.close()
         self.boot+=3
@@ -368,13 +401,13 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(m.remaining,0)
         self.assertFalse(m.timerRunning)
         self.assertEqual(m.elapsed, 0)
-        self.assertTrue(m.lastAlert)
+        self.assertEqual(m.timerAlert, "Таймер: Час вичерпано")
         m.timerStart(5)
-        self.assertEqual(m.lastAlert, "")
+        self.assertEqual(m.timerAlert, "")
         self.boot += 5
         m.tick()
         m.timerCancel()
-        self.assertEqual(m.lastAlert, "")
+        self.assertEqual(m.timerAlert, "")
 
     def alarm_due_next_minute(self):
         m = self.model
@@ -392,9 +425,31 @@ class ModelTests(unittest.TestCase):
         self.wall += delta
         self.model.tick()
 
+    def test_timer_and_alarm_keep_independent_messages(self):
+        m = self.model
+        local = self.alarm_due_next_minute()
+        m.timerStart(1)
+        self.boot += 1
+        self.advance_alarm(1)
+        self.until(lambda: not m.alarmSaving)
+        alarm = f"Будильник: {local:%H:%M}"
+        self.assertEqual(m.timerAlert, "Таймер: Час вичерпано")
+        self.assertEqual(m.alarmAlert, alarm)
+        self.assertEqual(self.notifications, [("Таймер", "Час вичерпано"), ("Будильник", f"{local:%H:%M}")])
+        m.timerStart(1)
+        self.assertEqual(m.timerAlert, "")
+        self.assertEqual(m.alarmAlert, alarm)
+        self.boot += 1
+        m.tick()
+        self.assertEqual(m.timerAlert, "Таймер: Час вичерпано")
+        self.assertEqual(m.alarmAlert, alarm)
+        m.timerCancel()
+        self.assertEqual(m.timerAlert, "")
+        self.assertEqual(m.alarmAlert, alarm)
+
     def test_alarm_signals_once_and_retries_with_bounded_backoff(self):
         m = self.model
-        m.open("sklo-clock")
+        m.open("sklo-alarm")
         local = self.alarm_due_next_minute()
         attempts = []
 
@@ -476,7 +531,7 @@ class ModelTests(unittest.TestCase):
 
     def test_alarm_edit_error_stays_with_clock_after_closing_it(self):
         m = self.model
-        m.open("sklo-clock")
+        m.open("sklo-alarm")
         with patch.object(m.store, "save", side_effect=OSError("injected")):
             self.assertTrue(m.alarmSave("", 7, 30, [0]))
             m.close()
@@ -485,5 +540,5 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(m.error, "")
         self.assertEqual(m.alarms, [])
         m.close()
-        m.open("sklo-clock")
+        m.open("sklo-alarm")
         self.assertIn("Не вдалося зберегти зміни будильника", m.error)

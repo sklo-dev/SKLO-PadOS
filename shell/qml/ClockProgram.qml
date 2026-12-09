@@ -3,11 +3,13 @@ import QtQuick
 
 Item {
     id: clock
-    objectName: "clockProgram"
+    required property string kind
+    objectName: clock.kind === "sklo-stopwatch" ? "stopwatchProgram" :
+                clock.kind === "sklo-timer" ? "timerProgram" :
+                clock.kind === "sklo-alarm" ? "alarmProgram" : ""
     required property var theme
     required property string typeface
     required property var controller
-    property int tab: 0
     readonly property var dayNames: ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
     function pad(value) { return String(value).padStart(2, "0") }
     function duration(seconds, fraction) {
@@ -15,30 +17,21 @@ Item {
         return pad(Math.floor(whole / 3600)) + ":" + pad(Math.floor(whole / 60) % 60) + ":" + pad(whole % 60) +
                (fraction ? "." + Math.floor(seconds * 10) % 10 : "")
     }
-    Row {
-        spacing: 8
-        Repeater {
-            model: ["Секундомір", "Таймер", "Будильник"]
-            SettingButton {
-                required property int index
-                required property string modelData
-                width: (clock.width - 16) / 3; height: 52
-                theme: clock.theme; typeface: clock.typeface; label: modelData
-                filled: clock.tab === index; role: clock.tab === index ? "accent" : "primary"
-                onClicked: clock.tab = index
-            }
-        }
-    }
     Loader {
         id: tabPage
         objectName: "clockTabLoader"
-        x: 0; y: 68; width: clock.width; height: clock.height - y - 64
-        sourceComponent: clock.tab === 0 ? stopwatchPage : clock.tab === 1 ? timerPage : alarmPage
+        x: 0; y: 0; width: clock.width; height: clock.height - 64
+        sourceComponent: clock.kind === "sklo-stopwatch" ? stopwatchPage :
+                         clock.kind === "sklo-timer" ? timerPage :
+                         clock.kind === "sklo-alarm" ? alarmPage : null
     }
     SettingText {
+        objectName: "clockAlert"
         x: 0; y: clock.height - 60; width: clock.width; height: 60
         theme: clock.theme; typeface: clock.typeface; role: "accent"; metric: theme.typeScale.callout
-        text: clock.controller.lastAlert; maximumLineCount: 2; elide: Text.ElideRight
+        text: clock.kind === "sklo-timer" ? clock.controller.timerAlert :
+              clock.kind === "sklo-alarm" ? clock.controller.alarmAlert : ""
+        maximumLineCount: 2; elide: Text.ElideRight
     }
     Component {
         id: stopwatchPage
@@ -146,7 +139,8 @@ Item {
             SettingText {
                 x: 0; y: 0; width: parent.width; height: 56
                 theme: clock.theme; typeface: clock.typeface; role: "muted"; metric: theme.typeScale.callout
-                text: "Спрацювання лише під час неспання. Пробудження зі сну — після 023."
+                text: clock.controller.wakeAvailable ? "Пробудження зі сну підтримується." :
+                      "Спрацювання лише під час неспання. Пробудження зі сну недоступне в цій збірці."
             }
             SettingButton {
                 x: 0; y: 64; width: 310; height: 48; theme: clock.theme; typeface: clock.typeface

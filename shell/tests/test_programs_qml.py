@@ -10,8 +10,11 @@ import unittest
 SHELL = Path(__file__).resolve().parents[1]
 SCRIPT = r'''
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import os
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path("tests").resolve()))
 import tempfile
 from threading import Event
 import time
@@ -23,6 +26,8 @@ from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
 from shiboken6 import delete
 from builtin_programs import TILES
+from converter import RateService
+from test_converter import fixture_fetch, stamp
 from main import load_config, external_settings, HERE
 from programs_model import ProgramsModel
 from switcher_controller import SwitcherController
@@ -62,7 +67,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
     root.setProperty("switcherModel", switcher)
     view.show()
     until(view.isExposed)
-    requested, keyboard, destroyed = [], [], []
+    requested, keyboard, destroyed, clock_loads = [], [], [], []
     root.launchRequested.connect(requested.append)
     root.showKeyboardRequested.connect(lambda: keyboard.append(True))
 
@@ -97,6 +102,11 @@ def exercise(view, model, launcher, worker, fake, alerts):
         assert find("programLoader").property("item") is not None
         assert not requested
         find(name).destroyed.connect(lambda: destroyed.append(name))
+        if ident in ("sklo-stopwatch", "sklo-timer", "sklo-alarm"):
+            loader = find("clockTabLoader")
+            page = ident.removeprefix("sklo-") + "Page"
+            assert loader.property("item").objectName() == page
+            loader.loaded.connect(lambda: clock_loads.append(page))
 
     def closed(name, count, target="apps"):
         until(lambda: root.property("screenName") == target)
@@ -104,6 +114,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
         until(lambda: destroyed.count(name) == count)
         assert not find("programLoader").property("active")
         assert find("programLoader").property("item") is None
+        assert not clock_loads, clock_loads
 
     def write_note(text):
         tap(find("notesEditor"))
@@ -189,28 +200,82 @@ def exercise(view, model, launcher, worker, fake, alerts):
 
     for index, tone in enumerate(("night", "day"), 1):
         root.setProperty("live", dict(root.property("live").toVariant(), tone=tone))
-        open_program("sklo-clock", "clockProgram")
+        open_program("sklo-stopwatch", "stopwatchProgram")
         assert named("stopwatchPage")
         click("Старт")
         click("Коло")
         assert model.laps
         click("Скинути")
-        click("Таймер")
+        root.back()
+        closed("stopwatchProgram", index)
+        open_program("sklo-timer", "timerProgram")
         assert named("timerPage")
         click("Старт")
         assert model.timerRunning
+        root.back()
+        closed("timerProgram", index * 2 - 1)
+        open_program("sklo-timer", "timerProgram")
+        assert model.timerRunning
         click("Скасувати")
-        click("Будильник")
+        root.back()
+        closed("timerProgram", index * 2)
+        open_program("sklo-alarm", "alarmProgram")
         assert named("alarmPage") and not model.wakeAvailable
         click("Зберегти")
         until(lambda: len(model.alarms) == index and len(named("alarmRow")) == index)
+        before = model.store.load()
         root.back()
-        closed("clockProgram", index)
+        closed("alarmProgram", index)
+        assert model.store.load() == before
+    root.setProperty("screenName", "apps")
+    open_program("sklo-calculator", "calculatorProgram")
+    assert not model.converter.active and not model.converter.busy
+    click("Конвертер")
+    until(lambda: named("converterProgram"))
+    until(lambda: not model.converter.busy)
+    model.converter.setCategory("Температура")
+    model.converter.setAmount("100")
+    until(lambda: find("converterResult").property("text") == "212")
+    model.converter.setCategory("Валюти")
+    model.converter.setAmount("2")
+    until(lambda: find("converterResult").property("text") == "96")
+    assert model.converter.primaryCurrency == "Основна валюта: EUR (Німеччина)"
+    assert model.converter.units[0]["key"] == "EUR"
+    model.converter.swap()
+    until(lambda: model.converter.source == "UAH" and model.converter.target == "EUR")
+    model.converter.swap()
+    tap(find("converterSource"))
+    until(lambda: named("converterCurrencySearch"))
+    find("converterProgram").setProperty("query", "__no_currency_match__")
+    until(lambda: find("converterChoices").property("count") == 0 and find("converterNoResults").isVisible())
+    assert find("converterNoResults").property("text") == "Немає результатів"
+    find("converterProgram").setProperty("query", "")
+    until(lambda: find("converterChoices").property("count") > 0)
+    root.back()
+    root.back()
+    root.back()
+    closed("calculatorProgram", 3)
+    assert not model.converter.active
+    due = datetime.fromtimestamp(model.scheduler.wall() + 2, timezone.utc)
+    assert model.alarmSave("", due.hour, due.minute, [due.weekday()])
+    until(lambda: not model.alarmSaving)
     model.timerStart(2)
     fake[0] = 3.0
     model.tick()
     model.tick()
-    assert alerts == [("Таймер", "Час вичерпано")], alerts
+    assert alerts == [("Таймер", "Час вичерпано"), ("Будильник", f"{due:%H:%M}")], alerts
+    open_program("sklo-timer", "timerProgram")
+    assert find("clockAlert").property("text") == "Таймер: Час вичерпано"
+    root.back()
+    closed("timerProgram", 5)
+    open_program("sklo-alarm", "alarmProgram")
+    assert find("clockAlert").property("text") == f"Будильник: {due:%H:%M}"
+    root.back()
+    closed("alarmProgram", 3)
+    open_program("sklo-stopwatch", "stopwatchProgram")
+    assert find("clockAlert").property("text") == ""
+    root.back()
+    closed("stopwatchProgram", 3)
     switcher.stop()
 
 
@@ -227,7 +292,9 @@ def run(app, tmp):
     def notify(summary,body):
         alerts.append((summary,body)); return True
     model=ProgramsModel(view,home=Path(tmp),sound=False,notify=notify,
-                        countdown_clock=lambda:fake[0],wall=lambda:1796623198.0)
+                        countdown_clock=lambda:fake[0],wall=lambda:1796623198.0 + fake[0],
+                        monotonic=lambda:fake[0],zone=lambda:timezone.utc,
+                        rate_service=RateService(Path(tmp), fetch=fixture_fetch, clock=lambda:stamp(2026,12,9), zone=lambda:"Europe/Berlin"))
     live={'clock':'12:34','date':'Субота','tone':'night','battery':{'state':'battery','percent':84,'severity':'normal'},'wifi':{'state':'up','arcs':3},'bluetooth':'on','volume':10}
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     view.resize(768,1024)
@@ -258,7 +325,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert model._timer_fd is not None
             model._timer.stop()
             model.timerStart(1)
-            until(lambda: model.lastAlert and not model.timerRunning)
+            until(lambda: model.timerAlert and not model.timerRunning)
         finally:
             model.stop()
             delete(model)
