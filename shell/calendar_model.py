@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Qt adapter for local calendar, with one durable write worker."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import calendar
@@ -8,19 +8,22 @@ import os
 import stat
 import time
 from PySide6.QtCore import QObject, Property, Signal, Slot, Qt
-from builtin_programs import ProgramError, boottime
+from builtin_programs import DIR_FLAGS, FILE_FLAGS, ProgramError, boottime
 from local_calendar import CalendarStore, event, validate_rows, visible_events, reminders, import_ics, MAX_FILE, local_stamp
 
 class CalendarModel(QObject):
     changed=Signal()
     viewChanged=Signal()
     saved=Signal()
+    eventsSaved=Signal()
     _done=Signal(object)
-    def __init__(self,parent=None,*,home,zone,wall=time.time,notify=None,startup_grace=False):
+    def __init__(self,parent=None,*,home,zone,wall=time.time,notify=None,on_reminder=None,startup_grace=False):
         super().__init__(parent)
-        self.store=CalendarStore(home)
         self.home=Path(home)
+        self._home_root=Path(os.path.realpath(self.home))
+        self.store=CalendarStore(self._home_root)
         self.zone,self.wall,self.notify=zone,wall,notify
+        self.on_reminder=on_reminder
         self._rows=[]
         self._available=False
         self._error=""
@@ -29,6 +32,7 @@ class CalendarModel(QObject):
             self._available=True
         except (OSError,ValueError,TypeError,KeyError,RecursionError):
             self._error="Календар недоступний: перевірте events.json"
+        self._saved_rows=self._rows
         self._worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix="calendar")
         self._job=None
         self._closed=False
@@ -36,6 +40,10 @@ class CalendarModel(QObject):
         self._previous=self.wall()-(120 if startup_grace else 0)
         self._boot=boottime()-(120 if startup_grace else 0)
         self._previous_zone=self.zone()
+        self._next_check=None
+        self._pending_reminder=None
+        self._receipt=None
+        self._retry_write=0
         self._day=datetime.fromtimestamp(self.wall(),self.zone()).date().isoformat()
         self._mode="month"
         self._view=[]
@@ -44,7 +52,7 @@ class CalendarModel(QObject):
         self.refresh()
 
     @property
-    def saved_rows(self):return self._rows
+    def saved_rows(self):return self._saved_rows
 
     @Property(bool,notify=changed)
     def available(self):return self._available
@@ -139,9 +147,9 @@ class CalendarModel(QObject):
         self.changed.emit()
         return True
 
-    def _write(self,rows,alerts=()):
+    def _write(self,rows):
         self.store.save(rows)
-        return rows,alerts
+        return rows
 
     def _fail(self,error):
         self._error=str(error) if isinstance(error,ProgramError) else "Не вдалося зберегти або прочитати подію"
@@ -169,28 +177,45 @@ class CalendarModel(QObject):
     @Slot(str)
     def deleteEvent(self,ident):
         if not any(r["id"]==ident for r in self._rows):return
-        self._submit(lambda:self._write([r for r in self._rows if r["id"]!=ident]),"edit")
+        rows=[r for r in self._rows if r["id"]!=ident]
+        self._submit(lambda:self._write(rows),"edit")
+
+    @staticmethod
+    def _read_import(home, parts):
+        fd = os.open(home, DIR_FLAGS)
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, DIR_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            with os.fdopen(os.open(parts[-1], FILE_FLAGS, dir_fd=fd), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE:
+                    raise ProgramError("Некоректний файл ICS")
+                return stream.read(MAX_FILE+1)
+        finally:
+            os.close(fd)
 
     @Slot(str)
     def importFile(self,path):
-        if not path or len(path)>2048:return
+        if self.busy or not path or len(path)>2048:return
+        home, zone, snapshot = self._home_root, self.zone(), tuple(self._rows)
+        source = Path(path[2:] if path.startswith("~/") else path)
+        if source.is_absolute():
+            if source.is_relative_to(self.home):
+                source = source.relative_to(self.home)
+            elif source.is_relative_to(home):
+                source = source.relative_to(home)
+        if (source.is_absolute() or ".." in source.parts or source.suffix.lower() != ".ics"
+                or "://" in path or "\x00" in path):
+            self._fail(ProgramError("Виберіть звичайний файл .ics у домашній теці"))
+            return
+
         def run():
-            # User explicitly selects a local file; refuse URLs, special files, links outside home.
-            source=Path(path).expanduser()
-            if not source.is_absolute():source=self.home/source
-            resolved=source.resolve(strict=True)
-            if not resolved.is_relative_to(self.home.resolve()) or resolved!=source or source.suffix.lower()!=".ics":
-                raise ProgramError("Виберіть звичайний файл .ics у домашній теці")
-            fd=os.open(resolved,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
-            with os.fdopen(fd,"rb") as stream:
-                info=os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_size>MAX_FILE:
-                    raise ProgramError("Некоректний файл ICS")
-                data=stream.read(MAX_FILE+1)
-            incoming=import_ics(data,self.zone())
+            incoming=import_ics(self._read_import(home, source.parts), zone)
             # Repeated import: skip exact same local definition.
-            keys={(r["title"],r["start"],r["minutes"],r["repeat"],r["zone"]) for r in self._rows}
-            rows=list(self._rows)
+            keys={(r["title"],r["start"],r["minutes"],r["repeat"],r["zone"]) for r in snapshot}
+            rows=list(snapshot)
             for row in incoming:
                 key=tuple(row[k] for k in ("title","start","minutes","repeat","zone"))
                 if key not in keys:
@@ -203,14 +228,21 @@ class CalendarModel(QObject):
         if self._closed:return
         _,kind=self._job
         self._job=None
-        try: rows,alerts=future.result()
+        try: rows=future.result()
         except (OSError,ValueError,TypeError,KeyError,RecursionError) as exc:
+            if kind == "reminder":
+                self._retry_write = boottime() + 5
             self._fail(exc);return
-        self._rows=rows
-        self.refresh()
+        changed = rows != self._saved_rows
+        if rows != self._rows:
+            self._next_check = None
+        self._rows = self._saved_rows = rows
+        self._retry_write = 0
+        if kind != "reminder":
+            self.refresh()
         self.changed.emit()
         if kind in ("edit","import"):self.saved.emit()
-        if alerts and self.notify:self.notify(", ".join(alerts))
+        if changed:self.eventsSaved.emit()
 
     def tick(self):
         if self._closed or not self._available or self.busy:return
@@ -218,21 +250,64 @@ class CalendarModel(QObject):
         zone=self.zone()
         if zone is not self._previous_zone:
             self._previous_zone=zone
+            self._next_check=None
             self.refresh()
-        before,old_boot=self._previous,self._boot
-        if not 0<now-before or abs((now-before)-(boot-old_boot))>5:
-            self._previous,self._boot=now,boot
-            return
-        before=max(before,now-120)
-        due=reminders(self._rows,before,now,zone,per_event=1)
-        if not due:
-            self._previous,self._boot=now,boot
-            return
-        last={r["id"]:stamp for r,stamp in due}
-        rows=[dict(r,last=last[r["id"]]) if r["id"] in last else r for r in self._rows]
-        if self._submit(lambda:self._write(rows,[r["title"] for r,_ in due]),"reminder"):
-            self._previous,self._boot=now,boot
+        if self._pending_reminder is None:
+            self._collect_reminders(now, boot, zone)
+        if self._pending_reminder is not None:
+            self._deliver_reminders()
+        if self._rows != self._saved_rows and boot >= self._retry_write:
+            rows = self._rows
+            self._submit(lambda: self._write(rows), "reminder")
+
+    def _deliver_reminders(self):
+        due, through, through_boot = self._pending_reminder
+        body = ", ".join(row["title"] for row, _ in due)
+        if self._receipt is None and self.notify is not None:
+            result = self.notify(body)
+            if isinstance(result, Future):
+                self._receipt = result
+            elif not result:
+                return
+        if self._receipt is not None:
+            if not self._receipt.done():
+                return
+            receipt, self._receipt = self._receipt, None
+            if receipt.cancelled() or not receipt.result():
+                return
+        self._pending_reminder = None
+        self._previous, self._boot = through, through_boot
+        last = {row["id"]: (row, stamp) for row, stamp in due}
+        rows = []
+        for row in self._rows:
+            old, stamp = last.get(row["id"], (None, 0))
+            if old and all(row[k] == old[k] for k in ("start", "repeat", "reminder", "zone")):
+                row = dict(row, last=max(row["last"], stamp))
+            rows.append(row)
+        self._rows = rows
+        self._next_check = None
+        if self.on_reminder is not None and not self._closed:
+            self.on_reminder(body)
+
+    def _collect_reminders(self, now, boot, zone):
+        before = self._previous
+        elapsed = now - before
+        if elapsed < 0 or abs(elapsed - (boot-self._boot)) > 5:
+            self._next_check = None
+        elif elapsed > 0 and (self._next_check is None or now >= self._next_check):
+            due = reminders(self._rows, max(before, now-120), now, zone, per_event=1)
+            if due:
+                self._pending_reminder = due, now, boot
+                return
+            horizon = now + 3600
+            upcoming = reminders(self._rows, now, horizon, zone, per_event=1)
+            self._next_check = upcoming[0][1] if upcoming else horizon
+        self._previous, self._boot = now, boot
 
     def stop(self):
         self._closed=True
+        if self._job is None and self._receipt is not None and self._receipt.done():
+            self._deliver_reminders()
+        if self._rows != self._saved_rows and self._job is None:
+            self._worker.submit(self.store.save, self._rows)
         self._worker.shutdown(wait=True,cancel_futures=False)

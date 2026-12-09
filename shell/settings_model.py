@@ -3,10 +3,13 @@
 import os
 import time
 from time_client import TimeError
-from time_preferences import TimePrefs, DEFAULT as TIME_DEFAULT, search_zones, manual_utc
+from time_preferences import TimePrefs, DEFAULT as TIME_DEFAULT, search_zones, manual_utc, zone_names
+from builtin_programs import ProgramError
 from audio_backend import AudioError, SPEAKER, send as send_audio, unavailable
 from concurrent.futures import ThreadPoolExecutor,wait
 from copy import deepcopy
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from PySide6.QtCore import QObject,Property,Signal,Slot,QTimer,Qt
 from rfkill_model import RfkillModel,RadioError
 from power_model import PowerModel,PowerError,MODES,action_allowed
@@ -165,6 +168,16 @@ class SettingsModel(QObject):
     def timeZones(self,query):
         return search_zones(query)
 
+    @Slot(result=str)
+    def manualTimeText(self):
+        state = self._data["time"]
+        if state["available"]:
+            try:
+                return datetime.fromtimestamp(state["utc"], ZoneInfo(state["timezone"])).strftime("%Y-%m-%d %H:%M")
+            except (ValueError, KeyError, OSError, OverflowError):
+                pass
+        return ""
+
     @Slot()
     def refreshTime(self):
         if self._page=="datetime" and not self._closed and not self.busy and self._pending_refresh is None:
@@ -176,8 +189,6 @@ class SettingsModel(QObject):
             return {"time":dict(EMPTY["time"])},"Помічник часу недоступний"
         try:
             state,error=self.time_client.change(request)
-            if state is not None and request["op"] in ("set-timezone","timezone-auto"):
-                time.tzset()
             return {"time":dict(available=True,**state) if state else dict(EMPTY["time"])},error
         except TimeError as exc:
             return {"time":dict(EMPTY["time"])},str(exc)
@@ -192,7 +203,7 @@ class SettingsModel(QObject):
     @Slot(str)
     def setTimezone(self,zone):
         if self._page!="datetime" or self.busy or self._dialog or not self._data["time"]["available"]:return
-        if not any(r["id"]==zone for r in search_zones(zone)):return
+        if len(zone)>128 or zone not in zone_names():return
         if self.fixture:
             self._update_data({"time":dict(self._data["time"],timezone=zone,timezone_mode="manual")})
         else:self._submit(lambda:self._time_change({"op":"set-timezone","zone":zone}))
@@ -201,6 +212,8 @@ class SettingsModel(QObject):
     def prepareTime(self,value):
         if self._page!="datetime" or self.busy or self._dialog or not self._data["time"]["available"] or self._data["time"]["ntp"]:return
         try: stamp=manual_utc(value,self._data["time"]["timezone"])
+        except ProgramError as exc:
+            self._set_error(str(exc));return
         except (ValueError,KeyError,OSError,OverflowError):
             self._set_error("Некоректний або неоднозначний місцевий час");return
         self._set_dialog(dict(source="time",kind="confirm",message="Змінити системний час на "+value.replace("T"," ")+"? Будильники буде перераховано.",utc=stamp))
@@ -492,6 +505,10 @@ class SettingsModel(QObject):
 
     def _update_data(self,values):
         if any(self._data.get(key)!=value for key,value in values.items()):
+            state = values.get("time")
+            if (not self.fixture and state and state["available"]
+                    and state["timezone"] != self._data["time"]["timezone"]):
+                time.tzset()
             self._data={**self._data,**deepcopy(values)}
             self.dataChanged.emit()
 

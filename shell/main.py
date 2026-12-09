@@ -310,7 +310,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         return 1
     sources = Sources(fake_root if fake_root is not None else Path("/"))
     tone = Tone(tone_override or config["tone"], config["day_lux"], config["night_lux"], config["hold_s"])
-    live = {**clock_data(), "battery": {"state": "unknown", "percent": -1, "severity": "normal"},
+    live = {"battery": {"state": "unknown", "percent": -1, "severity": "normal"},
             "wifi": {"state": "unknown", "arcs": 0}, "bluetooth": "absent",
             "bluetoothDevices": [], "bluetoothExtra": 0, "wifiBand": "",
             "tone": tone.mode if tone.mode != "auto" else "night"}
@@ -323,6 +323,10 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                                    audio_enabled=None if can_launch else preview_pipewire,
                                    time_client=TimeClient() if can_launch else None,
                                    time_home=Path.home() if can_launch else None)
+    def clock_reading():
+        return clock_data(format24=settings_model.data["timePrefs"]["format24"])
+
+    live.update(clock_reading())
     app.aboutToQuit.connect(settings_model.stop)
     runtime = DesktopRuntime(view) if can_launch else None
     if runtime is not None:
@@ -344,8 +348,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     program_model = None
     if can_launch:
         from programs_model import ProgramsModel
-        notify = (lambda summary, body: notifications.bus.submit(
-            ("builtin-notify", summary, body))) if notifications is not None else None
+        notify = (lambda summary, body: notifications.bus.submit_clock(
+            summary, body, acknowledge=summary == "Календар")) if notifications is not None else None
         from files_model import PreviewProvider
         files_provider = PreviewProvider()
         view.engine().addImageProvider("sklo-files", files_provider)
@@ -406,6 +410,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         if any(live.get(k) != v for k, v in values.items()):
             live.update(values)
             root.setProperty("live", dict(live))
+
+    settings_model.dataChanged.connect(lambda: update(clock_reading()))
 
     def received(name, value):
         if name == "ambient_lux":
@@ -555,7 +561,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         clock_timer.setSingleShot(True)
         clock_timer.setTimerType(Qt.TimerType.PreciseTimer)
         def tick_clock():
-            update(clock_data())
+            update(clock_reading())
             clock_timer.start(max(1, 1000 - (time.time_ns() // 1_000_000) % 1000))
         clock_timer.timeout.connect(tick_clock)
         tick_clock()

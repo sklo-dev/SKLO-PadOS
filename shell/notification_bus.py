@@ -3,6 +3,7 @@
 import os
 import queue
 import threading
+from concurrent.futures import Future
 from math import ceil
 from notification_store import Store
 
@@ -16,6 +17,7 @@ class NotificationBus:
         self.snapshot = ([], {})
         self.on_snapshot = None
         self.commands = queue.Queue(maxsize=64)
+        self._command_lock = threading.Lock()
         self.stopping = threading.Event()
         self.finished = threading.Event()
         self.active = False
@@ -29,15 +31,22 @@ class NotificationBus:
             self.thread.start()
 
     def submit(self, command):
-        context = self.context
-        if context is None or not self.active or self.stopping.is_set():
-            return False
-        try:
-            self.commands.put_nowait(command)
-        except queue.Full:
-            return False
+        with self._command_lock:
+            context = self.context
+            if context is None or not self.active or self.stopping.is_set():
+                return False
+            try:
+                self.commands.put_nowait(command)
+            except queue.Full:
+                return False
         context.wakeup()
         return True
+
+    def submit_clock(self, summary, body, *, acknowledge=False):
+        receipt = Future() if acknowledge else None
+        if not self.submit(("builtin-notify", summary, body, receipt)):
+            return False
+        return receipt if acknowledge else True
 
     def stop(self):
         self.stopping.set()
@@ -128,11 +137,17 @@ class NotificationBus:
                     elif command[0] == "builtin-notify":
                         # Trusted in-process clock event: use the same bounded
                         # Store and owner thread, never a blocking self D-Bus call.
+                        _, summary, body, receipt = command
+                        accepted = False
                         try:
                             store.notify(connection.get_unique_name(), 0, "Годинник",
-                                         command[1], command[2], [], 0)
+                                         summary, body, [], 0)
+                            accepted = True
                         except ValueError:
                             self.log("Годинник: сервер відхилив сповіщення")
+                        finally:
+                            if receipt is not None:
+                                receipt.set_result(accepted)
                     elif command[0] == "back-notify":
                         try:
                             store.notify(connection.get_unique_name(), 0, "SKLO Pad OS",
@@ -169,8 +184,13 @@ class NotificationBus:
                 # No exception strings: they may contain untrusted message text.
                 self.log("Сповіщення: сервер сесійної шини недоступний")
         finally:
-            self.active = False
-            self.context = None
+            with self._command_lock:
+                self.active = False
+                self.context = None
+            while not self.commands.empty():
+                command = self.commands.get_nowait()
+                if command[0] == "builtin-notify" and command[3] is not None:
+                    command[3].set_result(False)
             try:
                 if self.snapshot[0]:
                     self.publish(([], {}))

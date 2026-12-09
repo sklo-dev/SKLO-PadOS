@@ -103,13 +103,20 @@ try:
     while context.pending():
         context.iteration(False)
     assert not any(signal[1]==orphan for signal in signals)
-    assert server.submit(("builtin-notify","Таймер","Час вичерпано"))
+    assert server.submit_clock("Таймер","Час вичерпано")
     wait(lambda:server.snapshot[1].get("summary")=="Таймер")
     rows,banner=server.snapshot
     builtin=next(row for row in rows if row["id"]==banner["id"])
     assert builtin["app"]=="Годинник" and builtin["body"]=="Час вичерпано"
     assert not builtin["actions"]
     assert server.submit(("dismiss",builtin["id"],builtin["revision"]))
+    wait(lambda:server.snapshot==([],{}))
+    receipt=server.submit_clock("Календар","Зустріч",acknowledge=True)
+    assert receipt.result(timeout=2)
+    wait(lambda:server.snapshot[1].get("summary")=="Календар")
+    calendar=server.snapshot[1]
+    assert calendar["body"]=="Зустріч"
+    assert server.submit(("dismiss",calendar["id"],calendar["revision"]))
     wait(lambda:server.snapshot==([],{}))
     assert server.submit(("back-notify","Програму закрито примусово","Закрито всі вікна цього процесу."))
     wait(lambda:server.snapshot[1].get("summary")=="Програму закрито примусово")

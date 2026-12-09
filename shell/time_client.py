@@ -9,6 +9,10 @@ import hashlib
 LIMIT=8192
 REPLY_LIMIT=32768
 MAX_ALARMS=64
+WAKE_LEAD = 8
+WAKE_HORIZON = 366 * 86400
+MIN_UTC = 1577836800
+MAX_UTC = 4102444799
 ID=re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z")
 OWN=re.compile(r"[ac]-[0-9a-f]{30}\Z")
 ERRORS={
@@ -123,12 +127,16 @@ class TimeClient:
 
     def change(self,request):
         """Always reread after a mutation, including a rejected mutation."""
+        state, error = self.change_result(request)
+        return state, str(error) if error else ""
+
+    def change_result(self, request):
         try: self.call(request)
         except TimeError as error:
             try: state=self.status()
             except TimeError: state=None
-            return state,str(error)
-        return self.status(),""
+            return state, error
+        return self.status(), None
 
 def occurrence_id(kind,ident,utc):
     return kind+"-"+hashlib.sha256((ident+":"+str(utc)).encode("ascii")).hexdigest()[:30]
@@ -148,28 +156,32 @@ class WakeAdapter:
         try:
             state=self.client.status()
             self.status=state
-            if not state["rtc_utc"]:
-                raise TimeError("rtc_mode")
-            if any(not OWN.fullmatch(row["id"]) for row in state["alarms"]):
-                raise TimeError("rtc_conflict")
-            # Server requires >= now+5 seconds; use extra margin for socket work.
-            rows=[dict(id=i,utc=t) for i,t in sorted(entries,key=lambda x:(x[1],x[0]))
-                  if state["utc"]+8<=t<=state["utc"]+366*86400][:MAX_ALARMS]
-            if len({r["id"] for r in rows})!=len(rows) or any(not OWN.fullmatch(r["id"]) for r in rows):
-                raise TimeError("range")
-            if any(state["utc"]<r["utc"]<state["utc"]+15 for r in state["alarms"]):
-                # Avoid removing a still-armed wake during the helper lead time.
-                raise TimeError("busy")
-            if any(state["utc"]<t<state["utc"]+8 for _,t in entries):
-                raise TimeError("range")
-            armed = state["rtc_wake_utc"]
-            needs_repair = bool(rows and (armed is None or not state["utc"]<armed<=rows[0]["utc"]))
-            if rows!=state["alarms"] or (rows and (not state["rtc_managed"] or needs_repair)):
-                state,error=self.client.change({"op":"alarms-set","alarms":rows})
-                self.status=state
-                if error:
-                    self.error=error
-                    return False
+            entries = sorted(entries, key=lambda entry: (entry[1], entry[0]))
+            for attempt in range(2):
+                if not state["rtc_utc"]:
+                    raise TimeError("rtc_mode")
+                if any(not OWN.fullmatch(row["id"]) for row in state["alarms"]):
+                    raise TimeError("rtc_conflict")
+                rows = self._eligible(entries, state["utc"])
+                if len({r["id"] for r in rows}) != len(rows) or any(not OWN.fullmatch(r["id"]) for r in rows):
+                    raise TimeError("range")
+                armed = state["rtc_wake_utc"]
+                next_wake = state["next_wake_utc"]
+                ready = state["rtc_managed"] and armed is not None and next_wake is not None and state["utc"] < armed <= next_wake
+                if rows == state["alarms"] and (not rows or ready):
+                    break
+                if ready and armed == next_wake and armed < state["utc"] + 15:
+                    # Preserve a programmed alarm through its final seconds.
+                    self.error = str(TimeError("busy"))
+                    self.available = True
+                    return True
+                state, error = self.client.change_result({"op":"alarms-set","alarms":rows})
+                self.status = state
+                if not error:
+                    break
+                if (attempt or state is None or error.code != "range"
+                        or self._eligible(entries, state["utc"]) == rows):
+                    raise error
             if state is None or state["alarms"]!=rows:
                 raise TimeError("protocol")
             if rows and (not state["rtc_managed"] or state["next_wake_utc"]!=rows[0]["utc"]
@@ -181,3 +193,10 @@ class WakeAdapter:
         except TimeError as error:
             self.error=str(error)
             return False
+
+    @staticmethod
+    def _eligible(entries, now):
+        # The helper requires five seconds of lead time. Allow for transport.
+        first = max(MIN_UTC, now + WAKE_LEAD)
+        last = min(MAX_UTC, now + WAKE_HORIZON)
+        return [dict(id=ident, utc=stamp) for ident, stamp in entries if first <= stamp <= last][:MAX_ALARMS]

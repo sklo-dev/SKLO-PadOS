@@ -37,7 +37,8 @@ class TimePrefs:
 
 @lru_cache(maxsize=1)
 def zone_names():
-    return available_timezones()
+    return frozenset(zone for zone in available_timezones()
+                     if zone not in ("localtime", "posixrules") and not zone.startswith(("posix/", "right/")))
 
 def search_zones(query):
     if len(query)>128:return []
@@ -46,17 +47,20 @@ def search_zones(query):
     preferred=[z for z in LABELS if z in zones]
     ordered=preferred+sorted(zones-set(preferred))
     return [{"id":z,"label":LABELS.get(z,z.replace("_"," "))} for z in ordered
-            if (not q or q in z.casefold() or q in LABELS.get(z,"").casefold().replace(" ","_"))
-            and not z.startswith(("posix/","right/"))][:60]
+            if not q or q in z.casefold() or q in LABELS.get(z,"").casefold().replace(" ","_")][:60]
 
 def manual_utc(value,zone):
     if type(value) is not str or len(value)!=16:
         raise ProgramError("Введіть дату і час: РРРР-ММ-ДД ГГ:ХХ")
     dt=datetime.fromisoformat(value)
-    if dt.tzinfo is not None or not 2020<=dt.year<=2099 or dt.isoformat(timespec="minutes")!=value:
+    if dt.tzinfo is not None or dt.isoformat(timespec="minutes")!=value:
         raise ProgramError("Некоректні дата або час")
+    if not 2020 <= dt.year <= 2099:
+        raise ProgramError("Дозволені дати з 2020 до 2099 року")
     z=ZoneInfo(zone)
     stamp=local_stamp(value,z)
+    if not 1577836800 <= stamp <= 4102444799:
+        raise ProgramError("Час UTC має бути в межах 2020–2099 років")
     if dt.replace(tzinfo=z,fold=1).timestamp()!=stamp:
         raise ProgramError("Цей час неоднозначний через переведення годинника; виберіть інший")
     return stamp

@@ -19,10 +19,12 @@ AMBIENT_MAX_BYTES = 128
 AMBIENT_RECORD = re.compile(rb"lux=([0-9]+\.[0-9]) want=[0-9]+ cur=[0-9]+\n")
 
 
-def clock_data(now=None):
-    """The OS local time, not UTC or an assumed German locale."""
+def clock_data(now=None, *, format24=True):
+    """Format the OS local time for both shell surfaces."""
     now = datetime.now().astimezone() if now is None else now
-    return {"clock": f"{now.hour:02}:{now.minute:02}",
+    clock = (f"{now.hour:02}:{now.minute:02}" if format24 else
+             f"{now.hour % 12 or 12}:{now.minute:02} {'AM' if now.hour < 12 else 'PM'}")
+    return {"clock": clock,
             "date": f"{DAYS[now.weekday()]}, {now.day} {MONTHS[now.month-1]}"}
 
 

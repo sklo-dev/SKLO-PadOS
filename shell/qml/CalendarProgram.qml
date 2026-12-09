@@ -10,6 +10,7 @@ Item {
     signal keyboardRequested()
     signal keyboardHideRequested()
     property string editing: ""
+    property string editingZone: ""
     property bool editor: false
     property bool guide: false
     property bool importOpen: false
@@ -24,6 +25,7 @@ Item {
     }
     function edit(row) {
         editing=row ? row.id : ""
+        editingZone=row ? row.zone : ""
         nameInput.text=row ? row.title : ""
         dateInput.text=row ? row.start.slice(0,10) : controller.day
         timeInput.text=row ? row.start.slice(11) : "09:00"
@@ -112,31 +114,31 @@ Item {
                 Rectangle {
                     width:parent.width;height:54;radius:12;color:page.theme.colorFor("card")
                     TextInput {id:nameInput;objectName:"calendarTitle";anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:160;clip:true;selectByMouse:true}
-                    TapHandler {onTapped:{nameInput.forceActiveFocus();page.keyboardRequested()}}
                     TextHold {field:nameInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:page.keyboardRequested()}
                 }
                 SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;text:"Дата (РРРР-ММ-ДД) та час (ГГ:ХХ)"}
+                SettingText {objectName:"calendarEventZone";width:parent.width;theme:page.theme;typeface:page.typeface;visible:!!page.editingZone;text:"Пояс: "+page.editingZone}
                 Row {
                     width:parent.width;spacing:8
                     Rectangle {width:(parent.width-8)/2;height:54;radius:12;color:page.theme.colorFor("card")
-                        TextInput {id:dateInput;anchors.fill:parent;padding:12;font.pixelSize:20;color:page.theme.colorFor("primary");maximumLength:10;inputMethodHints:Qt.ImhPreferNumbers}
-                        TapHandler {onTapped:{dateInput.forceActiveFocus();page.keyboardRequested()}}
+                        TextInput {id:dateInput;anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:10;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
+                        TextHold {field:dateInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:page.keyboardRequested()}
                     }
                     Rectangle {width:(parent.width-8)/2;height:54;radius:12;color:page.theme.colorFor("card")
-                        TextInput {id:timeInput;anchors.fill:parent;padding:12;font.pixelSize:20;color:page.theme.colorFor("primary");maximumLength:5;inputMethodHints:Qt.ImhPreferNumbers}
-                        TapHandler {onTapped:{timeInput.forceActiveFocus();page.keyboardRequested()}}
+                        TextInput {id:timeInput;anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:5;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
+                        TextHold {field:timeInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:page.keyboardRequested()}
                     }
                 }
                 SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;text:"Тривалість (хв) і нагадування за (хв; −1 — немає)"}
                 Row {
                     width:parent.width;spacing:8
                     Rectangle {width:(parent.width-8)/2;height:54;radius:12;color:page.theme.colorFor("card")
-                        TextInput {id:durationInput;anchors.fill:parent;padding:12;font.pixelSize:20;color:page.theme.colorFor("primary");maximumLength:4;inputMethodHints:Qt.ImhPreferNumbers}
-                        TapHandler {onTapped:{durationInput.forceActiveFocus();page.keyboardRequested()}}
+                        TextInput {id:durationInput;anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:4;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
+                        TextHold {field:durationInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:page.keyboardRequested()}
                     }
                     Rectangle {width:(parent.width-8)/2;height:54;radius:12;color:page.theme.colorFor("card")
-                        TextInput {id:reminderInput;anchors.fill:parent;padding:12;font.pixelSize:20;color:page.theme.colorFor("primary");maximumLength:5;inputMethodHints:Qt.ImhPreferNumbers}
-                        TapHandler {onTapped:{reminderInput.forceActiveFocus();page.keyboardRequested()}}
+                        TextInput {id:reminderInput;anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:5;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
+                        TextHold {field:reminderInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:page.keyboardRequested()}
                     }
                 }
                 Flow {
@@ -154,8 +156,7 @@ Item {
                 width:parent.width;spacing:12;visible:page.importOpen
                 SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;text:"Збережіть .ics у домашній теці. Введіть шлях до файла, наприклад Downloads/calendar.ics. Імпорт додає копії; синхронізації немає. Складні повторення й події без часу відхиляються."}
                 Rectangle {width:parent.width;height:56;radius:12;color:page.theme.colorFor("card")
-                    TextInput {id:importPath;anchors.fill:parent;padding:12;font.pixelSize:18;color:page.theme.colorFor("primary");maximumLength:2048;clip:true}
-                    TapHandler {onTapped:{importPath.forceActiveFocus();page.keyboardRequested()}}
+                    TextInput {id:importPath;anchors.fill:parent;padding:12;font.pixelSize:18;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:2048;clip:true}
                     TextHold {field:importPath;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:page.keyboardRequested()}
                 }
                 SettingButton {width:parent.width;height:56;theme:page.theme;typeface:page.typeface;label:"Імпортувати";filled:true;enabled:!!page.controller&&!page.controller.busy&&!!importPath.text;onClicked:{page.keyboardHideRequested();page.controller.importFile(importPath.text)}}

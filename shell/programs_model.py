@@ -14,7 +14,7 @@ from PySide6.QtGui import QGuiApplication
 from builtin_programs import (Notes, Calculator, Stopwatch, Countdown, AlarmStore,
                               AlarmScheduler, LocalZone, ProgramError, MAX_ALARMS,
                               BUILTIN_IDS, CLOCK_IDS, boottime, alarm_occurrences)
-from time_client import WakeAdapter, occurrence_id
+from time_client import WAKE_HORIZON, WAKE_LEAD, occurrence_id
 from calendar_model import CalendarModel
 from local_calendar import reminders
 from converter_model import ConverterModel
@@ -57,10 +57,11 @@ class ProgramsModel(QObject):
             except OSError:
                 pass
         self._wake = wake
+        self.stopped = False
         self._wake_available = False
         self._wake_error = ""
         self._wake_job = None
-        self._wake_key = None
+        self._wake_dirty = True
         self._wake_next = 0
         self._wake_zone = None
         self._wake_clock = None
@@ -98,9 +99,12 @@ class ProgramsModel(QObject):
         self._sound_retry.setSingleShot(True)
         self._sound_retry.timeout.connect(self._play_sound)
         self._clock_alerts = {"sklo-timer": "", "sklo-alarm": "", "sklo-calendar": ""}
-        self._calendar = CalendarModel(self, home=home, zone=self.scheduler.zone if self.scheduler else LocalZone(),
-                                       wall=wall or time.time, notify=lambda body:self._clock_alert("sklo-calendar",body), startup_grace=wake is not None)
-        self._calendar.changed.connect(self._wake_changed)
+        self._calendar = CalendarModel(
+            self, home=home, zone=self.scheduler.zone if self.scheduler else LocalZone(),
+            wall=wall or time.time, notify=(lambda body: notify("Календар", body)) if notify else None,
+            on_reminder=lambda body: self._present_alert("sklo-calendar", "Календар", body, notify is not None),
+            startup_grace=wake is not None)
+        self._calendar.eventsSaved.connect(self._wake_changed)
         self._app = ""
         self._notes, self._query, self._selected, self._text = [], "", "", ""
         self._saved_text = self._notes_warning = ""
@@ -118,12 +122,11 @@ class ProgramsModel(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self.tick)
-        self._timer.start()
         self._display = QTimer(self)
         self._display.setInterval(100)
         self._display.timeout.connect(self.clockChanged.emit)
         self._zone_available = self.alarmsAvailable
-        self.stopped = False
+        self._timer.start()
         if self._wake is not None:
             self._sync_wake(force=True)
 
@@ -133,9 +136,8 @@ class ProgramsModel(QObject):
     @Slot()
     def _wake_changed(self):
         if self._wake is not None and not self.stopped:
-            self._wake_key=None
-            self._wake_available=False
-            self.alarmsChanged.emit()
+            self._wake_dirty = True
+            self._sync_wake()
 
     def _sync_wake(self,force=False):
         if self._wake is None or self.stopped or self._wake_job is not None:
@@ -156,21 +158,19 @@ class ProgramsModel(QObject):
         previous=self._wake_clock
         self._wake_clock=(now,boot)
         if self._wake_zone is not zone or (previous and abs((now-previous[0])-(boot-previous[1]))>2):
-            self._wake_key=None
-            self._wake_available=False
-            self.alarmsChanged.emit()
+            self._wake_dirty = True
         self._wake_zone=zone
-        if not force and self._wake_key is not None and time.monotonic()<self._wake_next:
+        if not force and not self._wake_dirty and time.monotonic()<self._wake_next:
             return
         # Never publish unsaved edits; last-fired records are retried separately.
-        entries=alarm_occurrences(self._alarm_saved,now,zone)
+        earliest = math.ceil(now + WAKE_LEAD)
+        latest = int(now + WAKE_HORIZON - 60)
+        entries=alarm_occurrences(self._alarm_saved,earliest-1,zone)
         entries += [(occurrence_id("c",row["id"],due),due) for row,due in
-                    reminders(self._calendar.saved_rows,now,now+366*86400,zone)]
-        entries=tuple(sorted(entries,key=lambda r:(r[1],r[0]))[:64])
-        key=(entries, id(zone))
-        if not force and key==self._wake_key and time.monotonic()<self._wake_next:
-            return
-        self._wake_key=key
+                    reminders(self._calendar.saved_rows,earliest-1,latest,zone)]
+        # The adapter applies the limit after filtering against current helper time.
+        entries=tuple(entry for entry in entries if earliest <= entry[1] <= latest)
+        self._wake_dirty = False
         self._wake_job=self._wake_worker.submit(self._wake.replace,entries)
         self._wake_job.add_done_callback(self._wake_done.emit)
 
@@ -178,9 +178,7 @@ class ProgramsModel(QObject):
     def _finish_wake(self,future):
         if self.stopped:return
         self._wake_job=None
-        if self._wake_key is None:
-            self._wake_available=False
-            self.alarmsChanged.emit()
+        if self._wake_dirty:
             self._sync_wake(force=True)
             return
         try:
@@ -189,7 +187,7 @@ class ProgramsModel(QObject):
         except Exception:
             self._wake_available=False
             self._wake_error="Не вдалося перевірити RTC"
-        self._wake_next=time.monotonic()+(60 if self._wake_available else 15)
+        self._wake_next=time.monotonic()+(60 if self._wake_available and not self._wake_error else 15)
         self.alarmsChanged.emit()
 
     def failure(self, error):
@@ -683,8 +681,7 @@ class ProgramsModel(QObject):
                 self._alarm_delay = min(60, self._alarm_delay * 2)
         else:
             self._alarm_saved = rows
-            self._wake_key=None
-            if self._wake is not None:self._wake_available=False
+            self._wake_changed()
             self._alarm_retry_at, self._alarm_delay = 0.0, 1
             self.alarm_error = ""
             if replace:
@@ -745,10 +742,15 @@ class ProgramsModel(QObject):
         return self._clock_alerts["sklo-alarm"]
 
     def _clock_alert(self, app_id, body):
-        summary = {"sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-calendar": "Календар"}[app_id]
+        summary = {"sklo-timer": "Таймер", "sklo-alarm": "Будильник"}[app_id]
         sent = bool(self.notify and self.notify(summary, body))
+        self._present_alert(app_id, summary, body, sent)
+
+    def _present_alert(self, app_id, summary, body, sent):
         self._clock_alerts[app_id] = summary + ": " + body + ("" if sent else " · сервер сповіщень недоступний")
         if self.sound_enabled and self.sound.state() == QProcess.ProcessState.NotRunning:
+            self._sound_retry.stop()
+            self._sound_command = None
             # Existing optional system utility/sound only. No shell, no installation.
             player = shutil.which("paplay") or shutil.which("pw-play") or shutil.which("aplay")
             paths = ("/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga",
@@ -765,8 +767,8 @@ class ProgramsModel(QObject):
     def _play_sound(self):
         if self.stopped or self._sound_command is None or self.sound.state()!=QProcess.ProcessState.NotRunning:return
         self._sound_attempts+=1
-        self.sound.start(self._sound_command[0],[self._sound_command[1]])
         self.sound_limit.start(5000)
+        self.sound.start(self._sound_command[0],[self._sound_command[1]])
 
     def _stop_sound(self):
         self._sound_command=None
@@ -774,7 +776,7 @@ class ProgramsModel(QObject):
 
     def _sound_finished(self,code,status):
         self.sound_limit.stop()
-        if code!=0 and self._sound_command and self._sound_attempts<3 and not self.stopped:
+        if (code != 0 or status == QProcess.ExitStatus.CrashExit) and self._sound_command and self._sound_attempts<3 and not self.stopped:
             self._sound_retry.start(1500)
         else:self._sound_command=None
 
@@ -789,7 +791,7 @@ class ProgramsModel(QObject):
         if self.scheduler:
             due = self.scheduler.tick()
             if due:
-                self._wake_key=None
+                self._wake_dirty = True
                 self.alarmsChanged.emit()
                 self._clock_alert("sklo-alarm", ", ".join(f"{r['hour']:02d}:{r['minute']:02d}" for r in due))
             self._retry_alarm_write()

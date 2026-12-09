@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Small, bounded local calendar. JSON is the canonical store; ICS is import only."""
-from datetime import date, datetime, timedelta, timezone
+from calendar import monthrange
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import json
@@ -19,6 +20,9 @@ def local_stamp(value,zone):
     naive=datetime.fromisoformat(value)
     if naive.tzinfo is not None:
         raise ProgramError("Потрібен місцевий час")
+    return civil_stamp(naive, zone)
+
+def civil_stamp(naive, zone):
     aware=naive.replace(tzinfo=zone,fold=0)
     stamp=int(aware.timestamp())
     if datetime.fromtimestamp(stamp,zone).replace(tzinfo=None)!=naive:
@@ -71,34 +75,41 @@ def event(title,start,minutes=60,repeat="none",reminder=10,zone=""):
     return validate(dict(id=uuid.uuid4().hex,title=title.strip(),start=start,
                          minutes=minutes,repeat=repeat,reminder=reminder,last=0,zone=zone))
 
-def occurs(base,day,repeat):
-    if day<base: return False
-    if repeat=="none": return day==base
-    if repeat=="daily": return True
-    if repeat=="weekly": return day.weekday()==base.weekday()
-    if repeat=="monthly": return day.day==base.day
-    return day.month==base.month and day.day==base.day
+def occurrence_days(base, first, end, repeat):
+    if repeat == "none":
+        if first <= base <= end:
+            yield base
+    elif repeat == "monthly":
+        for month in range(first.year*12 + first.month-1, end.year*12 + end.month):
+            year, index = divmod(month, 12)
+            if base.day <= monthrange(year, index+1)[1]:
+                day = date(year, index+1, base.day)
+                if first <= day <= end:
+                    yield day
+    elif repeat == "yearly":
+        for year in range(first.year, end.year+1):
+            if base.day <= monthrange(year, base.month)[1]:
+                day = base.replace(year=year)
+                if first <= day <= end:
+                    yield day
+    else:
+        stride = 1
+        if repeat == "weekly":
+            first += timedelta(days=(base.weekday()-first.weekday())%7)
+            stride = 7
+        for offset in range(0, (end-first).days+1, stride):
+            yield first + timedelta(days=offset)
 
 def instances(row,after,before,zone,limit=512):
-    """UTC starts in (after,before]; missing spring times skipped, first fold."""
-    validate(row)
+    """UTC starts for a validated row in (after,before]; first fold."""
     if before<=after or zone is None: return []
     z=ZoneInfo(row["zone"]) if row["zone"] else zone
     base=datetime.fromisoformat(row["start"])
     first=max(base.date(),datetime.fromtimestamp(after,z).date())
-    end=datetime.fromtimestamp(before,z).date()
+    end=min(datetime.fromtimestamp(before,z).date(), first+timedelta(days=369))
     result=[]
-    # caller horizons bounded to <= 368 days; one-shot lookup never scans years
-    if row["repeat"]=="none":
-        first=end=base.date()
-    repeat=row["repeat"]
-    if repeat=="weekly":
-        first+=timedelta(days=(base.weekday()-first.weekday())%7)
-    stride=7 if repeat=="weekly" else 1
-    for i in range(0,min(370,max(0,(end-first).days+1)),stride):
-        day=first+timedelta(days=i)
-        if not occurs(base.date(),day,repeat): continue
-        try: stamp=local_stamp(datetime.combine(day,base.time()).isoformat(timespec="minutes"),z)
+    for day in occurrence_days(base.date(), first, end, row["repeat"]):
+        try: stamp=civil_stamp(datetime.combine(day,base.time()),z)
         except ProgramError: continue
         if after<stamp<=before:
             result.append(stamp)
@@ -110,10 +121,8 @@ def reminders(rows,after,before,zone,per_event=3):
     for row in rows:
         if row["reminder"]<0: continue
         offset=row["reminder"]*60
-        for stamp in instances(row,after+offset,before+offset,zone,per_event):
-            due=stamp-offset
-            if due>row["last"]:
-                result.append((row,due))
+        for stamp in instances(row,max(after,row["last"])+offset,before+offset,zone,per_event):
+            result.append((row,stamp-offset))
     return sorted(result,key=lambda p:(p[1],p[0]["id"]))
 
 def visible_events(rows,day,days,zone):
@@ -133,26 +142,53 @@ def visible_events(rows,day,days,zone):
 def ics_text(value):
     return re.sub(r"\\([nN,;\\])",lambda m:" " if m[1].lower()=="n" else m[1],value)
 
-def ics_time(value,params,zone):
+def ics_time(value,params):
     if not re.fullmatch(r"\d{8}T\d{6}Z?",value) or value[13:15]!="00":
         raise ProgramError("Імпорт підтримує лише події з часом до хвилини")
     dt=datetime.strptime(value.rstrip("Z"),"%Y%m%dT%H%M%S")
+    name = None
+    date_time = False
+    for param in params:
+        if param == "VALUE=DATE-TIME" and not date_time:
+            date_time = True
+        elif param.startswith("TZID=") and name is None:
+            name = param[5:]
+            if name.startswith('"') and name.endswith('"'):
+                name = name[1:-1]
+            try: ZoneInfo(name)
+            except (ValueError,KeyError,OSError): raise ProgramError("Невідомий TZID") from None
+        else:
+            raise ProgramError("Непідтримуваний формат часу")
     if value.endswith("Z"):
-        if params: raise ProgramError("Суперечливий пояс")
-        return dt.isoformat(timespec="minutes"),"UTC"
-    if not params: return dt.isoformat(timespec="minutes"),""
-    if len(params)!=1 or not params[0].startswith("TZID="):
-        raise ProgramError("Непідтримуваний формат часу")
-    name=params[0][5:]
-    try: ZoneInfo(name)
-    except (ValueError,KeyError,OSError): raise ProgramError("Невідомий TZID") from None
-    return dt.isoformat(timespec="minutes"),name
+        if name is not None: raise ProgramError("Суперечливий пояс")
+        name = "UTC"
+    return dt.isoformat(timespec="minutes"), name or ""
+
+def ics_repeat(rule, start):
+    fields = {}
+    for part in rule.split(";"):
+        key, sep, value = part.partition("=")
+        if not sep or key in fields:
+            raise ProgramError("Непідтримуване повторення ICS")
+        fields[key] = value
+    repeat = fields.pop("FREQ", "").lower()
+    interval = fields.pop("INTERVAL", "1")
+    if repeat == "weekly":
+        weekdays = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+        weekday = weekdays[datetime.fromisoformat(start).weekday()]
+        if fields.get("BYDAY") == weekday:
+            fields.pop("BYDAY")
+    if repeat not in REPEAT[1:] or interval != "1" or fields:
+        raise ProgramError("Непідтримуване повторення ICS")
+    return repeat
 
 def import_ics(data,zone):
     """Strict small subset. Reject unsupported recurrence/time instead of silently shifting."""
     if len(data)>MAX_FILE: raise ProgramError("Файл ICS завеликий")
-    text=data.decode("utf-8-sig")
-    lines=re.sub(r"\r?\n[ \t]","",text).splitlines()
+    text=data.decode("utf-8-sig").replace("\r\n", "\n")
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", text):
+        raise ProgramError("Недозволений керівний символ ICS")
+    lines=re.sub(r"\n[ \t]","",text).rstrip("\n").split("\n")
     if not lines or lines[0]!="BEGIN:VCALENDAR" or lines[-1]!="END:VCALENDAR":
         raise ProgramError("Некоректний VCALENDAR")
     result=[]; fields=None; nested=[]; top=[]
@@ -165,16 +201,13 @@ def import_ics(data,zone):
             if fields is None or nested: raise ProgramError("Некоректна подія")
             if "DTSTART" not in fields or "SUMMARY" not in fields:
                 raise ProgramError("Немає часу або назви")
-            start,name=ics_time(*fields["DTSTART"],zone)
+            start,name=ics_time(*fields["DTSTART"])
             repeat="none"
             if "RRULE" in fields:
-                rule=fields["RRULE"][0]
-                match=re.fullmatch(r"FREQ=(DAILY|WEEKLY|MONTHLY|YEARLY)(?:;INTERVAL=1)?",rule)
-                if not match: raise ProgramError("Непідтримуване повторення ICS")
-                repeat=match[1].lower()
+                repeat=ics_repeat(fields["RRULE"][0], start)
             minutes=60
             if "DTEND" in fields:
-                finish,fz=ics_time(*fields["DTEND"],zone)
+                finish,fz=ics_time(*fields["DTEND"])
                 if fz!=name: raise ProgramError("Різні пояси початку й кінця")
                 minutes=int((datetime.fromisoformat(finish)-datetime.fromisoformat(start)).total_seconds()//60)
             row=event(ics_text(fields["SUMMARY"][0]),start,minutes,repeat,-1,name)

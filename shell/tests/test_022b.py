@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Protocol and calendar tests; never touch the real system socket or clock."""
+from concurrent.futures import Future
 from datetime import datetime, timezone, date
 from pathlib import Path
 import json
@@ -9,15 +10,18 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 from builtin_programs import AlarmStore, AlarmScheduler, alarm_occurrences, ProgramError
-from time_client import TimeClient, TimeError, WakeAdapter, occurrence_id
+from time_client import LIMIT, REPLY_LIMIT, TimeClient, TimeError, WakeAdapter, occurrence_id
 from local_calendar import CalendarStore, event, instances, reminders, visible_events, import_ics
 from time_preferences import TimePrefs, manual_utc, search_zones
 
 NOW=1796820000
 BERLIN=ZoneInfo("Europe/Berlin")
 UTC=timezone.utc
+ICS = ("BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nSUMMARY:Imported\n"
+       "DTSTART:20260329T023000\nEND:VEVENT\nEND:VCALENDAR\n")
 
 def status(rows=(),managed=False):
     return dict(ntp=True,synchronized=True,timezone="Europe/Berlin",utc=NOW,rtc_utc=True,
@@ -108,8 +112,66 @@ class Tests(unittest.TestCase):
         entries=[(occurrence_id("a",str(i),NOW+60+i),NOW+60+i) for i in range(90)]
         rows=[dict(id=i,utc=t) for i,t in entries[:64]]
         client,server=self.socket_fixture([reply(status()),b"OK\n",reply(status(rows,True))])
-        self.assertTrue(WakeAdapter(client).replace(entries[::-1]))
+        close = [(occurrence_id("c", str(i), NOW+3), NOW+3) for i in range(70)]
+        self.assertTrue(WakeAdapter(client).replace(entries[::-1]+close))
         self.assertEqual(len(json.loads(server.requests[1])["alarms"]),64)
+
+    def test_refilter_after_range_readback(self):
+        soon = (occurrence_id("a", "soon", NOW+8), NOW+8)
+        later = (occurrence_id("c", "later", NOW+600), NOW+600)
+        rows = [dict(id=later[0], utc=later[1])]
+        advanced = dict(status(), utc=NOW+5)
+        client, server = self.socket_fixture([
+            reply(status()), b"ERR range\n", reply(advanced),
+            b"OK\n", reply(dict(status(rows, True), utc=NOW+5)),
+        ])
+        self.assertTrue(WakeAdapter(client).replace([soon, later]))
+        self.assertEqual(len(json.loads(server.requests[1])["alarms"]), 2)
+        self.assertEqual(json.loads(server.requests[3])["alarms"], rows)
+
+    def test_dont_disarm_imminent_rtc(self):
+        due = NOW+3
+        rows = [dict(id=occurrence_id("a", "armed", due), utc=due)]
+        client, server = self.socket_fixture([reply(status(rows, True))])
+        wake = WakeAdapter(client)
+        self.assertTrue(wake.replace([]))
+        self.assertTrue(wake.error)
+        self.assertEqual(server.requests, [b'{"op":"status"}\n'])
+
+    def test_accept_intermediate_rtc_wake(self):
+        due = NOW+40*86400
+        ident = occurrence_id("c", "future", due)
+        rows = [dict(id=ident, utc=due)]
+        intermediate = dict(status(rows, True), rtc_wake_utc=NOW+27*86400)
+        client, server = self.socket_fixture([reply(status()), b"OK\n", reply(intermediate)])
+        wake = WakeAdapter(client)
+        self.assertTrue(wake.replace([(ident, due)]))
+        self.assertEqual(wake.status["rtc_wake_utc"], NOW+27*86400)
+        self.assertEqual(wake.status["next_wake_utc"], due)
+        self.assertEqual(len(server.requests), 3)
+
+    def test_request_limit(self):
+        client, server = self.socket_fixture([b"OK\n"])
+        request = {"op": "test", "padding": ""}
+        request["padding"] = "x" * (LIMIT - len(json.dumps(request, separators=(",", ":")).encode()) - 1)
+        self.assertTrue(client.call(request))
+        self.assertEqual(len(server.requests[0]), LIMIT)
+        request["padding"] += "x"
+        with self.assertRaises(TimeError) as error:
+            client.call(request)
+        self.assertEqual(error.exception.code, "size")
+        self.assertEqual(len(server.requests), 1)
+
+    def test_reply_limit(self):
+        original = reply(dict(status(), padding=""))
+        within = original.replace(b'""', b'"'+b"x"*(REPLY_LIMIT-len(original))+b'"')
+        client, server = self.socket_fixture([within, within[:-1]+b" \n"])
+        self.assertEqual(len(within), REPLY_LIMIT)
+        self.assertEqual(client.status()["utc"], NOW)
+        with self.assertRaises(TimeError) as error:
+            client.status()
+        self.assertEqual(error.exception.code, "protocol")
+        self.assertEqual(len(server.requests), 2)
     def test_alarm_dst_and_resume(self):
         row=dict(id="f"*32,hour=2,minute=30,days=[6],enabled=True,last="")
         before=datetime(2026,3,28,12,tzinfo=BERLIN).timestamp()
@@ -163,6 +225,16 @@ class Tests(unittest.TestCase):
         lo=datetime(2026,1,1,tzinfo=BERLIN).timestamp()
         hi=datetime(2026,4,30,23,tzinfo=BERLIN).timestamp()
         self.assertEqual([datetime.fromtimestamp(v,BERLIN).month for v in instances(monthly,lo,hi,BERLIN)],[1,3])
+
+    def test_leap_year_and_last_reminder(self):
+        row = event("Leap", "2024-02-29T12:00", repeat="yearly", reminder=0)
+        lo = datetime(2027, 8, 1, tzinfo=UTC).timestamp()
+        hi = datetime(2028, 7, 1, tzinfo=UTC).timestamp()
+        leap = int(datetime(2028, 2, 29, 12, tzinfo=UTC).timestamp())
+        self.assertEqual(instances(row, lo, hi, UTC), [leap])
+        self.assertEqual(reminders([dict(row, last=leap)], lo, hi, UTC), [])
+        row = dict(row, start="2028-02-29T12:00", repeat="daily", last=leap)
+        self.assertEqual(reminders([row], leap-1, leap+86400, UTC, per_event=1)[0][1], leap+86400)
     def test_ics_simple_and_invalid(self):
         text="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nSUMMARY:Hello\\, world\r\nDTSTART;TZID=Europe/Berlin:20261210T090000\r\nDTEND;TZID=Europe/Berlin:20261210T093000\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR"
         row=import_ics(text.encode(),BERLIN)[0]
@@ -172,6 +244,25 @@ class Tests(unittest.TestCase):
                     text.replace("20261210T090000","20260329T023000"),"not a calendar"]:
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):import_ics(bad.encode(),BERLIN)
+
+    def test_ics_export_variants_and_rejected_data(self):
+        text = ICS.replace("DTSTART:", 'DTSTART;VALUE=DATE-TIME;TZID="Europe/Berlin":')
+        text = text.replace("20260329T023000", "20260329T093000")
+        text = text.replace("END:VEVENT", "RRULE:BYDAY=SU;FREQ=WEEKLY\nBEGIN:VALARM\nTRIGGER:-PT15M\nEND:VALARM\nEND:VEVENT")
+        text = text.replace("BEGIN:VEVENT", "BEGIN:VTIMEZONE\nTZID:Europe/Berlin\nBEGIN:STANDARD\nEND:STANDARD\nEND:VTIMEZONE\nBEGIN:VEVENT")
+        row = import_ics((text+"\n\n").encode(), UTC)[0]
+        self.assertEqual((row["zone"], row["repeat"], row["reminder"]), ("Europe/Berlin", "weekly", -1))
+        self.assertEqual(import_ics(ICS.replace("023000", "023000Z").replace("DTSTART:", "DTSTART;VALUE=DATE-TIME:").encode(), UTC)[0]["zone"], "UTC")
+        for data in (
+            b"x"*(512*1024+1), ICS.replace("Imported", "Bad\x0bTitle").encode(),
+            ICS.replace("Imported", "Bad\x00Title").encode(),
+            ICS.replace("END:VEVENT", "STATUS:CANCELLED\nEND:VEVENT").encode(),
+            ICS.replace("END:VEVENT", "EXDATE:20260329T023000\nEND:VEVENT").encode(),
+            ICS.replace("DTSTART:20260329T023000", "DTSTART;VALUE=DATE:20260329").encode(),
+            text.replace("BYDAY=SU", "BYDAY=MO,SU").encode(),
+        ):
+            with self.subTest(data=data[:100]), self.assertRaises(ProgramError):
+                import_ics(data, UTC)
     def test_manual_time_and_display(self):
         self.assertEqual(manual_utc("2026-12-10T08:30","Europe/Berlin"),
                          int(datetime(2026,12,10,7,30,tzinfo=UTC).timestamp()))
