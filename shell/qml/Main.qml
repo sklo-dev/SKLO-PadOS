@@ -26,17 +26,19 @@ Item {
         const items = base.items.map((app, index) => {
             if (index >= base.pinnedCount) return app
             const replacement = root.dockReplacements.find(row => row.enabled && row.externalId === app.app_id)
-            if (!replacement) return app
+            if (!replacement || base.items.slice(0,base.pinnedCount).some(row => row.app_id === replacement.builtinId)) return app
             const tile = root.programTiles.find(t => t.app_id === replacement.builtinId)
             if (!tile) return app
             if (app.running === true || !!app.state) backups.push(Object.assign({}, app, {
-                menu: (app.menu || []).filter(row => row.action !== "pin")
+                menu: (app.menu || []).filter(row => row.action !== "pin" && row.action !== "open")
             }))
-            return Object.assign({}, tile, {running: false, state: "",
-                menu: [{action: "open", label: "Відкрити", enabled: true, conId: ""}]})
+            return Object.assign({}, tile, {running: false, state: "", pinTarget: app.app_id,
+                menu: [{action: "open", label: "Відкрити", enabled: true, conId: ""},
+                       {action: "pin", label: "Прибрати з Dock", enabled: true, conId: ""}]})
         })
         items.splice(base.pinnedCount, 0, ...backups)
-        return {items: items, pinnedCount: base.pinnedCount, hasExtra: backups.length > 0 || base.hasExtra}
+        const limited = items.slice(0, 5)
+        return {items: limited, pinnedCount: base.pinnedCount, hasExtra: limited.length > base.pinnedCount}
     }
     property string screenName: "home"
     property string returnScreen: "home"
@@ -62,6 +64,7 @@ Item {
     }
     function presentScreen() {
         if (presentedScreen === screenName) return
+        if (dock && dock.menuAppId !== "") dock.dismissMenu()
         animateDesktop = (presentedScreen === "home" && screenName === "apps") ||
                          (presentedScreen === "apps" && screenName === "home")
         if (presentedScreen !== "" && screenName === "home") hideKeyboardRequested(false)
@@ -71,6 +74,27 @@ Item {
     property var notificationModel: null
     property var programModel: null
     property var programTiles: []
+    property var appMenus: ({})
+    readonly property var displayAppMenus: {
+        const result = Object.assign({}, root.appMenus)
+        for (const app of root.settings.apps.concat(root.programTiles)) {
+            if (!result[app.app_id]) {
+                const shown = root.dockModel.items.find(row => row.app_id === app.app_id)
+                result[app.app_id] = shown || Object.assign({}, app, {menu: [
+                    {action:"open", label:"Відкрити", enabled:true, conId:""},
+                    {action:"pin", label:root.dockModel.pinnedCount < 5 ? "Додати в Dock" : "Dock заповнений (5)",
+                     enabled:root.dockModel.pinnedCount < 5, conId:""}
+                ]})
+            }
+        }
+        for (const item of root.displayDockModel.items.slice(0, root.displayDockModel.pinnedCount))
+            if (item.pinTarget) result[item.app_id] = item
+        result["sklo-settings"] = {name:"Налаштування", app_id:"sklo-settings", menu:[
+            {action:"open",label:"Відкрити",enabled:true,conId:""},
+            {action:"pin",label:"Додати в Dock — недоступно",enabled:false,conId:""}
+        ]}
+        return result
+    }
     property string programId: ""
     property string programCloseTarget: ""
     signal programCloseFinished(bool success)
@@ -128,6 +152,7 @@ Item {
         else if (switcherOpen) switcherModel.close()
         else if (shadeOpen) shadeOpen = false
         else if (dock.menuAppId !== "") dock.dismissMenu()
+        else if (screenName === "apps" && appsPanel.textMenuOpen) appsPanel.dismissTextMenu()
         else if (screenName === "settings") {
             if (settingsLoader.item) settingsLoader.item.back()
             else screenName = returnScreen
@@ -180,7 +205,7 @@ Item {
         }
     }
     function showProgram(appId) {
-        const fromDock = screenName === "home" && dockReplacements.some(row => row.enabled && row.builtinId === appId)
+        const fromDock = screenName === "home" && displayDockModel.items.some(row => row.app_id === appId)
         if ((screenName !== "apps" && !fromDock) || !programModel || oskBlocked ||
                 !programTiles.some(tile => tile.app_id === appId)) return
         if (!programModel.open(appId)) return
@@ -263,6 +288,7 @@ Item {
             visible: root.screenName === "home"
         }
         Apps {
+            id: appsPanel
             settings: root.settings
             iconSources: root.iconSources
             programTiles: root.programTiles
@@ -275,6 +301,13 @@ Item {
             onLaunchRequested: function(appId) { root.launchRequested(appId) }
             onSettingsRequested: root.showSettings()
             onProgramRequested: function(appId) { root.showProgram(appId) }
+            onMenuRequested: function(appId, x, y) { dock.openAppMenu(appId, x, y) }
+            onKeyboardRequested: if (!root.oskBlocked) root.showKeyboardRequested()
+            onKeyboardHideRequested: {
+                Qt.inputMethod.commit()
+                Qt.inputMethod.hide()
+                root.hideKeyboardRequested(false)
+            }
         }
         Loader {
             id: settingsLoader
@@ -328,17 +361,19 @@ Item {
         Dock {
             id: dock
             objectName: "shellDock"
-            enabled: !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
+            enabled: !appsPanel.textMenuOpen && !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             settings: root.settings
             iconSources: root.iconSources
             model: root.displayDockModel
+            appMenus: root.displayAppMenus
             requesting: root.requesting
             requestKind: root.requestKind
             theme: shellTheme
             renderScale: root.rasterScale
             visible: root.screenName !== "settings" && root.screenName !== "program"
             onLaunchRequested: function(appId) {
-                if (root.dockReplacements.some(row => row.builtinId === appId)) root.showProgram(appId)
+                if (appId === "sklo-settings") root.showSettings()
+                else if (root.programTiles.some(row => row.app_id === appId)) root.showProgram(appId)
                 else root.launchRequested(appId)
             }
             onFocusRequested: function(appId) { root.focusRequested(appId) }

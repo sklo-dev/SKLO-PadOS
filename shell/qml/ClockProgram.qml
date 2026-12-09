@@ -17,6 +17,10 @@ Item {
         return pad(Math.floor(whole / 3600)) + ":" + pad(Math.floor(whole / 60) % 60) + ":" + pad(whole % 60) +
                (fraction ? "." + Math.floor(seconds * 10) % 10 : "")
     }
+    function back() {
+        if (clock.kind === "sklo-alarm" && tabPage.item && tabPage.item.menuRow) { tabPage.item.menuRow = null; return true }
+        return false
+    }
     Loader {
         id: tabPage
         objectName: "clockTabLoader"
@@ -125,6 +129,8 @@ Item {
             objectName: "alarmPage"
             enabled: !clock.controller.alarmSaving
             property string editing: ""
+            property var menuRow: null
+            property point menuPoint: Qt.point(0, 0)
             property var days: [0,1,2,3,4,5,6]
             function edit(row) {
                 editing = row.id; alarmHour.value = row.hour; alarmMinute.value = row.minute; days = row.days.slice()
@@ -134,6 +140,7 @@ Item {
             }
             Connections {
                 target: clock.controller
+                function onAlarmSavingChanged() { if (clock.controller.alarmSaving) alarmsPage.menuRow = null }
                 function onAlarmFormSaved() { alarmsPage.reset() }
             }
             SettingText {
@@ -168,12 +175,46 @@ Item {
                             theme: clock.theme; typeface: clock.typeface; role: "muted"; metric: theme.typeScale.footnote
                             text: alarmRow.modelData.days.map(d => clock.dayNames[d]).join(" ")
                         }
-                        TapHandler { onTapped: alarmsPage.edit(alarmRow.modelData) }
+                        TapHandler {
+                            gesturePolicy: TapHandler.DragThreshold; longPressThreshold: 0.5
+                            property bool held: false
+                            onPressedChanged: if (pressed) held = false
+                            onLongPressed: {
+                                held = true
+                                alarmsPage.menuPoint = alarmRow.mapToItem(alarmsPage, alarmRow.width/2, alarmRow.height/2)
+                                alarmsPage.menuRow = alarmRow.modelData
+                            }
+                            onTapped: if (!held) alarmsPage.edit(alarmRow.modelData)
+                        }
                     }
                     SettingButton {
                         x: 202; y: 24; width: 100; theme: clock.theme; typeface: clock.typeface
                         label: alarmRow.modelData.enabled ? "Увімк." : "Вимк."
                         filled: alarmRow.modelData.enabled; onClicked: clock.controller.alarmToggle(alarmRow.modelData.id)
+                    }
+                }
+            }
+            Loader {
+                anchors.fill: parent; z: 2
+                active: !!alarmsPage.menuRow && !clock.controller.alarmSaving
+                sourceComponent: DockContextMenu {
+                    objectName: "alarmContextMenu"
+                    theme: clock.theme; typeface: clock.typeface
+                    title: alarmsPage.menuRow ? clock.pad(alarmsPage.menuRow.hour) + ":" + clock.pad(alarmsPage.menuRow.minute) : ""
+                    anchorX: alarmsPage.menuPoint.x
+                    bottomLimit: Math.min(height - 8, Math.max(210, alarmsPage.menuPoint.y + 180))
+                    rows: [
+                        {action:"edit",label:"Редагувати",enabled:true,conId:""},
+                        {action:"trash",label:"Видалити",enabled:true,conId:""}
+                    ]
+                    onDismissed: alarmsPage.menuRow = null
+                    onChosen: function(action, conId) {
+                        const ident = alarmsPage.menuRow.id
+                        alarmsPage.menuRow = null
+                        const row = clock.controller.alarms.find(r => r.id === ident)
+                        if (!row) return
+                        if (action === "edit") alarmsPage.edit(row)
+                        else if (action === "trash") clock.controller.alarmDelete(ident)
                     }
                 }
             }

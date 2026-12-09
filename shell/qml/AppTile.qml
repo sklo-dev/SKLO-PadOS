@@ -29,7 +29,10 @@ Item {
     property bool holdEnabled: false
     property bool didHold: false
     activeFocusOnTab: clickable
+    scale: tile.holdEnabled && touch.pressed ? 1.06 : 1.0
+    Behavior on scale { NumberAnimation { duration: 100 } }
     TapHandler {
+        id: touch
         enabled: tile.clickable
         gesturePolicy: TapHandler.DragThreshold
         longPressThreshold: 0.5

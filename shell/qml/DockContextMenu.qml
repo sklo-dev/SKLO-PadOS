@@ -10,6 +10,7 @@ Item {
     required property var theme
     required property string typeface
     property bool confirming: false
+    property bool takeFocus: true
     signal dismissed()
     signal chosen(string action, string conId)
     readonly property var shownRows: confirming ? [
@@ -19,7 +20,7 @@ Item {
     readonly property string heading: confirming ? "Незбережені дані може бути втрачено" : title
     readonly property real headerHeight: confirming ? 66 : 48
     readonly property real rowHeight: theme.touchTarget
-    readonly property real maxListHeight: Math.min(704,bottomLimit-theme.screenMargin-headerHeight-12)
+    readonly property real maxListHeight: Math.max(rowHeight, Math.min(704,bottomLimit-theme.screenMargin-headerHeight-12))
     readonly property real preferredWidth: {
         let widest = titleMetrics.advanceWidth(heading)
         for (let i=0; i<shownRows.length; ++i)
@@ -45,7 +46,7 @@ Item {
         confirming = false
         if (visible) {
             list.contentY = 0
-            popup.forceActiveFocus()
+            if (popup.takeFocus) popup.forceActiveFocus()
         }
     }
     // Consume outside press/release, so it cannot activate the tile below.
@@ -55,7 +56,7 @@ Item {
         objectName: "dockMenuSurface"
         width: popup.preferredWidth
         height: popup.headerHeight + Math.min(popup.maxListHeight, popup.shownRows.length * popup.rowHeight) + 12
-        x: Math.max(popup.theme.screenMargin, Math.min(768 - width - popup.theme.screenMargin, popup.anchorX - width/2))
+        x: Math.max(popup.theme.screenMargin, Math.min(popup.width - width - popup.theme.screenMargin, popup.anchorX - width/2))
         y: Math.max(popup.theme.screenMargin, popup.bottomLimit-height)
         radius: popup.theme.cardRadius
         color: popup.theme.colorFor("card")
@@ -96,6 +97,7 @@ Item {
                         required property var modelData
                         objectName: "dockMenuRow"
                         readonly property string actionKey: modelData.action
+                        readonly property bool actionEnabled: modelData.enabled
                         width: column.width; height: popup.rowHeight; radius: 10
                         color: hit.pressed && modelData.enabled ? popup.theme.colorFor("accentSoft") : "transparent"
                         Text {
@@ -103,7 +105,8 @@ Item {
                             anchors.fill: parent
                             anchors.leftMargin: 8; anchors.rightMargin: 8
                             text: modelData.label
-                            color: popup.theme.colorFor(modelData.enabled ? "primary" : "muted")
+                            color: popup.theme.colorFor(!modelData.enabled ? "muted" :
+                                ["trash", "force", "confirm"].includes(modelData.action) ? "criticalFill" : "primary")
                             opacity: modelData.enabled ? 1 : .65
                             font.family: popup.typeface
                             font.pixelSize: popup.theme.typeScale.body.size
