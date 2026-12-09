@@ -121,6 +121,8 @@ Item {
                         TapHandler {
                             id: hit
                             enabled: modelData.enabled
+                            // Grab the press before a control behind the menu can handle it.
+                            gesturePolicy: TapHandler.ReleaseWithinBounds
                             onTapped: {
                                 if (modelData.action === "force") popup.confirming = true
                                 else if (modelData.action === "cancel") popup.dismissed()

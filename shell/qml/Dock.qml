@@ -17,6 +17,7 @@ Item {
     signal quitRequested(string appId)
     signal forceRequested(string appId)
     signal pinRequested(string appId)
+    signal tileMenuOpening()
     property string requesting: ""
     property string requestKind: ""
     property string menuAppId: ""
@@ -74,7 +75,11 @@ Item {
             asyncAssets: panel.theme.asyncAssets
             clickable: true
             holdEnabled: true
-            onHeld: { panel.appMenuMode = false; panel.menuAppId = modelData.app_id }
+            onHeld: {
+                panel.tileMenuOpening()
+                panel.appMenuMode = false
+                panel.menuAppId = modelData.app_id
+            }
             onActivated: {
                 if (index < panel.pinnedCount) panel.launchRequested(modelData.app_id)
                 else panel.focusRequested(modelData.app_id)

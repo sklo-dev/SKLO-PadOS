@@ -102,9 +102,10 @@ Item {
     readonly property bool switcherOpen: !!switcherModel && switcherModel.opened
     readonly property bool oskBlocked: switcherOpen || shadeOpen || (!!settingsModel && settingsModel.menuOpen)
     onOskBlockedChanged: {
-        if (oskBlocked && screenName === "program") {
+        if (oskBlocked && (screenName === "program" || screenName === "apps")) {
             Qt.inputMethod.commit()
             Qt.inputMethod.hide()
+            if (screenName === "apps") appsPanel.clearSearchFocus()
             if (!shadeOpen) hideKeyboardRequested(layered)
         }
     }
@@ -289,6 +290,7 @@ Item {
         }
         Apps {
             id: appsPanel
+            menuHost: scene
             settings: root.settings
             iconSources: root.iconSources
             programTiles: root.programTiles
@@ -381,6 +383,7 @@ Item {
             onQuitRequested: function(appId) { root.quitRequested(appId) }
             onForceRequested: function(appId) { root.forceRequested(appId) }
             onPinRequested: function(appId) { root.pinRequested(appId) }
+            onTileMenuOpening: appsPanel.finishSearch()
             onToggleRequested: root.screenName = root.screenName === "home" ? "apps" : "home"
         }
         Loader {

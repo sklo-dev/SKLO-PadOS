@@ -528,11 +528,11 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             def show_keyboard_if_home():
                 if keyboard_allowed() and launcher.confirmed_home() and keyboard_allowed():
                     launcher.keyboard(True)
-            def show_program_keyboard():
-                if (not observer.stopped and root.property("screenName") == "program" and
+            def show_shell_keyboard():
+                if (not observer.stopped and root.property("screenName") in ("program", "apps") and
                         not root.property("oskBlocked") and root.property("homeWorkspace")):
                     executor.submit(show_keyboard_if_home)
-            root.showKeyboardRequested.connect(show_program_keyboard)
+            root.showKeyboardRequested.connect(show_shell_keyboard)
             observer.home_arrived.connect(root.homeArrived, Qt.ConnectionType.QueuedConnection)
             observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace", name == "дім"))
             if layers is not None:

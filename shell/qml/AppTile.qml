@@ -29,8 +29,6 @@ Item {
     property bool holdEnabled: false
     property bool didHold: false
     activeFocusOnTab: clickable
-    scale: tile.holdEnabled && touch.pressed ? 1.06 : 1.0
-    Behavior on scale { NumberAnimation { duration: 100 } }
     TapHandler {
         id: touch
         enabled: tile.clickable
@@ -91,5 +89,11 @@ Item {
         fillMode: Image.PreserveAspectFit
         cache: true; smooth: true; asynchronous: tile.asyncAssets
         visible: status === Image.Ready
+    }
+    Rectangle {
+        anchors.fill: parent
+        radius: tile.corner
+        color: "#30FFFFFF"
+        visible: tile.holdEnabled && touch.pressed
     }
 }

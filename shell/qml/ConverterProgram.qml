@@ -41,7 +41,7 @@ Item {
             TextInput {
                 id: amountField
                 objectName: "converterAmount"
-                anchors.fill: parent; anchors.margins: 16
+                anchors.fill: parent; padding: 16
                 color: converter.theme.colorFor("primary"); font.family: converter.typeface; font.pixelSize: 32
                 verticalAlignment: TextInput.AlignVCenter; clip: true; maximumLength: 96
                 activeFocusOnTab: false; selectByMouse: true; inputMethodHints: Qt.ImhFormattedNumbersOnly
@@ -143,14 +143,14 @@ Item {
             TextInput {
                 id: search
                 objectName: "converterCurrencySearch"
-                anchors.fill: parent; anchors.margins: 12
+                anchors.fill: parent; padding: 12
                 color: converter.theme.colorFor("primary"); font.family: converter.typeface; font.pixelSize: 24
-                clip: true; activeFocusOnTab: false; maximumLength: 120
+                clip: true; activeFocusOnTab: false; maximumLength: 120; selectByMouse: true
                 text: converter.query
                 onTextEdited: converter.query = text
                 TextHold { id: searchHold; field: search; host: converter; theme: converter.theme; typeface: converter.typeface; onKeyboardRequested: converter.keyboardRequested() }
                 SettingText {
-                    anchors.fill: parent; theme: converter.theme; typeface: converter.typeface
+                    anchors.fill: parent; anchors.margins: 12; theme: converter.theme; typeface: converter.typeface
                     text: "Пошук за кодом або назвою"; role: "muted"; visible: !search.text && !search.activeFocus
                 }
             }

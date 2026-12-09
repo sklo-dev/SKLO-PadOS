@@ -9,6 +9,7 @@ Item {
     property var iconSources: ({})
     property var programTiles: []
     required property var theme
+    required property Item menuHost
     required property real renderScale
     property bool opened: false
     property bool animate: false
@@ -21,7 +22,14 @@ Item {
     signal keyboardHideRequested()
     readonly property bool textMenuOpen: searchHold.opened
     function dismissTextMenu() { searchHold.dismiss() }
-    onOpenedChanged: if (!opened) { searchHold.dismiss(); searchInput.text = ""; searchInput.focus = false }
+    function clearSearchFocus() { dismissTextMenu(); searchInput.focus = false }
+    function finishSearch() {
+        if (searchInput.activeFocus) {
+            keyboardHideRequested()
+            clearSearchFocus()
+        }
+    }
+    onOpenedChanged: if (!opened) { clearSearchFocus(); searchInput.text = "" }
     // Legacy fixture/config entry is replaced, not executed. The built-in
     // tile exists even when no external commands are installed.
     readonly property var appTiles: settings.apps.filter(a =>
@@ -49,15 +57,18 @@ Item {
         TextInput {
             id: searchInput
             objectName: "appsSearch"
-            x: 40; y: 0; width: searchField.width - x - 16; height: parent.height
+            anchors.fill: parent; leftPadding: 40; rightPadding: 16
             font.family: panel.settings.font; font.pixelSize: panel.theme.typeScale.body.size
             color: panel.theme.colorFor("primary"); verticalAlignment: TextInput.AlignVCenter
-            maximumLength: 120; clip: true; activeFocusOnTab: false
-            onAccepted: { panel.keyboardHideRequested(); searchInput.focus = false }
+            maximumLength: 120; clip: true; activeFocusOnTab: false; selectByMouse: true
+            onAccepted: panel.finishSearch()
             TextHold {
                 id: searchHold
-                field: searchInput; host: panel; theme: panel.theme; typeface: panel.settings.font
-                onKeyboardRequested: panel.keyboardRequested()
+                field: searchInput; host: panel.menuHost; theme: panel.theme; typeface: panel.settings.font
+                onKeyboardRequested: {
+                    Qt.inputMethod.show()
+                    panel.keyboardRequested()
+                }
             }
         }
     }
@@ -80,11 +91,11 @@ Item {
                 clickable: true
                 holdEnabled: true
                 onHeld: {
-                    if (searchInput.activeFocus) { panel.keyboardHideRequested(); searchInput.focus = false }
+                    panel.finishSearch()
                     panel.menuRequested(entry.modelData.app_id, entry.x + entry.width/2, entry.y)
                 }
                 onActivated: {
-                    if (searchInput.activeFocus) { panel.keyboardHideRequested(); searchInput.focus = false }
+                    panel.finishSearch()
                     if (entry.modelData.app_id === "sklo-settings") panel.settingsRequested()
                     else if (panel.programTiles.some(t => t.app_id === entry.modelData.app_id))
                         panel.programRequested(entry.modelData.app_id)

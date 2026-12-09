@@ -32,13 +32,13 @@ Item {
         TextInput {
             id: search
             objectName: "notesSearch"
-            anchors.fill: parent; anchors.margins: 12
+            anchors.fill: parent; padding: 12
             color: notes.theme.colorFor("primary"); font.family: notes.typeface; font.pixelSize: 17
             clip: true; maximumLength: 256; selectByMouse: true; activeFocusOnTab: false
             onTextEdited: searchDelay.restart()
             TextHold { id: searchHold; field: search; host: notes; theme: notes.theme; typeface: notes.typeface; onKeyboardRequested: notes.keyboardRequested() }
             SettingText {
-                anchors.fill: parent; theme: notes.theme; typeface: notes.typeface
+                anchors.fill: parent; anchors.margins: 12; theme: notes.theme; typeface: notes.typeface
                 role: "muted"; text: "Пошук нотаток"; visible: !search.text && !search.activeFocus
             }
         }
@@ -182,7 +182,7 @@ Item {
             }
             SettingButton {
                 width: parent.width; theme: notes.theme; typeface: notes.typeface
-                label: "Скасувати"; filled: true; onClicked: notes.confirmation = ""
+                label: "Скасувати"; filled: true; onClicked: { notes.confirmation = ""; notes.targetNote = "" }
             }
             SettingButton {
                 width: parent.width; theme: notes.theme; typeface: notes.typeface

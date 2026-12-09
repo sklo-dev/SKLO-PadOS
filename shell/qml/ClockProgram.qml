@@ -142,6 +142,10 @@ Item {
                 target: clock.controller
                 function onAlarmSavingChanged() { if (clock.controller.alarmSaving) alarmsPage.menuRow = null }
                 function onAlarmFormSaved() { alarmsPage.reset() }
+                function onAlarmsChanged() {
+                    if (alarmsPage.editing && !clock.controller.alarms.some(row => row.id === alarmsPage.editing))
+                        alarmsPage.reset()
+                }
             }
             SettingText {
                 x: 0; y: 0; width: parent.width; height: 56

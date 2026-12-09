@@ -368,7 +368,7 @@ Item {
                 color: page.theme.colorFor("backdrop")
                 visible: page.naming
                 TextInput {
-                    id: nameField; objectName: "filesNameField"; anchors.fill: parent; anchors.margins: 12
+                    id: nameField; objectName: "filesNameField"; anchors.fill: parent; padding: 12
                     color: page.theme.colorFor("primary"); font.family: page.typeface; font.pixelSize: 20
                     clip: true; maximumLength: 255; selectByMouse: true; activeFocusOnTab: false
                     onAccepted: page.submitDialog()

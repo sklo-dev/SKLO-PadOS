@@ -22,16 +22,27 @@ Item {
     }
     TapHandler {
         id: tap
+        // Observe the press before the field processes it. The passive grab
+        // leaves native mouse selection and scrolling intact.
         parent: hold.field
         gesturePolicy: TapHandler.DragThreshold
         longPressThreshold: 0.5
         property bool held: false
-        onPressedChanged: if (pressed) held = false
+        property int selectionAnchor: 0
+        property int selectionCursor: 0
+        onPressedChanged: if (pressed) {
+            held = false
+            selectionCursor = hold.field.cursorPosition
+            selectionAnchor = selectionCursor === hold.field.selectionStart ?
+                hold.field.selectionEnd : hold.field.selectionStart
+        }
         onLongPressed: {
             held = true
             hold.field.forceActiveFocus()
             Qt.inputMethod.commit()
-            if (hold.field.selectionStart === hold.field.selectionEnd) {
+            if (selectionAnchor !== selectionCursor) {
+                hold.field.select(selectionAnchor, selectionCursor)
+            } else if (hold.field.selectionStart === hold.field.selectionEnd) {
                 hold.field.cursorPosition = hold.field.positionAt(point.position.x, point.position.y)
                 if (!hold.sensitive) hold.field.selectWord()
             }
@@ -41,7 +52,7 @@ Item {
         onTapped: function(eventPoint, button) {
             if (!held) {
                 hold.field.forceActiveFocus()
-                if (tap.tapCount === 1 && (button === Qt.NoButton || hold.field.selectionStart === hold.field.selectionEnd)) {
+                if (tap.tapCount === 1 && button === Qt.NoButton) {
                     hold.field.deselect()
                     hold.field.cursorPosition = hold.field.positionAt(eventPoint.position.x, eventPoint.position.y)
                 }
@@ -49,7 +60,7 @@ Item {
             }
         }
         onDoubleTapped: function(eventPoint, button) {
-            if (!hold.sensitive) {
+            if (!held && !hold.sensitive && button === Qt.NoButton) {
                 hold.field.cursorPosition = hold.field.positionAt(eventPoint.position.x, eventPoint.position.y)
                 hold.field.selectWord()
             }
@@ -77,8 +88,11 @@ Item {
             onDismissed: hold.dismiss()
             onChosen: function(action, conId) {
                 hold.field.forceActiveFocus()
-                if (action === "all") hold.field.selectAll()
-                else if (action === "copy") hold.field.copy()
+                if (action === "all") {
+                    hold.field.selectAll()
+                    return
+                }
+                if (action === "copy") hold.field.copy()
                 else if (action === "paste") hold.field.paste()
                 else if (action === "cut") hold.field.cut()
                 hold.dismiss()

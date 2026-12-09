@@ -308,7 +308,7 @@ FocusScope {
                     TextInput {
                         id: secret
                         objectName: "settingsSecret"
-                        anchors.fill: parent; anchors.margins: 12
+                        anchors.fill: parent; padding: 12
                         color: panel.theme.colorFor("primary")
                         font.family: panel.typeface; font.pixelSize: 17
                         echoMode: TextInput.Password

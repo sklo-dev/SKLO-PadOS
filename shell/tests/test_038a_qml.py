@@ -13,11 +13,12 @@ from pathlib import Path
 import tempfile
 import time
 from PySide6.QtCore import QPointF, QUrl, Qt
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QFontMetricsF, QGuiApplication
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
 from shiboken6 import delete
 from builtin_programs import TILES, Notes
+from converter import RateService
 from dock_model import decorated_dock, app_menus
 from files_model import PreviewProvider
 from main import load_config, external_settings, HERE
@@ -43,6 +44,8 @@ with tempfile.TemporaryDirectory() as temp:
     notes.save(second, "Second note")
     (home / "one.txt").write_text("one")
     (home / "two.txt").write_text("two")
+    for i in range(24):
+        (home / f"z{i:02}.txt").touch()
     config = external_settings(load_config(HERE / "config/shell.example.json"))
     config.update(files_in_dock=False, terminal_in_dock=False)
     path = home / ".config/sklo-shell/user.json"
@@ -50,7 +53,8 @@ with tempfile.TemporaryDirectory() as temp:
     view = QQuickView()
     provider = PreviewProvider()
     view.engine().addImageProvider("sklo-files", provider)
-    model = ProgramsModel(view, home=home, sound=False, files_provider=provider)
+    model = ProgramsModel(view, home=home, sound=False, files_provider=provider,
+                          rate_service=RateService(home, fetch=lambda source, day: b"[]"))
     live = {"clock":"12:34", "date":"Середа", "tone":"night",
             "battery":{"state":"battery","percent":84,"severity":"normal"},
             "wifi":{"state":"up","arcs":3}, "bluetooth":"on", "volume":10}
@@ -68,13 +72,17 @@ with tempfile.TemporaryDirectory() as temp:
         view.show()
         until(view.isExposed)
         root = view.rootObject()
-        launches, changes = [], []
+        launches, quits, changes, running = [], [], [], []
+        keyboard_requests = []
         root.launchRequested.connect(launches.append)
+        root.quitRequested.connect(quits.append)
+        root.showKeyboardRequested.connect(lambda: keyboard_requests.append("show"))
+        root.hideKeyboardRequested.connect(lambda _: keyboard_requests.append("hide"))
 
         def refresh():
             cfg = pins.effective()
-            root.setProperty("appMenus", app_menus(cfg, [], builtin_tiles=TILES))
-            root.setProperty("dockModel", decorated_dock(cfg, [], builtin_tiles=TILES, include_open=True))
+            root.setProperty("appMenus", app_menus(cfg, running, builtin_tiles=TILES))
+            root.setProperty("dockModel", decorated_dock(cfg, running, builtin_tiles=TILES, include_open=True))
 
         def pin(ident):
             changes.append((ident, pins.toggle(ident)))
@@ -102,11 +110,24 @@ with tempfile.TemporaryDirectory() as temp:
                              center(item, x, y))
             QTest.qWait(45)
 
-        def hold(item, menu, x=None, y=None):
+        touch = QTest.createTouchDevice()
+
+        def tap_touch(p):
+            QTest.touchEvent(view, touch).press(0, p, view).commit()
+            QTest.touchEvent(view, touch).release(0, p, view).commit()
+            QTest.qWait(45)
+
+        def hold(item, menu, x=None, y=None, *, touchscreen=False):
             p = center(item, x, y)
-            QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p)
+            if touchscreen:
+                QTest.touchEvent(view, touch).press(0, p, view).commit()
+            else:
+                QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p)
             until(lambda: named(menu))
-            QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p)
+            if touchscreen:
+                QTest.touchEvent(view, touch).release(0, p, view).commit()
+            else:
+                QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p)
             QTest.qWait(45)
             assert named(menu), menu
 
@@ -166,6 +187,62 @@ with tempfile.TemporaryDirectory() as temp:
         root.back()
         assert root.property("screenName") == "apps" and not named("dockContextMenu")
 
+        search = find("appsSearch")
+        search.setProperty("text", "First note")
+        word = center(search, search.property("leftPadding") + QFontMetricsF(search.property("font")).horizontalAdvance("Fi"))
+        keyboard_requests.clear()
+        tap_touch(word)
+        assert search.property("cursorPosition") == 2 and search.property("activeFocus")
+        assert keyboard_requests == ["show"], keyboard_requests
+        tap_touch(word)
+        assert search.property("selectedText") == "First"
+        hold(search, "textContextMenu", 15, touchscreen=True)
+        choose("all")
+        choose("cut")
+        assert search.property("text") == "" and QGuiApplication.clipboard().text() == "First note"
+
+        hold(search, "textContextMenu")
+        tap(find("statusGestureTarget"))
+        assert not named("textContextMenu") and not root.property("shadeOpen")
+        keyboard_requests.clear()
+        hold(tile("dockAppTile", external), "dockContextMenu")
+        assert keyboard_requests == ["hide"] and not search.property("activeFocus")
+        root.back()
+
+        running.append(external)
+        refresh()
+        QGuiApplication.clipboard().setText(config["apps"][0]["name"])
+        hold(search, "textContextMenu")
+        choose("paste")
+        assert len(named("appTile")) == 1
+        tap(tile("appTile", external))
+        assert launches == [external]
+        hold(tile("appTile", external), "dockContextMenu")
+        assert launches == [external]
+        choose("open")
+        assert launches == [external, external]
+        hold(tile("appTile", external), "dockContextMenu")
+        choose("close")
+        assert quits == [external]
+        search.setProperty("text", "")
+        hold(tile("appTile", "sklo-settings"), "dockContextMenu")
+        assert not row("pin").property("actionEnabled")
+        choose("open")
+        assert root.property("screenName") == "settings"
+        root.back()
+        until(lambda: root.property("screenName") == "apps")
+
+        root.setProperty("settings", dict(config, files_in_dock=True, terminal_in_dock=True))
+        for builtin_id, external_id, tile_name in (
+                ("sklo-files", "pcmanfm-qt", "dockAppTile"),
+                ("sklo-terminal", "qterminal", "appTile")):
+            data = variant(tile("dockAppTile", builtin_id).property("tileData"))
+            assert data["pinTarget"] == external_id
+            hold(tile(tile_name, builtin_id), "dockContextMenu")
+            choose("pin")
+            assert changes[-1] == (external_id, True)
+            assert external_id not in pins.pins and builtin_id not in pins.pins
+
         root.showProgram("sklo-notes")
         until(lambda: named("notesProgram") and len(model.noteRows) == 2 and not model.noteBusy)
         def note_row(ident):
@@ -183,16 +260,47 @@ with tempfile.TemporaryDirectory() as temp:
         assert model.selectedNote == first and model.noteText == "First note"
 
         editor = find("notesEditor")
+        metrics = QFontMetricsF(editor.property("font"))
+        word = center(editor, metrics.horizontalAdvance("Fi"), 12)
+        tap_touch(word)
+        assert editor.property("cursorPosition") == 2
+        tap_touch(word)
+        assert editor.property("selectedText") == "First"
+        start = center(editor, 1, 12)
+        end = center(editor, metrics.horizontalAdvance("First note") + 4, 12)
+        QTest.qWait(app.styleHints().mouseDoubleClickInterval())
+        tap(editor, metrics.horizontalAdvance("First note") + 4, 12)
+        assert not editor.property("selectedText") and editor.property("cursorPosition") == len("First note"), (
+            editor.property("selectedText"), editor.property("cursorPosition"))
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
+        QTest.mouseMove(view, center(editor, metrics.horizontalAdvance("First "), 12), 40)
+        QTest.mouseMove(view, end, 40)
+        QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, end)
+        assert editor.property("selectedText") == "First note", editor.property("selectedText")
+
         hold(editor, "textContextMenu", 15, 12)
         choose("all")
         assert editor.property("selectedText") == "First note"
-        hold(editor, "textContextMenu", 15, 12)
         choose("copy")
         assert QGuiApplication.clipboard().text() == "First note"
+        assert editor.property("selectedText") == "First note"
         QGuiApplication.clipboard().setText("Changed")
         hold(editor, "textContextMenu", 15, 12)
         choose("paste")
         until(lambda: model.noteText == "Changed")
+        click("Зберегти")
+        until(lambda: model.noteRows[0]["preview"] == "Changed")
+        hold(note_row(first), "noteContextMenu")
+        choose("trash")
+        click("Скасувати")
+        assert find("notesProgram").property("targetNote") == "" and model.selectedNote == first
+        hold(note_row(first), "noteContextMenu")
+        choose("trash")
+        click("Перемістити")
+        until(lambda: not model.selectedNote and not model.noteRows and not model.noteBusy)
+        assert not named("notesEditor") and model.noteText == ""
+        trashed, = (home / "Документи/Нотатки/.Trash").glob(first + "-*.txt")
+        assert trashed.read_text() == "Changed"
         close_program()
 
         root.showProgram("sklo-alarm")
@@ -200,12 +308,58 @@ with tempfile.TemporaryDirectory() as temp:
         assert model.alarmSave("", 7, 0, [0,1,2,3,4,5,6])
         until(lambda: len(model.alarms) == 1 and named("alarmRow") and not model.alarmSaving)
         ident = model.alarms[0]["id"]
-        hold(find("alarmRow"), "alarmContextMenu", 40, 35)
+        assert model.alarmSave("", 8, 0, [0,1,2,3,4,5,6])
+        until(lambda: len(named("alarmRow")) == 2 and not model.alarmSaving)
+        first_alarm = next(i for i in named("alarmRow") if variant(i.property("modelData"))["id"] == ident)
+        second_alarm = next(i for i in named("alarmRow") if i is not first_alarm)
+        hold(first_alarm, "alarmContextMenu", 40, 35)
         choose("edit")
-        assert find("alarmPage").property("editing") == ident
+        alarm_page = find("alarmPage")
+        assert alarm_page.property("editing") == ident, (alarm_page.property("editing"), ident, model.alarms)
+        alarm_page.setProperty("days", [2, 4])
+        hold(second_alarm, "alarmContextMenu", 40, 35)
+        choose("trash")
+        until(lambda: len(model.alarms) == 1 and not model.alarmSaving)
+        assert alarm_page.property("editing") == ident and variant(alarm_page.property("days")) == [2, 4]
         hold(find("alarmRow"), "alarmContextMenu", 40, 35)
         choose("trash")
         until(lambda: not model.alarms and not model.alarmSaving)
+        assert not alarm_page.property("editing")
+        close_program()
+
+        root.showProgram("sklo-calculator")
+        until(lambda: named("calculatorProgram"))
+        click("Конвертер")
+        amount = find("converterAmount")
+        model.converter.setAmount("12")
+        hold(amount, "textContextMenu")
+        choose("all")
+        QGuiApplication.clipboard().setText("34")
+        choose("paste")
+        assert model.converter.amount == "34"
+        hold(amount, "textContextMenu")
+        choose("all")
+        choose("cut")
+        assert model.converter.amount == "" and QGuiApplication.clipboard().text() == "34"
+        model.converter.setAmount("56")
+        assert amount.property("text") == "56"
+
+        model.converter.setCategory("Валюти")
+        tap(find("converterSource"))
+        currency = find("converterCurrencySearch")
+        converter = find("converterProgram")
+        QGuiApplication.clipboard().setText("USD")
+        hold(currency, "textContextMenu")
+        choose("paste")
+        assert converter.property("query") == "USD"
+        hold(currency, "textContextMenu")
+        choose("all")
+        choose("cut")
+        assert converter.property("query") == "" and QGuiApplication.clipboard().text() == "USD"
+        converter.setProperty("query", "EUR")
+        assert currency.property("text") == "EUR"
+        root.back()
+        root.back()
         close_program()
 
         root.showProgram("sklo-files")
@@ -222,6 +376,36 @@ with tempfile.TemporaryDirectory() as temp:
         QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p)
         assert set(model.files.selected) == {"one.txt", "two.txt"}
         assert not named("fileContextMenu")
+
+        file_list = find("filesList")
+        start = center(file_row("z03.txt"))
+        end = center(file_list, file_list.width()/2, 30)
+        origin = file_list.property("contentY")
+        QTest.touchEvent(view, touch).press(0, start, view).commit()
+        for step in range(1, 5):
+            QTest.qWait(30)
+            point = start + (end - start) * (step / 4)
+            QTest.touchEvent(view, touch).move(0, point, view).commit()
+        QTest.qWait(550)
+        QTest.touchEvent(view, touch).release(0, end, view).commit()
+        assert file_list.property("contentY") > origin and not named("fileContextMenu"), (
+            origin, file_list.property("contentY"), named("fileContextMenu"))
+        until(lambda: not file_list.property("moving"))
+        file_list.setProperty("contentY", origin)
+
+        model.files.clearSelection()
+        until(lambda: any(variant(row.property("modelData"))["name"] == "one.txt" for row in named("fileRow")))
+        hold(file_row("one.txt"), "fileContextMenu")
+        choose("rename")
+        filename = find("filesNameField")
+        hold(filename, "textContextMenu")
+        choose("all")
+        choose("cut")
+        assert filename.property("text") == "" and QGuiApplication.clipboard().text() == "one.txt"
+        hold(filename, "textContextMenu")
+        choose("paste")
+        assert filename.property("text") == "one.txt"
+        click("Скасувати")
         assert not warnings, warnings
     finally:
         model.stop()
