@@ -285,6 +285,28 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         assert controller.dialog["kind"]=="password"
         assert not [c for c in calls if c[0]=="wifi"]
         secret.setProperty("text","synthetic-secret")
+        # The padding of the 48 pt card is part of the touch target.
+        assert secret.height()==48 and secret.property("topPadding")==12
+        padding=secret.mapToScene(QPointF(secret.width()/2,6)).toPoint()
+        secret.setFocus(False)
+        QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,padding)
+        assert secret.hasActiveFocus()
+        QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,padding)
+        wait(lambda:named("textContextMenu"))
+        QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,padding)
+        def text_action(action):
+            return next(row for row in named("dockMenuRow") if row.property("actionKey")==action)
+        select_all=text_action("all").mapToScene(QPointF(30,24)).toPoint()
+        QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,select_all)
+        QTest.qWait(45)
+        assert secret.property("selectionEnd")-secret.property("selectionStart")==len("synthetic-secret"), (secret.property("selectionStart"), secret.property("selectionEnd"), named("textContextMenu"))
+        assert not text_action("copy").property("actionEnabled")
+        assert not text_action("cut").property("actionEnabled")
+        QGuiApplication.clipboard().setText("synthetic-paste")
+        wait(lambda:text_action("paste").property("actionEnabled"))
+        paste=text_action("paste").mapToScene(QPointF(30,24)).toPoint()
+        QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,paste)
+        assert secret.property("text")=="synthetic-paste"
         tap("settingsCancel")
         assert secret.property("text")==""
         assert not [c for c in calls if c[0]=="wifi"]

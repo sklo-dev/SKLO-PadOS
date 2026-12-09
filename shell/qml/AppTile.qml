@@ -30,6 +30,7 @@ Item {
     property bool didHold: false
     activeFocusOnTab: clickable
     TapHandler {
+        id: touch
         enabled: tile.clickable
         gesturePolicy: TapHandler.DragThreshold
         longPressThreshold: 0.5
@@ -88,5 +89,11 @@ Item {
         fillMode: Image.PreserveAspectFit
         cache: true; smooth: true; asynchronous: tile.asyncAssets
         visible: status === Image.Ready
+    }
+    Rectangle {
+        anchors.fill: parent
+        radius: tile.corner
+        color: "#30FFFFFF"
+        visible: tile.holdEnabled && touch.pressed
     }
 }

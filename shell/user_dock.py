@@ -19,11 +19,14 @@ def unique_pairs(pairs):
 
 
 class UserDock:
-    def __init__(self, config, path=None, log=lambda msg: print(msg, file=sys.stderr)):
+    def __init__(self, config, path=None, log=lambda msg: print(msg, file=sys.stderr), *, builtin_tiles=()):
         self.config = deepcopy(config)
         self.path = Path(path) if path is not None else Path.home()/".config/sklo-shell/user.json"
         self.log = log
         self.by_id = {a["app_id"]: a for a in config["apps"]}
+        # Built-ins are trusted catalog entries, never executable commands.
+        self.by_id.update({a["app_id"]: deepcopy(a) for a in builtin_tiles
+                           if a["app_id"] not in self.by_id})
         self.defaults = [a["app_id"] for a in config["dock"]["apps"] if a["app_id"] in self.by_id]
         self.styles = {a["app_id"]: a for a in config["dock"]["apps"]}
         self.pins = self.load()

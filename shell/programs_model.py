@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Qt bridge; QML pages are disposable, only bounded session data survives."""
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 import math
 import os
@@ -9,6 +10,7 @@ import sys
 import time
 import uuid
 from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer, QProcess, QSocketNotifier, Qt
+from PySide6.QtGui import QGuiApplication
 from builtin_programs import (Notes, Calculator, Stopwatch, Countdown, AlarmStore,
                               AlarmScheduler, LocalZone, ProgramError, MAX_ALARMS,
                               BUILTIN_IDS, CLOCK_IDS)
@@ -248,6 +250,18 @@ class ProgramsModel(QObject):
         if self._selected:
             self._request_note("trash", self._selected)
 
+    @Slot(str)
+    def trashNoteById(self, ident):
+        if ident == self._selected or any(row["id"] == ident for row in self._notes):
+            self._request_note("trash", ident)
+
+    @Slot(str)
+    def copyNote(self, ident):
+        if ident == self._selected and self._app == "sklo-notes" and not self.noteBusy:
+            QGuiApplication.clipboard().setText(self._text)
+        elif any(row["id"] == ident for row in self._notes):
+            self._request_note("copy", ident)
+
     @Slot()
     def clearTrash(self):
         self._request_note("clear")
@@ -256,7 +270,7 @@ class ProgramsModel(QObject):
         if self._app != "sklo-notes" or self.noteBusy or self.stopped:
             return
         self._note_request = action, args
-        if action == "trash":
+        if action == "trash" and args[0] == self._selected:
             self._autosave.stop()
             self._save_requested = False
         if action == "new":
@@ -266,8 +280,9 @@ class ProgramsModel(QObject):
         self._schedule_notes()
 
     def _submit_note(self, action, job, *args):
-        self._note_job = action, args
-        self._notes_worker.submit(job, *args).add_done_callback(self._note_done.emit)
+        future = self._notes_worker.submit(job, *args)
+        self._note_job = action, args, future
+        future.add_done_callback(self._note_done.emit)
 
     def _schedule_notes(self):
         if self.stopped or self._note_job is not None:
@@ -275,15 +290,19 @@ class ProgramsModel(QObject):
         action, args = self._note_request or ("", ())
         # A foreground request freezes the editor. Autosave can run while
         # the user keeps typing, so it only commits the captured snapshot.
-        save_before_action = action in ("select", "new") or (self._closing and not action)
+        save_before_action = (action in ("select", "new") or
+                              (action == "trash" and args[0] != self._selected) or
+                              (self._closing and not action))
         if self._dirty and (save_before_action or (self._save_requested and not action)):
             self._autosave.stop()
             self._save_requested = False
             self._submit_note("save", self.notes.save, self._selected, self._text)
         elif action in ("trash", "clear"):
-            self._submit_note(action, self._change_trash, action, *args)
+            job = self.notes.trash if action == "trash" else self.notes.clear_trash
+            operation = "перемістити нотатку до кошика" if action == "trash" else "очистити кошик"
+            self._submit_note(action, partial(self._change_trash, job, operation), *args)
         elif action:
-            job = self.notes.load if action == "select" else self.notes.create
+            job = self.notes.load if action in ("select", "copy") else self.notes.create
             self._submit_note(action, job, *args)
         elif self._closing:
             self._closing = False
@@ -292,14 +311,12 @@ class ProgramsModel(QObject):
             self._list_requested = False
             self._submit_note("list", self.notes.listing, self._query)
 
-    def _change_trash(self, action, *args):
+    def _change_trash(self, job, operation, *args):
         # Also report failures when the panel or shell closes during the job.
-        job = self.notes.trash if action == "trash" else self.notes.clear_trash
         try:
             warning = job(*args)
         except (OSError, ValueError) as error:
             detail = str(error) if isinstance(error, ProgramError) else type(error).__name__
-            operation = "перемістити нотатку до кошика" if action == "trash" else "очистити кошик"
             print(f"Нотатки: не вдалося {operation} ({detail})", file=sys.stderr)
             raise
         if warning:
@@ -310,7 +327,7 @@ class ProgramsModel(QObject):
     def _complete_note(self, future):
         if self.stopped:
             return
-        action, args = self._note_job
+        action, args, _ = self._note_job
         self._note_job = None
         if action == "list" and (self._app != "sklo-notes" or self._closing or self._list_requested):
             self._schedule_notes()
@@ -328,7 +345,7 @@ class ProgramsModel(QObject):
             else:
                 if action == "save" and args[1] == self._text:
                     self._save_requested = False
-                    if self._note_request and self._note_request[0] in ("select", "new"):
+                    if self._note_request and self._note_request[0] in ("select", "new", "trash"):
                         self._note_request = None
                     if self._closing and self._note_request is None:
                         self._closing = False
@@ -341,7 +358,10 @@ class ProgramsModel(QObject):
                 self._error = result if action == "trash" else ""
             if action == "save":
                 self._saved_text = args[1]
-            elif action in ("new", "select", "trash"):
+            elif action == "copy":
+                if self._app == "sklo-notes":
+                    QGuiApplication.clipboard().setText(result)
+            elif action in ("new", "select") or (action == "trash" and args[0] == self._selected):
                 if action == "select":
                     ident, text = args[0], result
                 else:
@@ -617,7 +637,7 @@ class ProgramsModel(QObject):
     @Slot(str)
     def alarmDelete(self, ident):
         if self.scheduler:
-            self.save_alarms([r for r in self.scheduler.rows if r["id"] != ident], reset_form=True)
+            self.save_alarms([r for r in self.scheduler.rows if r["id"] != ident])
 
     @Property(str, notify=changed)
     def timerAlert(self):
@@ -661,6 +681,12 @@ class ProgramsModel(QObject):
         if self._app in CLOCK_IDS:
             self.clockChanged.emit()
 
+    def _save_after_failed_trash(self, trash, ident, text):
+        try:
+            trash.result()
+        except (OSError, ValueError):
+            self.notes.save(ident, text)
+
     @Slot()
     def stop(self):
         if self.stopped:
@@ -676,9 +702,12 @@ class ProgramsModel(QObject):
         self._autosave.stop()
         self._close_timer_fd()
         save = None
-        if (self._selected and (self._dirty or (self._note_job and self._note_job[0] == "save"))
-                and not (self._note_job and self._note_job[0] == "trash")):
-            save = self._notes_worker.submit(self.notes.save, self._selected, self._text)
+        action, args, future = self._note_job or ("", (), None)
+        if self._selected and (self._dirty or action == "save"):
+            if action == "trash" and args[0] == self._selected:
+                save = self._notes_worker.submit(self._save_after_failed_trash, future, self._selected, self._text)
+            else:
+                save = self._notes_worker.submit(self.notes.save, self._selected, self._text)
         self._notes_worker.shutdown(wait=True)
         if save is not None:
             try:

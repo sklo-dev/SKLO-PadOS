@@ -97,6 +97,8 @@ class Object:
 def load_model():
     pyside = ModuleType("PySide6")
     core = ModuleType("PySide6.QtCore")
+    gui = ModuleType("PySide6.QtGui")
+    gui.QGuiApplication = Object
     core.QObject, core.Signal, core.QTimer, core.QProcess = Object, Signal, Timer, Process
     core.QSocketNotifier = Object
     core.Qt = SimpleNamespace(ConnectionType=SimpleNamespace(QueuedConnection="queued"))
@@ -104,7 +106,7 @@ def load_model():
     core.Slot = lambda *a, **k: lambda f:f
     spec = importlib.util.spec_from_file_location("fakeqt_programs_model", Path(__file__).resolve().parents[1]/"programs_model.py")
     module = importlib.util.module_from_spec(spec)
-    with patch.dict(sys.modules, {"PySide6":pyside, "PySide6.QtCore":core}):
+    with patch.dict(sys.modules, {"PySide6":pyside, "PySide6.QtCore":core, "PySide6.QtGui":gui}):
         sys.modules.pop("converter_model", None)
         spec.loader.exec_module(module)
     return module.ProgramsModel
@@ -305,6 +307,15 @@ class ModelTests(unittest.TestCase):
         trashed, = (m.notes.home / "Документи/Нотатки/.Trash").glob(ident + "-*.txt")
         self.assertEqual(trashed.read_text(), "")
         self.assertEqual(m.notes.list(), [])
+
+    def test_stop_saves_draft_when_trash_fails(self):
+        m = self.model
+        ident = self.create_note()
+        m.editNote("Чернетка")
+        with redirect_stderr(StringIO()), patch.object(m.notes, "trash", side_effect=OSError("injected")):
+            m.trashNoteById(ident)
+            m.stop()
+        self.assertEqual(m.notes.load(ident), "Чернетка")
 
     def test_cancel_close_during_active_save_leaves_draft_editable(self):
         m = self.model

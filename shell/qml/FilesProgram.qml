@@ -13,6 +13,8 @@ Item {
     property bool gridMode: false
     property string dialog: ""
     property bool choosing: false
+    property string menuName: ""
+    property point menuPoint: Qt.point(0, 0)
     readonly property bool naming: dialog === "mkdir" || dialog === "rename"
     readonly property bool ready: !!controller && !controller.busy
     readonly property int count: controller ? controller.selected.length : 0
@@ -20,7 +22,10 @@ Item {
     readonly property var crumbs: controller ? controller.crumbs : []
     readonly property string folderName: crumbs.length ? crumbs[crumbs.length - 1].name : "Домівка"
     readonly property bool viewingDocument: !!controller && controller.preview !== ""
+    onCountChanged: if (count !== 1) menuName = ""
+    onReadyChanged: if (!ready) menuName = ""
     function closeDialog() {
+        nameHold.dismiss()
         keyboardHideRequested()
         dialog = ""
     }
@@ -39,6 +44,8 @@ Item {
         controller.clearSelection()
     }
     function back() {
+        if (nameHold.opened) { nameHold.dismiss(); return true }
+        if (menuName !== "") { menuName = ""; return true }
         if (dialog !== "") { closeDialog(); return true }
         if (controller && controller.back()) return true
         if (choosing) { choosing = false; return true }
@@ -48,9 +55,14 @@ Item {
         if (choosing || hasSelection) controller.select(name)
         else controller.open(name)
     }
-    function hold(name) {
+    function hold(name, point) {
+        const single = !hasSelection || (count === 1 && controller.selected.includes(name))
         choosing = true
         if (!controller.selected.includes(name)) controller.select(name)
+        if (single && count === 1 && controller.selected[0] === name) {
+            menuPoint = point || Qt.point(width/2, height/2)
+            menuName = name
+        }
     }
     function artwork(kind) {
         if (kind === "folder") return "tile-folder.svg"
@@ -236,7 +248,7 @@ Item {
                 enabled: page.ready; gesturePolicy: TapHandler.DragThreshold; longPressThreshold: 0.5
                 property bool held: false
                 onPressedChanged: if (pressed) held = false
-                onLongPressed: { held = true; page.hold(entry.modelData.name) }
+                onLongPressed: { held = true; page.hold(entry.modelData.name, entry.mapToItem(page, entry.width/2, entry.height/2)) }
                 onTapped: if (!held) page.action(entry.modelData.name)
             }
             Accessible.role: Accessible.Button; Accessible.name: modelData.name
@@ -310,6 +322,35 @@ Item {
             }
         }
     }
+    Loader {
+        anchors.fill: parent; z: 2
+        active: page.menuName !== "" && page.ready && page.count === 1 && page.controller.selected[0] === page.menuName
+        sourceComponent: DockContextMenu {
+            objectName: "fileContextMenu"
+            theme: page.theme; typeface: page.typeface
+            title: page.menuName
+            anchorX: page.menuPoint.x
+            bottomLimit: Math.min(height - 8, Math.max(410, page.menuPoint.y + 360))
+            rows: [
+                {action:"open",label:"Відкрити",enabled:true,conId:""},
+                {action:"copy",label:"Копіювати",enabled:true,conId:""},
+                {action:"move",label:"Перемістити",enabled:page.controller.writable,conId:""},
+                {action:"rename",label:"Перейменувати",enabled:page.controller.writable,conId:""},
+                {action:"share",label:"Поділитися шляхом",enabled:true,conId:""},
+                {action:"trash",label:"До кошика",enabled:page.controller.writable,conId:""}
+            ]
+            onDismissed: page.menuName = ""
+            onChosen: function(action, conId) {
+                const name = page.menuName
+                page.menuName = ""
+                if (!page.ready || page.count !== 1 || page.controller.selected[0] !== name) return
+                if (action === "open") { page.endSelection(); page.controller.open(name) }
+                else if (action === "copy" || action === "move") { page.controller.stage(action === "move"); page.choosing = false }
+                else if (action === "rename" || action === "trash") page.beginDialog(action)
+                else if (action === "share") page.controller.share()
+            }
+        }
+    }
     Rectangle {
         anchors.fill: parent; z: 3; color: "#77000000"; visible: page.dialog !== ""
         TapHandler { onTapped: {} }
@@ -327,11 +368,11 @@ Item {
                 color: page.theme.colorFor("backdrop")
                 visible: page.naming
                 TextInput {
-                    id: nameField; objectName: "filesNameField"; anchors.fill: parent; anchors.margins: 12
+                    id: nameField; objectName: "filesNameField"; anchors.fill: parent; padding: 12
                     color: page.theme.colorFor("primary"); font.family: page.typeface; font.pixelSize: 20
                     clip: true; maximumLength: 255; selectByMouse: true; activeFocusOnTab: false
                     onAccepted: page.submitDialog()
-                    TapHandler { onTapped: { nameField.forceActiveFocus(); page.keyboardRequested() } }
+                    TextHold { id: nameHold; field: nameField; host: page; theme: page.theme; typeface: page.typeface; onKeyboardRequested: page.keyboardRequested() }
                 }
             }
             SettingText {

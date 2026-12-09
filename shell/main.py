@@ -19,7 +19,7 @@ os.environ["QML_DISABLE_DISK_CACHE"] = "1"
 
 from sources import Sources, Tone, clock_data
 from launcher import Launcher, app_workspace, installed_settings
-from dock_model import RunningOrder, dock_entries, decorated_dock
+from dock_model import RunningOrder, dock_entries, decorated_dock, app_menus
 from user_dock import UserDock
 from builtin_programs import BUILTIN_IDS, RETIRED_IDS, TILES
 
@@ -298,7 +298,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     # programs on the development machine.
     config = external_settings(config)
     can_launch = screenshot is None and fake_root is None
-    user_dock = UserDock(installed_settings(config)) if can_launch else None
+    user_dock = UserDock(installed_settings(config), builtin_tiles=TILES) if can_launch else None
     if can_launch:
         config = user_dock.effective()
     if os.environ.get("QT_WAYLAND_SHELL_INTEGRATION") == "layer-shell":
@@ -353,7 +353,9 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                                "iconSources": icon_sources(user_dock.config if user_dock is not None else config),
                                "notificationModel": notifications,
                                "settingsModel": settings_model, "settingsPage": settings_page,
-                               "dockModel": decorated_dock(config, [], pin_count=len(config["dock"]["apps"]) if user_dock else None), "asyncAssets": screenshot is None})
+                               "appMenus": app_menus(config, [], builtin_tiles=TILES),
+                               "dockModel": decorated_dock(config, [], builtin_tiles=TILES, include_open=True),
+                               "asyncAssets": screenshot is None})
     warnings = []
 
     def on_warnings(errors):
@@ -431,7 +433,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             launcher = Launcher(layered=layers is not None, suppress_osk=True,
                                 chrome_popups=config["chrome_popups"])
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sklo-launch")
-            programs = {entry["app_id"]: entry for entry in config["apps"] + config["dock"]["apps"]}
+            programs = {entry["app_id"]: entry for entry in config["apps"] + config["dock"]["apps"]
+                        if entry["app_id"] not in BUILTIN_IDS}
             def notify_request(app_id, kind):
                 root.setProperty("requesting", app_id if kind in ("open", "close") else "")
                 root.setProperty("requestKind", kind)
@@ -448,10 +451,16 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             previous_ids = []
             previous_snapshot = {}
             previous_model = None
+            previous_menus = None
 
             def refresh_dock():
-                nonlocal previous_model
-                model = decorated_dock(config, previous_ids, previous_snapshot, len(config["dock"]["apps"]))
+                nonlocal previous_model, previous_menus
+                menus = app_menus(config, previous_ids, previous_snapshot, builtin_tiles=TILES)
+                if menus != previous_menus:
+                    root.setProperty("appMenus", menus)
+                    previous_menus = menus
+                model = decorated_dock(config, previous_ids, previous_snapshot,
+                                       builtin_tiles=TILES, include_open=True)
                 if model != previous_model:
                     root.setProperty("dockModel", model)
                     previous_model = model
@@ -519,11 +528,11 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             def show_keyboard_if_home():
                 if keyboard_allowed() and launcher.confirmed_home() and keyboard_allowed():
                     launcher.keyboard(True)
-            def show_program_keyboard():
-                if (not observer.stopped and root.property("screenName") == "program" and
+            def show_shell_keyboard():
+                if (not observer.stopped and root.property("screenName") in ("program", "apps") and
                         not root.property("oskBlocked") and root.property("homeWorkspace")):
                     executor.submit(show_keyboard_if_home)
-            root.showKeyboardRequested.connect(show_program_keyboard)
+            root.showKeyboardRequested.connect(show_shell_keyboard)
             observer.home_arrived.connect(root.homeArrived, Qt.ConnectionType.QueuedConnection)
             observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace", name == "дім"))
             if layers is not None:

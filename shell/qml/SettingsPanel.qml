@@ -33,6 +33,7 @@ FocusScope {
         panel.forceActiveFocus()
     }
     function back() {
+        if (secretHold.opened) { secretHold.dismiss(); return }
         if (modal) { answer(false); return }
         if (page==="root") closeRequested()
         else navigate(page==="advanced" ? "shutdown" : page==="battery" || page==="shutdown" ? "power" : "root")
@@ -307,7 +308,7 @@ FocusScope {
                     TextInput {
                         id: secret
                         objectName: "settingsSecret"
-                        anchors.fill: parent; anchors.margins: 12
+                        anchors.fill: parent; padding: 12
                         color: panel.theme.colorFor("primary")
                         font.family: panel.typeface; font.pixelSize: 17
                         echoMode: TextInput.Password
@@ -316,7 +317,7 @@ FocusScope {
                         selectByMouse: true
                         onAccepted: if (secret.text.length > 0) panel.answer(true)
                     }
-                    TapHandler { onTapped: { secret.forceActiveFocus(); Qt.inputMethod.show() } }
+                    TextHold { id: secretHold; field: secret; host: panel; theme: panel.theme; typeface: panel.typeface; sensitive: true; onKeyboardRequested: Qt.inputMethod.show() }
                 }
                 Row {
                     width: parent.width; spacing: 16
@@ -340,6 +341,7 @@ FocusScope {
         }
     }
     onDialogChanged: {
+        secretHold.dismiss()
         secret.text=""
         panel.restoreFocus()
     }

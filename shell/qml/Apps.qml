@@ -9,6 +9,7 @@ Item {
     property var iconSources: ({})
     property var programTiles: []
     required property var theme
+    required property Item menuHost
     required property real renderScale
     property bool opened: false
     property bool animate: false
@@ -16,6 +17,19 @@ Item {
     signal launchRequested(string appId)
     signal settingsRequested()
     signal programRequested(string appId)
+    signal menuRequested(string appId, real x, real y)
+    signal keyboardRequested()
+    signal keyboardHideRequested()
+    readonly property bool textMenuOpen: searchHold.opened
+    function dismissTextMenu() { searchHold.dismiss() }
+    function clearSearchFocus() { dismissTextMenu(); searchInput.focus = false }
+    function finishSearch() {
+        if (searchInput.activeFocus) {
+            keyboardHideRequested()
+            clearSearchFocus()
+        }
+    }
+    onOpenedChanged: if (!opened) { clearSearchFocus(); searchInput.text = "" }
     // Legacy fixture/config entry is replaced, not executed. The built-in
     // tile exists even when no external commands are installed.
     readonly property var appTiles: settings.apps.filter(a =>
@@ -24,6 +38,7 @@ Item {
         !panel.programTiles.some(tile => tile.app_id === a.app_id)).concat([
             {name: "Налаштування", color: "#56636D", icon: "gear", app_id: "sklo-settings"}
         ]).concat(panel.programTiles)
+    readonly property var filteredTiles: appTiles.filter(a => a.name.toLowerCase().includes(searchInput.text.toLowerCase()))
     readonly property real cellWidth: (width-2*theme.screenMargin)/5
     Rectangle {
         id: searchField
@@ -38,10 +53,27 @@ Item {
         }
         radius: 18; color: panel.theme.searchFill; border.width: 1; border.color: panel.theme.searchLine
         SvgArt { x: 12; y: 9; width: 18; height: 18; artwork: "search-glyph"; renderScale: panel.renderScale; theme: panel.theme }
-        SvgLabel { anchorX: 40; baselineY: 24; maxWidth: searchField.width - anchorX - 16; metric: panel.theme.typeScale.body; centered: false; color: panel.theme.colorFor("search"); typeface: panel.settings.font; text: panel.settings.search }
+        SvgLabel { anchorX: 40; baselineY: 24; maxWidth: searchField.width - anchorX - 16; metric: panel.theme.typeScale.body; centered: false; color: panel.theme.colorFor("search"); typeface: panel.settings.font; text: panel.settings.search; visible: !searchInput.text && !searchInput.activeFocus }
+        TextInput {
+            id: searchInput
+            objectName: "appsSearch"
+            anchors.fill: parent; leftPadding: 40; rightPadding: 16
+            font.family: panel.settings.font; font.pixelSize: panel.theme.typeScale.body.size
+            color: panel.theme.colorFor("primary"); verticalAlignment: TextInput.AlignVCenter
+            maximumLength: 120; clip: true; activeFocusOnTab: false; selectByMouse: true
+            onAccepted: panel.finishSearch()
+            TextHold {
+                id: searchHold
+                field: searchInput; host: panel.menuHost; theme: panel.theme; typeface: panel.settings.font
+                onKeyboardRequested: {
+                    Qt.inputMethod.show()
+                    panel.keyboardRequested()
+                }
+            }
+        }
     }
     Repeater {
-        model: panel.appTiles
+        model: panel.filteredTiles
         Item {
             id: entry
             required property int index
@@ -57,7 +89,13 @@ Item {
                 externalSource: panel.iconSources["app:" + entry.modelData.app_id] || ""
                 asyncAssets: panel.theme.asyncAssets
                 clickable: true
+                holdEnabled: true
+                onHeld: {
+                    panel.finishSearch()
+                    panel.menuRequested(entry.modelData.app_id, entry.x + entry.width/2, entry.y)
+                }
                 onActivated: {
+                    panel.finishSearch()
                     if (entry.modelData.app_id === "sklo-settings") panel.settingsRequested()
                     else if (panel.programTiles.some(t => t.app_id === entry.modelData.app_id))
                         panel.programRequested(entry.modelData.app_id)
