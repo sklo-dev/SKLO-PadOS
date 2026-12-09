@@ -36,13 +36,16 @@ def mixer_command(level):
 STORE_COMMAND = ("/usr/sbin/alsactl", "store", VOL_CARD)
 
 
-def execute(argv, *, timeout=5):
+def execute(argv, *, timeout=5, extra_env=None):
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+    if extra_env is not None:
+        env.update(extra_env)
     # Give asound.state its usual 0644 even when the caller uses UMask=0077.
     # Setting the child's umask leaves the caller and its other commands alone.
     subprocess.run(argv, check=True, timeout=timeout, stdin=subprocess.DEVNULL,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    umask=0o022 if argv == STORE_COMMAND else -1,
-                   env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+                   env=env)
 
 
 class Volume:

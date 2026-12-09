@@ -75,6 +75,7 @@ if [ "${1:-}" = --wait ]; then
     exit 0
 fi
 
+# The unit's conflicts select hardware shutdown. DRM waiting is best effort.
 [ -e "$driver/$D" ] || exit 0
 if history=$(timeout -k 1s "${WAIT_S}s" /bin/sh "$0" --wait 2>/dev/null); then
     :

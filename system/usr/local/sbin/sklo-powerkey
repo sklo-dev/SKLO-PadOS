@@ -27,11 +27,9 @@ KDGETMODE, KD_TEXT, KD_GRAPHICS = 0x4B3B, 0, 1
 VT_WAIT_S = 2
 REQUEST_DIR = '/run/sklo-powerkey'
 
-ITEMS = [('cancel', 'Скасувати'), ('poweroff', 'Вимкнути'), ('reboot', 'Перезавантажити'),
-         ('more', 'Перезавантаження: інші варіанти  >'), ('airplane', 'Авіарежим (Wi-Fi/Bluetooth)')]
-# Інші варіанти перезавантаження (як ховати цей пункт — вирішимо пізніше).
-MORE_ITEMS = [('back', '<  Назад'), ('reboot', 'Звичайне перезавантаження'),
-              ('reboot_grub', 'У меню завантаження GRUB (потрібна USB-клавіатура)')]
+ITEMS = [('cancel', 'Скасувати'), ('poweroff', 'Вимкнути'), ('reboot', 'Перезапустити'),
+         ('airplane', 'Авіарежим (Wi-Fi/Bluetooth)')]
+# Planned full reboot, alternate kernel and UEFI are only in graphical Settings.
 # Режим зарядки (служба sklo-charge): меню з'являється саме при підключенні зарядки,
 # а також із головного меню. За 20 с без вибору лишається поточний режим.
 CHARGE_RUN = '/run/sklo-charge'
@@ -296,7 +294,14 @@ class Screen:
         self.on, self.saved, self.inputs = True, None, inputs
         self.led_present, self.led_missing_logged = False, False
         self.next_led_check = float('-inf')
-        self.update_led()
+        # A userspace reboot leaves the kernel's backlight settings in place.
+        brightness = rd(BL + '/brightness')
+        if rd(BL + '/bl_power') == '4' or brightness == '0':
+            if brightness not in ('', '0'):
+                self.saved = brightness
+            self.wake()
+        else:
+            self.update_led()
 
     def update_led(self):
         now = time.monotonic()
@@ -592,7 +597,6 @@ class Menu:
         if rd(CHG_ONLINE, '0') == '1':
             lines.append(f'   Режим зарядки: {CHARGE_NAMES.get(rd(CHARGE_RUN + "/mode", "default"), "За замовчуванням")}\n')
         lines.append('\n')
-        if self.items is MORE_ITEMS: lines.append('   Перезавантаження: інші варіанти\n\n')
         if self.items is CHARGE_ITEMS: lines.append('   Зарядку підключено. Режим зарядки:\n\n')
         if self.items is PERM_ITEMS:
             lines.append('   Планшет уже довго на зарядці.\n   Увімкнути режим «Постійно на зарядці»?\n\n')
@@ -676,8 +680,6 @@ class Menu:
             return
         act = self.items[self.sel][0]; log(f'menu action {act}')
         if act == 'airplane': airplane_toggle(); self.t0 = time.monotonic(); self.draw(); return
-        if act == 'more': self.items, self.sel, self.t0 = MORE_ITEMS, 0, time.monotonic(); self.draw(); return
-        if act == 'back': self.items, self.sel, self.t0 = ITEMS, 0, time.monotonic(); self.draw(); return
         if act == 'charge':
             self.items, self.sel, self.t0 = CHARGE_ITEMS, 0, time.monotonic(); self.draw(); return
         if act.startswith('perm_'):
@@ -687,12 +689,24 @@ class Menu:
             wr(CHARGE_RUN + '/mode', act[4:]); log(f'charge mode -> {act[4:]}')
             self.close(); return
         self.close()
-        if act == 'poweroff': subprocess.run(['systemctl', 'poweroff'])
-        elif act == 'reboot': subprocess.run(['systemctl', 'reboot'])
-        elif act == 'reboot_grub':
-            # одноразово показати меню GRUB (див. /etc/grub.d/01_sklo)
-            subprocess.run(['grub-editenv', '/boot/grub/grubenv', 'set', 'sklo_menu=1'])
-            subprocess.run(['systemctl', 'reboot'])
+        if act in ('poweroff', 'reboot'):
+            command = ['/usr/bin/systemctl', 'soft-reboot' if act == 'reboot' else 'poweroff']
+            # No fallback to a hardware reboot when soft-reboot fails.
+            try:
+                if act == 'reboot':
+                    try:
+                        os.lstat('/run/nextroot')
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        log('soft-reboot refused; /run/nextroot exists')
+                        return
+                subprocess.run(command, check=True, timeout=5, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError) as error:
+                detail = (f'returncode={error.returncode}' if isinstance(error, subprocess.CalledProcessError)
+                          else type(error).__name__)
+                log(f'power command failed command={" ".join(command)}; {detail}')
 
 class VolumeWorker:
     def __init__(self):

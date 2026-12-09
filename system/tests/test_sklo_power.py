@@ -46,6 +46,7 @@ KERNELS = (
     "kernel.cp1=SKLO CP1|grub|advanced_menu>linux_cp1\n"
     "kernel.debian=Debian|systemd-boot|debian_13.conf\n"
 )
+SOFT_REBOOT = ("/usr/bin/systemctl", "soft-reboot")
 REBOOT = ("/usr/bin/systemctl", "reboot")
 FIRMWARE_FLAG = (
     "/usr/bin/busctl", "--system", "--allow-interactive-authorization=no", "call",
@@ -341,7 +342,8 @@ class HelperTests(unittest.TestCase):
     def test_power_commands_and_kernel_staging_order(self, _capability):
         cases = (
             (b'{"op":"power","action":"poweroff"}', (), ("/usr/bin/systemctl", "poweroff")),
-            (b'{"op":"power","action":"reboot"}', (), REBOOT),
+            (b'{"op":"power","action":"reboot"}', (), SOFT_REBOOT),
+            (b'{"op":"power","action":"reboot-full"}', (), REBOOT),
             (FIRMWARE, ((*FIRMWARE_FLAG, "true"),), REBOOT),
             (GRUB, (GRUB_STAGE,), REBOOT),
             (SYSTEMD_BOOT, (SYSTEMD_BOOT_STAGE,), REBOOT),
@@ -390,6 +392,50 @@ class HelperTests(unittest.TestCase):
         with patch("builtins.open", mock_open(read_data="CapEff:\t0000000000000200\n")):
             self.assertTrue(helper.has_linux_immutable())
 
+    def test_staged_nextroot_refuses_soft_reboot(self):
+        nextroot=Path(self.store.run)/"nextroot"
+        nextroot.mkdir()
+        self.assertEqual(self.exchange(b'{"op":"power","action":"reboot"}\n'),b"ERR command\n")
+        self.runner.assert_not_called()
+        nextroot.rmdir()
+        nextroot.symlink_to(nextroot.with_name("absent"))
+        self.assertEqual(self.exchange(b'{"op":"power","action":"reboot"}\n'),b"ERR command\n")
+        self.runner.assert_not_called()
+
+    @patch.object(helper, "has_linux_immutable", return_value=True)
+    def test_full_reboots_with_nextroot_set_child_environment(self, _capability):
+        nextroot = Path(self.store.run) / "nextroot"
+        nextroot.mkdir()
+        observed_env = nextroot.with_name("env.json")
+        base_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+        reboot_env = dict(base_env, SYSTEMCTL_SKIP_AUTO_SOFT_REBOOT="1",
+                          SYSTEMCTL_SKIP_AUTO_KEXEC="1")
+        self.runner = None  # Use the helper's real runner and execute().
+        real_run = subprocess.run
+
+        def run_fixture(argv, **kwargs):
+            if argv == REBOOT:
+                # Substitute a harmless child at the process boundary.
+                observer = "import json, os, sys; open(sys.argv[1], 'w').write(json.dumps(dict(os.environ)))"
+                real_run((sys.executable, "-c", observer, str(observed_env)), **kwargs)
+            else:
+                self.assertEqual(kwargs["env"], base_env)
+
+        for request, staging in (
+            (b'{"op":"power","action":"reboot-full"}', ()),
+            (FIRMWARE, ((*FIRMWARE_FLAG, "true"),)),
+            (GRUB, (GRUB_STAGE,)),
+            (SYSTEMD_BOOT, (SYSTEMD_BOOT_STAGE,)),
+        ):
+            with self.subTest(request=request), patch.object(helper, "execute", sklo_volume.execute), \
+                 patch.object(subprocess, "run", side_effect=run_fixture) as run, \
+                 patch.dict(os.environ, {"SYSTEMCTL_SKIP_AUTO_KEXEC": "0", "SKLO_TEST_PARENT_ENV": "parent"}):
+                self.assertEqual(self.exchange(request + b"\n"), b"OK\n")
+                self.assertEqual([entry.args[0] for entry in run.call_args_list], [*staging, REBOOT])
+                self.assertEqual(json.loads(observed_env.read_text()), reboot_env)
+                self.assertEqual(os.environ["SYSTEMCTL_SKIP_AUTO_KEXEC"], "0")
+                observed_env.unlink()
+
     def test_failed_power_ack_blocks_action(self):
         client, server = socket.socketpair()
         with client, server:
@@ -399,9 +445,9 @@ class HelperTests(unittest.TestCase):
         self.runner.assert_not_called()
 
     def test_power_failure_after_ack_only_logs(self):
-        self.runner.side_effect = subprocess.TimeoutExpired(REBOOT, 5)
+        self.runner.side_effect = subprocess.TimeoutExpired(SOFT_REBOOT, 5)
         self.assertEqual(self.exchange(b'{"op":"power","action":"reboot"}\n'), b"OK\n")
-        self.runner.assert_called_once_with(REBOOT)
+        self.runner.assert_called_once_with(SOFT_REBOOT)
         self.log.assert_any_call("power command binary=systemctl; timeout")
         self.log.assert_any_call(f"power error=command; uid={os.geteuid()}")
 
@@ -625,6 +671,12 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(future.result(timeout=2), expected_request + b"\n")
         Path(self.path).unlink()
         return result
+
+    def test_cli_power_choices(self):
+        for action in ("reboot","reboot-full","poweroff","firmware"):
+            with self.subTest(action=action), patch.object(cli,"request",return_value=0) as request:
+                self.assertEqual(cli.main(["power",action]),0)
+                request.assert_called_once_with(dict(op="power",action=action))
 
     def test_cli_status_and_ok(self):
         payload = {"mode": "fast", "kernel": "6.12.118", "volume": 11, "kernels": [{"id": "cp1", "label": "Ядро"}]}

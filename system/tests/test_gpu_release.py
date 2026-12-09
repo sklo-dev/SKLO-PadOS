@@ -225,7 +225,18 @@ exit "$status"
         self.assertIn("PID=303 comm=?",log)
         self.assertIn("WARNING: i915 unbind write failed",log)
 
-    def test_service_order_only(self):
+    def test_unbind_does_not_query_systemctl(self):
+        queried = self.root / "queried"
+        self.tool("systemctl", f"#!/bin/sh\ntouch {shlex.quote(str(queried))}\nexit 1\n")
+        self.holder(123, "unrelated", "not-a-drm-node")
+        self.assertEqual(self.call(), "unbinding i915 before shutdown\n")
+        self.assertEqual(self.unbind.read_text(), BDF + "\n")
+        self.assertFalse(queried.exists())
+        self.assertNotIn("systemctl", HOOK.read_text())
+
+
+class GpuReleaseUnitTests(unittest.TestCase):
+    def test_service_stops_for_hardware_targets_only(self):
         sections={}
         for line in UNIT.read_text().splitlines():
             line=line.strip()
@@ -236,13 +247,22 @@ exit "$status"
                 key,value=line.split("=",1)
                 sections[section].setdefault(key,[]).append(value)
         unit=sections["Unit"]
+        hardware_targets = {"reboot.target", "poweroff.target", "halt.target", "kexec.target"}
+        self.assertEqual(unit["DefaultDependencies"], ["no"])
+        self.assertEqual(unit["IgnoreOnIsolate"], ["yes"])
+        self.assertEqual(unit["RefuseManualStop"], ["yes"])
+        self.assertEqual(set(" ".join(unit["Conflicts"]).split()), hardware_targets)
         self.assertEqual(set(" ".join(unit["Before"]).split()),
-                         {"sklo-shell.service", "seatd.service",
+                         hardware_targets | {"sklo-shell.service", "seatd.service", "shutdown.target",
                           "plymouth-poweroff.service", "plymouth-reboot.service",
                           "plymouth-halt.service", "plymouth-kexec.service"})
-        self.assertEqual(unit["After"],["systemd-modules-load.service"])
+        self.assertEqual(set(" ".join(unit["After"]).split()),
+                         {"basic.target", "systemd-modules-load.service"})
         self.assertNotIn("Wants",unit)
         self.assertNotIn("Requires",unit)
+        self.assertEqual(sections["Service"]["Type"], ["oneshot"])
+        self.assertEqual(sections["Service"]["RemainAfterExit"], ["yes"])
+        self.assertEqual(sections["Service"]["ExecStop"], ["/usr/local/sbin/sklo-gpu-release"])
         self.assertEqual(sections["Service"]["TimeoutStopSec"],["20"])
         self.assertEqual(sections["Install"]["WantedBy"],["multi-user.target"])
 
