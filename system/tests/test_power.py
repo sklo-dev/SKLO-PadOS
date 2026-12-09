@@ -583,8 +583,30 @@ class DiscoveryTests(unittest.TestCase):
         snapshot.assert_called_once_with()
         grab.assert_not_called()
 
+    def test_startup_restores_only_blanked_backlight(self):
+        for state, expected in ((('4', '0'), '31'), (('0', '0'), '31'),
+                                (('4', '72'), '72'), (('0', '72'), None), (('', ''), None)):
+            with self.subTest(bl_power=state[0], brightness=state[1]), tempfile.TemporaryDirectory() as tmp:
+                backlight = Path(tmp)
+                paths = [backlight / 'bl_power', backlight / 'brightness']
+                if state != ('', ''):
+                    for path, value in zip(paths, state):
+                        path.write_text(value)
+                with patch.object(powerkey, 'BL', tmp), \
+                     patch.object(powerkey, 'KEYS_LED', str(backlight / 'absent-led')), \
+                     patch.object(powerkey, 'log'):
+                    screen = powerkey.Screen(None)
+                self.assertTrue(screen.on)
+                if expected is not None:
+                    self.assertEqual([path.read_text() for path in paths], ['0', expected])
+                elif state != ('', ''):
+                    self.assertEqual(tuple(path.read_text() for path in paths), state)
+                else:
+                    self.assertFalse(any(path.exists() for path in paths))
+
     def test_late_led_logs_missing_once_and_initializes(self):
         with patch.object(powerkey.os.path, 'exists', return_value=False) as exists, \
+             patch.object(powerkey, 'rd', return_value=''), \
              patch.object(powerkey, 'wr') as write, \
              patch.object(powerkey, 'log') as log, \
              patch.object(powerkey, 'keys_level', return_value=45), \

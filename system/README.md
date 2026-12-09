@@ -373,8 +373,11 @@ Before=sklo-shell.service seatd.service означає зворотний пор
 Під час вимкнення, перезапуску, halt і kexec Plymouth стартує
 після завершення ExecStop служби gpu-release, щоб не відкрити DRM до unbind.
 Не додаємо Wants/Requires; служба працює й без оболонки.
-After=systemd-modules-load.service, TimeoutStopSec=20 і
-WantedBy=multi-user.target незмінні.
+`DefaultDependencies=no` та `IgnoreOnIsolate=yes` зберігають юніт
+активним під час soft-reboot. `Conflicts=` із чотирма цілями
+апаратного завершення роботи запускає ExecStop без запитів до PID 1.
+Служба стартує після `basic.target` і `systemd-modules-load.service`
+через `WantedBy=multi-user.target`. Для ExecStop діє `TimeoutStopSec=20`.
 
 Перед unbind скрипт до WAIT_S=5 с перевіряє посилання дескрипторів
 /proc/<PID>/fd на /dev/dri/card* і renderD*, повторюючи огляд

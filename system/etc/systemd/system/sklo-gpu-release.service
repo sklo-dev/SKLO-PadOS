@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 [Unit]
-Description=SKLO Pad OS: release i915 before reboot/poweroff (Mi Pad 2 hang workaround)
-After=systemd-modules-load.service
+Description=SKLO Pad OS: release i915 before hardware shutdown (Mi Pad 2 hang workaround)
+# Keep the active oneshot across soft-reboot, which also starts shutdown.target.
+DefaultDependencies=no
+IgnoreOnIsolate=yes
+RefuseManualStop=yes
+Conflicts=reboot.target poweroff.target halt.target kexec.target
+After=basic.target systemd-modules-load.service
 Before=sklo-shell.service seatd.service
-# Keep the shutdown transaction queued throughout ExecStop.
-Before=shutdown.target
+Before=shutdown.target reboot.target poweroff.target halt.target kexec.target
 # Finish ExecStop before shutdown Plymouth can open DRM.
 Before=plymouth-poweroff.service plymouth-reboot.service plymouth-halt.service plymouth-kexec.service
 

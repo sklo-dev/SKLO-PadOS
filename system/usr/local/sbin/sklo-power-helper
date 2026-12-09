@@ -27,10 +27,9 @@ MAX_REPLY = 16384
 MODES = ("default", "travel", "fast", "perm")
 SYSTEMCTL = "/usr/bin/systemctl"
 SOFT_REBOOT = (SYSTEMCTL, "soft-reboot")
-# 257's logind may otherwise choose kexec or nextroot instead of a full reboot.
-# execute() deliberately resets env, so pass these fixed variables via env argv.
-REBOOT = ("/usr/bin/env", "SYSTEMCTL_SKIP_AUTO_SOFT_REBOOT=1",
-          "SYSTEMCTL_SKIP_AUTO_KEXEC=1", SYSTEMCTL, "reboot")
+REBOOT = (SYSTEMCTL, "reboot")
+# systemctl 257 can choose kexec or nextroot automatically for "reboot".
+REBOOT_ENV = {"SYSTEMCTL_SKIP_AUTO_SOFT_REBOOT": "1", "SYSTEMCTL_SKIP_AUTO_KEXEC": "1"}
 FIRMWARE_SETUP = (
     "/usr/bin/busctl", "--system", "--allow-interactive-authorization=no", "call",
     "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
@@ -276,6 +275,10 @@ class Store:
                     pass
 
 
+def execute_power_command(argv):
+    execute(argv, extra_env=REBOOT_ENV if argv == REBOOT else None)
+
+
 def run_command(argv, runner, log):
     try:
         runner(argv)
@@ -312,7 +315,7 @@ def serve(conn, store=None, log=lambda message: print(message, file=sys.stderr),
           timeout=READ_TIMEOUT, authorize=None, runner=None, release=None):
     store = store if store is not None else Store()
     authorize = authorize if authorize is not None else authorized
-    runner = runner if runner is not None else execute
+    runner = runner if runner is not None else execute_power_command
     release = release if release is not None else lambda: os.uname().release
     uid = None
     replied = False

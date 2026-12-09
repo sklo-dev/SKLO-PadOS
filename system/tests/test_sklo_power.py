@@ -47,8 +47,7 @@ KERNELS = (
     "kernel.debian=Debian|systemd-boot|debian_13.conf\n"
 )
 SOFT_REBOOT = ("/usr/bin/systemctl", "soft-reboot")
-REBOOT = ("/usr/bin/env", "SYSTEMCTL_SKIP_AUTO_SOFT_REBOOT=1",
-          "SYSTEMCTL_SKIP_AUTO_KEXEC=1", "/usr/bin/systemctl", "reboot")
+REBOOT = ("/usr/bin/systemctl", "reboot")
 FIRMWARE_FLAG = (
     "/usr/bin/busctl", "--system", "--allow-interactive-authorization=no", "call",
     "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
@@ -402,6 +401,40 @@ class HelperTests(unittest.TestCase):
         nextroot.symlink_to(nextroot.with_name("absent"))
         self.assertEqual(self.exchange(b'{"op":"power","action":"reboot"}\n'),b"ERR command\n")
         self.runner.assert_not_called()
+
+    @patch.object(helper, "has_linux_immutable", return_value=True)
+    def test_full_reboots_with_nextroot_set_child_environment(self, _capability):
+        nextroot = Path(self.store.run) / "nextroot"
+        nextroot.mkdir()
+        observed_env = nextroot.with_name("env.json")
+        base_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+        reboot_env = dict(base_env, SYSTEMCTL_SKIP_AUTO_SOFT_REBOOT="1",
+                          SYSTEMCTL_SKIP_AUTO_KEXEC="1")
+        self.runner = None  # Use the helper's real runner and execute().
+        real_run = subprocess.run
+
+        def run_fixture(argv, **kwargs):
+            if argv == REBOOT:
+                # Substitute a harmless child at the process boundary.
+                observer = "import json, os, sys; open(sys.argv[1], 'w').write(json.dumps(dict(os.environ)))"
+                real_run((sys.executable, "-c", observer, str(observed_env)), **kwargs)
+            else:
+                self.assertEqual(kwargs["env"], base_env)
+
+        for request, staging in (
+            (b'{"op":"power","action":"reboot-full"}', ()),
+            (FIRMWARE, ((*FIRMWARE_FLAG, "true"),)),
+            (GRUB, (GRUB_STAGE,)),
+            (SYSTEMD_BOOT, (SYSTEMD_BOOT_STAGE,)),
+        ):
+            with self.subTest(request=request), patch.object(helper, "execute", sklo_volume.execute), \
+                 patch.object(subprocess, "run", side_effect=run_fixture) as run, \
+                 patch.dict(os.environ, {"SYSTEMCTL_SKIP_AUTO_KEXEC": "0", "SKLO_TEST_PARENT_ENV": "parent"}):
+                self.assertEqual(self.exchange(request + b"\n"), b"OK\n")
+                self.assertEqual([entry.args[0] for entry in run.call_args_list], [*staging, REBOOT])
+                self.assertEqual(json.loads(observed_env.read_text()), reboot_env)
+                self.assertEqual(os.environ["SYSTEMCTL_SKIP_AUTO_KEXEC"], "0")
+                observed_env.unlink()
 
     def test_failed_power_ack_blocks_action(self):
         client, server = socket.socketpair()

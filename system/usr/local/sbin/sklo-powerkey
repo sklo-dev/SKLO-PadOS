@@ -294,7 +294,14 @@ class Screen:
         self.on, self.saved, self.inputs = True, None, inputs
         self.led_present, self.led_missing_logged = False, False
         self.next_led_check = float('-inf')
-        self.update_led()
+        # A userspace reboot leaves the kernel's backlight settings in place.
+        brightness = rd(BL + '/brightness')
+        if rd(BL + '/bl_power') == '4' or brightness == '0':
+            if brightness not in ('', '0'):
+                self.saved = brightness
+            self.wake()
+        else:
+            self.update_led()
 
     def update_led(self):
         now = time.monotonic()
@@ -683,6 +690,7 @@ class Menu:
             self.close(); return
         self.close()
         if act in ('poweroff', 'reboot'):
+            command = ['/usr/bin/systemctl', 'soft-reboot' if act == 'reboot' else 'poweroff']
             # No fallback to a hardware reboot when soft-reboot fails.
             try:
                 if act == 'reboot':
@@ -693,10 +701,12 @@ class Menu:
                     else:
                         log('soft-reboot refused; /run/nextroot exists')
                         return
-                command = 'soft-reboot' if act == 'reboot' else 'poweroff'
-                subprocess.run(['/usr/bin/systemctl', command], check=True, timeout=5)
+                subprocess.run(command, check=True, timeout=5, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except (OSError, subprocess.SubprocessError) as error:
-                log(f'power command failed: {type(error).__name__}')
+                detail = (f'returncode={error.returncode}' if isinstance(error, subprocess.CalledProcessError)
+                          else type(error).__name__)
+                log(f'power command failed command={" ".join(command)}; {detail}')
 
 class VolumeWorker:
     def __init__(self):

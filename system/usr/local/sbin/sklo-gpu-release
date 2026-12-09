@@ -22,29 +22,6 @@ export LC_ALL
 
 log() { logger -t sklo-gpu-release -- "$*" || :; }
 
-# In systemd 257 both paths stop ordinary services via shutdown.target.
-# The root systemctl ListJobs call uses PID 1's private bus, not the
-# system D-Bus service that may already have stopped. Our stop job precedes
-# shutdown.target, hence the actual shutdown target is still queued.
-# Require positive evidence of ONE hardware shutdown target. Unknown,
-# conflicting, manual stop/restart and soft-reboot all keep i915 attached.
-hard_shutdown() {
-    manager=/usr/bin/systemctl
-    # The existing synthetic-root fixture cannot query the real manager.
-    [ -z "$root" ] || manager="$root/bin/systemctl"
-    jobs=$(/usr/bin/timeout -k 1s 2s "$manager" --system --no-pager --no-legend --full --plain list-jobs 2>/dev/null) || return 1
-    printf '%s\n' "$jobs" | /usr/bin/awk '
-        NF == 0 { next }
-        NF != 4 || $1 !~ /^[0-9]+$/ { bad=1; next }
-        $2 == "soft-reboot.target" || $2 == "systemd-soft-reboot.service" { soft=1 }
-        $2 ~ /^(reboot|poweroff|halt|kexec)\.target$/ {
-            if ($3 == "start" && ($4 == "waiting" || $4 == "running")) hard++
-            else bad=1
-        }
-        END { exit !(hard == 1 && !soft && !bad) }
-    '
-}
-
 # One find process per scan (not one readlink process per descriptor).
 # Process exits during enumeration are normal. A failed scan is not proof
 # that all descriptors are closed. Report only PID and sanitized comm.
@@ -98,11 +75,8 @@ if [ "${1:-}" = --wait ]; then
     exit 0
 fi
 
+# The unit's conflicts select hardware shutdown. DRM waiting is best effort.
 [ -e "$driver/$D" ] || exit 0
-if ! hard_shutdown; then
-    log "keeping i915 attached: no unambiguous hardware shutdown job"
-    exit 0
-fi
 if history=$(timeout -k 1s "${WAIT_S}s" /bin/sh "$0" --wait 2>/dev/null); then
     :
 else
@@ -112,15 +86,11 @@ else
     newline='
 '
     last=${history##*"$newline"}
-    log "WARNING: DRM descriptors not confirmed free after bounded wait (${WAIT_S}s, up to 1s for termination); last observed: ${last:-no completed scan}; proceeding with i915 unbind only if hardware shutdown is still confirmed"
+    log "WARNING: DRM descriptors not confirmed free after bounded wait (${WAIT_S}s, up to 1s for termination); last observed: ${last:-no completed scan}; proceeding with i915 unbind"
 fi
 
 # Another actor may have detached the device while we were waiting.
 if [ -e "$driver/$D" ]; then
-    if ! hard_shutdown; then
-        log "keeping i915 attached: hardware shutdown no longer confirmed"
-        exit 0
-    fi
     log "unbinding i915 before shutdown"
     if ! printf '%s\n' "$D" > "$driver/unbind"; then
         log "WARNING: i915 unbind write failed"

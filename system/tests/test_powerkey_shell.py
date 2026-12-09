@@ -551,10 +551,18 @@ class RequestTests(unittest.TestCase):
         self.menu.active,self.menu.prev_graphics=True,False
         self.menu.items=pk.ITEMS
         self.menu.sel=next(i for i,(name,_) in enumerate(pk.ITEMS) if name=="reboot")
-        with patch.object(self.menu,"close"),patch.object(pk.os,"lstat",side_effect=FileNotFoundError), \
-             patch.object(pk.subprocess,"run",side_effect=subprocess.TimeoutExpired("systemctl",5)) as run:
-            self.menu.confirm()
-            run.assert_called_once_with(["/usr/bin/systemctl","soft-reboot"],check=True,timeout=5)
+        command = ["/usr/bin/systemctl", "soft-reboot"]
+        for error, detail in ((subprocess.CalledProcessError(3, command), "returncode=3"),
+                              (subprocess.TimeoutExpired(command, 5), "TimeoutExpired")):
+            with self.subTest(error=error), patch.object(self.menu, "close"), \
+                 patch.object(pk.os, "lstat", side_effect=FileNotFoundError) as lstat, \
+                 patch.object(pk.subprocess, "run", side_effect=error) as run, \
+                 patch.object(pk, "log") as log:
+                self.menu.confirm()
+                lstat.assert_called_once_with("/run/nextroot")
+                run.assert_called_once_with(command, check=True, timeout=5, stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                log.assert_any_call(f"power command failed command=/usr/bin/systemctl soft-reboot; {detail}")
         with patch.object(self.menu,"close"),patch.object(pk.os,"lstat",return_value=object()), \
              patch.object(pk.subprocess,"run") as run:
             self.menu.confirm()

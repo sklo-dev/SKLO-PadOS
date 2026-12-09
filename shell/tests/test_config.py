@@ -227,7 +227,7 @@ class ConfigTests(unittest.TestCase):
         config = SHELL / "config/shell.example.json"
         with tempfile.TemporaryDirectory() as tmp:
             png = Path(tmp) / "settings.png"
-            for page in ("root", "wifi", "bluetooth", "power", "battery", "shutdown", "volume", "status", "gestures"):
+            for page in ("root", "wifi", "bluetooth", "power", "battery", "shutdown", "advanced", "volume", "status", "gestures"):
                 with self.subTest(page=page), patch("main.run_qt", return_value=0) as run:
                     self.assertEqual(main(["--config", str(config), "--screen", "settings",
                                            "--settings-page", page, "--screenshot", str(png),
