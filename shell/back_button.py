@@ -196,8 +196,8 @@ class BackClose:
                 body = 'Закрито всі вікна цього процесу.' if self.multiple_windows else ''
                 self.notify('Програму закрито примусово', body)
                 return True
-            if now < self.deadline:
-                return False
+        if now < self.deadline:
+            return False
         if self.sent == 'KILL':
             self.notify('Завершення не підтверджено', 'Після SIGKILL не вдалося підтвердити закриття вікон.')
             return True

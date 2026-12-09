@@ -482,6 +482,7 @@ class Launcher:
             return False
         if not self._focus_app(f"[con_id={int(con_id)}] focus"):
             return False
+        self.cancel_unsignalled_back_closes(app["app_id"])
         if not self.suppress_osk and app.get("keyboard", False):
             self.keyboard()
         return True
@@ -571,6 +572,11 @@ class Launcher:
             if close.advance(self, tree):
                 del self.back_closes[pid]
 
+    def cancel_unsignalled_back_closes(self, app_id):
+        for pid, close in list(self.back_closes.items()):
+            if close.target.app == app_id and not close.sent:
+                del self.back_closes[pid]
+
     def begin_launch(self, app):
         """GUI path: start once, leave mapping/late placement to the observer."""
         if self.stopping.is_set():
@@ -601,6 +607,7 @@ class Launcher:
             self.foreground_until.pop(app_id, None)
         elif not self._focus_app(f"[con_id={con_id}] focus"):
             return False
+        self.cancel_unsignalled_back_closes(app_id)
         self.closing.pop(app_id, None)
         self.forcing.pop(app_id, None)
         if not self.suppress_osk and app.get("keyboard", False) and not self.stopping.is_set():
@@ -639,6 +646,7 @@ class Launcher:
                 self.foreground_until.pop(app_id, None)
             elif not self._focus_app(f"[con_id={con_id}] focus"):
                 return False
+            self.cancel_unsignalled_back_closes(app_id)
             if not self.suppress_osk and app.get("keyboard", False):
                 self.keyboard()
             return True

@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Exercise the Back helper and its supervisor over a local sway IPC fixture."""
+from contextlib import redirect_stderr
+import importlib.util
+import io
 import os
 from pathlib import Path
 import signal
@@ -9,11 +12,12 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from back_button import PRESS, REBIND, RELEASE, decode
+from back_button import PRESS, REBIND, RELEASE, decode, snapshot
 from osk_block import OskBlock
-from sway_ipc import BINDING_EVENT, GET_TREE, RUN_COMMAND, SEND_TICK, SUBSCRIBE, TICK_EVENT, WINDOW_EVENT
+from sway_ipc import (BINDING_EVENT, GET_TREE, RUN_COMMAND, SEND_TICK, SUBSCRIBE, TICK_EVENT,
+                      WINDOW_EVENT, WORKSPACE_EVENT)
 from test_back_button import tree, window
 from test_buttons import BIN, receive, send
 
@@ -21,6 +25,84 @@ from test_buttons import BIN, receive, send
 BINDINGS = ("bindcode --no-warn --no-repeat 166 " + PRESS,
             "bindcode --no-warn --release 166 " + RELEASE)
 UNBINDINGS = ("unbindcode 166", "unbindcode --release 166")
+spec = importlib.util.spec_from_file_location('back_helper', BIN / 'back-button.py')
+back_helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(back_helper)
+
+
+class BackHelperTests(unittest.TestCase):
+    def setUp(self):
+        runtime = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=runtime))
+        self.config = Path(runtime) / 'sklo-shell' / 'back-button.json'
+        self.config.parent.mkdir()
+
+    def assert_config_rejected(self):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(back_helper.load_shortcuts(), {})
+        self.assertIn('Використано XF86Back', stderr.getvalue())
+
+    def test_invalid_config_uses_default(self):
+        for data in (b'{invalid', b'[]', b'{"google-chrome": "Escape"}', b'\xff'):
+            with self.subTest(data=data):
+                self.config.write_bytes(data)
+                self.assert_config_rejected()
+
+    def test_config_size_owner_symlink_and_fifo(self):
+        data = b'{"google-chrome": "Alt+Left"}'.ljust(16 * 1024)
+        self.config.write_bytes(data)
+        self.assertEqual(back_helper.load_shortcuts(), {'google-chrome': 'Alt+Left'})
+        self.config.write_bytes(data + b' ')
+        self.assert_config_rejected()
+        self.config.write_bytes(data)
+        with patch.object(back_helper.os, 'getuid', return_value=os.getuid() + 1):
+            self.assert_config_rejected()
+        target = self.config.with_name('target.json')
+        self.config.rename(target)
+        self.config.symlink_to(target)
+        self.assert_config_rejected()
+        self.config.unlink()
+        os.mkfifo(self.config)
+        open_file = os.open
+
+        def guarded_open(path, flags):
+            self.assertEqual(flags, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            return open_file(path, flags)
+
+        with patch.object(back_helper.os, 'open', side_effect=guarded_open):
+            self.assert_config_rejected()
+
+    def test_workspace_and_target_window_events_cancel_long_gesture(self):
+        focus = snapshot(tree(window()))
+        press = {'change': 'run', 'binding': {'command': PRESS}}
+        release = {'change': 'run', 'binding': {'command': RELEASE}}
+        cases = ((WORKSPACE_EVENT, {'change': 'focus', 'current': {'name': 'дім'}}),
+                 (WINDOW_EVENT, {'change': 'move', 'container': window()}),
+                 (WINDOW_EVENT, {'change': 'close', 'container': window()}))
+        for kind, event in cases:
+            with self.subTest(kind=kind, event=event):
+                clock = Mock()
+                clock.monotonic.return_value = 10
+                events = iter(((10, BINDING_EVENT, press), (11, kind, event),
+                               (12, BINDING_EVENT, release)))
+
+                def next_event(*args):
+                    now, kind, event = next(events)
+                    clock.monotonic.return_value = now
+                    return kind, event
+
+                # The snapshots match at both ends, so only the intervening event can cancel.
+                with (patch.object(back_helper, 'time', clock), patch.object(back_helper, 'select'),
+                      patch.object(back_helper, '_message', side_effect=next_event),
+                      patch.object(back_helper, 'get_focus', return_value=focus) as get_focus,
+                      patch.object(back_helper, 'request') as request,
+                      patch.object(back_helper, 'subprocess') as child):
+                    with self.assertRaises(StopIteration):
+                        back_helper.watch(object(), 'wtype')
+                self.assertEqual(get_focus.call_count, 2)
+                request.assert_not_called()
+                child.run.assert_not_called()
 
 
 @unittest.skipIf(os.getuid() == 0, 'Back helper is disabled for root')
@@ -129,7 +211,12 @@ class BackServiceTests(unittest.TestCase):
                 '-k XF86Back', '-M alt -k Left -m alt', '-M alt -k Left -m alt', '-k XF86Back',
             ])
             child.send_signal(signal.SIGTERM)
-            self.expect_bindings(UNBINDINGS)
+            with self.connection() as client:
+                self.assertEqual(receive(client), (RUN_COMMAND, UNBINDINGS[0]))
+                for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+                    child.send_signal(signum)
+                send(client, RUN_COMMAND, [{'success': True}])
+            self.expect_bindings(UNBINDINGS[1:])
             self.assertEqual(child.wait(timeout=4), 0)
 
     def test_long_ignores_background_events_and_signals_cleanly_unbind(self):

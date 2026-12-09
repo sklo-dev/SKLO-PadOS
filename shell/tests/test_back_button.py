@@ -133,7 +133,8 @@ class Child:
 
     def kill(self):
         self.signals.append('KILL')
-        self.fixture.windows.clear()
+        if self.fixture.mode != 'linger':
+            self.fixture.windows.clear()
         self.code = -9
 
 
@@ -177,6 +178,12 @@ class CloseFixture:
             self.at_home = True
             for node in self.windows:
                 node['focused'] = False
+        elif value.endswith('] focus'):
+            if self.mode == 'focus-error':
+                return [{'success': False}]
+            self.at_home = False
+            for node in self.windows:
+                node['focused'] = value == f"[con_id={node['id']}] focus"
         return [{'success': True}]
 
     def start(self, programs=None, process_ok=lambda pid: True):
@@ -288,6 +295,80 @@ class CloseTests(unittest.TestCase):
         self.assertIsNone(f.advance(12))
         self.assertEqual(f.notes[0][0], 'Запит закриття надіслано')
         self.assertEqual(f.child.signals, [])
+
+    def test_ipc_failure_before_each_deadline_allows_next_snapshot(self):
+        f = CloseFixture()
+        self.assertTrue(f.start())
+        for before, deadline, signals in ((11.9, 12, ['TERM']),
+                                          (12.9, 13, ['TERM', 'KILL']),
+                                          (13.9, 14, ['TERM', 'KILL'])):
+            f.fail_ipc = True
+            self.assertIsNone(f.advance(before))
+            self.assertIn(f.child.pid, f.launcher.back_closes)
+            self.assertEqual(f.launcher.observation_interval(), 200)
+            self.assertFalse(f.notes)
+            f.fail_ipc = False
+            f.advance(deadline)
+            self.assertEqual(f.child.signals, signals)
+        self.assertEqual(f.notes, [('Програму закрито примусово', '')])
+        self.assertFalse(f.launcher.back_closes)
+
+    def test_successful_focus_cancels_only_its_app_before_first_signal(self):
+        app = {'app_id': 'qterminal'}
+        for action, args in (('focus_existing', (app,)), ('focus_window', (app, '31')),
+                             ('begin_launch', (app,))):
+            with self.subTest(action=action):
+                other = window(32, pid=4568, app='another-app', focused=False)
+                f = CloseFixture(extra=[other])
+                self.assertTrue(f.start())
+                self.assertTrue(f.launcher.focus_window({'app_id': 'another-app'}, '32'))
+                self.assertIn(f.child.pid, f.launcher.back_closes)
+                f.now = 11
+                self.assertTrue(getattr(f.launcher, action)(*args))
+                self.assertFalse(f.launcher.back_closes)
+                f.advance(12)
+                self.assertEqual(f.child.signals, [])
+                self.assertFalse(f.notes)
+
+    def test_focus_failure_does_not_cancel_and_focus_after_term_keeps_escalation(self):
+        app = {'app_id': 'qterminal'}
+        f = CloseFixture('focus-error')
+        self.assertTrue(f.start())
+        self.assertFalse(f.launcher.focus_window(app, '31'))
+        f.advance(12)
+        self.assertEqual(f.child.signals, ['TERM'])
+        f.mode = 'kill'
+        self.assertTrue(f.launcher.focus_existing(app))
+        self.assertIn(f.child.pid, f.launcher.back_closes)
+        f.advance(13)
+        self.assertEqual(f.child.signals, ['TERM', 'KILL'])
+
+    def test_timeout_after_kill_with_window_still_open(self):
+        f = CloseFixture('linger')
+        self.assertTrue(f.start())
+        for now in (12, 13, 13.9):
+            f.advance(now)
+        self.assertEqual(f.child.signals, ['TERM', 'KILL'])
+        self.assertFalse(f.notes)
+        f.advance(14)
+        self.assertEqual(f.notes, [('Завершення не підтверджено',
+                                   'Після SIGKILL не вдалося підтвердити закриття вікон.')])
+        self.assertFalse(f.launcher.back_closes)
+
+    def test_oserror_sending_term_or_kill_falls_back_to_dock(self):
+        for method, deadline in (('terminate', 12), ('kill', 13)):
+            with self.subTest(method=method):
+                f = CloseFixture()
+                self.assertTrue(f.start())
+                with patch.object(f.child, method, side_effect=OSError) as signal_process:
+                    f.advance(12)
+                    if deadline == 13:
+                        f.advance(13)
+                    f.advance(14)
+                    signal_process.assert_called_once_with()
+                self.assertEqual(f.notes, [('Помилка завершення', 'Не вдалося надіслати сигнал процесу.')])
+                self.assertEqual(f.launcher.closing, {'qterminal': 10})
+                self.assertFalse(f.launcher.back_closes)
 
     def test_revalidate_process_before_escalation(self):
         f = CloseFixture()

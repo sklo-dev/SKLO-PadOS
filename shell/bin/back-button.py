@@ -8,6 +8,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -22,6 +23,7 @@ from window_tree import notification_window
 BIND = (f'bindcode --no-repeat 166 {PRESS}', f'bindcode --release 166 {RELEASE}')
 UNBIND = ('unbindcode 166', 'unbindcode --release 166')
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+MAX_SHORTCUT_BYTES = 16 * 1024
 SHORT_KEYS = {
     'XF86Back': ('-k', 'XF86Back'),
     'Alt+Left': ('-M', 'alt', '-k', 'Left', '-m', 'alt'),
@@ -36,6 +38,11 @@ def command(value):
 
 
 def unbind():
+    # Block shutdown signals while changing all three dispositions.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    for signum in STOP_SIGNALS:
+        signal.signal(signum, signal.SIG_IGN)
+    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
     for value in UNBIND:
         try:
             command(value)
@@ -59,7 +66,15 @@ def load_shortcuts():
         config_home = Path.home() / '.config'
     path = config_home / 'sklo-shell' / 'back-button.json'
     try:
-        shortcuts = json.loads(path.read_text(encoding='utf-8'))
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise ValueError('unsafe Back config file')
+            data = stream.read(MAX_SHORTCUT_BYTES + 1)
+        if len(data) > MAX_SHORTCUT_BYTES:
+            raise ValueError('Back config file is too large')
+        shortcuts = json.loads(data.decode('utf-8'))
         if not isinstance(shortcuts, dict) or any(
                 not app or not isinstance(key, str) or key not in SHORT_KEYS for app, key in shortcuts.items()):
             raise ValueError('invalid Back shortcuts')
