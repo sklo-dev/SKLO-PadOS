@@ -73,6 +73,9 @@ Item {
     property var settingsModel: null
     property var notificationModel: null
     property var programModel: null
+    property var appManager: null
+    property string managedAppId: ""
+    readonly property var visibleAppsSettings: Object.assign({},settings,{apps:settings.apps.filter(a=>!appManager || !appManager.hidden.includes(a.app_id))})
     property var programTiles: []
     property var appMenus: ({})
     readonly property var displayAppMenus: {
@@ -205,12 +208,13 @@ Item {
             event.accepted = true
         }
     }
-    function showProgram(appId) {
+    function showProgram(appId, fromManagement=false) {
         const fromDock = screenName === "home" && displayDockModel.items.some(row => row.app_id === appId)
-        if ((screenName !== "apps" && !fromDock) || !programModel || oskBlocked ||
+        if ((screenName !== "apps" && !fromDock && !(fromManagement && screenName==="settings")) || !programModel || oskBlocked ||
                 !programTiles.some(tile => tile.app_id === appId)) return
         if (!programModel.open(appId)) return
-        returnScreen = screenName
+        // Opening from management returns to its former Home/Apps page, not a stale Settings loader.
+        if (!fromManagement) returnScreen = screenName
         programId = appId
         screenName = "program"
     }
@@ -262,8 +266,27 @@ Item {
     }
     function showSettings() {
         if (screenName !== "settings") {
+            managedAppId = ""
+            settingsPage = "root"
             returnScreen = screenName
             screenName = "settings"
+        }
+    }
+    function manageApp(appId) {
+        if (!appManager || !appManager.contains(appId) || oskBlocked || screenName==="program") return
+        if (screenName !== "settings") {
+            returnScreen=screenName
+            managedAppId=appId
+            settingsPage="programs"
+            screenName="settings"
+        } else if (settingsLoader.item) settingsLoader.item.manage(appId)
+    }
+    function openManagedApp(appId) {
+        if (!appManager || appManager.busy || !appManager.contains(appId) || screenName!=="settings" || oskBlocked) return
+        if (programTiles.some(t=>t.app_id===appId)) showProgram(appId,true)
+        else {
+            screenName=returnScreen
+            launchRequested(appId)
         }
     }
     readonly property real designScale: width / 768
@@ -291,7 +314,7 @@ Item {
         Apps {
             id: appsPanel
             menuHost: scene
-            settings: root.settings
+            settings: root.visibleAppsSettings
             iconSources: root.iconSources
             programTiles: root.programTiles
             theme: shellTheme
@@ -321,6 +344,11 @@ Item {
                     settings: root.settings; theme: shellTheme
                     controller: root.settingsModel
                     initialPage: root.settingsPage
+                    initialApp: root.managedAppId
+                    manager: root.appManager
+                    iconSources:root.iconSources
+                    renderScale:root.rasterScale
+                    onOpenApp: function(appId) {root.openManagedApp(appId)}
                     onCloseRequested: {
                         root.screenName = root.returnScreen
                         root.forceActiveFocus()
@@ -383,6 +411,8 @@ Item {
             onQuitRequested: function(appId) { root.quitRequested(appId) }
             onForceRequested: function(appId) { root.forceRequested(appId) }
             onPinRequested: function(appId) { root.pinRequested(appId) }
+            appManager: root.appManager
+            onManageRequested: function(appId) {root.manageApp(appId)}
             onTileMenuOpening: appsPanel.finishSearch()
             onToggleRequested: root.screenName = root.screenName === "home" ? "apps" : "home"
         }

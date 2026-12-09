@@ -191,6 +191,7 @@ class WindowObserver(QObject):
 
 class PinWriter(QObject):
     result = Signal(object)
+    failed = Signal()
     _completed = Signal(object)
 
     def __init__(self, dock, executor, parent=None):
@@ -212,5 +213,6 @@ class PinWriter(QObject):
                 config = future.result()
             except Exception:
                 print("Dock: внутрішня помилка збереження", file=sys.stderr)
+                self.failed.emit()
             else:
                 self.result.emit(config)

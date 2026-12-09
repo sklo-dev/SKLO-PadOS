@@ -10,6 +10,11 @@ FocusScope {
     property var controller: null
     property string initialPage: "root"
     property string page: initialPage
+    property var manager: null
+    property string initialApp: ""
+    property var iconSources: ({})
+    property real renderScale: 1
+    signal openApp(string appId)
     signal closeRequested()
     readonly property string typeface: settings.font
     readonly property var emptyData: ({
@@ -22,17 +27,27 @@ FocusScope {
     readonly property bool busy: controller ? controller.busy : false
     readonly property var dialog: controller ? controller.dialog : ({})
     readonly property bool modal: !!dialog.source
-    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести"})
+    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести",programs:"Програми"})
     function navigate(target) {
         if (!titles[target] || modal) return
         // Explicit deactivation destroys the old page, including delegates.
         pageLoader.active=false
         page=target
         if (controller) controller.openPage(target)
+        if (manager) manager.visible(target==="programs")
         pageLoader.active=true
         panel.forceActiveFocus()
     }
+    function manage(appId) {
+        if (page!=="programs") navigate("programs")
+        if (manager) manager.select(appId)
+    }
     function back() {
+        if (page==="programs" && manager) {
+            if (manager.destructiveBusy) return
+            if (manager.confirmation.kind) {manager.cancel();return}
+            if (manager.selected.app_id) {manager.select("");return}
+        }
         if (secretHold.opened) { secretHold.dismiss(); return }
         if (modal) { answer(false); return }
         if (page==="root") closeRequested()
@@ -93,7 +108,8 @@ FocusScope {
             group([radioRow("airplane","Авіарежим"),
                    radioRow("wifi","Wi-Fi",snapshot.radio.wifiHard?"Апаратно заблоковано":"","wifi"),
                    radioRow("bluetooth","Bluetooth",snapshot.radio.bluetoothHard?"Апаратно заблоковано":"","bluetooth")]),
-            group([{id:"power",label:"Живлення",action:"page",target:"power",chevron:true}]),
+            group([{id:"power",label:"Живлення",action:"page",target:"power",chevron:true},
+                   {id:"programs",label:"Програми",action:"page",target:"programs",chevron:true}]),
             group([{id:"volume",label:controller && controller.audioEnabled ? "Звук" : "Гучність",action:"page",target:"volume",chevron:true},
                    {id:"status",label:"Смуга стану",action:"page",target:"status",chevron:true},
                    {id:"gestures",label:"Жести",action:"page",target:"gestures",chevron:true}])]
@@ -167,9 +183,10 @@ FocusScope {
     }
     Component.onCompleted: {
         if (controller) controller.openPage(page)
+        if (manager && page==="programs") {manager.visible(true);if(initialApp)manager.select(initialApp)}
         panel.forceActiveFocus()
     }
-    Component.onDestruction: if (controller) controller.closePage()
+    Component.onDestruction: {if (manager) manager.visible(false);if (controller) controller.closePage()}
     Keys.onPressed: function(event) {
         if (event.key===Qt.Key_Back || event.key===Qt.Key_Escape) {
             panel.back();event.accepted=true
@@ -217,7 +234,15 @@ FocusScope {
         id: pageLoader
         objectName: "settingsPageLoader"
         x: 24; y: 190; width: 720; height: 814
-        sourceComponent: panel.page==="volume" ? volumeComponent : listComponent
+        sourceComponent: panel.page==="volume" ? volumeComponent : panel.page==="programs" ? appsComponent : listComponent
+    }
+    Component {
+        id: appsComponent
+        AppsSettings {
+            theme:panel.theme;typeface:panel.typeface;manager:panel.manager
+            iconSources:panel.iconSources;renderScale:panel.renderScale
+            onOpenApp:function(appId){panel.openApp(appId)}
+        }
     }
     Component {
         id: volumeComponent

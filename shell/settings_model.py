@@ -15,7 +15,7 @@ from desktop_state import DEFAULT_ICONS, DEFAULT_GESTURES, PowerMenuState, volum
 
 RADIO_PAGES=("root","wifi","bluetooth")
 POWER_PAGES=("power","battery","shutdown","advanced")
-PAGES=RADIO_PAGES+POWER_PAGES+("volume","status","gestures")
+PAGES=RADIO_PAGES+POWER_PAGES+("volume","status","gestures","programs")
 RADIO_READ_ERROR="Стан радіомодулів недоступний"
 EMPTY={
     "radio":{"airplane":False,"airplaneAvailable":False,"wifi":False,"wifiAvailable":False,

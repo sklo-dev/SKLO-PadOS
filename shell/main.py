@@ -183,7 +183,7 @@ def parser():
     cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3г")
     cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
     cli.add_argument("--screen", choices=("home", "apps", "settings"), default="home")
-    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown","advanced","volume","status","gestures"), default="root",
+    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown","advanced","volume","status","gestures","programs"), default="root",
                      help="початкова сторінка лише для офлайн-знімка Налаштувань")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
     cli.add_argument("--fake-root", type=Path, help="корінь підроблених sys/proc/run для проб")
@@ -348,7 +348,15 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         view.engine().addImageProvider("sklo-files", files_provider)
         program_model = ProgramsModel(view, notify=notify, files_provider=files_provider)
         app.aboutToQuit.connect(program_model.stop)
+    manager = None
+    if can_launch or settings_page=="programs":
+        from app_manager import AppManager
+        manager = AppManager(view, config=user_dock.config if user_dock is not None else config,
+                             tiles=TILES, programs=program_model, fixture=not can_launch)
+        manager.syncDock(config)
+        app.aboutToQuit.connect(manager.stop)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
+                               "appManager": manager,
                                "programModel": program_model, "programTiles": list(TILES),
                                "iconSources": icon_sources(user_dock.config if user_dock is not None else config),
                                "notificationModel": notifications,
@@ -371,6 +379,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         view.resize(view.screen().size())
     view.setSource(QUrl.fromLocalFile(str(HERE / "qml" / "Main.qml")))
     if view.status() != QQuickView.Status.Ready or view.rootObject() is None:
+        if manager is not None: manager.stop()
         if program_model is not None:
             program_model.stop()
         for error in view.errors():
@@ -482,10 +491,13 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             def pins_saved(effective):
                 nonlocal config
                 config = effective
+                manager.syncDock(config)
                 refresh_dock()
 
             pin_writer.result.connect(pins_saved)
-            root.pinRequested.connect(pin_writer.toggle)
+            root.pinRequested.connect(manager.requestPin)
+            manager.pinRequested.connect(pin_writer.toggle)
+            pin_writer.failed.connect(manager.pinFailed)
 
             def back_notice(summary, body):
                 if notifications is None or not notifications.bus.submit(("back-notify", summary, body)):
@@ -576,6 +588,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             if layers is not None:
                 root.layeredChanged.disconnect(layer_mode_changed)
                 layers.close()
+            if manager is not None: manager.stop()
             if program_model is not None:
                 program_model.stop()
             if notifications is not None:
@@ -638,6 +651,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     try:
         return app.exec()
     finally:
+        if manager is not None: manager.stop()
         settings_model.stop()
         poller.stop()
 

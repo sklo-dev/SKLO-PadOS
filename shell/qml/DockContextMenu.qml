@@ -106,7 +106,7 @@ Item {
                             anchors.leftMargin: 8; anchors.rightMargin: 8
                             text: modelData.label
                             color: popup.theme.colorFor(!modelData.enabled ? "muted" :
-                                ["trash", "force", "confirm"].includes(modelData.action) ? "criticalFill" : "primary")
+                                ["trash", "force", "confirm", "manageDelete"].includes(modelData.action) ? "criticalFill" : "primary")
                             opacity: modelData.enabled ? 1 : .65
                             font.family: popup.typeface
                             font.pixelSize: popup.theme.typeScale.body.size
