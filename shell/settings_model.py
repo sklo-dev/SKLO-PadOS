@@ -14,7 +14,7 @@ from bluez_agent import PairingPrompt
 from desktop_state import DEFAULT_ICONS, DEFAULT_GESTURES, PowerMenuState, volume_level
 
 RADIO_PAGES=("root","wifi","bluetooth")
-POWER_PAGES=("power","battery","shutdown","advanced")
+POWER_PAGES=("power","battery","calibration","shutdown","advanced")
 PAGES=RADIO_PAGES+POWER_PAGES+("volume","status","gestures")
 RADIO_READ_ERROR="Стан радіомодулів недоступний"
 EMPTY={
@@ -106,6 +106,7 @@ class SettingsModel(QObject):
         self._menu_watchdog.timeout.connect(self._menu_timed_out)
         self.radio=radio or RfkillModel()
         self.power=power or PowerModel()
+        self._calibration=None
         self.bus=bus or GioAdapter()
         self.bluez=bluez or BluezModel(self.bus)
         self.nm=nm or NmModel(self.bus,lambda:fallback_network(live=True))
@@ -142,6 +143,18 @@ class SettingsModel(QObject):
         self._debounce.setInterval(200)
         self._debounce.timeout.connect(self.refresh)
         self._busChanged.connect(self._on_bus_changed,Qt.ConnectionType.QueuedConnection)
+
+    @Property(QObject, constant=True)
+    def calibration(self):return self._calibration
+
+    def attach_calibration(self, model):
+        # Called before QML construction; fixtures never touch real sysfs.
+        self._calibration = model
+
+    @Slot(str)
+    def calibrationCommand(self, action):
+        if self._page == "calibration" and not self.busy and not self._dialog and self._calibration is not None:
+            self._calibration.command(action)
 
     @Property("QVariantMap",notify=dataChanged)
     def data(self):return self._data
@@ -481,6 +494,8 @@ class SettingsModel(QObject):
         if not self._volume_job:self._queued_action=None
         self._cancel_pair()
         self._page=page
+        if self._calibration is not None:
+            self._calibration.visible(page in ("battery", "calibration"))
         self._generation+=1
         self._set_dialog({})
         self.power.pending=None
@@ -507,6 +522,8 @@ class SettingsModel(QObject):
         if self._page=="bluetooth":
             self._stop_scan=True
         self._page=""
+        if self._calibration is not None:
+            self._calibration.visible(False)
         self._generation+=1
         if not self._volume_job:self._queued_action=None
         self._pending_refresh="background" if self._quick else None
@@ -647,6 +664,7 @@ class SettingsModel(QObject):
     @Slot(str)
     def charge(self,mode):
         if mode not in MODES or self._page not in ("power","battery") or self._dialog:return
+        if self._calibration is not None and self._calibration.locked:return
         if self.fixture:
             self._update_data({"power":{**self._data["power"],"mode":mode}})
             return
@@ -744,6 +762,8 @@ class SettingsModel(QObject):
         self._queued_action=None
         self.bus.stop()
         self._cancel_pair()
+        if self._calibration is not None:
+            self._calibration.stop()
         self.power.stop()
         if self._menu_executor is not None:
             self._menu_executor.shutdown(wait=False,cancel_futures=True)

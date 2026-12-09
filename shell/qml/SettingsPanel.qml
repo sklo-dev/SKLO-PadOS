@@ -22,7 +22,9 @@ FocusScope {
     readonly property bool busy: controller ? controller.busy : false
     readonly property var dialog: controller ? controller.dialog : ({})
     readonly property bool modal: !!dialog.source
-    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести"})
+    readonly property var calibration: controller ? controller.calibration : null
+    readonly property bool chargeLocked: !!calibration && calibration.locked
+    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",calibration:"Калібрування батареї",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести"})
     function navigate(target) {
         if (!titles[target] || modal) return
         // Explicit deactivation destroys the old page, including delegates.
@@ -36,7 +38,7 @@ FocusScope {
         if (secretHold.opened) { secretHold.dismiss(); return }
         if (modal) { answer(false); return }
         if (page==="root") closeRequested()
-        else navigate(page==="advanced" ? "shutdown" : page==="battery" || page==="shutdown" ? "power" : "root")
+        else navigate(page==="calibration" ? "battery" : page==="advanced" ? "shutdown" : page==="battery" || page==="shutdown" ? "power" : "root")
     }
     function restoreFocus() {
         if (!panel.enabled) return
@@ -145,11 +147,21 @@ FocusScope {
         if (page==="power") return [group([
             {id:"battery",label:"Акумулятор",action:"page",target:"battery",chevron:true},
             {id:"shutdown",label:"Вимкнення",action:"page",target:"shutdown",chevron:true},
-            {id:"perm",label:"Постійно на зарядці",toggle:p.mode==="perm",toggleEnabled:p.available}])]
+            {id:"perm",label:"Постійно на зарядці",toggle:p.mode==="perm",toggleEnabled:p.available && !panel.chargeLocked}])]
         if (page==="battery") {
             let modes=controller?controller.modes:[]
-            return [group(modes.length?modes.map(m=>({id:m.id,label:m.label,selected:p.mode===m.id,
-                action:"charge",enabled:p.available})):
+            const d=panel.calibration ? panel.calibration.data : null
+            const known=d && d.available
+            return [group([
+                {id:"health",label:known ? "Здоров’я батареї: "+d.health+" %" : "Здоров’я батареї: невідомо",
+                 detail:known ? d.full+" із "+d.design+" мА·год" : "Дані датчика недоступні"},
+                {id:"cycles",label:"Циклів заряджання",detail:known ? String(d.cycles) : "Невідомо"},
+                {id:"capacityExplanation",label:known ? "Як склянка: зараз вміщує приблизно "+d.health+" % від нової." : "Ємність оцінює датчик, не сама оболонка."},
+                {id:"lastCalibration",label:"Останнє калібрування",detail:d && d.last ? new Date(d.last).toLocaleDateString(Qt.locale("uk_UA")) : "Немає запису"},
+                {id:"calibration",label:"Калібрування батареї",detail:panel.chargeLocked ? "Є незавершена процедура або перевірка" : "Покроковий майстер",action:"page",target:"calibration",chevron:true}
+            ],"Здоров’я батареї"),
+            group(modes.length?modes.map(m=>({id:m.id,label:m.label,selected:!panel.chargeLocked && p.mode===m.id,
+                action:"charge",enabled:p.available && !panel.chargeLocked})):
                 [{id:"unavailable",label:"Помічник живлення недоступний"}],"Режим зарядки")]
         }
         if (page==="shutdown") return [
@@ -217,7 +229,16 @@ FocusScope {
         id: pageLoader
         objectName: "settingsPageLoader"
         x: 24; y: 190; width: 720; height: 814
-        sourceComponent: panel.page==="volume" ? volumeComponent : listComponent
+        sourceComponent: panel.page==="volume" ? volumeComponent : panel.page==="calibration" ? calibrationComponent : listComponent
+    }
+    Component {
+        id: calibrationComponent
+        BatteryCalibration {
+            theme: panel.theme; typeface: panel.typeface
+            controller: panel.calibration
+            settingsBusy: panel.busy || panel.modal
+            onCommand: function(action) { if (panel.controller) panel.controller.calibrationCommand(action) }
+        }
     }
     Component {
         id: volumeComponent
