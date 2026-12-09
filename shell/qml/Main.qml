@@ -28,7 +28,9 @@ Item {
         items[index] = Object.assign({}, tile, {running:false, state:"",
             menu:[{action:"open", label:"Відкрити", enabled:true, conId:""}]})
         const showBackup = backup.running === true || !!backup.state
-        if (showBackup) items.splice(base.pinnedCount, 0, backup)
+        if (showBackup) items.splice(base.pinnedCount, 0, Object.assign({}, backup, {
+            menu: (backup.menu || []).filter(row => row.action !== "pin")
+        }))
         return {items:items, pinnedCount:base.pinnedCount, hasExtra:showBackup || base.hasExtra}
     }
     property string screenName: "home"

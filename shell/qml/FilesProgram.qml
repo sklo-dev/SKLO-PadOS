@@ -17,14 +17,14 @@ Item {
     readonly property int count: controller ? controller.selected.length : 0
     readonly property bool hasSelection: count > 0
     function closeDialog() {
-        dialog = ""
         keyboardHideRequested()
+        dialog = ""
     }
     function submitDialog() {
-        const mode = dialog
-        const value = nameField.text
         if (!ready) return
+        const mode = dialog
         closeDialog()
+        const value = nameField.text
         choosing = false
         if (mode === "trash") controller.trash()
         else if (mode === "mkdir") controller.mkdir(value)

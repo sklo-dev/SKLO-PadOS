@@ -12,7 +12,7 @@ SCRIPT=r'''
 from pathlib import Path
 import tempfile,time
 from PySide6.QtCore import QUrl,Qt
-from PySide6.QtGui import QGuiApplication,QImage
+from PySide6.QtGui import QGuiApplication,QImage,QInputMethodEvent
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
 from shiboken6 import delete
@@ -53,11 +53,16 @@ with tempfile.TemporaryDirectory() as tmp:
             return root.property('displayDockModel').toVariant()
         assert any(tile['app_id']=='sklo-files' for tile in display_dock()['items'])
         assert all(tile['app_id']!='pcmanfm-qt' for tile in display_dock()['items'])
-        root.setProperty('dockModel', decorated_dock(config,['pcmanfm-qt']))
+        windows=[{'id':1,'title':'Перше вікно'},{'id':2,'title':'Друге вікно'}]
+        base_dock=decorated_dock(config,['pcmanfm-qt'],{'windows':{'pcmanfm-qt':windows}})
+        root.setProperty('dockModel', base_dock)
         dock=display_dock()
         backup=dock['items'][dock['pinnedCount']]
         assert dock['hasExtra'] and backup['app_id']=='pcmanfm-qt' and backup['running']
-        assert any(row['action']=='close' for row in backup['menu'])
+        assert [row['action'] for row in backup['menu']]==['focus','focus','close']
+        original=next(tile for tile in root.property('dockModel').toVariant()['items']
+                      if tile['app_id']=='pcmanfm-qt')
+        assert any(row['action']=='pin' for row in original['menu'])
         root.setProperty('dockModel', decorated_dock(config,[]))
 
         for tone in ('night','day'):
@@ -74,6 +79,25 @@ with tempfile.TemporaryDirectory() as tmp:
                 QTest.keyClick(view,Qt.Key.Key_Return)
                 until(lambda:(home/'Через Enter').is_dir() and not model.files.busy)
                 assert page.property('dialog')==''
+                page.beginDialog('mkdir')
+                field=named('filesNameField')[0]
+                field.setProperty('text','Тек')
+                field.forceActiveFocus()
+                app.sendEvent(field,QInputMethodEvent('а',[]))
+                assert field.property('preeditText')=='а' and field.property('text')=='Тек'
+                visible_at_commit=[]
+                def commit_preedit():
+                    # The offscreen platform has no Squeekboard input context.
+                    visible_at_commit.append(field.isVisible())
+                    event=QInputMethodEvent()
+                    event.setCommitString('а')
+                    app.sendEvent(field,event)
+                page.keyboardHideRequested.connect(commit_preedit)
+                next(x for x in items(page) if x.property('label')=='Готово' and x.isVisible()).clicked.emit()
+                page.keyboardHideRequested.disconnect(commit_preedit)
+                until(lambda:not model.files.busy)
+                assert visible_at_commit==[True]
+                assert (home/'Тека').is_dir() and not (home/'Тек').exists()
                 model.files.navigate(str(home/'folder'))
                 until(lambda:not model.files.busy)
                 page.setProperty('choosing',True)
