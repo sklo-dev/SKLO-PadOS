@@ -10,7 +10,7 @@ from PySide6.QtCore import QCoreApplication
 from PySide6.QtTest import QTest
 from desktop_runtime import DesktopRuntime
 from desktop_state import IconPreferences,GesturePreferences,DEFAULT_ICONS,DEFAULT_GESTURES
-from dbus_adapter import BLUEZ,NM
+from dbus_adapter import BLUEZ,NM,BusTimeout
 app=QCoreApplication([])
 gui=threading.get_ident()
 class Bus:
@@ -39,6 +39,9 @@ class WifiBus:
         self.release = threading.Event()
         self.frequency = 2412
         self.active = "/ap"
+        self.watched_aps = ()
+        self.timeout = False
+        self.timed_out = threading.Event()
 
     def watch(self, callback):
         if self.callback is None:
@@ -48,6 +51,9 @@ class WifiBus:
     def begin(self, seconds):
         assert seconds == 3
 
+    def watch_access_points(self, paths):
+        self.watched_aps = tuple(paths)
+
     def call(self, service, path, iface, method):
         assert service == NM
         if method == "GetDevices":
@@ -56,11 +62,14 @@ class WifiBus:
             assert self.release.wait(5)
             return (["/dev"],)
         assert method == "GetAllAccessPoints"
-        return (["/ap"],)
+        return (["/ap", "/neighbor"],) if self.timeout else (["/ap"],)
 
     def properties(self, service, path, iface):
         if path == "/dev":
             return {"DeviceType": 2, "ActiveAccessPoint": self.active}
+        if path == "/neighbor" and self.timeout:
+            self.timed_out.set()
+            raise BusTimeout("deadline")
         assert path == "/ap"
         return {"Ssid": [65], "Frequency": self.frequency}
 
@@ -119,15 +128,23 @@ with tempfile.TemporaryDirectory() as tmp:
         assert bands==[]
         wifi.release.set()
         wait(lambda: bands==["2,4"])
+        assert wifi.watched_aps==("/ap",)
+        wifi.timeout=True
+        wifi.callback(NM)
+        wait(wifi.timed_out.is_set)
+        QTest.qWait(50)
+        assert bands==["2,4"] and wifi.watched_aps==("/ap",)
+        wifi.timeout=False
         wifi.frequency=5955
         for _ in range(10):
             wifi.callback(NM)
         wait(lambda: bands==["2,4","6"])
-        assert len(wifi.calls)==2
+        assert len(wifi.calls)==3
         assert wifi.calls[0] != gui and wifi.calls[0] != bus.calls[0]
         wifi.active="/"
         wifi.callback(NM)
         wait(lambda: bands[-1]=="")
+        assert wifi.watched_aps==()
         count=len(samples)
         (volume.parent.parent/"unrelated").touch()
         (event.parent.parent/"unrelated").touch()
@@ -169,6 +186,57 @@ with tempfile.TemporaryDirectory() as tmp:
 print("PASS watcher atomic replacement <=0.5s, independent BlueZ/NM signals, saved preferences, worker shutdown")
 '''
 
+WIFI_RETRY_SCRIPT = r'''
+import time
+from PySide6.QtCore import QCoreApplication
+from PySide6.QtTest import QTest
+from dbus_adapter import NM
+from desktop_runtime import WifiBandReader
+
+class Bus:
+    attempts = 0
+    reads = 0
+    callback = None
+
+    def watch(self, callback):
+        self.attempts += 1
+        if self.attempts > 1:
+            self.callback = callback
+
+    def begin(self, seconds):
+        self.reads += 1
+
+    def call(self, service, path, iface, method):
+        assert service == NM and method == "GetDevices"
+        return ([],)
+
+    def watch_access_points(self, paths):
+        assert not tuple(paths)
+
+def wait(predicate):
+    deadline = time.monotonic() + 2
+    while not predicate() and time.monotonic() < deadline:
+        QTest.qWait(5)
+    assert predicate()
+
+app = QCoreApplication([])
+bus = Bus()
+reader = WifiBandReader(bus)
+reader.schedule()
+assert reader.debounce is None and reader.retry is None
+reader.start()
+assert bus.attempts == 1 and bus.callback is None and bus.reads == 0
+assert reader.retry.isActive() and reader.retry.interval() == 120000
+reader.retry.start(20)
+wait(lambda: bus.callback is not None)
+assert bus.reads == 0 and not reader.debounce.isActive()
+bus.callback(NM)
+wait(lambda: bus.reads == 1)
+QTest.qWait(600)
+reader.retry.stop()
+assert bus.attempts > 2 and bus.reads == 1
+'''
+
 class RuntimeTests(unittest.TestCase):
     def test_real_watcher_and_signal_delivery(self):
         result=subprocess.run([sys.executable,"-c",SCRIPT],cwd=SHELL,
@@ -176,3 +244,9 @@ class RuntimeTests(unittest.TestCase):
           capture_output=True,text=True,timeout=15)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertNotIn("QObject::",result.stderr)
+
+    def test_wifi_retry_timer_reestablishes_subscription_without_read(self):
+        result = subprocess.run([sys.executable, "-B", "-c", WIFI_RETRY_SCRIPT], cwd=SHELL,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        self.assertNotIn("QObject::", result.stderr)

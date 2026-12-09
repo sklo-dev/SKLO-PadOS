@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import unittest
-from dbus_adapter import BusError, NM, BLUEZ
+from dbus_adapter import BusError, BusTimeout, NM, BLUEZ
 from nm_model import AP, DEV, WIFI
 from status_details import device_kind, connected_devices, wifi_band, read_wifi_band, band, WifiBandEvidence
 
@@ -31,6 +31,8 @@ class WifiBus:
         assert name == NM
         self.properties_read.append((path, iface))
         value = self.props.get((path, iface))
+        if isinstance(value, BusError):
+            raise value
         if value is None:
             raise BusError("Object disappeared")
         return value
@@ -109,5 +111,17 @@ class DetailsTests(unittest.TestCase):
         bus.paths.remove('/other')
         self.assertEqual(read_wifi_band(bus, 1000, evidence=evidence), '2,4')
         self.assertIsNone(evidence.matching_ap)
+
+    def test_deadline_keeps_evidence_and_stops_ap_walk(self):
+        bus = WifiBus()
+        evidence = WifiBandEvidence()
+        self.assertEqual(read_wifi_band(bus, 1000, evidence=evidence), '')
+        self.assertEqual((evidence.active_ap, evidence.matching_ap), ('/ap', '/other'))
+        bus.props['/other', AP] = BusTimeout("deadline")
+        bus.paths.append('/unread')
+        with self.assertRaises(BusTimeout):
+            read_wifi_band(bus, 1000, evidence=evidence)
+        self.assertNotIn(('/unread', AP), bus.properties_read)
+        self.assertEqual((evidence.active_ap, evidence.matching_ap), ('/ap', '/other'))
 
 if __name__=='__main__': unittest.main()

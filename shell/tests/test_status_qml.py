@@ -104,23 +104,22 @@ for level,art in ((0,"status-muted"),(1,"status-sound-low"),(5,"status-sound-low
 bar.setProperty("muted",True)
 assert one("statusSoundTarget").property("currentArtwork")=="status-muted"
 bar.setProperty("muted",False)
-def check_bolt_ink(tone):
+def check_power_ink(tone, symbol, minimum_delta):
     theme=bar.property("theme")
     wait(lambda:theme.property("blend")==int(tone=="day") and not theme.property("preparing"))
-    bolt=one("batteryBolt")
+    glyph=one(symbol)
     fill=one("batteryFill")
     image=view.grabWindow()
     assert not image.isNull()
-    pos=bolt.mapToItem(root,QPointF())
+    pos=glyph.mapToItem(root,QPointF())
     ratio=image.devicePixelRatio()
     filled_right=fill.mapToItem(root,QPointF(fill.width(),0)).x()
     pixels=[image.pixelColor(x,y).lightness()
-            for x in range(round(pos.x()*ratio),int(min(pos.x()+bolt.width(),filled_right)*ratio))
-            for y in range(round(pos.y()*ratio),round((pos.y()+bolt.height())*ratio))]
-    if tone=="day":
-        assert max(pixels)>180,(tone,pixels)
-    else:
-        assert min(pixels)<90,(tone,pixels)
+            for x in range(round(pos.x()*ratio),int(min(pos.x()+glyph.width(),filled_right)*ratio))
+            for y in range(round(pos.y()*ratio),round((pos.y()+glyph.height())*ratio))]
+    background=fill.property("color").lightness()
+    delta=max(pixels)-background if tone=="day" else background-min(pixels)
+    assert delta>=minimum_delta,(tone,symbol,delta)
 
 for tone in ("day","night"):
     for n in (0,10,20,50,90,97,100):
@@ -131,10 +130,11 @@ for tone in ("day","night"):
         battery=one("statusBatteryTarget")
         assert abs(fill.width()-battery.property("interiorWidth")*n/100)<.1
         if n>=90:
-            check_bolt_ink(tone)
+            check_power_ink(tone,"batteryBolt",115)
     update(battery=dict(state="plug",percent=100,severity="normal"))
     assert one("batteryPlug").isVisible() and one("batteryFill").property("visible")
     assert one("statusBatteryTarget").property("fillRole")=="plug"
+    check_power_ink(tone,"batteryPlug",60)
     update(battery=dict(state="unknown",percent=0,severity="normal"))
     assert one("batteryLabel").property("text")=="?"
     assert not one("batteryFill").isVisible() and not one("batteryBolt").isVisible()

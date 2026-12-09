@@ -3,13 +3,11 @@
 from dataclasses import dataclass
 import time
 
-from dbus_adapter import BLUEZ, NM, BusError
+from dbus_adapter import BLUEZ, NM, BusError, BusTimeout
 from nm_model import AP, DEV, ROOT, WIFI
 
 WIFI_BAND_PROPERTIES = {
     NM: {
-        NM: {'Devices', 'WirelessEnabled', 'WirelessHardwareEnabled'},
-        DEV: {'State'},
         WIFI: {'ActiveAccessPoint', 'LastScan'},
         AP: {'Ssid', 'Frequency'},
     },
@@ -23,6 +21,7 @@ MAX_NEIGHBOR_APS = 32
 @dataclass
 class WifiBandEvidence:
     matching_ap: str | None = None
+    active_ap: str | None = None
 
 
 def device_kind(props):
@@ -119,9 +118,15 @@ def wifi_band(active, others, now):
 
 def read_wifi_band(bus, now=None, *, evidence=None):
     """Read NM's AP cache and optionally track the AP that proved another band."""
-    preferred_ap = None
+    preferred_ap = evidence.matching_ap if evidence is not None else None
+    label, active_ap, matching_ap = _wifi_band_snapshot(bus, now, preferred_ap)
     if evidence is not None:
-        preferred_ap, evidence.matching_ap = evidence.matching_ap, None
+        evidence.active_ap = active_ap
+        evidence.matching_ap = matching_ap
+    return label
+
+
+def _wifi_band_snapshot(bus, now, preferred_ap):
     now = time.clock_gettime(time.CLOCK_BOOTTIME) if now is None else now
     for path in bus.call(NM, ROOT, NM, 'GetDevices')[0][:16]:
         try:
@@ -131,15 +136,19 @@ def read_wifi_band(bus, now=None, *, evidence=None):
             if active == '/':
                 continue
             ap = bus.properties(NM, active, AP)
+        except BusTimeout:
+            raise
         except BusError:
             continue
         current = band(ap.get('Frequency'))
         if not ssid(ap) or current not in WIFI_BANDS:
-            return current
+            return current, active, None
         try:
             paths = bus.call(NM, path, WIFI, 'GetAllAccessPoints')[0]
+        except BusTimeout:
+            raise
         except BusError:
-            return current
+            return current, active, None
         candidates = dict.fromkeys(paths)
         candidates.pop(active, None)
         # Recheck the previously matching AP first, if NM still lists it.
@@ -149,11 +158,11 @@ def read_wifi_band(bus, now=None, *, evidence=None):
         for candidate in list(candidates)[:MAX_NEIGHBOR_APS]:
             try:
                 other = bus.properties(NM, candidate, AP)
+            except BusTimeout:
+                raise
             except BusError:
                 continue
             if not wifi_band(ap, [other], now):
-                if evidence is not None:
-                    evidence.matching_ap = candidate
-                return ''
-        return current
-    return ''
+                return '', active, candidate
+        return current, active, None
+    return '', None, None

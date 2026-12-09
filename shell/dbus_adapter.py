@@ -5,6 +5,7 @@ import time
 
 BLUEZ = "org.bluez"
 NM = "org.freedesktop.NetworkManager"
+NM_AP = NM + ".AccessPoint"
 DBUS = "org.freedesktop.DBus"
 DBUS_ERROR = DBUS + ".Error"
 PROPERTIES = DBUS + ".Properties"
@@ -21,7 +22,7 @@ WATCHED_PROPERTIES = {
         NM: {"WirelessEnabled", "WirelessHardwareEnabled", "State", "Devices"},
         NM + ".Device": {"Ip4Config", "State"},
         NM + ".Device.Wireless": {"ActiveAccessPoint", "LastScan"},
-        NM + ".AccessPoint": {"Ssid", "Strength", "Flags", "WpaFlags", "RsnFlags"},
+        NM_AP: {"Ssid", "Strength", "Flags", "WpaFlags", "RsnFlags"},
         NM + ".IP4Config": {"AddressData"},
     },
 }
@@ -42,10 +43,17 @@ class BusError(Exception):
         return self.name in (DBUS_ERROR + ".ServiceUnknown", DBUS_ERROR + ".NameHasNoOwner")
 
 
+class BusTimeout(BusError):
+    """A D-Bus reply or the overall request deadline timed out."""
+
+
 class GioAdapter:
-    def __init__(self, *, services=(BLUEZ, NM), watched_properties=WATCHED_PROPERTIES):
+    def __init__(self, *, services=(BLUEZ, NM), watched_properties=WATCHED_PROPERTIES,
+                 watch_nm_settings=True, access_point_paths=None):
         self.services = tuple(services)
         self.watched_properties = watched_properties
+        self.watch_nm_settings = watch_nm_settings
+        self._access_point_paths = None if access_point_paths is None else frozenset(access_point_paths)
         self.Gio = self.GLib = self.connection = self.cancellable = None
         self.deadline = None
         self._lock = threading.Lock()
@@ -99,7 +107,7 @@ class GioAdapter:
         if self.deadline is not None:
             timeout = min(timeout, int((self.deadline-time.monotonic())*1000))
         if timeout <= 0:
-            raise BusError("Час очікування вичерпано")
+            raise BusTimeout("Час очікування вичерпано")
         shared = self.cancellable
         handler = shared.connect(lambda *_: cancellable.cancel()) if cancellable is not None else 0
         try:
@@ -110,6 +118,9 @@ class GioAdapter:
             return result.unpack()
         except self.GLib.Error as exc:
             remote = self.Gio.DBusError.get_remote_error(exc)
+            if (exc.matches(self.Gio.io_error_quark(), self.Gio.IOErrorEnum.TIMED_OUT)
+                    or remote in (DBUS_ERROR + ".NoReply", DBUS_ERROR + ".Timeout", DBUS_ERROR + ".TimedOut")):
+                raise BusTimeout("Час очікування вичерпано", name=remote) from None
             raise BusError("Служба недоступна або відхилила дію", name=remote) from None
         except Exception:
             raise BusError("Служба недоступна або відхилила дію") from None
@@ -140,6 +151,21 @@ class GioAdapter:
             if self._watcher is None:
                 self._start_watcher()
 
+    def watch_access_points(self, paths):
+        paths = frozenset(paths)
+        with self._lock:
+            if self._stopped or self._access_point_paths == paths:
+                return
+            self._access_point_paths = paths
+            if self._watch_callback is None:
+                return
+            # Keep the callback. The old watcher releases its rules before the
+            # next generation installs the new paths and requests a snapshot.
+            self._watch_generation += 1
+            cancellable = self._watch_cancel
+        if cancellable is not None:
+            cancellable.cancel()
+
     def _start_watcher(self):
         self._watcher = threading.Thread(target=self._watch,
             args=(self._watch_callback, self._watch_generation),
@@ -163,7 +189,7 @@ class GioAdapter:
                 if generation == self._watch_generation:
                     self._watch_callback = None
                 elif self._watch_callback is not None:
-                    # A page may reopen before the old subscriptions finish unwinding.
+                    # The next generation may already be requested.
                     self._start_watcher()
 
     def _watch_signals(self, connection, callback, cancellable, generation):
@@ -195,7 +221,7 @@ class GioAdapter:
             try:
                 self._subscribe(connection, notify, subscriptions, active)
             except Exception:
-                # The refresh timer can still read state after subscription failure.
+                # The caller can retry setting up the subscription.
                 return
             # The first snapshot may have raced subscription setup.
             for service in self.services:
@@ -209,34 +235,48 @@ class GioAdapter:
             context.pop_thread_default()
 
     def _subscribe(self, connection, callback, subscriptions, active):
-        def subscribe(service, sender, iface, member, arg0=None):
+        def subscribe(service, sender, iface, member, arg0=None, *, path=None):
             def received(_connection, _sender, _path, _iface, _member, params):
                 if not active():
                     return
                 if iface == PROPERTIES:
-                    changed_iface, changed, invalidated = params.unpack()
-                    keys = self.watched_properties[service].get(changed_iface, ())
-                    if not (set(changed).union(invalidated).intersection(keys)):
+                    changed_iface = arg0 or params.get_child_value(0).get_string()
+                    keys = self.watched_properties[service].get(changed_iface)
+                    if not keys:
+                        return
+                    changed = params.get_child_value(1)
+                    # D-Bus match rules cannot match keys inside the variant dictionary.
+                    if (not any(changed.lookup_value(key, None) is not None for key in keys)
+                            and keys.isdisjoint(params.get_child_value(2).get_strv())):
                         return
                 callback(service)
 
             if active():
                 subscriptions.append(connection.signal_subscribe(
-                    sender, iface, member, None, arg0, self.Gio.DBusSignalFlags.NONE, received))
+                    sender, iface, member, path, arg0, self.Gio.DBusSignalFlags.NONE, received))
 
         for service in self.services:
             subscribe(service, DBUS, DBUS, "NameOwnerChanged", service)
-            subscribe(service, service, PROPERTIES, "PropertiesChanged")
         if BLUEZ in self.services:
+            subscribe(BLUEZ, BLUEZ, PROPERTIES, "PropertiesChanged")
             for member in ("InterfacesAdded", "InterfacesRemoved"):
                 subscribe(BLUEZ, BLUEZ, OBJECT_MANAGER, member)
         if NM in self.services:
+            ap_paths = self._access_point_paths
+            for interface in self.watched_properties[NM]:
+                paths = sorted(ap_paths) if interface == NM_AP and ap_paths is not None else (None,)
+                for path in paths:
+                    subscribe(NM, NM, PROPERTIES, "PropertiesChanged", interface, path=path)
             subscribe(NM, NM, NM, "StateChanged")
             subscribe(NM, NM, NM + ".Device", "StateChanged")
             for member in ("AccessPointAdded", "AccessPointRemoved"):
                 subscribe(NM, NM, NM + ".Device.Wireless", member)
-            for member in ("NewConnection", "ConnectionRemoved"):
-                subscribe(NM, NM, NM + ".Settings", member)
+            if self.watch_nm_settings:
+                for member in ("NewConnection", "ConnectionRemoved"):
+                    subscribe(NM, NM, NM + ".Settings", member)
+            else:
+                for member in ("DeviceAdded", "DeviceRemoved"):
+                    subscribe(NM, NM, NM, member)
 
     def unwatch(self):
         self._stop_watcher()

@@ -5,7 +5,7 @@ from pathlib import Path
 from audio_backend import read_state, STATE
 from PySide6.QtCore import QObject,QThread,QTimer,QFileSystemWatcher,Signal,Slot,Qt
 from desktop_state import volume_level,power_event,IconPreferences,GesturePreferences,bluetooth_state
-from dbus_adapter import GioAdapter,BusError,BLUEZ,NM
+from dbus_adapter import GioAdapter,BusError,BusTimeout,BLUEZ,NM
 from status_details import connected_devices, read_wifi_band, WifiBandEvidence, WIFI_BAND_PROPERTIES
 from sources import Sources
 
@@ -125,6 +125,7 @@ class WifiBandReader(QObject):
         super().__init__()
         self.bus = bus
         self.evidence = WifiBandEvidence()
+        self.debounce = self.retry = None
         self.refreshRequested.connect(self.schedule, Qt.ConnectionType.QueuedConnection)
 
     @Slot()
@@ -151,7 +152,7 @@ class WifiBandReader(QObject):
 
     @Slot()
     def schedule(self):
-        if not self.debounce.isActive():
+        if self.debounce is not None and not self.debounce.isActive():
             self.debounce.start()
 
     @Slot()
@@ -161,8 +162,13 @@ class WifiBandReader(QObject):
         try:
             self.bus.begin(3)
             value = read_wifi_band(self.bus, evidence=self.evidence)
+        except BusTimeout:
+            return
         except (BusError, OSError, TypeError, ValueError, IndexError, KeyError):
             value = ""
+            self.evidence = WifiBandEvidence()
+        paths = (path for path in (self.evidence.active_ap, self.evidence.matching_ap) if path is not None)
+        self.bus.watch_access_points(paths)
         self.result.emit(value)
 
 
@@ -179,7 +185,8 @@ class DesktopRuntime(QObject):
         super().__init__(parent)
         self.bus=bus or GioAdapter(services=(BLUEZ,))
         self.wifi_bus = wifi_bus if wifi_bus is not None else (
-            GioAdapter(services=(NM,), watched_properties=WIFI_BAND_PROPERTIES) if bus is None else None)
+            GioAdapter(services=(NM,), watched_properties=WIFI_BAND_PROPERTIES,
+                       watch_nm_settings=False, access_point_paths=()) if bus is None else None)
         self.files=FileReader(root,preferences or IconPreferences(),gesture_preferences or GesturePreferences())
         self.bt=BluetoothReader(root,self.bus)
         self.fileThread=QThread(self);self.btThread=QThread(self)
