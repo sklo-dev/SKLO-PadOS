@@ -10,11 +10,12 @@ Flickable {
     property bool settingsBusy: false
     signal command(string action)
     readonly property var d: controller ? controller.data : ({stage:"idle",locked:false,available:false,
-        error:"Майстер недоступний у цьому сеансі.",capacity:-1,health:-1,online:false,safe:false,
+        error:"Майстер недоступний у цьому сеансі.",capacity:-1,health:-1,online:false,chargeBlock:"",
         mode:"",before:0,after:0,last:"",dwell:0,restWindow:0,result:"",finalObserved:false})
     readonly property string stage: d.stage
     readonly property bool inactive: ["idle","done","cancelled"].includes(stage)
     readonly property bool busy: settingsBusy || !controller || controller.busy
+    readonly property bool canResume: ["starting","final_wait"].includes(stage) || (stage==="final" && !d.finalObserved)
     readonly property int step: ({idle:1,starting:2,charge:2,unplug:3,discharge:3,rest:4,
         final_wait:5,final:5,restore:6,done:6,cancelled:1})[stage] || 1
     readonly property var titles: ({
@@ -24,8 +25,8 @@ Flickable {
         done:"Готово",cancelled:"Процедуру зупинено"})
     readonly property var instructions: ({
         idle:"Заряджайте на твердій поверхні при звичайній температурі. Не починайте, якщо батарея здута, пошкоджена чи сильно гріється. Це займе більше доби. Підключіть кабель.",
-        starting:"Попередній режим записано. Підключіть кабель і повторіть підготовку.",
-        charge:"Залиште кабель підключеним, доки датчик не покаже 100 % і Full. Потім ще дві години на зарядці. Якщо перервати заряд або оболонка перестане спостерігати, витримка почнеться знову.",
+        starting:"Попередній режим повернуто. Підключіть кабель і знову почніть перший заряд.",
+        charge:"Залиште кабель підключеним, доки датчик не покаже 100 % і Full. Потім ще дві години на зарядці. Сон і один пропуск перевірки витримку не скидають.",
         unplug:"Перший заряд завершено. Від’єднайте кабель. Не запускайте важкі задачі спеціально.",
         discharge:"Користуйтеся планшетом як завжди. Не давайте екрану згасати: автоматично змінити автосон ця версія не може. Не підключайте кабель. Страж сам безпечно вимкне планшет; не намагайтеся вичавити останній заряд.",
         rest:"Після захисного вимкнення залиште планшет вимкненим, без кабелю, не менше п’яти годин. Потім підключіть кабель і ввімкніть. Якщо ввімкнули зарано, вимкніть знову й відлічуйте нові п’ять годин без кабелю. Підтвердьте лише якщо страж вимкнув планшет і він справді відпочив, а не спав.",
@@ -33,8 +34,13 @@ Flickable {
         final:"Тримайте кабель підключеним до 100 % і Full. Після перезапуску підтвердьте продовження лише якщо кабель не від’єднували. Якщо від’єднали — скасуйте.",
         restore:"Повертаємо попередній режим зарядки. Якщо помічник не відповідає, повторимо. Не починайте нову процедуру.",
         done:"Процедуру завершено. Порівняйте оцінки датчика. Батарея не стала новою. Якщо ємність не зросла, не повторюйте цикл одразу.",
-        cancelled:d.result==="interrupted" ? "Заряд або розряд було перервано. Попередній режим повернуто." :
-                  d.result==="temperature" ? "Температура або напруга вийшла за межі майстра. Попередній режим повернуто." : "Попередній режим зарядки повернуто."})
+        cancelled: ({
+            interrupted:"Заряд або розряд було перервано. Попередній режим повернуто.",
+            temperature:"Температура або напруга вийшла за межі майстра. Попередній режим повернуто.",
+            voltage:"Напруга вийшла за межі майстра. Попередній режим повернуто.",
+            mode:"Режим зарядки змінився під час процедури. Попередній режим повернуто.",
+            error:"Під час перевірки сталася помилка. Попередній режим повернуто."
+        })[d.result] || "Попередній режим зарядки повернуто."})
     contentWidth: width
     contentHeight: body.height
     clip: true
@@ -105,26 +111,40 @@ Flickable {
             text: wizard.instructions[wizard.stage] || ""
         }
         SettingText {
-            width: parent.width; height: visible ? implicitHeight+12 : 0
+            objectName: "calibrationReadings"
+            width: parent.width
+            visible: wizard.d.available; theme: wizard.theme; typeface: wizard.typeface
+            role: "muted"
+            text: wizard.d.available ? "Температура батареї "+Number(wizard.d.temp).toLocaleString(Qt.locale("uk_UA"),"f",1)
+                +" °C · Напруга "+Number(wizard.d.voltage).toLocaleString(Qt.locale("uk_UA"),"f",3)+" В" : ""
+        }
+        SettingText {
+            objectName: "calibrationError"
+            width: parent.width
             visible: !!wizard.d.error; theme: wizard.theme; typeface: wizard.typeface
             role: "criticalFill"; text: wizard.d.error || ""
+        }
+        SettingText {
+            objectName: "calibrationChargeBlock"
+            width: parent.width
+            visible: (wizard.inactive || wizard.canResume) && !!text && text!==wizard.d.error
+            theme: wizard.theme; typeface: wizard.typeface; role: "muted"
+            text: wizard.d.chargeBlock
         }
         SettingButton {
             objectName: "calibrationStart"
             width: parent.width; height: 60; theme: wizard.theme; typeface: wizard.typeface
             filled: true; label: "Почати калібрування"; visible: wizard.inactive
-            enabled: !wizard.busy && !wizard.d.locked && wizard.d.available && wizard.d.safe && wizard.d.online && !!wizard.d.mode
+            enabled: !wizard.busy && !wizard.d.locked && wizard.d.available && !wizard.d.chargeBlock && !!wizard.d.mode
             onClicked: wizard.command("start")
         }
         SettingButton {
             objectName: "calibrationResume"
             width: parent.width; height: 60; theme: wizard.theme; typeface: wizard.typeface
-            filled: true; visible: wizard.stage==="starting" || wizard.stage==="final_wait" ||
-                (wizard.stage==="charge" && wizard.d.mode!=="travel") ||
-                (wizard.stage==="final" && (!wizard.d.finalObserved || wizard.d.mode!=="travel"))
+            filled: true; visible: wizard.canResume
             label: wizard.stage==="final" ? "Продовжити: кабель не від’єднувався" :
                 wizard.stage==="final_wait" ? "Почати заряд" : "Увімкнути режим до 100 %"
-            enabled: !wizard.busy && wizard.d.available && wizard.d.safe && wizard.d.online
+            enabled: !wizard.busy && wizard.d.available && !wizard.d.chargeBlock && !!wizard.d.mode
             onClicked: wizard.command("resume")
         }
         SettingButton {
@@ -132,7 +152,7 @@ Flickable {
             width: parent.width; height: 60; theme: wizard.theme; typeface: wizard.typeface
             filled: true; visible: wizard.stage==="rest"
             label: "Підтверджую: вимкнення і 5 год без кабелю"
-            enabled: !wizard.busy && wizard.d.available && wizard.d.safe && wizard.d.restWindow>=18000
+            enabled: !wizard.busy && wizard.d.available && wizard.d.restWindow>=18000
             onClicked: wizard.command("rest_confirm")
         }
         SettingButton {

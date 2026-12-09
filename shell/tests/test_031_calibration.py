@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Pure sysfs, clock and durable-mode tests; no real battery, helper or sleep."""
 from pathlib import Path
+from subprocess import CompletedProcess
+from datetime import datetime
 import json
 import os
 import tempfile
 import unittest
 from unittest.mock import patch
-from battery_calibration import Calibration, Store, sample_sysfs, DWELL, REST, NAME, PARTS
+from battery_calibration import Calibration, Store, guard_shutdown, sample_sysfs, DWELL, REST, NAME, PARTS
 from power_model import PowerError
 
 BOOT1 = "11111111-1111-4111-8111-111111111111"
@@ -18,8 +20,14 @@ class FakePower:
         self.mode = "default"
         self.calls = []
         self.fail = False
+        self.fail_refresh = False
+        self.refreshes = 0
+        self.stopped = False
 
     def refresh(self):
+        self.refreshes += 1
+        if self.fail_refresh:
+            raise PowerError("Помилка читання режиму")
         return {"mode": self.mode}
 
     def charge(self, mode):
@@ -28,6 +36,9 @@ class FakePower:
             raise PowerError("Помилка помічника")
         self.mode = mode
         return self.refresh()
+
+    def stop(self):
+        self.stopped = True
 
 
 class CalibrationTests(unittest.TestCase):
@@ -47,7 +58,7 @@ class CalibrationTests(unittest.TestCase):
                     status="Charging", temp=250)
         self.plug(True)
         self.power = FakePower()
-        self.now, self.up, self.boot = 1796820000, 1000, BOOT1
+        self.now, self.up, self.boot = 1796820000.123456, 1000, BOOT1
         self.store = Store(self.home)
         self.guard = lambda boot, since, now: 0
         self.engine = self.reopen()
@@ -75,8 +86,7 @@ class CalibrationTests(unittest.TestCase):
     def full(self):
         self.values(capacity=100,status="Full",voltage_now=4390000,current_now=0)
         self.engine.run()
-        for _ in range(DWELL//30):
-            self.advance(30)
+        self.advance(DWELL)
         self.assertEqual(self.engine.snapshot()["stage"],"unplug")
 
     def discharge(self):
@@ -108,27 +118,53 @@ class CalibrationTests(unittest.TestCase):
         d=self.engine.run()
         self.assertEqual((d["stage"],d["before"],d["after"],d["health"]),("done",2640,3355,54.2))
         self.assertEqual(self.power.mode,"perm")
-        self.assertTrue(d["last"])
+        self.assertEqual(datetime.fromisoformat(d["last"]).microsecond, 0)
         self.assertEqual(self.reopen().run()["last"],d["last"])
 
-    def test_full_dwell_break_and_reboot_resume(self):
+    def test_full_dwell_survives_suspend_and_one_missed_observation(self):
         self.start()
         self.values(capacity=100,status="Full")
         self.engine.run()
-        self.advance(30)
-        self.assertEqual(self.engine.snapshot()["dwell"],30)
-        self.advance(120)
-        self.assertEqual(self.engine.snapshot()["dwell"],0)
+        self.now -= 600  # wall-clock adjustment does not affect the dwell
+        self.assertEqual(self.advance(3600)["dwell"], 3600)
+        self.power.fail_refresh = True
+        self.assertEqual(self.advance(15)["dwell"], 3600)
+        self.power.fail_refresh = False
+        self.assertEqual(self.advance(15)["dwell"], 3630)
+        self.values(capacity=99, status="Charging")
+        self.assertEqual(self.advance(15)["dwell"], 3630)
+        self.values(capacity=100, status="Full")
+        self.assertEqual(self.advance(DWELL-3645)["stage"], "unplug")
+
+    def test_full_dwell_resets_after_repeated_nonfull_and_restores_on_unplug(self):
+        self.power.mode = "fast"
+        self.start()
+        self.values(capacity=100, status="Full")
+        self.engine.run()
+        self.assertEqual(self.advance(900)["dwell"], 900)
+        self.values(status="Not charging")
+        self.assertEqual(self.advance(15)["dwell"], 900)
+        self.assertEqual(self.advance(15)["dwell"], 0)
         self.plug(False)
-        self.advance(30)
-        self.assertEqual(self.engine.snapshot()["dwell"],0)
-        self.power.mode="default"
-        self.plug(True)
+        self.assertEqual(self.advance(15)["result"], "interrupted")
+        self.assertEqual(self.power.mode, "fast")
+
+    def test_charge_restart_restores_mode_before_explicit_resume(self):
+        self.power.mode = "fast"
+        self.start()
+        self.values(capacity=100, status="Full")
+        self.engine.run()
+        self.advance(900)
+        self.power.fail = True
         self.engine=self.reopen()
-        self.assertEqual(self.engine.run()["stage"],"charge")
+        self.assertTrue(self.engine.run()["locked"])
+        self.assertEqual(self.power.mode, "travel")
+        self.power.fail = False
+        d = self.engine.run()
+        self.assertEqual((d["stage"], d["dwell"], d["mode"]), ("starting", 0, "fast"))
         self.assertEqual(self.engine.run("resume")["mode"],"travel")
         self.assertEqual(self.engine.run("cancel")["stage"],"cancelled")
-        self.assertEqual(self.power.mode,"default")
+        self.assertEqual(self.power.mode,"fast")
 
     def test_rest_does_not_count_time_on_current_boot(self):
         self.start()
@@ -171,18 +207,36 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(self.power.mode,"fast")
 
     def test_restore_intent_before_failed_travel(self):
-        self.power.fail=True
-        self.assertEqual(self.engine.run("start")["stage"],"starting")
+        original_charge = self.power.charge
+        def partial_write(mode):
+            if mode == "travel":
+                self.assertEqual(self.store.load()["stage"], "starting")
+                self.assertEqual(self.store.load()["original"], "default")
+                self.power.mode = mode
+                raise PowerError("Немає підтвердження")
+            return original_charge(mode)
+        self.power.charge = partial_write
+        self.assertEqual(self.engine.run("start")["stage"],"cancelled")
+        self.assertEqual(self.power.mode, "default")
+
+    def test_restart_recovers_saved_start_intent(self):
+        self.store.save(dict(self.store.load(), stage="starting", original="default", before=2640000))
+        self.power.mode = "travel"
         self.assertEqual(self.store.load()["original"],"default")
-        self.power.fail=False
-        self.engine=self.reopen()
+        self.assertEqual(self.engine.run()["mode"], "default")
         self.assertEqual(self.engine.run("cancel")["stage"],"cancelled")
 
     def test_bad_sensor_and_temperature(self):
         self.values(temp=500)
-        self.assertEqual(self.engine.run("start")["stage"],"idle")
+        d = self.engine.run("start")
+        self.assertEqual(d["stage"],"idle")
+        self.assertIn("45 °C", d["chargeBlock"])
+        self.values(temp=250, voltage_now=4460000)
+        d = self.engine.run("start")
+        self.assertEqual(d["voltage"], 4.46)
+        self.assertIn("3,00 до 4,45 В", d["chargeBlock"])
         self.assertEqual(self.power.calls,[])
-        self.values(temp=250)
+        self.values(voltage_now=3900000)
         self.start()
         self.values(temp=500)
         self.assertEqual(self.engine.run()["stage"],"cancelled")
@@ -201,8 +255,9 @@ class CalibrationTests(unittest.TestCase):
                     previous_bytes=path.read_bytes()
                     with patch("builtin_programs.os.replace",side_effect=OSError("test")):
                         self.assertEqual(self.engine.run("cancel")["stage"],"charge")
+                        self.assertEqual(self.power.mode, "default")
                     self.assertEqual(path.read_bytes(),previous_bytes)
-                    self.assertEqual(self.engine.run("cancel")["stage"],"cancelled")
+                    self.assertEqual(self.engine.run()["stage"],"cancelled")
                 finally:
                     os.umask(previous)
 
@@ -238,6 +293,7 @@ class CalibrationTests(unittest.TestCase):
         d=self.engine.run()
         self.assertEqual(d["stage"],"final")
         self.assertFalse(d["finalObserved"])
+        self.assertEqual(self.power.mode, "default")
         self.assertEqual(self.engine.run("resume")["stage"],"done")
         self.assertEqual(self.power.mode,"default")
 
@@ -257,8 +313,131 @@ class CalibrationTests(unittest.TestCase):
         path.write_text('{"stage":"restore"}')
         d=self.reopen().run("start")
         self.assertTrue(d["locked"])
-        self.assertTrue(d["error"])
+        self.assertIn(str(path), d["error"])
         self.assertEqual(self.power.calls,[])
+
+    def test_current_now_is_optional(self):
+        (self.bat / "current_now").unlink()
+        self.assertTrue(self.engine.run()["available"])
+
+    def test_new_low_updates_durable_timestamp(self):
+        self.start()
+        self.full()
+        self.discharge()
+        self.values(capacity=5)
+        self.advance(15)
+        self.assertEqual(self.store.load()["low_at"], self.now)
+        self.engine = self.reopen()
+        self.values(capacity=4)
+        self.advance(30)
+        self.assertEqual(self.store.load()["low_at"], self.now)
+        self.assertEqual(self.store.load()["low_capacity"], 4)
+        self.values(capacity=6)
+        self.advance(15)
+        self.assertFalse(self.store.load()["low_at"])
+        self.assertIsNone(self.store.load()["low_capacity"])
+
+    def test_loads_previous_state_format_and_date(self):
+        state = self.store.load()
+        self.store.save(state)
+        del state["low_capacity"]
+        state["last"] = "2026-12-09T12:34:56.123456+00:00"
+        self.store.path.write_text(json.dumps(state))
+        self.assertEqual(self.engine.run()["last"], state["last"])
+        self.assertIsNone(self.store.load()["low_capacity"])
+
+    def test_guard_shutdown_checks_journal_json(self):
+        stamp = 1796820000
+        row = dict(_BOOT_ID=BOOT1.replace("-", ""), __REALTIME_TIMESTAMP=str(stamp * 1000000),
+                   MESSAGE="SHUTDOWN: on battery sklo=1% real=3% uv=3606000 online=0 ua=-350000")
+        with patch("battery_calibration.subprocess.run") as run:
+            run.return_value = CompletedProcess([], 0, json.dumps(row).encode())
+            self.assertEqual(guard_shutdown(BOOT1, stamp-10, stamp+10), stamp)
+            self.assertIn("--boot="+row["_BOOT_ID"], run.call_args.args[0])
+            self.assertIn("sklo-battery-guard", run.call_args.args[0])
+            self.assertEqual(guard_shutdown(BOOT1, stamp+1, stamp+10), 0)
+            self.assertEqual(guard_shutdown(BOOT2, stamp-10, stamp+10), 0)
+            row["MESSAGE"] = "SHUTDOWN: on charger without current"
+            run.return_value.stdout = json.dumps(row).encode()
+            self.assertEqual(guard_shutdown(BOOT1, stamp-10, stamp+10), 0)
+            run.return_value.stdout = b'{"'
+            self.assertEqual(guard_shutdown(BOOT1, stamp-10, stamp+10), 0)
+
+    def test_discharge_interruption_and_reboot_without_low_reading(self):
+        for reboot in (False, True):
+            with self.subTest(reboot=reboot):
+                self.power.mode = "fast"
+                self.start()
+                self.full()
+                self.discharge()
+                self.assertEqual(self.power.mode, "fast")
+                if reboot:
+                    self.boot, self.up = BOOT2, 60
+                    self.engine = self.reopen()
+                else:
+                    self.plug(True)
+                self.power.mode = "default"
+                self.assertEqual(self.engine.run()["result"], "interrupted")
+                self.assertEqual(self.power.mode, "fast")
+                self.plug(True)
+
+    def test_cold_does_not_interrupt_discharge_or_rest_but_blocks_final_charge(self):
+        self.start()
+        self.full()
+        self.discharge()
+        self.values(capacity=3, temp=99, voltage_now=3606000)
+        self.assertEqual(self.engine.run()["stage"], "discharge")
+        self.now += REST + 600
+        self.boot, self.up = BOOT2, 60
+        self.plug(True)
+        self.engine = self.reopen()
+        self.assertEqual(self.engine.run()["stage"], "rest")
+        self.assertEqual(self.engine.run("rest_confirm")["stage"], "final_wait")
+        d = self.engine.run("resume")
+        self.assertEqual(d["stage"], "final_wait")
+        self.assertIn("10 °C", d["chargeBlock"])
+        self.assertEqual(self.power.mode, "default")
+        self.values(temp=100)
+        self.assertEqual(self.engine.run("resume")["stage"], "final")
+
+    def test_external_mode_changes_restore_original_in_charging_stages(self):
+        for enter in (self.start, self.enter_final):
+            with self.subTest(enter=enter.__name__):
+                self.power.mode = "fast"
+                enter()
+                self.power.mode = "perm"
+                d = self.engine.run()
+                self.assertEqual((d["stage"], d["result"], d["mode"]), ("cancelled", "mode", "fast"))
+
+    def test_discharge_allows_daemon_default_and_restores_after_other_mode_change(self):
+        self.power.mode = "fast"
+        self.start()
+        self.full()
+        self.discharge()
+        self.power.mode = "default"
+        self.assertEqual(self.engine.run()["stage"], "discharge")
+        self.power.mode = "perm"
+        self.assertEqual(self.engine.run()["result"], "mode")
+        self.assertEqual(self.power.mode, "fast")
+
+    def test_final_continues_after_one_sensor_or_helper_error(self):
+        self.enter_final()
+        self.values(capacity=101)
+        self.assertTrue(self.engine.run()["finalObserved"])
+        self.values(capacity=99, status="Charging")
+        self.assertTrue(self.engine.run()["finalObserved"])
+        self.power.fail_refresh = True
+        self.assertTrue(self.engine.run()["finalObserved"])
+        self.power.fail_refresh = False
+        self.values(capacity=100, status="Full")
+        self.assertEqual(self.engine.run()["stage"], "done")
+
+    def test_repeated_sensor_errors_restore_original(self):
+        self.enter_final()
+        self.values(capacity=101)
+        self.assertEqual(self.engine.run()["stage"], "final")
+        d = self.engine.run()
+        self.assertEqual((d["stage"], d["result"], d["mode"]), ("cancelled", "error", "default"))
 
 
 if __name__=="__main__":

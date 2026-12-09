@@ -14,8 +14,9 @@ from bluez_agent import PairingPrompt
 from desktop_state import DEFAULT_ICONS, DEFAULT_GESTURES, PowerMenuState, volume_level
 
 RADIO_PAGES=("root","wifi","bluetooth")
-POWER_PAGES=("power","battery","calibration","shutdown","advanced")
-PAGES=RADIO_PAGES+POWER_PAGES+("volume","status","gestures")
+CHARGE_PAGES=("power","battery")
+POWER_PAGES=CHARGE_PAGES+("shutdown","advanced")
+PAGES=RADIO_PAGES+POWER_PAGES+("calibration","volume","status","gestures")
 RADIO_READ_ERROR="Стан радіомодулів недоступний"
 EMPTY={
     "radio":{"airplane":False,"airplaneAvailable":False,"wifi":False,"wifiAvailable":False,
@@ -150,6 +151,12 @@ class SettingsModel(QObject):
     def attach_calibration(self, model):
         # Called before QML construction; fixtures never touch real sysfs.
         self._calibration = model
+        model.changed.connect(self._calibration_changed)
+
+    def _calibration_changed(self):
+        if self._page in CHARGE_PAGES:
+            status = self._calibration.data["power"]
+            self._update_data({"power": {**EMPTY["power"], **status, "available": bool(status)}})
 
     @Slot(str)
     def calibrationCommand(self, action):
@@ -494,8 +501,10 @@ class SettingsModel(QObject):
         if not self._volume_job:self._queued_action=None
         self._cancel_pair()
         self._page=page
+        calibration_page = self._calibration is not None and page in (*CHARGE_PAGES, "calibration")
         if self._calibration is not None:
-            self._calibration.visible(page in ("battery", "calibration"))
+            self._calibration_changed()
+            self._calibration.visible(calibration_page)
         self._generation+=1
         self._set_dialog({})
         self.power.pending=None
@@ -503,7 +512,7 @@ class SettingsModel(QObject):
         if self._desktop_error or self._gesture_error:
             self._desktop_error = self._gesture_error = ""
             self.desktopChanged.emit()
-        self._pending_refresh="open"
+        self._pending_refresh=None if calibration_page else "open"
         self._debounce.stop()
         if not self.fixture:
             if self._quick or page in RADIO_PAGES:
@@ -620,6 +629,8 @@ class SettingsModel(QObject):
         (kind,generation),self._job=self._job,None
         try:
             values,error=future.result()
+            if self._calibration is not None and self._page in CHARGE_PAGES:
+                values.pop("power", None)
             if "desktopVolume" in values:
                 self._volume_sample(values.pop("desktopVolume"),False)
             radio_read="radio" in values
@@ -663,8 +674,10 @@ class SettingsModel(QObject):
 
     @Slot(str)
     def charge(self,mode):
-        if mode not in MODES or self._page not in ("power","battery") or self._dialog:return
-        if self._calibration is not None and self._calibration.locked:return
+        if mode not in MODES or self._page not in CHARGE_PAGES or self._dialog:return
+        if self._calibration is not None:
+            self._calibration.set_charge_mode(mode)
+            return
         if self.fixture:
             self._update_data({"power":{**self._data["power"],"mode":mode}})
             return

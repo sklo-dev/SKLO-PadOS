@@ -152,15 +152,16 @@ FocusScope {
             let modes=controller?controller.modes:[]
             const d=panel.calibration ? panel.calibration.data : null
             const known=d && d.available
+            const last=d && d.last ? new Date(d.last) : null
             return [group([
                 {id:"health",label:known ? "Здоров’я батареї: "+d.health+" %" : "Здоров’я батареї: невідомо",
                  detail:known ? d.full+" із "+d.design+" мА·год" : "Дані датчика недоступні"},
                 {id:"cycles",label:"Циклів заряджання",detail:known ? String(d.cycles) : "Невідомо"},
                 {id:"capacityExplanation",label:known ? "Як склянка: зараз вміщує приблизно "+d.health+" % від нової." : "Ємність оцінює датчик, не сама оболонка."},
-                {id:"lastCalibration",label:"Останнє калібрування",detail:d && d.last ? new Date(d.last).toLocaleDateString(Qt.locale("uk_UA")) : "Немає запису"},
+                {id:"lastCalibration",label:"Останнє калібрування",detail:last && !isNaN(last.getTime()) ? last.toLocaleDateString(Qt.locale("uk_UA")) : "Немає запису"},
                 {id:"calibration",label:"Калібрування батареї",detail:panel.chargeLocked ? "Є незавершена процедура або перевірка" : "Покроковий майстер",action:"page",target:"calibration",chevron:true}
             ],"Здоров’я батареї"),
-            group(modes.length?modes.map(m=>({id:m.id,label:m.label,selected:!panel.chargeLocked && p.mode===m.id,
+            group(modes.length?modes.map(m=>({id:m.id,label:m.label,selected:p.mode===m.id,
                 action:"charge",enabled:p.available && !panel.chargeLocked})):
                 [{id:"unavailable",label:"Помічник живлення недоступний"}],"Режим зарядки")]
         }
@@ -213,6 +214,9 @@ FocusScope {
         metric: theme.typeScale.footnote; role: "muted"
         text: {
             if (!panel.controller) return ""
+            if (panel.page==="calibration") return ""
+            if ((panel.page==="battery" || panel.page==="power") && panel.calibration)
+                return panel.calibration.data.powerError
             if (panel.page==="gestures") return panel.controller.gestureError
             if (panel.page==="volume" && panel.controller.audioEnabled) return panel.controller.audioError
             if (panel.page==="volume" || panel.page==="status") return panel.controller.desktopError
