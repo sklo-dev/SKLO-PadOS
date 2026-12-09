@@ -43,8 +43,9 @@ class BusError(Exception):
 
 
 class GioAdapter:
-    def __init__(self, *, services=(BLUEZ, NM)):
+    def __init__(self, *, services=(BLUEZ, NM), watched_properties=WATCHED_PROPERTIES):
         self.services = tuple(services)
+        self.watched_properties = watched_properties
         self.Gio = self.GLib = self.connection = self.cancellable = None
         self.deadline = None
         self._lock = threading.Lock()
@@ -214,7 +215,7 @@ class GioAdapter:
                     return
                 if iface == PROPERTIES:
                     changed_iface, changed, invalidated = params.unpack()
-                    keys = WATCHED_PROPERTIES[service].get(changed_iface, ())
+                    keys = self.watched_properties[service].get(changed_iface, ())
                     if not (set(changed).union(invalidated).intersection(keys)):
                         return
                 callback(service)

@@ -206,6 +206,20 @@ def exercise(view, model, launcher, worker, fake, alerts):
         until(lambda: len(model.alarms) == index and len(named("alarmRow")) == index)
         root.back()
         closed("clockProgram", index)
+
+    open_program("sklo-calculator", "calculatorProgram")
+    transform = find("clockTransform")
+    bar = transform.parentItem()
+    until(lambda: bar.property("compactClock") and not bar.property("clockAnimating"))
+    compact_scale = transform.scale()
+    motion = []
+    bar.clockAnimatingChanged.connect(lambda: motion.append(bar.property("clockAnimating")))
+    root.goHome()
+    until(lambda: bar.property("clockAnimating") and compact_scale < transform.scale() < 1)
+    closed("calculatorProgram", 3, "home")
+    until(lambda: transform.scale() == 1 and not bar.property("clockAnimating"))
+    assert motion == [True, False], motion
+
     model.timerStart(2)
     fake[0] = 3.0
     model.tick()

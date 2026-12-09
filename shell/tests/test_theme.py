@@ -107,12 +107,18 @@ class ThemeTests(unittest.TestCase):
 
     def test_only_bounded_desktop_animations_and_wait_indicator(self):
         allowed = {"Apps.qml": [("opacity", 100)],
-                   "StatusBar.qml": [("scale", 180)], "VolumePopup.qml": [("scale", 150)]}
+                   "VolumePopup.qml": [("scale", 150)]}
         for path in (SHELL/'qml').rglob('*.qml'):
             source = path.read_text()
             matches = re.findall(r'\b(?:Behavior|\w*Animation|\w*Animator|Transition)\b', source)
             if path.name == "WaitIndicator.qml":
                 self.assertEqual(matches, ["RotationAnimation", "Animation"])
+            elif path.name == "StatusBar.qml":
+                self.assertEqual(matches, ["NumberAnimation"])
+                clock = re.search(r'NumberAnimation\s*\{[^}]*property:\s*"clockExpansion"[^}]*duration:\s*(\d+)', source)
+                self.assertIsNotNone(clock, path.name)
+                self.assertLessEqual(int(clock[1]), 180)
+                self.assertNotRegex(source, r'layer\.enabled|ShaderEffect')
             else:
                 expected = allowed.get(path.name, [])
                 self.assertEqual(matches, ["Behavior", "NumberAnimation"] * len(expected), path.name)

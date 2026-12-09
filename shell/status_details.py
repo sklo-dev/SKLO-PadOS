@@ -1,9 +1,28 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Bounded, read-only status details; no Qt and no active scans."""
+from dataclasses import dataclass
 import time
 
-BLUEZ = 'org.bluez'
-NM = 'org.freedesktop.NetworkManager'
+from dbus_adapter import BLUEZ, NM, BusError
+from nm_model import AP, DEV, ROOT, WIFI
+
+WIFI_BAND_PROPERTIES = {
+    NM: {
+        NM: {'Devices', 'WirelessEnabled', 'WirelessHardwareEnabled'},
+        DEV: {'State'},
+        WIFI: {'ActiveAccessPoint', 'LastScan'},
+        AP: {'Ssid', 'Frequency'},
+    },
+}
+WIFI_BANDS = ('2,4', '5', '6')
+# Two 120-second background scan intervals, with room for scan duration and delays.
+RECENT_AP_SECONDS = 300
+MAX_NEIGHBOR_APS = 32
+
+
+@dataclass
+class WifiBandEvidence:
+    matching_ap: str | None = None
 
 
 def device_kind(props):
@@ -83,38 +102,58 @@ def ssid(ap):
 
 
 def wifi_band(active, others, now):
-    """Only positive evidence of both 2.4/5 GHz removes the active band label."""
+    """Hide the active band label when the SSID was seen on another known band."""
     current = band(active.get('Frequency'))
     name = ssid(active)
-    if not name or current not in ('2,4', '5'):
+    if not name or current not in WIFI_BANDS:
         return current
     for ap in others:
         seen = ap.get('LastSeen')
-        if (ssid(ap) == name and type(seen) is int and seen >= 0 and 0 <= now - seen <= 120
-                and band(ap.get('Frequency')) in ('2,4', '5')
-                and band(ap.get('Frequency')) != current):
+        candidate = band(ap.get('Frequency'))
+        if (ssid(ap) == name and type(seen) is int and seen >= 0
+                and 0 <= now - seen <= RECENT_AP_SECONDS
+                and candidate in WIFI_BANDS and candidate != current):
             return ''
     return current
 
 
-def read_wifi_band(bus, now=None):
-    """Use only NM's existing AP cache. Caller supplies a D-Bus deadline."""
+def read_wifi_band(bus, now=None, *, evidence=None):
+    """Read NM's AP cache and optionally track the AP that proved another band."""
+    preferred_ap = None
+    if evidence is not None:
+        preferred_ap, evidence.matching_ap = evidence.matching_ap, None
     now = time.clock_gettime(time.CLOCK_BOOTTIME) if now is None else now
-    root = '/org/freedesktop/NetworkManager'
-    for path in bus.call(NM, root, NM, 'GetDevices')[0][:16]:
-        if bus.properties(NM, path, NM + '.Device').get('DeviceType') != 2:
+    for path in bus.call(NM, ROOT, NM, 'GetDevices')[0][:16]:
+        try:
+            if bus.properties(NM, path, DEV).get('DeviceType') != 2:
+                continue
+            active = bus.properties(NM, path, WIFI).get('ActiveAccessPoint', '/')
+            if active == '/':
+                continue
+            ap = bus.properties(NM, active, AP)
+        except BusError:
             continue
-        wireless = bus.properties(NM, path, NM + '.Device.Wireless')
-        active = wireless.get('ActiveAccessPoint', '/')
-        if active == '/':
-            continue
-        ap = bus.properties(NM, active, NM + '.AccessPoint')
-        paths = bus.call(NM, path, NM + '.Device.Wireless', 'GetAllAccessPoints')[0]
-        # Bounded by both count and the caller's deadline. Stop on first proof.
-        for candidate in list(dict.fromkeys(paths))[:32]:
-            if candidate != active:
-                other = bus.properties(NM, candidate, NM + '.AccessPoint')
-                if wifi_band(ap, [other], now) == '' and band(ap.get('Frequency')):
-                    return ''
-        return wifi_band(ap, [], now)
+        current = band(ap.get('Frequency'))
+        if not ssid(ap) or current not in WIFI_BANDS:
+            return current
+        try:
+            paths = bus.call(NM, path, WIFI, 'GetAllAccessPoints')[0]
+        except BusError:
+            return current
+        candidates = dict.fromkeys(paths)
+        candidates.pop(active, None)
+        # Recheck the previously matching AP first, if NM still lists it.
+        if preferred_ap in candidates:
+            del candidates[preferred_ap]
+            candidates = {preferred_ap: None, **candidates}
+        for candidate in list(candidates)[:MAX_NEIGHBOR_APS]:
+            try:
+                other = bus.properties(NM, candidate, AP)
+            except BusError:
+                continue
+            if not wifi_band(ap, [other], now):
+                if evidence is not None:
+                    evidence.matching_ap = candidate
+                return ''
+        return current
     return ''

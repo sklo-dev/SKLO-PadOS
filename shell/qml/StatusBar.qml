@@ -8,8 +8,26 @@ Item {
     required property var theme
     required property var live
     required property real renderScale
-    property bool compactClock: false
-    property bool animateClock: false
+    property bool compactClock: true
+    property real clockExpansion: 0
+    readonly property bool clockAnimating: clockMotion.running
+    function setClockCompact(compact, animate) {
+        if (animate && compactClock === compact) return
+        clockMotion.stop()
+        compactClock = compact
+        if (animate) {
+            clockMotion.from = clockExpansion
+            clockMotion.to = compact ? 0 : 1
+            clockMotion.start()
+        } else {
+            clockExpansion = compact ? 0 : 1
+        }
+    }
+    NumberAnimation {
+        id: clockMotion
+        target: panel; property: "clockExpansion"
+        duration: 180; easing.type: Easing.InOutQuad
+    }
     readonly property real targetSize: theme.touchTarget
     readonly property real inkOffset: (height - 24) / 2
 
@@ -45,39 +63,48 @@ Item {
                 SvgLabel { anchorX: 8; baselineY: 17 + panel.inkOffset; metric: panel.theme.typeScale.footnote; weight: 600; centered: true; color: panel.theme.colorFor("status"); typeface: panel.settings.font; text: "?"; visible: panel.live.bluetooth === "unknown" }
             }
             Repeater {
-                model: panel.devices.slice(0, 2)
+                model: 2
                 delegate: Row {
                     id: device
-                    required property var modelData
+                    required property int index
+                    readonly property var details: panel.devices[index] || null
+                    visible: details !== null
                     height: panel.height; spacing: 1
                     readonly property var allowed: ["headphones","headset","earbuds","neckband","speaker","keyboard","mouse","phone","other"]
-                    readonly property bool hasBattery: modelData.percent >= 0 && modelData.percent <= 100
+                    readonly property bool hasBattery: details !== null && details.percent >= 0 && details.percent <= 100
                     objectName: "statusBluetoothDevice"
                     SvgArt {
-                        y: (device.height - height) / 2; width: 18; height: 20
-                        artwork: "status-device-" + (device.allowed.includes(device.modelData.kind) ? device.modelData.kind : "other")
+                        y: (device.height - height) / 2; width: 18; height: width * 22 / 20
+                        artwork: "status-device-" + (device.details && device.allowed.includes(device.details.kind) ? device.details.kind : "other")
                         theme: panel.theme; renderScale: panel.renderScale
                     }
                     Text {
+                        id: devicePercent
+                        objectName: "statusBluetoothPercent"
                         visible: device.hasBattery; height: device.height
-                        text: device.hasBattery ? device.modelData.percent + "%" : ""
-                        width: Math.min(22, text.length * 6); fontSizeMode: Text.HorizontalFit; minimumPixelSize: 8
+                        text: device.hasBattery ? device.details.percent + "%" : ""
+                        width: Math.min(22, devicePercentMetrics.advanceWidth)
+                        fontSizeMode: Text.HorizontalFit; minimumPixelSize: 8
                         verticalAlignment: Text.AlignVCenter
                         font.family: panel.settings.font; font.pixelSize: 10; font.weight: Font.DemiBold
                         color: panel.theme.colorFor("status"); textFormat: Text.PlainText
                     }
+                    TextMetrics { id: devicePercentMetrics; font: devicePercent.font; text: devicePercent.text }
                 }
             }
             Text {
+                id: extraLabel
                 objectName: "statusBluetoothExtra"
                 visible: panel.overflow > 0
                 text: panel.overflow > 99 ? "+99+" : "+" + panel.overflow
-                width: Math.min(23, text.length * 6); fontSizeMode: Text.HorizontalFit; minimumPixelSize: 8
+                width: Math.min(23, extraMetrics.advanceWidth)
+                fontSizeMode: Text.HorizontalFit; minimumPixelSize: 8
                 height: panel.height; verticalAlignment: Text.AlignVCenter
                 font.family: panel.settings.font; font.pixelSize: 10; font.weight: Font.DemiBold
                 color: panel.theme.colorFor("status")
                 Accessible.name: "Ще пристроїв: " + panel.overflow
             }
+            TextMetrics { id: extraMetrics; font: extraLabel.font; text: extraLabel.text }
         }
         Item {
             id: wifiGroup
@@ -93,12 +120,13 @@ Item {
             Text {
                 id: frequencyLabel
                 objectName: "statusWifiBand"
-                x: 22; width: Math.min(18, text.length * 6); height: panel.height; verticalAlignment: Text.AlignVCenter
+                x: 22; width: Math.min(18, frequencyMetrics.advanceWidth); height: panel.height; verticalAlignment: Text.AlignVCenter
                 fontSizeMode: Text.HorizontalFit; minimumPixelSize: 8
                 text: panel.bandLabel; visible: text !== ""
                 font.family: panel.settings.font; font.pixelSize: 11; font.weight: Font.DemiBold
                 color: panel.theme.colorFor("status")
             }
+            TextMetrics { id: frequencyMetrics; font: frequencyLabel.font; text: frequencyLabel.text }
         }
         Battery { showPercent: panel.icons.percent; dataState: panel.live.battery; theme: panel.theme; typeface: panel.settings.font; renderScale: panel.renderScale }
     }
@@ -123,7 +151,7 @@ Item {
         weight: 600; centered: true
         color: panel.theme.colorFor("primary"); typeface: panel.settings.font
         text: panel.live.clock
-        shown: panel.compactClock && !(panel.animateClock && clockMotion.running)
+        shown: panel.compactClock && !panel.clockAnimating
     }
     Item {
         id: clockTransform
@@ -131,15 +159,9 @@ Item {
         width: panel.width
         y: panel.clockTop * (1 - scale)
         transformOrigin: Item.Top
-        scale: panel.compactClock ? smallInk.tightBoundingRect.height /
-                                    Math.max(1, largeInk.tightBoundingRect.height) : 1
-        Behavior on scale {
-            enabled: panel.animateClock
-            NumberAnimation {
-                id: clockMotion
-                duration: 180; easing.type: Easing.InOutQuad
-            }
-        }
+        readonly property real compactScale: smallInk.tightBoundingRect.height /
+                                             Math.max(1, largeInk.tightBoundingRect.height)
+        scale: compactScale + (1 - compactScale) * panel.clockExpansion
         SvgLabel {
             id: largeClock
             objectName: "homeClock"
@@ -148,7 +170,7 @@ Item {
             logicalSize: 96; rowHeight: 116; weight: 800; tracking: -5.52
             centered: true; color: panel.theme.colorFor("primary")
             typeface: panel.settings.font; text: panel.live.clock
-            shown: !panel.compactClock || (panel.animateClock && clockMotion.running)
+            shown: !panel.compactClock || panel.clockAnimating
         }
     }
     MouseArea {

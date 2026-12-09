@@ -524,6 +524,35 @@ class AdapterTests(unittest.TestCase):
             handlers[NM,SETTINGS,member,None](None,None,None,None,None,None)
         self.assertEqual(seen,[NM,BLUEZ,NM,NM])
 
+    def test_status_signal_filters(self):
+        from status_details import WIFI_BAND_PROPERTIES
+
+        bluez = GioAdapter(services=(BLUEZ,))
+        wifi = GioAdapter(services=(NM,), watched_properties=WIFI_BAND_PROPERTIES)
+        for adapter, service, properties in (
+            (bluez, BLUEZ, [(DEVICE, 'RSSI', False), (BLUEZ+'.Battery1', 'Percentage', True)]),
+            (wifi, NM, [(AP, 'Strength', False), (AP, 'Frequency', True),
+                        (WIFI, 'ActiveAccessPoint', True), (WIFI, 'LastScan', True)]),
+        ):
+            adapter.Gio = SimpleNamespace(DBusSignalFlags=SimpleNamespace(NONE=0))
+            connection = MagicMock()
+            seen = []
+            adapter._subscribe(connection, seen.append, [], lambda: True)
+            handlers = {(iface, member): callback for _, iface, member, _, _, _, callback
+                        in (call.args for call in connection.signal_subscribe.call_args_list)}
+            for iface, key, watched in properties:
+                for changed, invalidated in (({key: 1}, []), ({}, [key])):
+                    handlers[PROPERTIES, "PropertiesChanged"](
+                        None, None, None, None, None,
+                        SimpleNamespace(unpack=lambda: (iface, changed, invalidated)))
+                    self.assertEqual(seen, [service] if watched else [], key)
+                    seen.clear()
+            signals = ((OBJECT_MANAGER, "InterfacesAdded"), (OBJECT_MANAGER, "InterfacesRemoved")) if service == BLUEZ else (
+                (WIFI, "AccessPointAdded"), (WIFI, "AccessPointRemoved"), (DEV, "StateChanged"))
+            for signal in signals:
+                handlers[signal](None, None, None, None, None, None)
+            self.assertEqual(seen, [service]*len(signals))
+
     def watch_backend(self,**kwargs):
         adapter=GioAdapter(**kwargs)
         adapter.cancellable=MagicMock()

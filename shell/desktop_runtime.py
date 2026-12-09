@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Independent file/event and BlueZ readers. No blocking I/O in QML/GUI."""
+"""Independent file, BlueZ and NetworkManager readers. No blocking I/O in GUI."""
 import os
 from pathlib import Path
 from audio_backend import read_state, STATE
 from PySide6.QtCore import QObject,QThread,QTimer,QFileSystemWatcher,Signal,Slot,Qt
 from desktop_state import volume_level,power_event,IconPreferences,GesturePreferences,bluetooth_state
-from dbus_adapter import GioAdapter,BusError,BLUEZ
-from status_details import connected_devices, read_wifi_band
+from dbus_adapter import GioAdapter,BusError,BLUEZ,NM
+from status_details import connected_devices, read_wifi_band, WifiBandEvidence, WIFI_BAND_PROPERTIES
 from sources import Sources
 
 
@@ -79,12 +79,10 @@ class FileReader(QObject):
 class BluetoothReader(QObject):
     result=Signal(str)
     details=Signal(dict)
-    wifiBand=Signal(str)
     refreshRequested=Signal()
-    def __init__(self,root,bus,wifi_bus=None):
+    def __init__(self,root,bus):
         super().__init__()
-        self.sources=Sources(root);self.bus=bus;self.wifi_bus=wifi_bus
-        self.wifi_timer=None
+        self.sources=Sources(root);self.bus=bus
         self.refreshRequested.connect(self.schedule,Qt.ConnectionType.QueuedConnection)
         self.timer=self.retry=None
     @Slot()
@@ -92,14 +90,9 @@ class BluetoothReader(QObject):
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(80);self.timer.timeout.connect(self.read)
         self.retry = QTimer(self)
         self.retry.setInterval(30000)
-        self.retry.timeout.connect(self.read)
+        self.retry.timeout.connect(self.watch)
         self.retry.start()
         self.read()
-        if self.wifi_bus is not None:
-            self.wifi_timer=QTimer(self);self.wifi_timer.setInterval(15000)
-            self.wifi_timer.timeout.connect(self.readWifi)
-            self.wifi_timer.start()
-            self.readWifi()
     @Slot()
     def watch(self):
         if not QThread.currentThread().isInterruptionRequested():
@@ -122,15 +115,55 @@ class BluetoothReader(QObject):
             state,objects="absent",{}
         self.result.emit(state)
         self.details.emit(dict(bluetooth=state, **connected_devices(objects,state)))
+
+
+class WifiBandReader(QObject):
+    result = Signal(str)
+    refreshRequested = Signal()
+
+    def __init__(self, bus):
+        super().__init__()
+        self.bus = bus
+        self.evidence = WifiBandEvidence()
+        self.refreshRequested.connect(self.schedule, Qt.ConnectionType.QueuedConnection)
+
     @Slot()
-    def readWifi(self):
-        if self.wifi_bus is None or QThread.currentThread().isInterruptionRequested():return
+    def start(self):
+        self.debounce = QTimer(self)
+        self.debounce.setSingleShot(True)
+        self.debounce.setInterval(500)
+        self.debounce.timeout.connect(self.read)
+        self.retry = QTimer(self)
+        self.retry.setInterval(120000)
+        self.retry.timeout.connect(self.watch)
+        self.retry.start()
+        # A successfully installed subscription delivers the initial snapshot request.
+        self.watch()
+
+    @Slot()
+    def watch(self):
+        if not QThread.currentThread().isInterruptionRequested():
+            self.bus.watch(self._changed)
+
+    def _changed(self, service):
+        if service == NM:
+            self.refreshRequested.emit()
+
+    @Slot()
+    def schedule(self):
+        if not self.debounce.isActive():
+            self.debounce.start()
+
+    @Slot()
+    def read(self):
+        if QThread.currentThread().isInterruptionRequested():
+            return
         try:
-            self.wifi_bus.begin(3)
-            value=read_wifi_band(self.wifi_bus)
+            self.bus.begin(3)
+            value = read_wifi_band(self.bus, evidence=self.evidence)
         except (BusError, OSError, TypeError, ValueError, IndexError, KeyError):
-            value=""
-        self.wifiBand.emit(value)
+            value = ""
+        self.result.emit(value)
 
 
 class DesktopRuntime(QObject):
@@ -145,10 +178,10 @@ class DesktopRuntime(QObject):
     def __init__(self,parent=None,*,root=Path("/"),preferences=None,gesture_preferences=None,bus=None,wifi_bus=None):
         super().__init__(parent)
         self.bus=bus or GioAdapter(services=(BLUEZ,))
-        # Separate deadline/cancellable; no NM signal storm and no active scans.
-        self.wifi_bus=wifi_bus if wifi_bus is not None else (GioAdapter(services=()) if bus is None else None)
+        self.wifi_bus = wifi_bus if wifi_bus is not None else (
+            GioAdapter(services=(NM,), watched_properties=WIFI_BAND_PROPERTIES) if bus is None else None)
         self.files=FileReader(root,preferences or IconPreferences(),gesture_preferences or GesturePreferences())
-        self.bt=BluetoothReader(root,self.bus,self.wifi_bus)
+        self.bt=BluetoothReader(root,self.bus)
         self.fileThread=QThread(self);self.btThread=QThread(self)
         self.files.moveToThread(self.fileThread);self.bt.moveToThread(self.btThread)
         self.fileThread.started.connect(self.files.start)
@@ -160,10 +193,17 @@ class DesktopRuntime(QObject):
         self.saveGesturesRequested.connect(self.files.saveGestures,Qt.ConnectionType.QueuedConnection)
         self.bt.result.connect(self.bluetooth,Qt.ConnectionType.QueuedConnection)
         self.bt.details.connect(self.bluetoothDetails,Qt.ConnectionType.QueuedConnection)
-        self.bt.wifiBand.connect(self.wifiBand,Qt.ConnectionType.QueuedConnection)
         self.saveRequested.connect(self.files.save,Qt.ConnectionType.QueuedConnection)
         self.fileThread.finished.connect(self.files.deleteLater)
         self.btThread.finished.connect(self.bt.deleteLater)
+        self.wifiThread = None
+        if self.wifi_bus is not None:
+            self.wifiThread = QThread(self)
+            self.wifi = WifiBandReader(self.wifi_bus)
+            self.wifi.moveToThread(self.wifiThread)
+            self.wifiThread.started.connect(self.wifi.start)
+            self.wifiThread.finished.connect(self.wifi.deleteLater)
+            self.wifi.result.connect(self.wifiBand, Qt.ConnectionType.QueuedConnection)
         self.stopped=False
     @Slot(dict)
     def _sample(self,values):
@@ -173,14 +213,20 @@ class DesktopRuntime(QObject):
         self.sample.emit(values)
     def start(self):
         self.fileThread.start();self.btThread.start()
+        if self.wifiThread is not None:
+            self.wifiThread.start()
     def refreshBluetooth(self):
         if not self.stopped:self.bt.refreshRequested.emit()
     @Slot()
     def stop(self):
         if self.stopped:return
         self.stopped=True
-        for thread in (self.fileThread,self.btThread):
+        threads = [self.fileThread, self.btThread]
+        if self.wifiThread is not None:
+            threads.append(self.wifiThread)
+        for thread in threads:
             thread.requestInterruption();thread.quit()
         self.bus.stop()
         if self.wifi_bus is not None:self.wifi_bus.stop()
-        for thread in (self.fileThread,self.btThread):thread.wait()
+        for thread in threads:
+            thread.wait()

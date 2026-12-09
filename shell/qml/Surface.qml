@@ -52,7 +52,6 @@ Window {
                     StatusBar {
                         settings: surface.host.settings; theme: surfaceTheme; live: surface.host.live
                         renderScale: surface.unit * surface.screen.devicePixelRatio
-                        compactClock: true; animateClock: false
                         volume: surface.host.settingsModel.volume; icons: surface.host.settingsModel.icons
                         muted: surface.host.settingsModel.muted
                         onShadeRequested: {

@@ -192,10 +192,14 @@ with tempfile.TemporaryDirectory() as tmp:
                 for item in items(mute_art) if item.objectName() in ("dayRaster","nightRaster")))
             check_percent("0 %")
         root.setProperty("live",live)
-        for level,text in ((1,"6 %"),(8,"50 %"),(16,"100 %")):
+        for level,text,artwork in ((1,"6 %","status-sound-low"),(8,"50 %","status-sound-medium"),
+                                   (16,"100 %","status-sound")):
             sample(level)
             wait(lambda:fill.scale()==level/16)
             assert one("volumeGauge") is gauge and not named("volumeMuted")
+            glyph=one("volumeSoundGlyph")
+            assert glyph.property("currentArtwork")==artwork
+            assert glyph.mapToItem(gauge,QPointF(0,glyph.height())).y() <= 0
             check_percent(text)
         sample(0)
         wait(lambda:bool(named("volumeMuted")))
