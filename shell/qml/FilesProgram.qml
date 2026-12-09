@@ -7,6 +7,7 @@ Item {
     required property var theme
     required property string typeface
     required property var controller
+    signal backRequested()
     signal keyboardRequested()
     signal keyboardHideRequested()
     property bool gridMode: false
@@ -16,6 +17,9 @@ Item {
     readonly property bool ready: !!controller && !controller.busy
     readonly property int count: controller ? controller.selected.length : 0
     readonly property bool hasSelection: count > 0
+    readonly property var crumbs: controller ? controller.crumbs : []
+    readonly property string folderName: crumbs.length ? crumbs[crumbs.length - 1].name : "Домівка"
+    readonly property bool viewingDocument: !!controller && controller.preview !== ""
     function closeDialog() {
         keyboardHideRequested()
         dialog = ""
@@ -58,13 +62,28 @@ Item {
         if (kind === "rename" && hasSelection) nameField.text = controller.selected[0]
         else nameField.text = ""
     }
+    SettingButton {
+        objectName: "filesBack"
+        y: 0; width: Math.min(page.width, implicitWidth)
+        theme: page.theme; typeface: page.typeface; elide: Text.ElideRight
+        label: page.viewingDocument ? "‹ " + page.folderName : "‹ Назад"
+        enabled: page.dialog === ""
+        onClicked: page.backRequested()
+    }
+    SettingText {
+        objectName: "filesTitle"
+        y: 52; width: parent.width; height: 48
+        theme: page.theme; typeface: page.typeface; metric: theme.typeScale.largeTitle
+        text: page.viewingDocument ? page.controller.previewName :
+              page.crumbs.length === 1 && page.folderName === "Домівка" ? "Файли" : page.folderName
+        elide: Text.ElideRight; maximumLineCount: 1
+    }
     Item {
         anchors.fill: parent
-        enabled: page.dialog === "" && !!page.controller && page.controller.preview === ""
+        visible: !page.viewingDocument
+        enabled: page.dialog === "" && !!page.controller
         Row {
-            id: toolbar
-            x: 0; y: 0; spacing: 6
-            SettingButton { width: 82; height: 48; theme: page.theme; typeface: page.typeface; label: "Вгору"; elide: Text.ElideRight; enabled: page.ready; onClicked: { page.endSelection(); page.controller.up() } }
+            x: 0; y: 144; spacing: 6
             SettingButton { width: 86; height: 48; theme: page.theme; typeface: page.typeface; label: page.gridMode ? "Список" : "Сітка"; enabled: page.ready; onClicked: page.gridMode = !page.gridMode }
             SettingButton { width: 110; height: 48; theme: page.theme; typeface: page.typeface; label: !page.controller || page.controller.sort === "name" ? "Назва ▾" : page.controller.sort === "date" ? "Дата ▾" : "Розмір ▾"; enabled: page.ready; onClicked: page.beginDialog("sort") }
             SettingButton { width: 122; height: 48; theme: page.theme; typeface: page.typeface; label: page.controller && page.controller.hidden ? "Приховати" : "Приховані"; enabled: page.ready; onClicked: page.controller.toggleHidden() }
@@ -73,24 +92,32 @@ Item {
         }
         Flickable {
             id: trail
-            x: 0; y: 54; width: page.width; height: 44
+            x: 0; y: 100; width: page.width; height: 44
             contentWidth: crumbsRow.width; contentHeight: height
             clip: true; boundsBehavior: Flickable.StopAtBounds
             Row {
-                id: crumbsRow; spacing: 4; height: 44
+                id: crumbsRow; height: 44
                 Repeater {
-                    model: page.controller ? page.controller.crumbs : []
+                    model: page.crumbs.slice(0, -1)
                     SettingButton {
                         required property var modelData
                         theme: page.theme; typeface: page.typeface; label: modelData.name + " ›"
-                        width: Math.min(250,Math.max(80,modelData.name.length*11+32)); height: 44; elide: Text.ElideRight
+                        metric: page.theme.typeScale.footnote
+                        width: Math.min(250, implicitWidth)
+                        elide: Text.ElideRight
                         enabled: page.ready; onClicked: { page.endSelection(); page.controller.navigate(modelData.path) }
                     }
+                }
+                SettingText {
+                    objectName: "filesFolderPathEnd"
+                    width: Math.min(250, implicitWidth); height: 44
+                    theme: page.theme; typeface: page.typeface; role: "muted"; metric: theme.typeScale.footnote
+                    text: page.folderName; elide: Text.ElideRight; maximumLineCount: 1
                 }
             }
         }
         Rectangle {
-            x: 0; y: 106; width: 176; height: page.height - y - 164
+            x: 0; y: 200; width: 176; height: page.height - y - 164
             radius: page.theme.cardRadius; color: page.theme.colorFor("card")
             SettingText { x: 12; y: 8; width: parent.width-24; height: 38; theme: page.theme; typeface: page.typeface; text: "Місця"; metric: theme.typeScale.headline }
             ListView {
@@ -107,7 +134,7 @@ Item {
         }
         Item {
             id: browser
-            x: 188; y: 106; width: page.width-x; height: page.height-y-164
+            x: 188; y: 200; width: page.width-x; height: page.height-y-164
             Loader {
                 anchors.fill: parent
                 sourceComponent: page.gridMode ? gridComponent : listComponent
@@ -216,20 +243,33 @@ Item {
         }
     }
     // Only one preview survives. Read-only text; image decoded in worker.
-    Rectangle {
+    Item {
         id: previewPanel
-        anchors.fill: parent; z: 2; color: page.theme.colorFor("backdrop")
-        visible: !!page.controller && page.controller.preview !== ""
-        SettingButton { x: 0; y: 0; width: 110; height: 48; theme: page.theme; typeface: page.typeface; label: "‹ Файли"; onClicked: page.controller.back() }
-        SettingText { x: 120; y: 0; width: parent.width-120; height: 48; theme: page.theme; typeface: page.typeface; text: page.controller ? page.controller.previewName : ""; elide: Text.ElideRight; maximumLineCount: 1 }
-        Loader {
-            x: 0; y: 56; width: parent.width; height: parent.height-118
-            active: previewPanel.visible
-            sourceComponent: page.controller && page.controller.preview === "image" ? photoComponent : textComponent
+        anchors.fill: parent
+        visible: page.viewingDocument
+        readonly property bool isImage: page.viewingDocument && page.controller.preview === "image"
+        SettingText {
+            objectName: "filesDocumentDetails"
+            y: 100; width: parent.width; height: 34
+            theme: page.theme; typeface: page.typeface; role: "muted"; metric: theme.typeScale.footnote
+            text: page.viewingDocument ? (previewPanel.isImage ? "Зображення" : "Текст") + " · " +
+                                         page.controller.previewSize + " Б" : ""
+        }
+        Rectangle {
+            objectName: "filesDocumentSheet"
+            x: 0; y: 148; width: parent.width
+            height: parent.height - y - (previewPanel.isImage ? 60 : 0)
+            radius: 12; color: page.theme.colorFor("overlay")
+            border.color: page.theme.colorFor("line"); border.width: 1
+            Loader {
+                anchors.fill: parent; anchors.margins: 28
+                active: previewPanel.visible
+                sourceComponent: previewPanel.isImage ? photoComponent : textComponent
+            }
         }
         Row {
             x: 0; y: parent.height-58; spacing: 10
-            visible: !!page.controller && page.controller.preview === "image"
+            visible: previewPanel.isImage
             SettingButton { width: 160; height: 48; theme: page.theme; typeface: page.typeface; label: "‹ Попереднє"; enabled: page.ready; onClicked: page.controller.stepImage(-1) }
             SettingButton { width: 160; height: 48; theme: page.theme; typeface: page.typeface; label: "Наступне ›"; enabled: page.ready; onClicked: page.controller.stepImage(1) }
             SettingText { width: 360; height: 48; theme: page.theme; typeface: page.typeface; role: "muted"; text: page.controller ? page.controller.error || (page.controller.busy ? "Завантаження…" : "Масштаб — двома пальцями") : ""; maximumLineCount: 2 }
@@ -239,9 +279,9 @@ Item {
         id: textComponent
         Flickable {
             id: textScroll
-            clip: true; contentWidth: width; contentHeight: Math.max(height, document.implicitHeight+20)
+            clip: true; contentWidth: width; contentHeight: Math.max(height, document.implicitHeight)
             TextEdit {
-                id: document; x: 10; y: 10; width: textScroll.width-20; height: Math.max(implicitHeight,textScroll.height-20)
+                id: document; width: textScroll.width; height: textScroll.contentHeight
                 color: page.theme.colorFor("primary"); font.family: page.typeface; font.pixelSize: 20
                 readOnly: true; textFormat: TextEdit.PlainText; wrapMode: TextEdit.Wrap
                 text: page.controller ? page.controller.previewText : ""
@@ -275,7 +315,7 @@ Item {
         TapHandler { onTapped: {} }
         Rectangle {
             anchors.horizontalCenter: parent.horizontalCenter
-            y: page.naming ? 40 : (parent.height-height)/2
+            y: page.naming ? 147 : (parent.height-height)/2
             width: 640; height: page.naming ? 220 : 330; radius: page.theme.cardRadius
             color: page.theme.colorFor("card")
             SettingText {

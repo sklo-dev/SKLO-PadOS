@@ -11,6 +11,7 @@ from runtime_lock import session_path
 PRESS = 'nop sklo-back-press'
 RELEASE = 'nop sklo-back-release'
 REBIND = 'sklo-back-rebind'
+SHELL_BACK = 'sklo-back-home'
 PREFIX = 'sklo-back-close:'
 HOLD = 1.5
 MAX_HOLD = 10
@@ -61,7 +62,8 @@ def snapshot(tree, modal=False):
                 matches.append(Focus(ws['name'], modal=modal))
     if len(matches) == 1:
         return matches[0]
-    # Layer-shell focus can leave no focused tree node. Only normal Back then.
+    # Layer-shell focus can leave no focused tree node. The modal lock
+    # still identifies an active shell overlay in that case.
     return Focus('', modal=modal) if not matches else None
 
 
@@ -90,11 +92,15 @@ class Gesture:
         if started is None or original is None or focus is None:
             return None
         elapsed = now - started
-        if not 0 <= elapsed <= MAX_HOLD:
+        if elapsed < 0:
             return None
         if elapsed < HOLD:
             return 'short'
         if cancelled or original != focus:
+            return None
+        if original.modal or original.workspace == 'дім':
+            return SHELL_BACK
+        if elapsed > MAX_HOLD:
             return None
         if original.external:
             return PREFIX + f'{original.con}:{original.pid}:{int(now * 1_000_000_000)}'

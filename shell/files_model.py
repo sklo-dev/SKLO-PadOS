@@ -140,7 +140,7 @@ class FilesModel(QObject):
         self._hidden, self._sort = False, 'name'
         self.clip = None
         self._error = self._status = self._preview = self._text = self._source = ''
-        self._preview_name = ''
+        self._preview_name = self._preview_size = ''
         self._bytes = 0
 
     @Property(str, notify=crumbsChanged)
@@ -176,6 +176,8 @@ class FilesModel(QObject):
     def preview(self): return self._preview
     @Property(str, notify=previewChanged)
     def previewName(self): return self._preview_name
+    @Property(str, notify=previewChanged)
+    def previewSize(self): return self._preview_size
     @Property(str, notify=previewChanged)
     def previewText(self): return self._text
     @Property(str, notify=previewChanged)
@@ -274,13 +276,15 @@ class FilesModel(QObject):
                     self.placesChanged.emit()
                 self.clearSelection()
                 self.rowsChanged.emit()
-            elif kind=='text':
-                self._preview='text'; self._preview_name=extra; self._text=result
-                self.previewChanged.emit()
-            elif kind=='image':
-                self._preview='image'; self._preview_name=extra
-                key=str(time.monotonic_ns()); self.provider.set(key,result)
-                self._source='image://sklo-files/'+key
+            elif kind in ('text', 'image'):
+                self._preview = kind
+                self._preview_name, self._preview_size = extra
+                if kind == 'text':
+                    self._text = result
+                else:
+                    key = str(time.monotonic_ns())
+                    self.provider.set(key, result)
+                    self._source = 'image://sklo-files/' + key
                 self.previewChanged.emit()
             elif kind=='note':
                 self.noteRequested.emit(result)
@@ -350,8 +354,10 @@ class FilesModel(QObject):
         if row['kind']=='text':
             if Path(path)==self.store.home/'Документи/Нотатки' and re.fullmatch('[0-9a-f]{32}\\.txt',name):
                 self._submit('note',lambda c,p: (self.store.read_text(path,row), Notes(self.store.home).load(name[:-4]),name[:-4])[2])
-            else: self._submit('text',lambda c,p:self.store.read_text(path,row),name)
-        elif row['kind']=='image': self._submit('image',lambda c,p:decode_image(self.store.image_data(path,row)),name)
+            else:
+                self._submit('text', lambda c,p:self.store.read_text(path,row), (name,row['size']))
+        elif row['kind']=='image':
+            self._submit('image', lambda c,p:decode_image(self.store.image_data(path,row)), (name,row['size']))
         else: self._submit('open',lambda c,p:self.store.open_external(path,row,c))
     @Slot(int)
     def stepImage(self,delta):
@@ -363,7 +369,7 @@ class FilesModel(QObject):
             if 0<=i<len(names): self.open(names[i])
     @Slot()
     def closePreview(self):
-        self._preview=self._preview_name=self._text=self._source=''
+        self._preview=self._preview_name=self._preview_size=self._text=self._source=''
         self.provider.set('',QImage()); self.previewChanged.emit()
     @Slot(bool)
     def stage(self,move):

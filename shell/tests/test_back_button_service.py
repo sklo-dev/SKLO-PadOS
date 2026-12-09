@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from back_button import PRESS, REBIND, RELEASE, decode, snapshot
+from back_button import PRESS, REBIND, RELEASE, SHELL_BACK, decode, snapshot
 from osk_block import OskBlock
 from sway_ipc import (BINDING_EVENT, GET_TREE, RUN_COMMAND, SEND_TICK, SUBSCRIBE, TICK_EVENT,
                       WINDOW_EVENT, WORKSPACE_EVENT)
@@ -241,6 +241,15 @@ class BackServiceTests(unittest.TestCase):
                             kind, action = receive(tick)
                             self.assertEqual(kind, SEND_TICK)
                             self.assertEqual(decode(action, time.monotonic()), (31, 4567))
+                            send(tick, SEND_TICK, {'success': True})
+                        self.assertFalse((self.runtime / 'keys').exists())
+                    else:
+                        focus = tree(window(app='sklo-shell'), workspace='дім')
+                        self.press(conn, focus)
+                        time.sleep(1.65)
+                        self.release(conn, focus)
+                        with self.connection() as tick:
+                            self.assertEqual(receive(tick), (SEND_TICK, SHELL_BACK))
                             send(tick, SEND_TICK, {'success': True})
                         self.assertFalse((self.runtime / 'keys').exists())
                     child.send_signal(signum)

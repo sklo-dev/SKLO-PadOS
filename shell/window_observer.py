@@ -4,7 +4,7 @@ import sys
 from threading import Thread
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
 from sway_ipc import HOME_TICK, OSK_TICK, SWITCHER_TICK, OSK_HIDE_TICK, CHROME_NEW_TICK
-from back_button import PREFIX, close_focused, modal_blocked
+from back_button import PREFIX, SHELL_BACK, close_focused, modal_blocked
 
 
 class WindowObserver(QObject):
@@ -17,6 +17,7 @@ class WindowObserver(QObject):
     _back_close_started = Signal()
     home_arrived = Signal()
     home_shortcut = Signal()
+    long_back_requested = Signal()
     switcher_requested = Signal()
     workspace_visible = Signal(str)
 
@@ -61,6 +62,11 @@ class WindowObserver(QObject):
         if not self.stopped:
             self.executor.submit(self.launcher.show_power_menu, opened)
 
+    @Slot()
+    def return_home_from_overlay(self):
+        if not self.stopped:
+            self.executor.submit(self.launcher.go_home, dismiss_overlay=True)
+
     @Slot(bool)
     def hide_keyboard(self, any_workspace=False):
         if not self.stopped:
@@ -94,6 +100,8 @@ class WindowObserver(QObject):
                 self.executor.submit(self.launcher.toggle_keyboard)
         elif action == SWITCHER_TICK:
             self.switcher_requested.emit()
+        elif action == SHELL_BACK:
+            self.long_back_requested.emit()
         elif action == OSK_HIDE_TICK:
             if self.focus_hide_busy:
                 self.latest_focus_hide = received_at

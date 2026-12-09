@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from back_button import SHELL_BACK
 from sway_ipc import (request, watch_workspace_focus, GET_TREE, RUN_COMMAND,
                       SUBSCRIBE, WORKSPACE_EVENT, TICK_EVENT, HOME_TICK, OSK_TICK,
                       SWITCHER_TICK, WINDOW_EVENT, OSK_HIDE_TICK, CHROME_NEW_TICK)
@@ -96,6 +97,8 @@ class IpcTests(unittest.TestCase):
                     (TICK_EVENT, {"first": False, "payload": "sklo-back-close:31:1:10000000000"}),
                     (TICK_EVENT, {"first": True, "payload": back}),
                     (TICK_EVENT, {"first": False, "payload": back}),
+                    (TICK_EVENT, {"first": True, "payload": SHELL_BACK}),
+                    (TICK_EVENT, {"first": False, "payload": SHELL_BACK}),
                     (WORKSPACE_EVENT, {"change": "init", "current": {"name": "дім"}}),
                     (WORKSPACE_EVENT, {"change": "focus", "current": None}),
                     (WORKSPACE_EVENT, {"change": "focus", "current": {"name": "дім"}}),
@@ -110,7 +113,7 @@ class IpcTests(unittest.TestCase):
                     server.sendall(packet[:7])
                     server.sendall(packet[7:])
                 self.assertTrue(stopped.wait(2))
-                self.assertEqual(events, [back, "дім", HOME_TICK, OSK_HIDE_TICK, CHROME_NEW_TICK,
+                self.assertEqual(events, [back, SHELL_BACK, "дім", HOME_TICK, OSK_HIDE_TICK, CHROME_NEW_TICK,
                                           SWITCHER_TICK, OSK_TICK])
             finally:
                 stopped.set()

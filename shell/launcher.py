@@ -346,11 +346,14 @@ class Launcher:
             return True
         return False
 
-    def go_home(self, received_at=None):
-        if self.stopping.is_set() or self.power_menu_active:
+    def go_home(self, received_at=None, *, dismiss_overlay=False):
+        if self.stopping.is_set():
             return False
+        if dismiss_overlay:
+            # Back goes Home even when the overlay was opened over another workspace.
+            self.clear_power_menu()
         received_at = self.clock() if received_at is None else received_at
-        if self._paired_home_signal("tick", received_at):
+        if self.power_menu_active or (not dismiss_overlay and self._paired_home_signal("tick", received_at)):
             return False
         self.foreground_until.clear()
         if self.confirmed_home():

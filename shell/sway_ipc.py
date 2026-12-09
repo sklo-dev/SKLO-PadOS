@@ -6,7 +6,7 @@ import select
 import socket
 import struct
 import time
-from back_button import decode as decode_back
+from back_button import SHELL_BACK, decode as decode_back
 
 RUN_COMMAND = 0
 SUBSCRIBE = 2
@@ -108,7 +108,7 @@ def watch_workspace_focus(stopped, changed, requested=None):
                         continue
                     if kind == TICK_EVENT:
                         payload = event.get("payload")
-                        if event.get("first") is False and (payload in (HOME_TICK, OSK_TICK, SWITCHER_TICK)
+                        if event.get("first") is False and (payload in (HOME_TICK, OSK_TICK, SWITCHER_TICK, SHELL_BACK)
                                                            or decode_back(payload, time.monotonic()) is not None):
                             requested(payload)
                         continue

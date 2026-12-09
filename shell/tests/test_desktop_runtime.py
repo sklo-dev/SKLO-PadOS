@@ -19,6 +19,8 @@ class Bus:
         self.objects={"/a":{"org.bluez.Adapter1":{"Powered":True}}}
         self.calls=[]
         self.attempts=0
+        self.entered=threading.Event()
+        self.release=None
     def watch(self,callback):
         if self.callback is None:
             self.attempts+=1
@@ -28,8 +30,13 @@ class Bus:
     def managed(self,name):
         assert name==BLUEZ
         self.calls.append(threading.get_ident())
+        if self.release is not None:
+            self.entered.set()
+            assert self.release.wait(3)
         return self.objects
-    def stop(self):self.callback=None
+    def stop(self):
+        self.callback=None
+        if self.release is not None:self.release.set()
 def wait(predicate,seconds=2):
     end=time.monotonic()+seconds
     while not predicate() and time.monotonic()<end:QTest.qWait(5)
@@ -74,8 +81,14 @@ with tempfile.TemporaryDirectory() as tmp:
         for seq,kind in ((2,"up"),(3,"confirm"),(4,"close")):
             replace(event,json.dumps(dict(seq=seq,event=kind))+"\n")
             wait(lambda:samples[-1][0]["event"]==dict(seq=seq,event=kind),.5)
-        bus.objects={"/a":{"org.bluez.Adapter1":{"Powered":False}}}
+        bus.release=threading.Event()
         bus.callback(BLUEZ)
+        wait(bus.entered.is_set,.5)
+        replace(volume,"7")
+        wait(lambda:samples[-1][0]["volume"]==7,.5)
+        assert not bus.release.is_set()
+        bus.objects={"/a":{"org.bluez.Adapter1":{"Powered":False}}}
+        bus.release.set()
         wait(lambda:states[-1]=="off",.5)
         bus.objects={"/a":{"org.bluez.Adapter1":{"Powered":True}}}
         (rf/"soft").write_text("1")
