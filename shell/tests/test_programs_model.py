@@ -122,7 +122,7 @@ class ModelTests(unittest.TestCase):
         self.model = load_model()(home=Path(self.tmp.name), sound=False, notify=self.notify,
                                  monotonic=lambda:self.mono, countdown_clock=lambda:self.boot, wall=lambda:self.wall,
                                  zone=lambda:ZoneInfo("Europe/Berlin"),
-                                 rate_service=RateService(Path(self.tmp.name), fetch=lambda day: b"[]"))
+                                 rate_service=RateService(Path(self.tmp.name), fetch=lambda source, day: b"[]", zone=lambda:"Europe/Berlin"))
         self.addCleanup(self.model.stop)
         self.addCleanup(lambda: self.model.converter.worker.shutdown(wait=True))
 

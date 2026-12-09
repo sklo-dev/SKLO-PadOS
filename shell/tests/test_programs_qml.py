@@ -27,7 +27,7 @@ from PySide6.QtTest import QTest
 from shiboken6 import delete
 from builtin_programs import TILES
 from converter import RateService
-from test_converter import raw
+from test_converter import fixture_fetch, stamp
 from main import load_config, external_settings, HERE
 from programs_model import ProgramsModel
 from switcher_controller import SwitcherController
@@ -229,6 +229,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
         assert model.store.load() == before
     root.setProperty("screenName", "apps")
     open_program("sklo-calculator", "calculatorProgram")
+    assert not model.converter.active and not model.converter.busy
     click("Конвертер")
     until(lambda: named("converterProgram"))
     until(lambda: not model.converter.busy)
@@ -238,12 +239,23 @@ def exercise(view, model, launcher, worker, fake, alerts):
     model.converter.setCategory("Валюти")
     model.converter.setAmount("2")
     until(lambda: find("converterResult").property("text") == "96")
+    assert model.converter.primaryCurrency == "Основна валюта: EUR (Німеччина)"
+    assert model.converter.units[0]["key"] == "EUR"
+    model.converter.swap()
+    until(lambda: model.converter.source == "UAH" and model.converter.target == "EUR")
+    model.converter.swap()
     tap(find("converterSource"))
     until(lambda: named("converterCurrencySearch"))
+    find("converterProgram").setProperty("query", "__no_currency_match__")
+    until(lambda: find("converterChoices").property("count") == 0 and find("converterNoResults").isVisible())
+    assert find("converterNoResults").property("text") == "Немає результатів"
+    find("converterProgram").setProperty("query", "")
+    until(lambda: find("converterChoices").property("count") > 0)
     root.back()
     root.back()
     root.back()
     closed("calculatorProgram", 3)
+    assert not model.converter.active
     due = datetime.fromtimestamp(model.scheduler.wall() + 2, timezone.utc)
     assert model.alarmSave("", due.hour, due.minute, [due.weekday()])
     until(lambda: not model.alarmSaving)
@@ -282,7 +294,7 @@ def run(app, tmp):
     model=ProgramsModel(view,home=Path(tmp),sound=False,notify=notify,
                         countdown_clock=lambda:fake[0],wall=lambda:1796623198.0 + fake[0],
                         monotonic=lambda:fake[0],zone=lambda:timezone.utc,
-                        rate_service=RateService(Path(tmp), fetch=raw))
+                        rate_service=RateService(Path(tmp), fetch=fixture_fetch, clock=lambda:stamp(2026,12,9), zone=lambda:"Europe/Berlin"))
     live={'clock':'12:34','date':'Субота','tone':'night','battery':{'state':'battery','percent':84,'severity':'normal'},'wifi':{'state':'up','arcs':3},'bluetooth':'on','volume':10}
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     view.resize(768,1024)

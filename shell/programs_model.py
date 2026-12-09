@@ -111,8 +111,6 @@ class ProgramsModel(QObject):
         if app_id == "sklo-notes":
             self._list_requested = True
             self._schedule_notes()
-        if app_id == "sklo-calculator":
-            self._converter.refresh()
         self.update_display()
         self.changed.emit()
         return True
@@ -137,6 +135,8 @@ class ProgramsModel(QObject):
 
     @Slot()
     def close(self):
+        if self._app == "sklo-calculator":
+            self._converter.deactivate()
         self._autosave.stop()
         self._app = ""
         self._selected, self._text, self._query, self._notes = "", "", "", []

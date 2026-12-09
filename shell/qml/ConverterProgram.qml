@@ -9,6 +9,8 @@ Item {
     required property var controller
     signal keyboardRequested()
     signal keyboardHideRequested()
+    Component.onCompleted: controller.activate()
+    Component.onDestruction: if (controller) controller.deactivate()
     property string chooser: ""
     property string query: ""
     readonly property bool currency: controller.category === "Валюти"
@@ -21,19 +23,19 @@ Item {
         keyboardHideRequested(); query = ""; chooser = kind
     }
     Column {
-        anchors.fill: parent; spacing: 12
+        anchors.fill: parent; spacing: 8
         enabled: converter.chooser === ""
         SettingButton {
-            width: parent.width; height: 60; theme: converter.theme; typeface: converter.typeface
+            width: parent.width; height: 52; theme: converter.theme; typeface: converter.typeface
             label: converter.controller.category + "   ▾"; filled: true
             onClicked: converter.openChooser("category")
         }
         SettingText {
-            width: parent.width; height: 32; theme: converter.theme; typeface: converter.typeface
+            width: parent.width; height: 28; theme: converter.theme; typeface: converter.typeface
             text: "Значення"; role: "muted"
         }
         Rectangle {
-            width: parent.width; height: 78; radius: theme.cardRadius; color: theme.colorFor("card")
+            width: parent.width; height: 64; radius: theme.cardRadius; color: theme.colorFor("card")
             border.color: theme.colorFor("line")
             TextInput {
                 id: amountField
@@ -70,7 +72,7 @@ Item {
             }
         }
         Rectangle {
-            width: parent.width; height: 124; radius: theme.cardRadius; color: theme.colorFor("card")
+            width: parent.width; height: 108; radius: theme.cardRadius; color: theme.colorFor("card")
             SettingText {
                 x: 16; y: 8; width: parent.width - 32; height: 32
                 theme: converter.theme; typeface: converter.typeface; text: "Результат · " + converter.controller.target
@@ -78,22 +80,45 @@ Item {
             }
             SettingText {
                 objectName: "converterResult"
-                x: 16; y: 46; width: parent.width - 32; height: 68
+                x: 16; y: 40; width: parent.width - 32; height: 60
                 theme: converter.theme; typeface: converter.typeface; metric: theme.typeScale.title1
                 text: converter.controller.result || "—"; wrapMode: Text.WrapAnywhere; maximumLineCount: 2
             }
         }
         SettingText {
-            width: parent.width; height: 54; theme: converter.theme; typeface: converter.typeface
+            width: parent.width; height: 44; theme: converter.theme; typeface: converter.typeface
             text: converter.controller.error; role: "criticalFill"; visible: !!text; maximumLineCount: 2
         }
-        SettingText {
-            width: parent.width; height: 78; theme: converter.theme; typeface: converter.typeface
-            text: converter.controller.rateStatus; role: "muted"; visible: converter.currency; maximumLineCount: 3
+        Row {
+            width: parent.width; spacing: 8; visible: converter.currency
+            SettingText {
+                width: parent.width - 144; height: 48; theme: converter.theme; typeface: converter.typeface
+                objectName: "converterPrimaryCurrency"
+                text: converter.controller.primaryCurrency; role: "muted"; elide: Text.ElideRight
+                maximumLineCount: 2
+            }
+            SettingButton {
+                width: 136; height: 48; theme: converter.theme; typeface: converter.typeface
+                objectName: "converterUpdateRates"
+                label: "Оновити"; filled: true; enabled: !converter.controller.busy
+                onClicked: converter.controller.updateRates()
+            }
         }
         SettingText {
-            width: parent.width; height: 54; theme: converter.theme; typeface: converter.typeface
-            text: "Офіційний курс, не ціна обміну в банку."; role: "muted"; visible: converter.currency
+            width: parent.width; height: 58; theme: converter.theme; typeface: converter.typeface
+            objectName: "converterRateStatus"
+            text: converter.controller.rateStatus; role: "muted"; visible: converter.currency
+            metric: theme.typeScale.footnote; maximumLineCount: 3; elide: Text.ElideRight
+        }
+        SettingText {
+            width: parent.width; height: 44; theme: converter.theme; typeface: converter.typeface
+            text: converter.controller.rateWarning; role: "muted"; visible: converter.currency && !!text
+            metric: theme.typeScale.footnote; maximumLineCount: 2; elide: Text.ElideRight
+        }
+        SettingText {
+            width: parent.width; height: 44; theme: converter.theme; typeface: converter.typeface
+            text: "У банку чи обміннику курс може відрізнятися на 1–3 % або більше."; role: "muted"; visible: converter.currency
+            metric: theme.typeScale.footnote; maximumLineCount: 2
         }
     }
     Rectangle {
@@ -140,7 +165,7 @@ Item {
             delegate: SettingButton {
                 required property var modelData
                 width: options.width; height: 60; theme: converter.theme; typeface: converter.typeface
-                label: modelData.label; filled: modelData.key === (converter.chooser === "category" ? converter.controller.category :
+                label: modelData.label; elide: Text.ElideRight; filled: modelData.key === (converter.chooser === "category" ? converter.controller.category :
                     converter.chooser === "source" ? converter.controller.source : converter.controller.target)
                 onClicked: {
                     if (converter.chooser === "category") converter.controller.setCategory(modelData.key)
@@ -150,10 +175,11 @@ Item {
             }
         }
         SettingText {
+            objectName: "converterNoResults"
             anchors.centerIn: parent; width: parent.width - 24; height: 80
             theme: converter.theme; typeface: converter.typeface; role: "muted"
             horizontalAlignment: Text.AlignHCenter; visible: options.count === 0
-            text: converter.currency ? converter.controller.rateStatus : "Немає результатів"
+            text: "Немає результатів"
         }
     }
 }
