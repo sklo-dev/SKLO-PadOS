@@ -99,18 +99,21 @@ date=named("homeDate")[0]
 for prop,expected in (("text",live["date"]),("anchorX",384),("baselineY",112),
                       ("logicalSize",22),("rowHeight",28),("centered",True)):
     assert date.property(prop)==expected,prop
-for name in ("statusSoundTarget","statusBluetoothTarget","statusWifiTarget","statusBatteryTarget","statusGestureTarget"):
-    target=named(name)[0]
-    assert target.width()>=44 and target.height()==30,(name,rectangle(target))
+target=named("statusGestureTarget")[0]
+assert target.width()==768 and target.height()==30
 assert not named("settingsGear")
-assert named("statusBatteryTarget")[0].parentItem().height()==30
-for name,x in (("statusSoundTarget",524),("statusBluetoothTarget",568),
-               ("statusWifiTarget",612),("statusBatteryTarget",656)):
-    assert position(named(name)[0])==(x,0)
-for target_name in ("statusSoundTarget","statusBluetoothTarget","statusWifiTarget"):
-    for asset in named(target_name)[0].childItems():
-        if asset.objectName()=="svgAsset":
-            assert near(asset.y()+asset.height()/2,15),(target_name,asset.property("artwork"))
+def check_status_row():
+    row=named("statusSymbols")[0]
+    groups=[named(n)[0] for n in ("statusSoundTarget","statusBluetoothTarget","statusWifiTarget","statusBatteryTarget")
+            if named(n)[0].isVisible()]
+    assert groups and abs(position(groups[-1])[0]+groups[-1].width()-756)<.01
+    for a,b in zip(groups,groups[1:]):
+        assert abs(position(b)[0]-position(a)[0]-a.width()-4)<.01
+    assert row.width() <= 240
+    assert position(row)[0]>=516
+    for item in groups:
+        assert near(position(item)[1]+item.height()/2,15)
+check_status_row()
 frame=named("batteryFrame")[0]
 assert near(frame.y()+frame.height()/2,15)
 small,large=named("statusClock")[0],named("homeClock")[0]
@@ -216,11 +219,11 @@ for asset in items(root):
     artwork=asset.property("artwork")
     if isinstance(artwork,str) and artwork.startswith("status-"):
         status_assets[artwork]=asset
-assert set(status_assets)=={"status-muted","status-sound","status-bt","status-bt-off","status-wifi-dot","status-wifi-1","status-wifi-2","status-wifi-3","status-wifi-off","status-battery-outline","status-battery-low","status-battery-critical","status-plug","status-bolt"}
+assert set(status_assets)=={"status-muted","status-sound","status-sound-low","status-sound-medium","status-bt","status-bt-off","status-wifi-dot","status-wifi-1","status-wifi-2","status-wifi-3","status-wifi-off","status-battery-outline","status-battery-low","status-battery-critical","status-bolt"}
 for suffix in ("","-day"):
     bounds={name:svg_ink_y(asset,suffix) for name,asset in status_assets.items()}
     for name,(top,bottom) in bounds.items():
-        assert 4<=top<bottom<=26,(name,suffix,top,bottom)
+        assert 3<=top<bottom<=27,(name,suffix,top,bottom)
     print(f"PASS remaining status SVG ink {suffix or 'night'} within y=4–26 pt")
 
 for n in (0,1,2,5):

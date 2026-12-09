@@ -33,6 +33,7 @@ Rectangle {
         id: gauge
         objectName: "volumeGauge"
         anchors.centerIn: parent
+        anchors.verticalCenterOffset: 10
         width: 44; height: 188
         visible: popup.fraction > 0 || fill.scale > 0
         Cone { anchors.fill: parent; ink: popup.theme.colorFor("line") }
@@ -57,12 +58,20 @@ Rectangle {
         width: gauge.width
         height: width * 23 / 25
         visible: (popup.muted || popup.level === 0) && !gauge.visible
-        SvgArt {
+        SoundGlyph {
             anchors.fill: parent
-            artwork: "status-muted"
+            level: popup.level; muted: true
             theme: popup.theme
             renderScale: popup.renderScale
         }
+    }
+    SoundGlyph {
+        objectName: "volumeSoundGlyph"
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: 4; width: 22
+        visible: popup.level > 0 && !popup.muted
+        level: popup.level; muted: popup.muted
+        theme: popup.theme; renderScale: popup.renderScale
     }
     SettingText {
         objectName: "volumePercent"

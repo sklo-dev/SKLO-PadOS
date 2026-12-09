@@ -306,6 +306,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     tone = Tone(tone_override or config["tone"], config["day_lux"], config["night_lux"], config["hold_s"])
     live = {**clock_data(), "battery": {"state": "unknown", "percent": -1, "severity": "normal"},
             "wifi": {"state": "unknown", "arcs": 0}, "bluetooth": "absent",
+            "bluetoothDevices": [], "bluetoothExtra": 0, "wifiBand": "",
             "tone": tone.mode if tone.mode != "auto" else "night"}
     view = QQuickView()
     view.setFlags(Qt.WindowType.FramelessWindowHint)
@@ -398,7 +399,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     initial_sources = ("battery", "wifi") + (("bluetooth",) if not can_launch else ()) + (("lux",) if tone.mode == "auto" else ())
     poller.request(initial_sources)
     if runtime is not None:
-        runtime.bluetooth.connect(lambda value: update({"bluetooth":value}))
+        runtime.bluetoothDetails.connect(update)
+        runtime.wifiBand.connect(lambda value: update({"wifiBand":value}))
         runtime.start()
 
     if screenshot is None:
@@ -497,8 +499,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                     executor.submit(show_keyboard_if_home)
             root.showKeyboardRequested.connect(show_program_keyboard)
             observer.home_arrived.connect(root.goHome, Qt.ConnectionType.QueuedConnection)
+            observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace", name == "дім"))
             if layers is not None:
-                observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace", name == "дім"))
                 def layer_mode_changed():
                     if not observer.stopped and not root.property("layered"):
                         executor.submit(launcher.leave_layer_mode)

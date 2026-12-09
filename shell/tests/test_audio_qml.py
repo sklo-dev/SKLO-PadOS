@@ -66,7 +66,7 @@ try:
     assert named('settingsError').property('text') == 'Помилка звуку'
     click(named('audioMute'))
     status_sound = named('statusSoundTarget')
-    assert model.muted and status_sound.parentItem().property('muted')
+    assert model.muted and status_sound.property('muted')
     assert not model.popup
     click(volume, .3)
     assert model.volume == 5 and not model.muted and not model.popup
@@ -86,7 +86,7 @@ try:
     sample(active=SPEAKER, muted=True, error='Помилка звуку')
     QTest.qWait(200)
     assert named('volumePopup') and named('volumeMuted')
-    assert status_sound.parentItem().property('muted')
+    assert status_sound.property('muted')
     sample(muted=False, outputs=[model.audioOutputs[0]])
     QTest.qWait(150)
     assert outputs.property('count') == 1

@@ -179,7 +179,7 @@ class DesignTests(unittest.TestCase):
     def test_day_variants_geometry(self):
         names = json.loads(re.search(r"readonly property var dayAssets: (\[.*?\])", qml("Theme")).group(1))
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(len(names),20)
+        self.assertEqual(len(names),31)
         for name in names:
             self.assertEqual(geometry(artwork(name)), geometry(artwork(name+"-day")), name)
         for name in ("background", "dock-panel", "search-field", "status-battery-outline", "status-bolt",
@@ -231,7 +231,8 @@ class DesignTests(unittest.TestCase):
             self.assertIn("centered: true", block)
         self.assertIn("clockTop: 17 + panel.inkOffset + smallInk.tightBoundingRect.y", status)
         self.assertIn("baselineY: panel.clockTop - largeInk.tightBoundingRect.y", status)
-        self.assertIn('compactClock: root.presentedScreen !== "home"', qml("Main"))
+        self.assertIn('compactClock: root.clockCompact', qml("Main"))
+        self.assertIn('!homeWorkspace || presentedScreen !== "home"', qml("Main"))
 
     def test_dynamic_status_original_geometry(self):
         original = artwork("status-symbols")
@@ -252,7 +253,7 @@ class DesignTests(unittest.TestCase):
                 self.assertNotIn("settingsRequested", qml("StatusBar"))
                 self.assertIn('icon: "gear", app_id: "sklo-settings"', qml("Apps"))
             else:
-                self.assertIn(f'artwork: "{name}"', qml("Battery") if "battery" in name else qml("StatusBar"))
+                self.assertIn(f'artwork: "{name}"', qml("Battery") if "battery" in name else qml("StatusBar")+qml("SoundGlyph"))
         for name in ("status-bell","status-mail","status-notification"):
             self.assertNotIn(name,qml("StatusBar"))
         expected = group[6].get("d")

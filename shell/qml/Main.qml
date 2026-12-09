@@ -19,7 +19,31 @@ Item {
     property string presentedScreen: ""
     property bool animateDesktop: false
     onScreenNameChanged: presentScreen()
-    Component.onCompleted: presentScreen()
+    Component.onCompleted: {
+        presentScreen()
+        clockCompact = desiredClockCompact
+        clockReady = true
+    }
+    // Coalesce workspace + home_arrived + modal/screen changes in one turn.
+    // The full-size StatusBar retains its compact endpoint while off-workspace.
+    property bool clockCompact: true
+    property bool clockReady: false
+    readonly property bool desiredClockCompact: !homeWorkspace || presentedScreen !== "home" ||
+        shadeOpen || switcherOpen || (!!settingsModel && settingsModel.menuOpen)
+    onDesiredClockCompactChanged: {
+        if (!clockReady) return
+        if (!homeWorkspace) {
+            clockUpdate.stop()
+            clockCompact = true
+        } else {
+            clockUpdate.restart()
+        }
+    }
+    Timer {
+        id: clockUpdate
+        interval: 0; repeat: false
+        onTriggered: root.clockCompact = root.desiredClockCompact
+    }
     function presentScreen() {
         if (presentedScreen === screenName) return
         animateDesktop = (presentedScreen === "home" && screenName === "apps") ||
@@ -237,8 +261,8 @@ Item {
         }
         StatusBar {
             settings: root.settings; renderScale: root.rasterScale; theme: shellTheme
-            live: root.live; compactClock: root.presentedScreen !== "home"
-            animateClock: root.animateDesktop
+            live: root.live; compactClock: root.clockCompact
+            animateClock: root.clockReady && root.homeWorkspace
             visible: !root.layered || root.homeWorkspace
             enabled: !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             volume: root.settingsModel ? root.settingsModel.volume : (root.live.volume === undefined ? -1 : root.live.volume)

@@ -159,7 +159,7 @@ with tempfile.TemporaryDirectory() as tmp:
         wait(lambda:bool(named("volumePopup")))
         popup=one("volumePopup")
         status=one("statusGestureTarget")
-        assert popup.x()>=one("statusSoundTarget").x() and popup.x()+popup.width()<root.width()
+        assert popup.x()>=one("statusSoundTarget").mapToItem(root,QPointF(0,0)).x() and popup.x()+popup.width()<root.width()
         assert status.height()<popup.y()<status.height()+24
         assert popup.height()>2*popup.width()
         assert not popup.isEnabled()
@@ -371,7 +371,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert len(saves)==4 and saves[-1]==dict.fromkeys(DEFAULT_ICONS,False)
         for name in ("statusSoundTarget","statusBluetoothTarget","statusWifiTarget","batteryLabel"):
             assert not named(name),name
-        assert named("batteryFrame") and named("statusClock")
+        wait(lambda:named("batteryFrame") and named("statusClock"))
         back();wait(lambda:named("settingRow-status") and not controller.busy)
         tap("settingsClose",localy=2)
         wait(lambda:root.property("screenName")=="home")

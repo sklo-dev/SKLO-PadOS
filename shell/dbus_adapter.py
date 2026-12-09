@@ -14,7 +14,8 @@ OBJECT_MANAGER = DBUS + ".ObjectManager"
 WATCHED_PROPERTIES = {
     BLUEZ: {
         BLUEZ + ".Adapter1": {"Powered", "Discovering"},
-        BLUEZ + ".Device1": {"Alias", "Name", "Paired", "Connected"},
+        BLUEZ + ".Device1": {"Alias", "Name", "Paired", "Connected", "Icon", "Class", "Appearance", "Adapter"},
+        BLUEZ + ".Battery1": {"Percentage"},
     },
     NM: {
         NM: {"WirelessEnabled", "WirelessHardwareEnabled", "State", "Devices"},
