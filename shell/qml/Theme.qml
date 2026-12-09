@@ -128,7 +128,7 @@ QtObject {
     "sky0": "#E6F1F1", "skyMid": "#C3DDD9", "skyEnd": "#B3CCD3",
     "skyGlow": "#FFFFFF", "skyWave": "#86ADB3"
 })
-    readonly property var dayAssets: ["background", "dock-panel", "dock-divider", "search-field", "search-glyph", "page-indicator", "status-muted", "status-sound", "status-bt", "status-bt-off", "status-wifi-1", "status-wifi-2", "status-wifi-3", "status-wifi-dot", "status-wifi-off", "status-battery-outline", "status-battery-low", "status-battery-critical", "status-plug", "status-bolt"]
+    readonly property var dayAssets: ["background", "dock-panel", "dock-divider", "search-field", "search-glyph", "page-indicator", "status-muted", "status-sound", "status-bt", "status-bt-off", "status-wifi-1", "status-wifi-2", "status-wifi-3", "status-wifi-dot", "status-wifi-off", "status-battery-outline", "status-battery-low", "status-battery-critical", "status-plug", "status-bolt", "status-sound-low", "status-sound-medium", "status-device-headphones", "status-device-headset", "status-device-earbuds", "status-device-neckband", "status-device-speaker", "status-device-keyboard", "status-device-mouse", "status-device-phone", "status-device-other"]
     function hasDay(artwork) { return dayAssets.indexOf(artwork) >= 0 }
     function channel(hex, i) { return parseInt(hex.slice(i, i + 2), 16) / 255 }
     function colorFor(role) {

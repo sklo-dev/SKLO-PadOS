@@ -308,6 +308,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     tone = Tone(tone_override or config["tone"], config["day_lux"], config["night_lux"], config["hold_s"])
     live = {**clock_data(), "battery": {"state": "unknown", "percent": -1, "severity": "normal"},
             "wifi": {"state": "unknown", "arcs": 0}, "bluetooth": "absent",
+            "bluetoothDevices": [], "bluetoothExtra": 0, "wifiBand": "",
             "tone": tone.mode if tone.mode != "auto" else "night"}
     view = QQuickView()
     view.setFlags(Qt.WindowType.FramelessWindowHint)
@@ -413,7 +414,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     poller.failed.connect(source_failed)
     poller.request(readers)
     if runtime is not None:
-        runtime.bluetooth.connect(lambda value: update({"bluetooth":value}))
+        runtime.bluetoothDetails.connect(update)
+        runtime.wifiBand.connect(lambda value: update({"wifiBand":value}))
         runtime.start()
 
     if screenshot is None:

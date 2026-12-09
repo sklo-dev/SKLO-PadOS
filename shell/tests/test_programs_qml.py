@@ -284,6 +284,20 @@ def exercise(view, model, launcher, worker, fake, alerts):
     closed("calculatorProgram", 4, "home")
     assert not switcher.opened and home_moves == [True]
     root.setProperty("screenName", "apps")
+    open_program("sklo-calculator", "calculatorProgram")
+    transform = find("clockTransform")
+    bar = transform.parentItem()
+    until(lambda: bar.property("compactClock") and not bar.property("clockAnimating"))
+    compact_scale = transform.scale()
+    motion = []
+    bar.clockAnimatingChanged.connect(lambda: motion.append(bar.property("clockAnimating")))
+    root.goHome()
+    until(lambda: bar.property("clockAnimating") and compact_scale < transform.scale() < 1)
+    closed("calculatorProgram", 5, "home")
+    until(lambda: transform.scale() == 1 and not bar.property("clockAnimating"))
+    assert motion == [True, False], motion
+
+    root.setProperty("screenName", "apps")
     due = datetime.fromtimestamp(model.scheduler.wall() + 2, timezone.utc)
     assert model.alarmSave("", due.hour, due.minute, [due.weekday()])
     until(lambda: not model.alarmSaving)

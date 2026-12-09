@@ -13,7 +13,7 @@ from unittest.mock import MagicMock,patch
 from types import SimpleNamespace
 from rfkill_model import RfkillModel,EVENT,MAX_STATE_BYTES,RadioError
 from power_model import PowerModel,PowerError,MODES
-from dbus_adapter import GioAdapter,BusError,BLUEZ,NM,DBUS,PROPERTIES,OBJECT_MANAGER
+from dbus_adapter import GioAdapter,BusError,BusTimeout,BLUEZ,NM,DBUS,PROPERTIES,OBJECT_MANAGER
 from bluez_model import BluezModel,ADAPTER,DEVICE
 from bluez_agent import PairingPrompt,PairingAgent,PATH
 from nm_model import NmModel,NAME,ROOT,DEV,WIFI,AP,IP4,SETTINGS,CONNECTION,FALLBACK,NO_WIFI,ACCESS_DENIED,fallback_network
@@ -451,6 +451,15 @@ class AgentTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    @staticmethod
+    def properties_signal(interface, changed, invalidated):
+        body = (
+            SimpleNamespace(get_string=lambda: interface),
+            SimpleNamespace(lookup_value=lambda key, _: changed.get(key)),
+            SimpleNamespace(get_strv=lambda: invalidated),
+        )
+        return SimpleNamespace(get_child_value=body.__getitem__)
+
     def test_cold_gi_load_releases_watch_lock_and_respects_shutdown(self):
         adapter = GioAdapter()
         cancel_factory = MagicMock()
@@ -496,6 +505,23 @@ class AdapterTests(unittest.TestCase):
                 with self.assertRaises(BusError) as caught:
                     adapter.call(NM,ROOT,NAME,"GetDevices")
                 self.assertEqual(caught.exception.name,name)
+                self.assertNotIsInstance(caught.exception, BusTimeout)
+        for error in (
+            adapter.GLib.Error.new_literal(adapter.Gio.io_error_quark(), "fixture", adapter.Gio.IOErrorEnum.TIMED_OUT),
+            adapter.Gio.DBusError.new_for_dbus_error(DBUS + ".Error.NoReply", "fixture"),
+        ):
+            adapter.connection.call_sync.side_effect = error
+            with self.assertRaises(BusTimeout):
+                adapter.call(NM, ROOT, NAME, "GetDevices")
+
+    def test_expired_deadline_avoids_bus_call(self):
+        adapter = GioAdapter()
+        adapter.connection = MagicMock()
+        adapter.connection.is_closed.return_value = False
+        adapter.begin(0)
+        with self.assertRaises(BusTimeout):
+            adapter.call(NM, ROOT, NAME, "GetDevices")
+        adapter.connection.call_sync.assert_not_called()
 
     def test_signal_filters_and_dispatch(self):
         adapter=GioAdapter()
@@ -509,20 +535,59 @@ class AdapterTests(unittest.TestCase):
                   (BLUEZ,PROPERTIES,"PropertiesChanged",None),
                   (BLUEZ,OBJECT_MANAGER,"InterfacesAdded",None),
                   (BLUEZ,OBJECT_MANAGER,"InterfacesRemoved",None),
-                  (NM,PROPERTIES,"PropertiesChanged",None),(NM,NM,"StateChanged",None),
+                  (NM,NM,"StateChanged",None),
                   (NM,DEV,"StateChanged",None),
                   (NM,WIFI,"AccessPointAdded",None),(NM,WIFI,"AccessPointRemoved",None),
                   (NM,SETTINGS,"NewConnection",None),(NM,SETTINGS,"ConnectionRemoved",None)}
+        expected.update((NM,PROPERTIES,"PropertiesChanged",iface) for iface in (NM,DEV,WIFI,AP,IP4))
         self.assertEqual(expected,handlers.keys())
         handlers[BLUEZ,PROPERTIES,"PropertiesChanged",None](
-            None,None,None,None,None,SimpleNamespace(unpack=lambda:(DEVICE,{"RSSI":-40},[])))
+            None,None,None,None,None,self.properties_signal(DEVICE,{"RSSI":-40},[]))
         self.assertEqual(seen,[])
-        handlers[NM,PROPERTIES,"PropertiesChanged",None](
-            None,None,None,None,None,SimpleNamespace(unpack=lambda:(AP,{},["Strength"])))
+        handlers[NM,PROPERTIES,"PropertiesChanged",AP](
+            None,None,None,None,None,self.properties_signal(AP,{},["Strength"]))
         handlers[BLUEZ,OBJECT_MANAGER,"InterfacesRemoved",None](None,None,None,None,None,None)
         for member in ("NewConnection","ConnectionRemoved"):
             handlers[NM,SETTINGS,member,None](None,None,None,None,None,None)
         self.assertEqual(seen,[NM,BLUEZ,NM,NM])
+
+    def test_status_signal_filters(self):
+        from status_details import WIFI_BAND_PROPERTIES
+
+        bluez = GioAdapter(services=(BLUEZ,))
+        wifi = GioAdapter(services=(NM,), watched_properties=WIFI_BAND_PROPERTIES,
+                          watch_nm_settings=False, access_point_paths=())
+        wifi.watch_access_points(("/ap/active", "/ap/matching"))
+        for adapter, service, properties in (
+            (bluez, BLUEZ, [(DEVICE, 'RSSI', False), (BLUEZ+'.Battery1', 'Percentage', True)]),
+            (wifi, NM, [(AP, 'Strength', False), (AP, 'Frequency', True),
+                        (WIFI, 'ActiveAccessPoint', True), (WIFI, 'LastScan', True),
+                        (WIFI, 'Bitrate', False)]),
+        ):
+            adapter.Gio = SimpleNamespace(DBusSignalFlags=SimpleNamespace(NONE=0))
+            connection = MagicMock()
+            seen = []
+            adapter._subscribe(connection, seen.append, [], lambda: True)
+            handlers = {(iface, member, path, arg0): callback for _, iface, member, path, arg0, _, callback
+                        in (call.args for call in connection.signal_subscribe.call_args_list)}
+            if service == NM:
+                self.assertEqual({(path, arg0) for iface, _, path, arg0 in handlers if iface == PROPERTIES},
+                                 {(None, WIFI), ("/ap/active", AP), ("/ap/matching", AP)})
+                self.assertNotIn(SETTINGS, {iface for iface, _, _, _ in handlers})
+            for iface, key, watched in properties:
+                path = "/ap/active" if iface == AP else None
+                arg0 = iface if service == NM else None
+                for changed, invalidated in (({key: 1}, []), ({}, [key])):
+                    handlers[PROPERTIES, "PropertiesChanged", path, arg0](
+                        None, None, None, None, None, self.properties_signal(iface, changed, invalidated))
+                    self.assertEqual(seen, [service] if watched else [], key)
+                    seen.clear()
+            signals = ((OBJECT_MANAGER, "InterfacesAdded"), (OBJECT_MANAGER, "InterfacesRemoved")) if service == BLUEZ else (
+                (WIFI, "AccessPointAdded"), (WIFI, "AccessPointRemoved"), (DEV, "StateChanged"),
+                (NM, "DeviceAdded"), (NM, "DeviceRemoved"))
+            for iface, member in signals:
+                handlers[iface, member, None, None](None, None, None, None, None, None)
+            self.assertEqual(seen, [service]*len(signals))
 
     def watch_backend(self,**kwargs):
         adapter=GioAdapter(**kwargs)
@@ -558,6 +623,40 @@ class AdapterTests(unittest.TestCase):
         loop.run.assert_not_called()
         cancellable.source_new.return_value.destroy.assert_called_once()
         adapter.GLib.MainContext.new.return_value.pop_thread_default.assert_called_once()
+
+    def test_scoped_ap_rules_replace_old_rules_and_notify_once(self):
+        from status_details import WIFI_BAND_PROPERTIES
+
+        adapter, connection, first, _, dispatch, loop = self.watch_backend(
+            services=(NM,), watched_properties=WIFI_BAND_PROPERTIES,
+            watch_nm_settings=False, access_point_paths=())
+        second = MagicMock()
+        second.is_cancelled.return_value = False
+        second.cancel.side_effect = lambda: dispatch.put(second.source_new.return_value.set_callback.call_args.args[0])
+        adapter.Gio.Cancellable.new.side_effect = [first, second]
+        running = Queue()
+        connection.signal_subscribe.side_effect = range(1, 25)
+
+        def run():
+            running.put(threading.current_thread())
+            dispatch.get(timeout=3)()
+
+        loop.run.side_effect = run
+        callback = MagicMock()
+        adapter.watch(callback)
+        old_watcher = running.get(timeout=2)
+        old_rules = connection.signal_subscribe.call_count
+        self.assertNotIn(AP, [call.args[4] for call in connection.signal_subscribe.call_args_list])
+        adapter.watch_access_points(("/ap/active", "/ap/matching"))
+        self.assertIsNot(old_watcher, running.get(timeout=2))
+        old_watcher.join(1)
+        self.assertFalse(old_watcher.is_alive())
+        self.assertEqual(connection.signal_unsubscribe.call_count, old_rules)
+        new_paths = [call.args[3] for call in connection.signal_subscribe.call_args_list if call.args[4] == AP]
+        self.assertEqual(new_paths, ["/ap/active", "/ap/matching"])
+        self.assertEqual(callback.call_count, 2)
+        adapter.watch_access_points(("/ap/matching", "/ap/active"))
+        second.cancel.assert_not_called()
 
     def test_bluez_only_watch_recovers_from_subscription_failure(self):
         adapter,connection,_,_,dispatch,loop=self.watch_backend(services=(BLUEZ,))
@@ -628,15 +727,16 @@ class AdapterTests(unittest.TestCase):
             dispatch.get(timeout=2)()
 
         loop.run.side_effect=run
-        connection.signal_subscribe.side_effect=range(1,25)
+        subscription_count = 11 + len(adapter.watched_properties[NM])
+        connection.signal_subscribe.side_effect=range(1,2*subscription_count+1)
         callback=MagicMock(side_effect=RuntimeError("Signal source has been deleted"))
-        for first in (1,13):
-            with self.subTest(first=first):
+        for generation in (1,2):
+            with self.subTest(generation=generation):
                 adapter.watch(callback)
                 self.assertTrue(entered.wait(1))
                 watcher=adapter._watcher
                 adapter.watch(callback)
-                self.assertEqual(connection.signal_subscribe.call_count,first+11)
+                self.assertEqual(connection.signal_subscribe.call_count,generation*subscription_count)
                 handler=connection.signal_subscribe.call_args.args[-1]
                 handler(None,None,None,None,None,None)
                 self.assertEqual(callback.call_count,3)
@@ -648,7 +748,7 @@ class AdapterTests(unittest.TestCase):
                 handler(None,None,None,None,None,None)
                 self.assertEqual(callback.call_count,3)
                 self.assertEqual([call.args[0] for call in connection.signal_unsubscribe.call_args_list],
-                                 list(range(1,first+12)))
+                                 list(range(1,generation*subscription_count+1)))
                 entered.clear()
                 cancelled.clear()
                 cancellable.source_new.return_value.reset_mock()

@@ -38,7 +38,23 @@ Item {
     property string presentedScreen: ""
     property bool animateDesktop: false
     onScreenNameChanged: presentScreen()
-    Component.onCompleted: presentScreen()
+    Component.onCompleted: {
+        presentScreen()
+        statusBar.setClockCompact(desiredClockCompact, false)
+        clockReady = true
+    }
+    // Coalesce workspace + home_arrived + modal/screen changes in one turn.
+    // The full-size StatusBar retains its compact endpoint while off-workspace.
+    readonly property bool clockCompact: statusBar.compactClock
+    property bool clockReady: false
+    readonly property bool desiredClockCompact: !homeWorkspace || presentedScreen !== "home" ||
+        shadeOpen || switcherOpen || (!!settingsModel && settingsModel.menuOpen)
+    onDesiredClockCompactChanged: if (clockReady) clockUpdate.restart()
+    Timer {
+        id: clockUpdate
+        interval: 0; repeat: false
+        onTriggered: statusBar.setClockCompact(root.desiredClockCompact, root.homeWorkspace)
+    }
     function presentScreen() {
         if (presentedScreen === screenName) return
         animateDesktop = (presentedScreen === "home" && screenName === "apps") ||
@@ -67,6 +83,12 @@ Item {
                                           !shadeOpen && !switcherOpen && !(settingsModel && settingsModel.menuOpen)
     property bool layered: false
     property bool homeWorkspace: true
+    onHomeWorkspaceChanged: {
+        if (clockReady && !homeWorkspace) {
+            clockUpdate.stop()
+            statusBar.setClockCompact(true, false)
+        }
+    }
     property bool shadeOpen: false
     onShadeOpenChanged: {
         if (settingsModel) settingsModel.quickOpen(shadeOpen)
@@ -274,9 +296,9 @@ Item {
             }
         }
         StatusBar {
+            id: statusBar
             settings: root.settings; renderScale: root.rasterScale; theme: shellTheme
-            live: root.live; compactClock: root.presentedScreen !== "home"
-            animateClock: root.animateDesktop
+            live: root.live
             visible: !root.layered || root.homeWorkspace
             enabled: !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             volume: root.settingsModel ? root.settingsModel.volume : (root.live.volume === undefined ? -1 : root.live.volume)

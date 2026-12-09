@@ -179,7 +179,7 @@ class DesignTests(unittest.TestCase):
     def test_day_variants_geometry(self):
         names = json.loads(re.search(r"readonly property var dayAssets: (\[.*?\])", qml("Theme")).group(1))
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(len(names),20)
+        self.assertEqual(len(names),31)
         for name in names:
             self.assertEqual(geometry(artwork(name)), geometry(artwork(name+"-day")), name)
         for name in ("background", "dock-panel", "search-field", "status-battery-outline", "status-bolt",
@@ -189,7 +189,7 @@ class DesignTests(unittest.TestCase):
         self.assertFalse(any(n.startswith(("app-", "dock-grid", "dock-house", "dock-sunburst",
                                            "dock-prompt", "dock-folder", "dock-compass")) for n in names))
 
-    def test_day_battery_contrast_and_bolt_theme(self):
+    def test_battery_glyph_contrast_in_both_themes(self):
         def luminance(color):
             rgb = [int(color[i:i+2], 16)/255 for i in (1, 3, 5)]
             linear = [c/12.92 if c <= .04045 else ((c+.055)/1.055)**2.4 for c in rgb]
@@ -197,31 +197,33 @@ class DesignTests(unittest.TestCase):
         def contrast(a, b):
             lo, hi = sorted((luminance(a), luminance(b)))
             return (hi+.05)/(lo+.05)
+        roles = ("batteryFill", "lowFill", "criticalFill", "plug")
+        for tone, suffix, inverse, background in (("day", "-day", "", "#C3DDD9"),
+                                                   ("night", "", "-day", "#153541")):
+            colors = palette(tone)
+            bolt = artwork("status-bolt"+suffix)[0]
+            filled_bolt = artwork("status-bolt"+inverse)[0]
+            plug = artwork("status-plug"+inverse)[0]
+            self.assertGreaterEqual(contrast(bolt.get("fill"), background), 4.5, tone)
+            self.assertGreaterEqual(contrast(plug.get("stroke"), colors["plug"]), 4.5, tone)
+            for role in roles:
+                self.assertGreaterEqual(contrast(colors[role], background), 3, (tone, role))
+                self.assertGreaterEqual(contrast(colors["batteryFilledInk"], colors[role]), 4.5, (tone, role))
+            for role in roles[:-1]:
+                self.assertGreaterEqual(contrast(filled_bolt.get("fill"), colors[role]), 4.5, (tone, role))
         d = palette("day")
-        background = "#C3DDD9"  # Darker than the top of the day sky.
-        # Icon strokes: 3:1. Small percentage text: 4.5:1.
-        for role in ("batteryFill", "lowFill", "criticalFill", "plug"):
-            self.assertGreaterEqual(contrast(d[role], background), 3, role)
-        for role in ("batteryFill", "lowFill", "criticalFill"):
-            self.assertGreaterEqual(contrast(d["batteryFilledInk"], d[role]), 4.5, role)
         for name, role in (("status-battery-low-day", "lowFill"),
                            ("status-battery-critical-day", "criticalFill"),
                            ("status-plug-day", "plug")):
             self.assertIn(d[role], {e.get("stroke") for e in artwork(name).iter()})
-        bolt = artwork("status-bolt-day")[0]
-        self.assertGreaterEqual(contrast(bolt.get("fill"), background), 4.5)
-        for role in ("batteryFill", "lowFill", "criticalFill"):
-            self.assertGreaterEqual(contrast(bolt.get("stroke"), d[role]), 4.5)
-        bolt_line = next(line for line in qml("Battery").splitlines() if 'artwork: "status-bolt"' in line)
-        self.assertIn("theme: battery.theme", bolt_line)
 
     def test_clock_visibility(self):
         self.assertIn("visible: opacity > 0", qml("SvgLabel"))
         self.assertIn('visible: root.screenName === "home"', qml("Main"))
         self.assertNotIn("panel.live.clock", qml("Home"))
         status = qml("StatusBar")
-        for name, condition in (("statusClock", "panel.compactClock && !(panel.animateClock && clockMotion.running)"),
-                                ("homeClock", "!panel.compactClock || (panel.animateClock && clockMotion.running)")):
+        for name, condition in (("statusClock", "panel.compactClock && !panel.clockAnimating"),
+                                ("homeClock", "!panel.compactClock || panel.clockAnimating")):
             marker = f'objectName: "{name}"'
             self.assertEqual(status.count(marker), 1)
             block = status.split(marker, 1)[1].split("\n    }", 1)[0]
@@ -231,7 +233,7 @@ class DesignTests(unittest.TestCase):
             self.assertIn("centered: true", block)
         self.assertIn("clockTop: 17 + panel.inkOffset + smallInk.tightBoundingRect.y", status)
         self.assertIn("baselineY: panel.clockTop - largeInk.tightBoundingRect.y", status)
-        self.assertIn('compactClock: root.presentedScreen !== "home"', qml("Main"))
+        self.assertIn('!homeWorkspace || presentedScreen !== "home"', qml("Main"))
 
     def test_dynamic_status_original_geometry(self):
         original = artwork("status-symbols")
@@ -252,7 +254,7 @@ class DesignTests(unittest.TestCase):
                 self.assertNotIn("settingsRequested", qml("StatusBar"))
                 self.assertIn('icon: "gear", app_id: "sklo-settings"', qml("Apps"))
             else:
-                self.assertIn(f'artwork: "{name}"', qml("Battery") if "battery" in name else qml("StatusBar"))
+                self.assertIn(f'artwork: "{name}"', qml("Battery") if "battery" in name else qml("StatusBar")+qml("SoundGlyph"))
         for name in ("status-bell","status-mail","status-notification"):
             self.assertNotIn(name,qml("StatusBar"))
         expected = group[6].get("d")

@@ -159,6 +159,10 @@ class Sources:
             return "off"
         return "unknown"
 
+    def screen_on(self):
+        # sklo-powerkey writes 4 when blanking the LCD and 0 when waking it.
+        return text(self.root / "sys/class/backlight/lcd-backlight/bl_power") == "0"
+
     def ambient_lux(self):
         """Read the smoothed lux published by sklo-autobright in /run."""
         try:

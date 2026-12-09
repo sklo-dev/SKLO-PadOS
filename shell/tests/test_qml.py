@@ -36,15 +36,14 @@ frame=root.findChild(QObject,"batteryFrame")
 bolt=root.findChild(QObject,"batteryBolt")
 fill=root.findChild(QObject,"batteryFill")
 assert label and frame and bolt and fill
-assert label.property("text")=="100%" and label.property("logicalSize")==13
+assert label.property("text")=="100" and label.property("logicalSize")==12
 assert label.property("weight")==600
-bounds=QFontMetricsF(label.property("font")).tightBoundingRect("100%")
+bounds=QFontMetricsF(label.property("font")).tightBoundingRect("100")
 left=label.property("x")+bounds.left()
 right=label.property("x")+bounds.right()
 frame_right=frame.property("x")+frame.property("width")
 bolt_right=bolt.property("x")+bolt.property("width")
-assert left>frame_right>bolt_right,(left,frame_right,bolt_right)
-assert right<=88,(right,88)
+assert frame.property("x")<left<right<=bolt.property("x")<bolt_right<frame_right,(left,right,bolt_right,frame_right)
 reference = ET.parse(HERE / "icons/status-symbols.svg").getroot()
 outline = ET.parse(HERE / "icons/status-battery-outline.svg").getroot()
 svg_x, svg_y, svg_width, _ = map(float, outline.get("viewBox").split())
@@ -79,10 +78,10 @@ for percent, severity in ((100, "normal"), (80, "normal"), (15, "low"), (5, "cri
     bx, by, bw, bh = (bolt.property(key) for key in ("x", "y", "width", "height"))
     px, py, pw, ph, pr = fill_rect()
     assert abs(pw - fw * percent / 100) <= .1, (percent, pw)
-    assert abs((px + pw / 2) - (bx + bw / 2)) <= .1, (percent, px, pw, bx, bw)
+    assert bx >= px and bx+bw <= px+fw+.1, (percent, px, fw, bx, bw)
     assert abs((py + ph / 2) - (by + bh / 2)) <= .1, (percent, py, ph, by, bh)
     assert abs(pr - min(fr, pw / 2)) <= .1, (percent, pr)
-print(f"100% ink: {left}..{right}; gap to frame: {left-frame_right:.2f}pt")
+print(f"100% ink inside frame: {left}..{right}; frame right {frame_right:.2f}pt")
 '''
         result = subprocess.run([sys.executable, "-c", code], cwd=SHELL,
                                 env={**os.environ, "QT_QPA_PLATFORM": "offscreen",
