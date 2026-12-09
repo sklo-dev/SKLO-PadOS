@@ -8,6 +8,13 @@ Item {
     required property var theme
     required property var live
     required property real renderScale
+    property var timePrefs: ({format24:true,style:"large"})
+    readonly property string clockText: {
+        const raw=panel.live.clock || ""
+        if (timePrefs.format24!==false || !/^\\d{2}:\\d{2}$/.test(raw)) return raw
+        const h=Number(raw.slice(0,2))
+        return String(h%12 || 12)+raw.slice(2)+(h<12?" AM":" PM")
+    }
     property bool compactClock: true
     property real clockExpansion: 0
     readonly property bool clockAnimating: clockMotion.running
@@ -150,7 +157,7 @@ Item {
         anchorX: 384; baselineY: 17 + panel.inkOffset; metric: panel.theme.typeScale.subheadline
         weight: 600; centered: true
         color: panel.theme.colorFor("primary"); typeface: panel.settings.font
-        text: panel.live.clock
+        text: panel.clockText
         shown: panel.compactClock && !panel.clockAnimating
     }
     Item {
@@ -167,9 +174,9 @@ Item {
             objectName: "homeClock"
             anchorX: 384; baselineY: panel.clockTop - largeInk.tightBoundingRect.y
             metric: panel.theme.typeScale.largeTitle
-            logicalSize: 96; rowHeight: 116; weight: 800; tracking: -5.52
+            logicalSize: panel.timePrefs.style==="compact" || panel.timePrefs.format24===false ? 72 : 96; rowHeight: 116; weight: panel.timePrefs.style==="compact" ? 600 : 800; tracking: -5.52
             centered: true; color: panel.theme.colorFor("primary")
-            typeface: panel.settings.font; text: panel.live.clock
+            typeface: panel.settings.font; text: panel.clockText
             shown: !panel.compactClock || panel.clockAnimating
         }
     }

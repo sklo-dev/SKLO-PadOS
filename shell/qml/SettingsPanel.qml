@@ -11,6 +11,8 @@ FocusScope {
     property string initialPage: "root"
     property string page: initialPage
     signal closeRequested()
+    signal keyboardRequested()
+    signal keyboardHideRequested()
     readonly property string typeface: settings.font
     readonly property var emptyData: ({
         radio:{airplane:false,airplaneAvailable:false,wifi:false,wifiAvailable:false,wifiHard:false,bluetooth:false,bluetoothAvailable:false,bluetoothHard:false},
@@ -22,9 +24,10 @@ FocusScope {
     readonly property bool busy: controller ? controller.busy : false
     readonly property var dialog: controller ? controller.dialog : ({})
     readonly property bool modal: !!dialog.source
-    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести"})
+    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести",datetime:"Дата й час"})
     function navigate(target) {
         if (!titles[target] || modal) return
+        if (page==="datetime") { Qt.inputMethod.commit(); Qt.inputMethod.hide(); keyboardHideRequested() }
         // Explicit deactivation destroys the old page, including delegates.
         pageLoader.active=false
         page=target
@@ -93,7 +96,8 @@ FocusScope {
             group([radioRow("airplane","Авіарежим"),
                    radioRow("wifi","Wi-Fi",snapshot.radio.wifiHard?"Апаратно заблоковано":"","wifi"),
                    radioRow("bluetooth","Bluetooth",snapshot.radio.bluetoothHard?"Апаратно заблоковано":"","bluetooth")]),
-            group([{id:"power",label:"Живлення",action:"page",target:"power",chevron:true}]),
+            group([{id:"power",label:"Живлення",action:"page",target:"power",chevron:true},
+                   {id:"datetime",label:"Дата й час",action:"page",target:"datetime",chevron:true}]),
             group([{id:"volume",label:controller && controller.audioEnabled ? "Звук" : "Гучність",action:"page",target:"volume",chevron:true},
                    {id:"status",label:"Смуга стану",action:"page",target:"status",chevron:true},
                    {id:"gestures",label:"Жести",action:"page",target:"gestures",chevron:true}])]
@@ -217,7 +221,15 @@ FocusScope {
         id: pageLoader
         objectName: "settingsPageLoader"
         x: 24; y: 190; width: 720; height: 814
-        sourceComponent: panel.page==="volume" ? volumeComponent : listComponent
+        sourceComponent: panel.page==="volume" ? volumeComponent : panel.page==="datetime" ? timeComponent : listComponent
+    }
+    Component {
+        id: timeComponent
+        TimeSettings {
+            theme:panel.theme;typeface:panel.typeface;controller:panel.controller;blocked:panel.modal
+            onKeyboardRequested:panel.keyboardRequested()
+            onKeyboardHideRequested:panel.keyboardHideRequested()
+        }
     }
     Component {
         id: volumeComponent

@@ -18,7 +18,7 @@ FocusScope {
     readonly property bool terminalOpen: appId === "sklo-terminal"
     readonly property var titles: ({
         "sklo-notes": "Нотатки", "sklo-calculator": "Калькулятор", "sklo-stopwatch": "Секундомір",
-        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал"
+        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар"
     })
     function restoreFocus() {
         Qt.inputMethod.hide()
@@ -67,7 +67,7 @@ FocusScope {
                          panel.appId === "sklo-calculator" ? calcPage :
                          ["sklo-stopwatch", "sklo-timer", "sklo-alarm"].includes(panel.appId) ? clockPage :
                          panel.filesOpen ? filesPage :
-                         panel.terminalOpen ? terminalPage : null
+                         panel.terminalOpen ? terminalPage : panel.appId === "sklo-calendar" ? calendarPage : null
     }
     Component {
         id: notesPage
@@ -81,6 +81,14 @@ FocusScope {
         id: calcPage
         CalculatorProgram {
             theme: panel.theme; typeface: panel.typeface; controller: panel.controller
+            onKeyboardRequested: panel.showKeyboard()
+            onKeyboardHideRequested: panel.hideKeyboard()
+        }
+    }
+    Component {
+        id: calendarPage
+        CalendarProgram {
+            theme: panel.theme; typeface: panel.typeface; controller: panel.controller ? panel.controller.calendar : null
             onKeyboardRequested: panel.showKeyboard()
             onKeyboardHideRequested: panel.hideKeyboard()
         }

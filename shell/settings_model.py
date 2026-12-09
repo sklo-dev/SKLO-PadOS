@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """GUI-facing settings and power menu. No blocking I/O on the GUI thread."""
 import os
+import time
+from time_client import TimeError
+from time_preferences import TimePrefs, DEFAULT as TIME_DEFAULT, search_zones, manual_utc
 from audio_backend import AudioError, SPEAKER, send as send_audio, unavailable
 from concurrent.futures import ThreadPoolExecutor,wait
 from copy import deepcopy
@@ -15,7 +18,7 @@ from desktop_state import DEFAULT_ICONS, DEFAULT_GESTURES, PowerMenuState, volum
 
 RADIO_PAGES=("root","wifi","bluetooth")
 POWER_PAGES=("power","battery","shutdown","advanced")
-PAGES=RADIO_PAGES+POWER_PAGES+("volume","status","gestures")
+PAGES=RADIO_PAGES+POWER_PAGES+("volume","status","gestures","datetime")
 RADIO_READ_ERROR="Стан радіомодулів недоступний"
 EMPTY={
     "radio":{"airplane":False,"airplaneAvailable":False,"wifi":False,"wifiAvailable":False,
@@ -23,6 +26,8 @@ EMPTY={
     "wifi":{"available":False,"message":FALLBACK,"networks":[],"saved":[],"current":"Невідомо","ip":""},
     "bluetooth":{"available":False,"powered":False,"discovering":False,"devices":[]},
     "power":{"available":False,"mode":"","kernel":"","kernels":[],"volume":-1},
+    "time":{"available":False,"ntp":False,"synchronized":False,"timezone":"","timezone_mode":"manual","location_current":False,"utc":0},
+    "timePrefs":dict(TIME_DEFAULT),
 }
 MODE_ROWS=[{"id":k,"label":v} for k,v in MODES.items()]
 
@@ -41,6 +46,7 @@ def fixture_state():
         dict(id="/fixture/device3",label="Динамік",paired=False,connected=False)])
     result["power"]=dict(available=True,mode="default",kernel="6.12.118-sklocp1",volume=11,
                          kernels=[dict(id="cp1",label="SKLO CP1"),dict(id="debian",label="Debian")])
+    result["time"].update(available=True,ntp=True,synchronized=True,timezone="Europe/Berlin",utc=1796820000)
     return result
 
 class SettingsModel(QObject):
@@ -58,7 +64,7 @@ class SettingsModel(QObject):
     saveGesturesRequested=Signal(dict)
     radioChanged=Signal()
 
-    def __init__(self,parent=None,*,fixture=False,radio=None,power=None,bluez=None,nm=None,bus=None,read_volume=volume_level,audio_enabled=None,audio_send=send_audio):
+    def __init__(self,parent=None,*,fixture=False,radio=None,power=None,bluez=None,nm=None,bus=None,read_volume=volume_level,audio_enabled=None,audio_send=send_audio,time_client=None,time_home=None):
         super().__init__(parent)
         self.fixture=fixture
         self.read_volume=read_volume
@@ -110,6 +116,12 @@ class SettingsModel(QObject):
         self.bluez=bluez or BluezModel(self.bus)
         self.nm=nm or NmModel(self.bus,lambda:fallback_network(live=True))
         self._data=fixture_state() if fixture else deepcopy(EMPTY)
+        self.time_client=time_client
+        self.time_prefs=TimePrefs(time_home) if time_home is not None else None
+        self._time_prefs_error=""
+        if self.time_prefs is not None and not fixture:
+            try:self._data["timePrefs"]=self.time_prefs.load()
+            except (OSError,ValueError,TypeError,RecursionError):self._time_prefs_error="Не вдалося прочитати вигляд годинника"
         self._error=""
         self._radio_error=""
         self._radio_read_failures=0
@@ -142,9 +154,72 @@ class SettingsModel(QObject):
         self._debounce.setInterval(200)
         self._debounce.timeout.connect(self.refresh)
         self._busChanged.connect(self._on_bus_changed,Qt.ConnectionType.QueuedConnection)
+        self._time_timer=QTimer(self)
+        self._time_timer.setInterval(30000)
+        self._time_timer.timeout.connect(self.refreshTime)
 
     @Property("QVariantMap",notify=dataChanged)
     def data(self):return self._data
+
+    @Slot(str,result="QVariantList")
+    def timeZones(self,query):
+        return search_zones(query)
+
+    @Slot()
+    def refreshTime(self):
+        if self._page=="datetime" and not self._closed and not self.busy and self._pending_refresh is None:
+            self._pending_refresh="background"
+            self._kick()
+
+    def _time_change(self,request):
+        if self.time_client is None:
+            return {"time":dict(EMPTY["time"])},"Помічник часу недоступний"
+        try:
+            state,error=self.time_client.change(request)
+            if state is not None and request["op"] in ("set-timezone","timezone-auto"):
+                time.tzset()
+            return {"time":dict(available=True,**state) if state else dict(EMPTY["time"])},error
+        except TimeError as exc:
+            return {"time":dict(EMPTY["time"])},str(exc)
+
+    @Slot(bool)
+    def setNtp(self,enabled):
+        if self._page!="datetime" or self.busy or self._dialog or not self._data["time"]["available"]:return
+        if self.fixture:
+            self._update_data({"time":dict(self._data["time"],ntp=enabled,synchronized=False)})
+        else:self._submit(lambda:self._time_change({"op":"ntp","enabled":enabled}))
+
+    @Slot(str)
+    def setTimezone(self,zone):
+        if self._page!="datetime" or self.busy or self._dialog or not self._data["time"]["available"]:return
+        if not any(r["id"]==zone for r in search_zones(zone)):return
+        if self.fixture:
+            self._update_data({"time":dict(self._data["time"],timezone=zone,timezone_mode="manual")})
+        else:self._submit(lambda:self._time_change({"op":"set-timezone","zone":zone}))
+
+    @Slot(str)
+    def prepareTime(self,value):
+        if self._page!="datetime" or self.busy or self._dialog or not self._data["time"]["available"] or self._data["time"]["ntp"]:return
+        try: stamp=manual_utc(value,self._data["time"]["timezone"])
+        except (ValueError,KeyError,OSError,OverflowError):
+            self._set_error("Некоректний або неоднозначний місцевий час");return
+        self._set_dialog(dict(source="time",kind="confirm",message="Змінити системний час на "+value.replace("T"," ")+"? Будильники буде перераховано.",utc=stamp))
+
+    @Slot(bool,str)
+    def setTimeDisplay(self,format24,style):
+        if self._page!="datetime" or self.busy or self._dialog or style not in ("large","compact"):return
+        if self._time_prefs_error:
+            self._set_error(self._time_prefs_error);return
+        value=dict(format24=format24,style=style)
+        if self.fixture:
+            self._update_data({"timePrefs":value})
+        elif self.time_prefs is not None:
+            def save():
+                try:self.time_prefs.save(value)
+                except (OSError,ValueError):return {},"Не вдалося зберегти вигляд годинника"
+                return {"timePrefs":value},""
+            self._submit(save)
+
     @Property("QVariantList",constant=True)
     def modes(self):return MODE_ROWS
     @Property(str,notify=errorChanged)
@@ -465,6 +540,11 @@ class SettingsModel(QObject):
                 result["bluetooth"]=self.bluez.refresh()
             elif page in POWER_PAGES:
                 result["power"]=dict(available=True,**self.power.refresh())
+            elif page=="datetime":
+                result["time"]=dict(available=True,**self.time_client.status()) if self.time_client is not None else dict(EMPTY["time"])
+        except TimeError as exc:
+            result["time"]=dict(EMPTY["time"])
+            error=str(exc)
         except (BusError,PowerError) as exc:
             key="power" if page in POWER_PAGES else page
             result[key]=deepcopy(EMPTY[key])
@@ -481,6 +561,8 @@ class SettingsModel(QObject):
         if not self._volume_job:self._queued_action=None
         self._cancel_pair()
         self._page=page
+        if page=="datetime" and not self.fixture:self._time_timer.start()
+        else:self._time_timer.stop()
         self._generation+=1
         self._set_dialog({})
         self.power.pending=None
@@ -507,6 +589,7 @@ class SettingsModel(QObject):
         if self._page=="bluetooth":
             self._stop_scan=True
         self._page=""
+        self._time_timer.stop()
         self._generation+=1
         if not self._volume_job:self._queued_action=None
         self._pending_refresh="background" if self._quick else None
@@ -540,7 +623,7 @@ class SettingsModel(QObject):
                 self._start(self._cleanup,"background",self._generation)
             elif self._pending_refresh is not None:
                 kind,self._pending_refresh=self._pending_refresh,None
-                page="root" if self._quick and self._page not in RADIO_PAGES and kind=="background" else self._page
+                page="root" if self._quick and self._page not in RADIO_PAGES and self._page!="datetime" and kind=="background" else self._page
                 self._start(lambda:self._read(page),kind,self._generation)
             else:
                 self._timer.stop()
@@ -718,6 +801,9 @@ class SettingsModel(QObject):
                                               and action_allowed(self._page,dialog.get("action")))
             if args is not None and not self.fixture:
                 self._submit(lambda:self._execute_power(args))
+        elif source=="time" and accepted and self._page=="datetime" and not self._data["time"]["ntp"]:
+            if self.fixture:self._update_data({"time":dict(self._data["time"],utc=dialog["utc"])})
+            else:self._submit(lambda:self._time_change({"op":"set-time","utc":dialog["utc"]}))
         elif source=="wifi" and accepted and value and self._page=="wifi":
             self._wifi_connect(dialog["id"],value)
 
@@ -732,6 +818,7 @@ class SettingsModel(QObject):
         if self._closed:
             return
         self._closed=True
+        self._time_timer.stop()
         self._fallback.stop()
         self._radio_retry.stop()
         self._debounce.stop()

@@ -321,7 +321,11 @@ Item {
                     settings: root.settings; theme: shellTheme
                     controller: root.settingsModel
                     initialPage: root.settingsPage
+                    onKeyboardRequested: if (!root.oskBlocked) root.showKeyboardRequested()
+                    onKeyboardHideRequested: root.hideKeyboardRequested(false)
                     onCloseRequested: {
+                        Qt.inputMethod.hide()
+                        root.hideKeyboardRequested(false)
                         root.screenName = root.returnScreen
                         root.forceActiveFocus()
                     }
@@ -349,6 +353,7 @@ Item {
             id: statusBar
             settings: root.settings; renderScale: root.rasterScale; theme: shellTheme
             live: root.live
+            timePrefs: root.settingsModel && root.settingsModel.data.timePrefs ? root.settingsModel.data.timePrefs : ({format24:true,style:"large"})
             visible: !root.layered || root.homeWorkspace
             enabled: !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             volume: root.settingsModel ? root.settingsModel.volume : (root.live.volume === undefined ? -1 : root.live.volume)

@@ -183,7 +183,7 @@ def parser():
     cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3г")
     cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
     cli.add_argument("--screen", choices=("home", "apps", "settings"), default="home")
-    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown","advanced","volume","status","gestures"), default="root",
+    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown","advanced","volume","status","gestures","datetime"), default="root",
                      help="початкова сторінка лише для офлайн-знімка Налаштувань")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
     cli.add_argument("--fake-root", type=Path, help="корінь підроблених sys/proc/run для проб")
@@ -318,8 +318,11 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     view.setFlags(Qt.WindowType.FramelessWindowHint)
     view.setTitle("SKLO Pad OS")
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+    from time_client import TimeClient
     settings_model = SettingsModel(view, fixture=not can_launch,
-                                   audio_enabled=None if can_launch else preview_pipewire)
+                                   audio_enabled=None if can_launch else preview_pipewire,
+                                   time_client=TimeClient() if can_launch else None,
+                                   time_home=Path.home() if can_launch else None)
     app.aboutToQuit.connect(settings_model.stop)
     runtime = DesktopRuntime(view) if can_launch else None
     if runtime is not None:
@@ -346,7 +349,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         from files_model import PreviewProvider
         files_provider = PreviewProvider()
         view.engine().addImageProvider("sklo-files", files_provider)
-        program_model = ProgramsModel(view, notify=notify, files_provider=files_provider)
+        from time_client import WakeAdapter
+        program_model = ProgramsModel(view, notify=notify, files_provider=files_provider, wake=WakeAdapter())
         app.aboutToQuit.connect(program_model.stop)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
                                "programModel": program_model, "programTiles": list(TILES),
@@ -529,7 +533,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                 if keyboard_allowed() and launcher.confirmed_home() and keyboard_allowed():
                     launcher.keyboard(True)
             def show_shell_keyboard():
-                if (not observer.stopped and root.property("screenName") in ("program", "apps") and
+                if (not observer.stopped and root.property("screenName") in ("program", "apps", "settings") and
                         not root.property("oskBlocked") and root.property("homeWorkspace")):
                     executor.submit(show_keyboard_if_home)
             root.showKeyboardRequested.connect(show_shell_keyboard)
