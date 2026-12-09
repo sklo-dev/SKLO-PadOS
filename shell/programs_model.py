@@ -29,6 +29,8 @@ class ProgramsModel(QObject):
                  monotonic=None, countdown_clock=None, wall=None, zone=None):
         super().__init__(parent)
         home = Path.home() if home is None else Path(home)
+        self._terminal_home = home
+        self._terminal = None
         self.notes = Notes(home)
         self.calc = Calculator()
         self.watch = Stopwatch(**({"clock": monotonic} if monotonic else {}))
@@ -104,6 +106,12 @@ class ProgramsModel(QObject):
             return True
         if self._app:
             return False
+        if app_id == "sklo-terminal":
+            if self._terminal is None:
+                from terminal_model import TerminalModel
+                self._terminal = TerminalModel(self, home=self._terminal_home)
+                self._terminal.exitReady.connect(self.closeReady.emit)
+            self._terminal.activate()
         self._app = app_id
         self._error = ""
         if app_id == "sklo-notes":
@@ -113,8 +121,14 @@ class ProgramsModel(QObject):
         self.changed.emit()
         return True
 
+    @Property(QObject, notify=changed)
+    def terminal(self):
+        return self._terminal
+
     @Slot(result=bool)
     def prepareClose(self):
+        if self._app == "sklo-terminal" and self._terminal is not None:
+            return self._terminal.prepareExit()
         if (not self.noteBusy and not self._dirty
                 and (self._note_job is None or self._note_job[0] != "save")):
             return True
@@ -126,6 +140,9 @@ class ProgramsModel(QObject):
 
     @Slot()
     def cancelClose(self):
+        if self._app == "sklo-terminal" and self._terminal is not None:
+            self._terminal.cancel()
+            return
         self._closing = False
         if self._dirty:
             self._autosave.start()
@@ -133,6 +150,8 @@ class ProgramsModel(QObject):
 
     @Slot()
     def close(self):
+        if self._app == "sklo-terminal" and self._terminal is not None:
+            self._terminal.deactivate()
         self._autosave.stop()
         self._app = ""
         self._selected, self._text, self._query, self._notes = "", "", "", []
@@ -616,6 +635,8 @@ class ProgramsModel(QObject):
         if self.stopped:
             return
         self.stopped = True
+        if self._terminal is not None:
+            self._terminal.stop()
         self._timer.stop()
         self._display.stop()
         self._autosave.stop()

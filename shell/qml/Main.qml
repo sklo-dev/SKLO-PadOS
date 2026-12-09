@@ -14,6 +14,20 @@ Item {
     // Test/standalone QML callers may omit dockModel; production supplies
     // the Python model, not an independently computed running order.
     property var dockModel: ({items: settings.dock.apps, pinnedCount: settings.dock.apps.length, hasExtra: false})
+    // Built-in tile replaces only the existing pinned QTerminal slot.
+    // Launcher/pin store keep the original external app_id for rollback.
+    readonly property var displayDockModel: {
+        const base = root.dockModel
+        if (!base || !root.programModel || root.settings.terminal_in_dock !== true) return base
+        const tile = root.programTiles.find(t => t.app_id === "sklo-terminal")
+        if (!tile) return base
+        const index = base.items.findIndex((a, i) => i < base.pinnedCount && a.app_id === "qterminal")
+        if (index < 0) return base
+        const items = base.items.slice()
+        items[index] = Object.assign({}, tile, {running:false, state:"",
+            menu:[{action:"open", label:"Відкрити", enabled:true, conId:""}]})
+        return {items:items, pinnedCount:base.pinnedCount, hasExtra:base.hasExtra}
+    }
     property string screenName: "home"
     property string returnScreen: "home"
     property string presentedScreen: ""
@@ -119,10 +133,10 @@ Item {
         }
     }
     function showProgram(appId) {
-        if (screenName !== "apps" || !programModel || oskBlocked ||
+        if ((screenName !== "apps" && !(screenName === "home" && appId === "sklo-terminal" && settings.terminal_in_dock === true)) || !programModel || oskBlocked ||
                 !programTiles.some(tile => tile.app_id === appId)) return
         if (!programModel.open(appId)) return
-        returnScreen = "apps"
+        returnScreen = screenName
         programId = appId
         screenName = "program"
     }
@@ -229,6 +243,7 @@ Item {
                 ProgramPanel {
                     settings: root.settings; theme: shellTheme
                     controller: root.programModel; appId: root.programId
+                    availableHeight: Math.min(1024, root.height / Math.max(0.01, root.designScale))
                     onCloseRequested: Qt.callLater(root.closeProgram, root.returnScreen)
                     onKeyboardRequested: if (!root.oskBlocked) root.showKeyboardRequested()
                     onKeyboardHideRequested: root.hideKeyboardRequested(false)
@@ -256,13 +271,16 @@ Item {
             enabled: !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             settings: root.settings
             iconSources: root.iconSources
-            model: root.dockModel
+            model: root.displayDockModel
             requesting: root.requesting
             requestKind: root.requestKind
             theme: shellTheme
             renderScale: root.rasterScale
             visible: root.screenName !== "settings" && root.screenName !== "program"
-            onLaunchRequested: function(appId) { root.launchRequested(appId) }
+            onLaunchRequested: function(appId) {
+                if (appId === "sklo-terminal") root.showProgram(appId)
+                else root.launchRequested(appId)
+            }
             onFocusRequested: function(appId) { root.focusRequested(appId) }
             onFocusWindowRequested: function(appId, conId) { root.focusWindowRequested(appId, conId) }
             onQuitRequested: function(appId) { root.quitRequested(appId) }

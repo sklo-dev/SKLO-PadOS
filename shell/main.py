@@ -96,7 +96,7 @@ def validate_config(value):
     config = dict(_object(value, "config", (
         "font", "search", "apps", "dock",
     ), ("clock", "date", "batteryPercent", "tone", "day_lux", "night_lux", "hold_s",
-        "status", "renderer", "weather", "today", "home", "projects", "chrome_popups")))
+        "status", "renderer", "weather", "today", "home", "projects", "chrome_popups", "terminal_in_dock")))
     for key in ("font", "search"):
         _text(config[key], key)
     # Accept old configurations, but never use their time or charge data.
@@ -115,6 +115,8 @@ def validate_config(value):
         config.setdefault(key, default)
     if not isinstance(config["renderer"], str) or config["renderer"] not in ("software", "gpu"):
         raise ConfigError("renderer: очікується software або gpu")
+    if "terminal_in_dock" in config and type(config["terminal_in_dock"]) is not bool:
+        raise ConfigError("terminal_in_dock: потрібне true/false")
     if type(config["chrome_popups"]) is not bool:
         raise ConfigError("chrome_popups: потрібне true/false")
     if config["tone"] not in ("auto", "day", "night"):

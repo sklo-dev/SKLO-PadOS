@@ -127,6 +127,12 @@ class SwitcherController(QObject):
         if row is None:
             return
         if not close_window and self.host.property("screenName") == "program":
+            # The terminal confirmation lives in the program panel, which
+            # is disabled while this switcher is open. Do not deadlock it.
+            if self.host.property("programId") == "sklo-terminal":
+                self._error = "Спочатку закрийте Термінал"
+                self.changed.emit()
+                return
             self._program_selection = row
             self._busy = True
             self.changed.emit()
