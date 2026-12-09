@@ -84,6 +84,30 @@ class BuiltinSettingsTests(unittest.TestCase):
             self.assertEqual(dock.pins,[app["app_id"]])
             self.assertEqual(dock.effective()["dock"]["apps"],[config["dock"]["apps"][0]])
 
+    def test_retired_clock_filtered_from_saved_apps_dock_and_pins(self):
+        config = load_config(SHELL / "config/shell.example.json")
+        first, second = config["apps"]
+        retired = dict(first, name="Годинник", app_id="sklo-clock", command=["old-clock"])
+        config["apps"].append(retired)
+        config["dock"]["apps"].insert(1, retired)
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "shell.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            filtered = external_settings(load_config(config_path))
+            self.assertEqual(filtered["apps"], [first, second])
+            self.assertEqual(filtered["dock"]["apps"], [config["dock"]["apps"][0], config["dock"]["apps"][2]])
+
+            path = Path(directory) / "user.json"
+            pins = [second["app_id"], retired["app_id"], first["app_id"]]
+            saved_pins = json.dumps({"pinned": pins})
+            path.write_text(saved_pins, encoding="utf-8")
+            path.chmod(0o600)
+            installed = installed_settings(filtered, which=lambda command: command)
+            dock = UserDock(installed, path, log=self.fail)
+            self.assertEqual(dock.pins, [second["app_id"], first["app_id"]])
+            self.assertEqual([app["app_id"] for app in dock.effective()["dock"]["apps"]], dock.pins)
+            self.assertEqual(path.read_text(encoding="utf-8"), saved_pins)
+
     def test_normal_apps_and_gear_art_remain(self):
         config=load_config(SHELL/"config/shell.example.json")
         config["apps"][0]["icon"]="gear"

@@ -68,7 +68,7 @@ class ProgramsModel(QObject):
         self.sound_limit.setSingleShot(True)
         self.sound_limit.timeout.connect(self.sound.kill)
         self.sound.finished.connect(self.sound_limit.stop)
-        self._alert = ""
+        self._clock_alerts = {"sklo-timer": "", "sklo-alarm": ""}
         self._app = ""
         self._notes, self._query, self._selected, self._text = [], "", "", ""
         self._saved_text = self._notes_warning = ""
@@ -445,12 +445,12 @@ class ProgramsModel(QObject):
     def timerStart(self, seconds):
         try:
             if self.countdown.tick():
-                self.alert("Таймер", "Час вичерпано")
+                self._clock_alert("sklo-timer", "Час вичерпано")
             self.countdown.start(seconds)
             self._arm_countdown()
             self.clockChanged.emit()
             self._error = ""
-            self._alert = ""
+            self._clock_alerts["sklo-timer"] = ""
             self.changed.emit()
         except ProgramError as error:
             self.failure(error)
@@ -459,7 +459,7 @@ class ProgramsModel(QObject):
     def timerToggle(self):
         # Do not silently pause an already elapsed timer.
         if self.countdown.tick():
-            self.alert("Таймер", "Час вичерпано")
+            self._clock_alert("sklo-timer", "Час вичерпано")
         else:
             self.countdown.toggle()
         self._arm_countdown()
@@ -470,7 +470,7 @@ class ProgramsModel(QObject):
     def timerCancel(self):
         self.countdown.cancel()
         self._arm_countdown()
-        self._alert = ""
+        self._clock_alerts["sklo-timer"] = ""
         self.clockChanged.emit()
         self.changed.emit()
 
@@ -583,12 +583,17 @@ class ProgramsModel(QObject):
             self.save_alarms([r for r in self.scheduler.rows if r["id"] != ident], reset_form=True)
 
     @Property(str, notify=changed)
-    def lastAlert(self):
-        return self._alert
+    def timerAlert(self):
+        return self._clock_alerts["sklo-timer"]
 
-    def alert(self, summary, body):
+    @Property(str, notify=changed)
+    def alarmAlert(self):
+        return self._clock_alerts["sklo-alarm"]
+
+    def _clock_alert(self, app_id, body):
+        summary = {"sklo-timer": "Таймер", "sklo-alarm": "Будильник"}[app_id]
         sent = bool(self.notify and self.notify(summary, body))
-        self._alert = summary + ": " + body + ("" if sent else " · сервер сповіщень недоступний")
+        self._clock_alerts[app_id] = summary + ": " + body + ("" if sent else " · сервер сповіщень недоступний")
         if self.sound_enabled and self.sound.state() == QProcess.ProcessState.NotRunning:
             # Existing optional system utility/sound only. No shell, no installation.
             player = shutil.which("paplay") or shutil.which("aplay")
@@ -605,12 +610,12 @@ class ProgramsModel(QObject):
     @Slot()
     def tick(self):
         if self.countdown.tick():
-            self.alert("Таймер", "Час вичерпано")
+            self._clock_alert("sklo-timer", "Час вичерпано")
         if self.scheduler:
             due = self.scheduler.tick()
             if due:
                 self.alarmsChanged.emit()
-                self.alert("Будильник", ", ".join(f"{r['hour']:02d}:{r['minute']:02d}" for r in due))
+                self._clock_alert("sklo-alarm", ", ".join(f"{r['hour']:02d}:{r['minute']:02d}" for r in due))
             self._retry_alarm_write()
         available = self.alarmsAvailable
         if available != self._zone_available:

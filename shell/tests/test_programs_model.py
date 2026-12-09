@@ -4,6 +4,7 @@ import importlib.util
 from contextlib import redirect_stderr
 from datetime import datetime
 from io import StringIO
+import json
 from pathlib import Path
 from queue import Queue
 import sys
@@ -360,11 +361,12 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(m.expression, "20")
 
     def test_existing_alarm_file_survives_three_programs(self):
-        from builtin_programs import AlarmStore
         home = Path(self.tmp.name)
         rows = [dict(id="f"*32, hour=6, minute=45, days=[0, 2, 4], enabled=False, last="2026-12-07")]
-        AlarmStore(home).save(rows)
         path = home / ".config/sklo-shell/alarms.json"
+        path.parent.mkdir(parents=True, mode=0o700)
+        path.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+        path.chmod(0o600)
         original, mtime = path.read_bytes(), path.stat().st_mtime_ns
         m = load_model()(home=home, sound=False, monotonic=lambda: self.mono,
                          countdown_clock=lambda: self.boot, wall=lambda: self.wall,
@@ -373,11 +375,13 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(m.alarms, rows)
             self.assertFalse(m.open("sklo-clock"))
             for ident in ("sklo-stopwatch", "sklo-timer", "sklo-alarm"):
-                self.assertTrue(m.open(ident))
-                m.close()
-            self.assertEqual(m.alarms, rows)
-            self.assertEqual(path.read_bytes(), original)
-            self.assertEqual(path.stat().st_mtime_ns, mtime)
+                with self.subTest(program=ident):
+                    self.assertTrue(m.open(ident))
+                    m.close()
+                    self.assertEqual(m.alarms, rows)
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(path.stat().st_mtime_ns, mtime)
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         finally:
             m.stop()
 
@@ -397,13 +401,13 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(m.remaining,0)
         self.assertFalse(m.timerRunning)
         self.assertEqual(m.elapsed, 0)
-        self.assertTrue(m.lastAlert)
+        self.assertEqual(m.timerAlert, "Таймер: Час вичерпано")
         m.timerStart(5)
-        self.assertEqual(m.lastAlert, "")
+        self.assertEqual(m.timerAlert, "")
         self.boot += 5
         m.tick()
         m.timerCancel()
-        self.assertEqual(m.lastAlert, "")
+        self.assertEqual(m.timerAlert, "")
 
     def alarm_due_next_minute(self):
         m = self.model
@@ -420,6 +424,28 @@ class ModelTests(unittest.TestCase):
         self.mono += delta
         self.wall += delta
         self.model.tick()
+
+    def test_timer_and_alarm_keep_independent_messages(self):
+        m = self.model
+        local = self.alarm_due_next_minute()
+        m.timerStart(1)
+        self.boot += 1
+        self.advance_alarm(1)
+        self.until(lambda: not m.alarmSaving)
+        alarm = f"Будильник: {local:%H:%M}"
+        self.assertEqual(m.timerAlert, "Таймер: Час вичерпано")
+        self.assertEqual(m.alarmAlert, alarm)
+        self.assertEqual(self.notifications, [("Таймер", "Час вичерпано"), ("Будильник", f"{local:%H:%M}")])
+        m.timerStart(1)
+        self.assertEqual(m.timerAlert, "")
+        self.assertEqual(m.alarmAlert, alarm)
+        self.boot += 1
+        m.tick()
+        self.assertEqual(m.timerAlert, "Таймер: Час вичерпано")
+        self.assertEqual(m.alarmAlert, alarm)
+        m.timerCancel()
+        self.assertEqual(m.timerAlert, "")
+        self.assertEqual(m.alarmAlert, alarm)
 
     def test_alarm_signals_once_and_retries_with_bounded_backoff(self):
         m = self.model

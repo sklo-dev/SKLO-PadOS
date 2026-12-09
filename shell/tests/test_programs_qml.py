@@ -10,6 +10,7 @@ import unittest
 SHELL = Path(__file__).resolve().parents[1]
 SCRIPT = r'''
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import sys
@@ -66,7 +67,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
     root.setProperty("switcherModel", switcher)
     view.show()
     until(view.isExposed)
-    requested, keyboard, destroyed = [], [], []
+    requested, keyboard, destroyed, clock_loads = [], [], [], []
     root.launchRequested.connect(requested.append)
     root.showKeyboardRequested.connect(lambda: keyboard.append(True))
 
@@ -101,6 +102,11 @@ def exercise(view, model, launcher, worker, fake, alerts):
         assert find("programLoader").property("item") is not None
         assert not requested
         find(name).destroyed.connect(lambda: destroyed.append(name))
+        if ident in ("sklo-stopwatch", "sklo-timer", "sklo-alarm"):
+            loader = find("clockTabLoader")
+            page = ident.removeprefix("sklo-") + "Page"
+            assert loader.property("item").objectName() == page
+            loader.loaded.connect(lambda: clock_loads.append(page))
 
     def closed(name, count, target="apps"):
         until(lambda: root.property("screenName") == target)
@@ -108,6 +114,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
         until(lambda: destroyed.count(name) == count)
         assert not find("programLoader").property("active")
         assert find("programLoader").property("item") is None
+        assert not clock_loads, clock_loads
 
     def write_note(text):
         tap(find("notesEditor"))
@@ -237,11 +244,26 @@ def exercise(view, model, launcher, worker, fake, alerts):
     root.back()
     root.back()
     closed("calculatorProgram", 3)
+    due = datetime.fromtimestamp(model.scheduler.wall() + 2, timezone.utc)
+    assert model.alarmSave("", due.hour, due.minute, [due.weekday()])
+    until(lambda: not model.alarmSaving)
     model.timerStart(2)
     fake[0] = 3.0
     model.tick()
     model.tick()
-    assert alerts == [("Таймер", "Час вичерпано")], alerts
+    assert alerts == [("Таймер", "Час вичерпано"), ("Будильник", f"{due:%H:%M}")], alerts
+    open_program("sklo-timer", "timerProgram")
+    assert find("clockAlert").property("text") == "Таймер: Час вичерпано"
+    root.back()
+    closed("timerProgram", 5)
+    open_program("sklo-alarm", "alarmProgram")
+    assert find("clockAlert").property("text") == f"Будильник: {due:%H:%M}"
+    root.back()
+    closed("alarmProgram", 3)
+    open_program("sklo-stopwatch", "stopwatchProgram")
+    assert find("clockAlert").property("text") == ""
+    root.back()
+    closed("stopwatchProgram", 3)
     switcher.stop()
 
 
@@ -258,7 +280,8 @@ def run(app, tmp):
     def notify(summary,body):
         alerts.append((summary,body)); return True
     model=ProgramsModel(view,home=Path(tmp),sound=False,notify=notify,
-                        countdown_clock=lambda:fake[0],wall=lambda:1796623198.0,
+                        countdown_clock=lambda:fake[0],wall=lambda:1796623198.0 + fake[0],
+                        monotonic=lambda:fake[0],zone=lambda:timezone.utc,
                         rate_service=RateService(Path(tmp), fetch=raw))
     live={'clock':'12:34','date':'Субота','tone':'night','battery':{'state':'battery','percent':84,'severity':'normal'},'wifi':{'state':'up','arcs':3},'bluetooth':'on','volume':10}
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
@@ -290,7 +313,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert model._timer_fd is not None
             model._timer.stop()
             model.timerStart(1)
-            until(lambda: model.lastAlert and not model.timerRunning)
+            until(lambda: model.timerAlert and not model.timerRunning)
         finally:
             model.stop()
             delete(model)

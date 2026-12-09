@@ -4,7 +4,9 @@ import QtQuick
 Item {
     id: clock
     required property string kind
-    objectName: kind === "sklo-stopwatch" ? "stopwatchProgram" : kind === "sklo-timer" ? "timerProgram" : "alarmProgram"
+    objectName: clock.kind === "sklo-stopwatch" ? "stopwatchProgram" :
+                clock.kind === "sklo-timer" ? "timerProgram" :
+                clock.kind === "sklo-alarm" ? "alarmProgram" : ""
     required property var theme
     required property string typeface
     required property var controller
@@ -19,14 +21,17 @@ Item {
         id: tabPage
         objectName: "clockTabLoader"
         x: 0; y: 0; width: clock.width; height: clock.height - 64
-        sourceComponent: clock.kind === "sklo-stopwatch" ? stopwatchPage : clock.kind === "sklo-timer" ? timerPage : alarmPage
+        sourceComponent: clock.kind === "sklo-stopwatch" ? stopwatchPage :
+                         clock.kind === "sklo-timer" ? timerPage :
+                         clock.kind === "sklo-alarm" ? alarmPage : null
     }
     SettingText {
+        objectName: "clockAlert"
         x: 0; y: clock.height - 60; width: clock.width; height: 60
         theme: clock.theme; typeface: clock.typeface; role: "accent"; metric: theme.typeScale.callout
-        text: clock.kind === "sklo-timer" && clock.controller.lastAlert.startsWith("Таймер:") ||
-              clock.kind === "sklo-alarm" && clock.controller.lastAlert.startsWith("Будильник:") ?
-              clock.controller.lastAlert : ""; maximumLineCount: 2; elide: Text.ElideRight
+        text: clock.kind === "sklo-timer" ? clock.controller.timerAlert :
+              clock.kind === "sklo-alarm" ? clock.controller.alarmAlert : ""
+        maximumLineCount: 2; elide: Text.ElideRight
     }
     Component {
         id: stopwatchPage
