@@ -111,6 +111,12 @@ try:
     assert not builtin["actions"]
     assert server.submit(("dismiss",builtin["id"],builtin["revision"]))
     wait(lambda:server.snapshot==([],{}))
+    assert server.submit(("back-notify","Програму закрито примусово","Закрито всі вікна цього процесу."))
+    wait(lambda:server.snapshot[1].get("summary")=="Програму закрито примусово")
+    back=server.snapshot[1]
+    assert back["app"]=="SKLO Pad OS" and back["body"]=="Закрито всі вікна цього процесу."
+    assert server.submit(("dismiss",back["id"],back["revision"]))
+    wait(lambda:server.snapshot==([],{}))
     # External client smoke when installed, in this isolated test bus only.
     if shutil.which("notify-send"):
         subprocess.run(["notify-send","--expire-time=0","017 external smoke","test"],

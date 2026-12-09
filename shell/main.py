@@ -461,8 +461,13 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
 
             pin_writer.result.connect(pins_saved)
             root.pinRequested.connect(pin_writer.toggle)
+
+            def back_notice(summary, body):
+                if notifications is None or not notifications.bus.submit(("back-notify", summary, body)):
+                    print("Назад:", summary, body, file=sys.stderr)
+
             observer = WindowObserver(launcher, executor, requests, order, view,
-                                      workspace_watch=watch_workspace_focus)
+                                      workspace_watch=watch_workspace_focus, back_notice=back_notice)
             from switcher_controller import SwitcherController
             switcher = SwitcherController(root, settings_model, launcher, executor, programs, view)
             root.setProperty("switcherModel", switcher)

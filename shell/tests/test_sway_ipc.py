@@ -5,6 +5,7 @@ import os
 import socket
 import struct
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from sway_ipc import (request, watch_workspace_focus, GET_TREE, RUN_COMMAND,
@@ -87,10 +88,14 @@ class IpcTests(unittest.TestCase):
                     magic, size, kind = struct.unpack("<6sII", stream.read(14))
                     self.assertEqual((magic, kind), (b"i3-ipc", SUBSCRIBE))
                     self.assertEqual(json.loads(stream.read(size)), ["workspace", "tick", "window"])
+                back = "sklo-back-close:31:4567:" + str(time.monotonic_ns())
                 for kind, body in (
                     (SUBSCRIBE, {"success": True}),
                     (TICK_EVENT, {"first": True, "payload": HOME_TICK}),
                     (TICK_EVENT, {"first": False, "payload": "unrelated"}),
+                    (TICK_EVENT, {"first": False, "payload": "sklo-back-close:31:1:10000000000"}),
+                    (TICK_EVENT, {"first": True, "payload": back}),
+                    (TICK_EVENT, {"first": False, "payload": back}),
                     (WORKSPACE_EVENT, {"change": "init", "current": {"name": "дім"}}),
                     (WORKSPACE_EVENT, {"change": "focus", "current": None}),
                     (WORKSPACE_EVENT, {"change": "focus", "current": {"name": "дім"}}),
@@ -105,7 +110,7 @@ class IpcTests(unittest.TestCase):
                     server.sendall(packet[:7])
                     server.sendall(packet[7:])
                 self.assertTrue(stopped.wait(2))
-                self.assertEqual(events, ["дім", HOME_TICK, OSK_HIDE_TICK, CHROME_NEW_TICK,
+                self.assertEqual(events, [back, "дім", HOME_TICK, OSK_HIDE_TICK, CHROME_NEW_TICK,
                                           SWITCHER_TICK, OSK_TICK])
             finally:
                 stopped.set()
