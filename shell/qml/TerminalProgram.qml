@@ -426,6 +426,8 @@ Item {
                 }
                 onTapped: {
                     if (held || terminal.menuOpen) return
+                    // The floating «⌄» sits above this area; its tap must not also focus input.
+                    if (toEndButton.visible && toEndButton.contains(toEndButton.mapFromItem(display, point.position))) return
                     if (terminal.firstRow>=0) {
                         const i=Math.floor((point.position.y-6)/terminal.line)
                         if (i>=0 && i<terminal.rowCount) terminal.lastRow=i
@@ -453,6 +455,7 @@ Item {
                 onActiveScaleChanged: if (active) terminal.fontSize=Math.max(12,Math.min(30,Math.round(startSize*activeScale)))
             }
             SettingButton {
+                id: toEndButton
                 objectName:"terminalToEnd"
                 anchors.right:parent.right;anchors.bottom:parent.bottom;anchors.margins:12
                 width:52;height:52;radius:26;filled:true

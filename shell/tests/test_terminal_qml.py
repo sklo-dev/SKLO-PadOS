@@ -235,12 +235,13 @@ with tempfile.TemporaryDirectory() as home:
         until(lambda:find('terminalToEnd') is not None)
         tap(find('terminalToEnd'))
         assert session.pages[-1]==0
+        assert keyboard==[], ('after toEnd', keyboard)
         session.snap=(100,session.snap[1],4,0,False,False)
         terminal.poll()
         until(lambda:find('terminalToEnd') is None)
         tap(find('terminalDisplay'))
         until(lambda:find('terminalInput').hasActiveFocus())
-        assert keyboard == [True]
+        assert keyboard == [True], keyboard
         until(lambda:find('terminalKeyboardBar') is not None)
         assert [i.property('label') for i in visible_items('terminalSpecialKey')]==['Esc','Tab','Ctrl','Alt','←','↑','↓','→','…']
         assert find('terminalSymbols') is None
