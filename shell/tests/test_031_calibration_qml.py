@@ -178,6 +178,18 @@ try:
     tap("settingRow-calibration")
     assert named("calibrationStep").property("text")=="Готово"
 
+    # Re-scheduling an active poll timer must not postpone the next poll.
+    model._visible=True
+    model._schedule()
+    assert model._timer.isActive()
+    starts=[]
+    real_start=model._timer.start
+    model._timer.start=lambda *a:(starts.append(a),real_start(*a))
+    for _ in range(3):
+        model._schedule()
+    del model._timer.start
+    assert starts==[],starts
+
     model.stop()
     assert not fixture.power.stopped
     with patch("calibration_model.PowerModel", FakePower), patch("calibration_model.Path.home", return_value=fixture.home):

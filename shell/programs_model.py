@@ -213,7 +213,7 @@ class ProgramsModel(QObject):
     def end_storage(self):
         # Cleared rate cache must not survive in memory; converter is idle while locked.
         if self._storage_locked=="sklo-calculator":
-            self._converter.service.record=None
+            self._converter.clear_rates()
         self._storage_locked=False
 
     @Slot(str, result=bool)

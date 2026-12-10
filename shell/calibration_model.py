@@ -48,7 +48,9 @@ class CalibrationModel(QObject):
 
     def _schedule(self):
         if not self._closed and (self._visible or self._data["locked"]):
-            self._timer.start()
+            # Restarting an active timer would postpone the next poll on every navigation.
+            if not self._timer.isActive():
+                self._timer.start()
         else:
             self._timer.stop()
 

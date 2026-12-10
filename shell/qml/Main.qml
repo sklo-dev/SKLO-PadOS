@@ -107,7 +107,7 @@ Item {
     readonly property bool switcherOpen: !!switcherModel && switcherModel.opened
     readonly property bool oskBlocked: switcherOpen || shadeOpen || (!!settingsModel && settingsModel.menuOpen)
     onOskBlockedChanged: {
-        if (oskBlocked && (screenName === "program" || screenName === "apps")) {
+        if (oskBlocked && (screenName === "program" || screenName === "apps" || screenName === "settings")) {
             Qt.inputMethod.commit()
             Qt.inputMethod.hide()
             if (screenName === "apps") appsPanel.clearSearchFocus()

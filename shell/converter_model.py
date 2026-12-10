@@ -136,6 +136,12 @@ class ConverterModel(QObject):
                 self._status += ' · Перевіряємо…'
         self.changed.emit()
 
+    def clear_rates(self):
+        # GUI thread, while ProgramsModel holds the storage lock (converter idle and closed).
+        self.service.record = None
+        self._rates = {}
+        self.recompute()
+
     @Slot()
     def activate(self):
         if self.stopped or self.active:
