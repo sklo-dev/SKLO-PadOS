@@ -47,7 +47,11 @@ Item {
         field=item
         if(bridge)bridge.disableIme(item)
         item.forceActiveFocus()
-        Qt.callLater(function(){if(panel.field===item&&panel.opened)panel.ensureVisible(item)})
+        queueEnsureVisible()
+    }
+    function queueEnsureVisible(){
+        const revision=serial
+        Qt.callLater(function(){if(panel.serial===revision&&panel.opened&&panel.field)panel.ensureVisible(panel.field)})
     }
     function hide(keepFocus=false){
         serial++
@@ -75,8 +79,8 @@ Item {
     Connections {
         target:panel.field
         function onActiveFocusChanged(){
-            const item=panel.field,revision=panel.serial
-            if(item&&!item.activeFocus)Qt.callLater(function(){if(panel.serial===revision&&panel.field===item&&item&&!item.activeFocus)panel.hide(true)})
+            const revision=panel.serial
+            if(panel.field&&!panel.field.activeFocus)Qt.callLater(function(){if(panel.serial===revision&&panel.field&&!panel.field.activeFocus)panel.hide(true)})
         }
         function onVisibleChanged(){if(panel.field&&!panel.field.visible)panel.hide()}
         function onEnabledChanged(){if(panel.field&&!panel.field.enabled)panel.hide()}
@@ -106,13 +110,13 @@ Item {
             terminalTarget.key(name,ctrl,alt)
             ctrl=false;alt=false
         }else if(bridge){
-            const item=field
-            bridge.send(item,action,value)
-            if(action==="enter"&&purpose!=="multiline"&&field===item)hide()
+            const revision=serial
+            bridge.send(field,action,value)
+            if(action==="enter"&&purpose!=="multiline"&&serial===revision&&field)hide()
         }
         if(shift)shift=false
         shiftWindow.stop()
-        if(opened&&field)Qt.callLater(function(){if(panel.opened&&panel.field)panel.ensureVisible(panel.field)})
+        if(opened&&field)queueEnsureVisible()
     }
     function activate(key){
         if(!opened)return
@@ -143,25 +147,33 @@ Item {
         }
     }
     Rectangle{anchors.fill:parent;color:panel.dark?"#161B24":panel.theme.colorFor("backdrop");border.color:panel.theme.colorFor("line");radius:14}
-    Column{
-        x:10;y:6;width:parent.width-20;spacing:5
+    Item{
+        id:keyArea
+        x:10;y:6;width:parent.width-20;height:panel.keyRows.length*(panel.keyHeight+5)
         Repeater{
             model:panel.keyRows
-            delegate:Row{
+            delegate:Item{
                 id:row
                 required property var modelData
-                width:parent.width;height:panel.keyHeight;spacing:5
+                required property int index
+                x:0;y:index*(panel.keyHeight+5)
+                width:keyArea.width;height:panel.keyHeight
+                readonly property real spacing:5
                 readonly property real units:{let n=0;for(let i=0;i<modelData.length;i++)n+=modelData[i].weight;return Math.max(1,n)}
+                readonly property real unitWidth:(width-(modelData.length-1)*spacing)/units
+                function keyX(index){let x=index*spacing;for(let i=0;i<index;i++)x+=modelData[i].weight*unitWidth;return x}
                 Repeater{
                     model:row.modelData
                     delegate:Rectangle{
                         id:k
                         required property var modelData
+                        required property int index
+                        x:row.keyX(index);y:0
                         objectName:"shellKey"
                         property string label:panel.label(modelData)
                         property string actionKey:modelData.action
                         property bool filled:panel.lit(modelData)
-                        width:(row.width-(row.modelData.length-1)*row.spacing)*modelData.weight/row.units
+                        width:row.unitWidth*modelData.weight
                         height:panel.keyHeight;radius:9
                         color:hit.pressed||filled?panel.theme.colorFor("accentSoft"):panel.dark?"#353D49":panel.theme.colorFor("card")
                         Text{
@@ -191,14 +203,16 @@ Item {
         z:3;anchors.horizontalCenter:parent.horizontalCenter;y:4
         width:parent.width-40;height:64;radius:12;color:panel.theme.colorFor("card")
         MouseArea{anchors.fill:parent}
-        Row{
-            anchors.fill:parent;anchors.margins:4;spacing:5
+        Item{
+            id:domainArea
+            anchors.fill:parent;anchors.margins:4
             Repeater{
                 model:panel.bridge?panel.bridge.layouts.domains:[]
                 Rectangle{
                     required property string modelData
+                    required property int index
                     objectName:"shellDomain"
-                    width:(parent.width-15)/4;height:56;radius:8;color:panel.theme.colorFor("accentSoft")
+                    x:index*(width+5);y:0;width:(domainArea.width-15)/4;height:56;radius:8;color:panel.theme.colorFor("accentSoft")
                     Text{anchors.centerIn:parent;text:parent.modelData;color:panel.theme.colorFor("primary");font.pixelSize:20}
                     TapHandler{onTapped:{panel.domainOpen=false;panel.send("text",parent.modelData)}}
                 }

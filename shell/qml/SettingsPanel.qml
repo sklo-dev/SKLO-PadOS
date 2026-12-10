@@ -375,6 +375,8 @@ FocusScope {
                         color: panel.theme.colorFor("primary")
                         font.family: panel.typeface; font.pixelSize: 17
                         echoMode: panel.secretVisible ? TextInput.Normal : TextInput.Password
+                        // Expose the actual enum comparison inside QML, not just the requested eye state.
+                        readonly property bool passwordRevealed: echoMode === TextInput.Normal
                         onEchoModeChanged:if(typeof shellKeyboardBridge!=="undefined"&&shellKeyboardBridge)shellKeyboardBridge.disableIme(secret)
                         Keys.priority:Keys.BeforeItem
                         Keys.onPressed:function(event){

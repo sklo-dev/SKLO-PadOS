@@ -232,6 +232,7 @@ Item {
     }
     function closeProgram(target) {
         if (screenName !== "program") return
+        keyboard.hide()
         if (programCloseTarget !== "") {
             if (target === "home") programCloseTarget = target
             return
@@ -252,6 +253,8 @@ Item {
         programCloseFinished(success)
     }
     function releaseProgram(target) {
+        // Detach local input before either Loader loses its item.
+        keyboard.hide()
         Qt.inputMethod.hide()
         if (target !== "home") hideKeyboardRequested(false)
         // Unload the inner page before detaching its containing panel.
@@ -363,7 +366,7 @@ Item {
             programTiles: root.programTiles
             theme: shellTheme
             renderScale: root.rasterScale
-            availableHeight:root.keyboardAvailableHeight
+            availableHeight:root.keyboardAvailableHeight-(keyboard.opened?dock.panelHeight+shellTheme.gestureInset:0)
             opened: root.presentedScreen === "apps"
             animate: root.animateDesktop
             visible: !settingsLoader.active && !programLoader.active && (opened || searchOpacity > 0)
@@ -450,7 +453,8 @@ Item {
             requestKind: root.requestKind
             theme: shellTheme
             renderScale: root.rasterScale
-            visible: root.screenName !== "settings" && root.screenName !== "program" && !keyboard.opened
+            height: root.screenName==="apps" && keyboard.opened ? root.keyboardAvailableHeight : 1024
+            visible: root.screenName !== "settings" && root.screenName !== "program"
             onLaunchRequested: function(appId) {
                 appsPanel.finishSearch()
                 if (appId === "sklo-settings") root.showSettings()

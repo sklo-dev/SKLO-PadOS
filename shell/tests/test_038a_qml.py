@@ -224,8 +224,10 @@ with tempfile.TemporaryDirectory() as temp:
         tap_touch(center(find("statusGestureTarget")))
         assert not named("textContextMenu") and not root.property("shadeOpen")
         keyboard_requests.clear()
+        assert tile("dockAppTile", external).isVisible()
         hold(tile("dockAppTile", external), "dockContextMenu")
         assert "show" not in keyboard_requests and not search.property("activeFocus")
+        assert not named("shellKeyboard") or not find("shellKeyboard").property("opened")
         root.back()
 
         running.append(external)

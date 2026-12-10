@@ -263,6 +263,27 @@ def external_settings(config):
     return result
 
 
+def connect_shell_keyboard(root, observer, launcher, executor):
+    """Legacy OSK route, intentionally NOT wired for local 029a fields.
+
+    Retained for compatibility and the 038a guard tests; external protocol
+    routing is a separate task, not enabled by this helper's presence.
+    """
+    def keyboard_allowed():
+        return not (observer.stopped or observer.osk_blocked or launcher.stopping.is_set())
+
+    def show_keyboard_if_home():
+        if keyboard_allowed() and launcher.confirmed_home() and keyboard_allowed():
+            launcher.keyboard(True)
+
+    def show_shell_keyboard():
+        if (not observer.stopped and root.property("screenName") in ("program", "apps", "settings") and
+                not root.property("oskBlocked") and root.property("homeWorkspace")):
+            executor.submit(show_keyboard_if_home)
+
+    root.showKeyboardRequested.connect(show_shell_keyboard)
+
+
 def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, settings_page='root', *,
            preview_pipewire=False):
     # The standalone screenshot uses an actual native-sized Qt render target,
@@ -290,6 +311,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         from polling import SourcePoller
         from settings_model import SettingsModel
         from desktop_runtime import DesktopRuntime
+        from keyboard_bridge import attach_keyboard
     except ImportError as error:
         print(f"Помилка: потрібні PySide6 та Qt Quick: {error}", file=sys.stderr)
         return 1
@@ -366,9 +388,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                              tiles=TILES, programs=program_model, fixture=not can_launch)
         manager.syncDock(config)
         app.aboutToQuit.connect(manager.stop)
-    from keyboard_bridge import KeyboardBridge
-    keyboard_bridge = KeyboardBridge(view)
-    view.rootContext().setContextProperty("shellKeyboardBridge", keyboard_bridge)
+    keyboard_bridge = attach_keyboard(view)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
                                "keyboardBridge": keyboard_bridge,
                                "appManager": manager,

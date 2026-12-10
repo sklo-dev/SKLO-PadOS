@@ -111,9 +111,16 @@ try:
     # by any local app. Direct request here is a test of panel routing only.
     keyboard.request(search,"number","Готово",None)
     assert keyboard.property("purpose")=="number"
+    # Geometry is immediately usable, even before a Row/Column polish.
+    coords=[(i.x(),i.y(),i.parentItem().y()) for i in named("shellKey")]
+    assert len(coords)==len(set(coords)),coords
+    assert len(coords)==16,coords
     assert not any(i.property("actionKey")=="language" for i in named("shellKey"))
     search.setProperty("text","")
-    for v in ("-","1",",","2"):key(v)
+    expected=""
+    for v in ("-","1",",","2"):
+        key(v);expected+=v
+        assert search.property("text")==expected,(v,expected,search.property("text"),opened(),search.hasActiveFocus())
     assert search.property("text")=="-1,2"
     keyboard.request(search,"pin","Готово",None)
     search.setProperty("text","")

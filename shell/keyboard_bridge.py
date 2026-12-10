@@ -37,7 +37,8 @@ class KeyboardBridge(QObject):
         # maxLength, textEdited/accepted and undo. No clipboard or global keys.
         event=QKeyEvent(QEvent.Type.KeyPress,int(code),Qt.KeyboardModifier.NoModifier,text)
         QCoreApplication.sendEvent(field,event)
-        if isValid(field) and field.isVisible() and field.isEnabled():
+        if (isValid(field) and field.window()==self.parent() and field.isVisible()
+                and field.isEnabled() and field.hasActiveFocus()):
             QCoreApplication.sendEvent(field,QKeyEvent(QEvent.Type.KeyRelease,int(code),Qt.KeyboardModifier.NoModifier,text))
         return event.isAccepted()
 

@@ -354,12 +354,12 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         assert one("shellKeyboard").property("purpose")=="password"
         assert secret.mapToScene(QPointF(0,secret.height())).y()<one("shellKeyboard").mapToScene(QPointF()).y()
         tap("settingsSecretEye")
-        assert secret.property("echoMode")==0 and keyboard_open()
+        assert secret.property("passwordRevealed") and keyboard_open()
         if one("shellKeyboard").property("language")=="uk":key("УКР")
         for char in "synthetic-secret":key(char)
         assert secret.property("text")=="synthetic-secret"
         tap("settingsSecretEye")
-        assert secret.property("echoMode")!=0
+        assert not secret.property("passwordRevealed") and keyboard_open()
         key("Готово")
         ready()
         assert ("wifi","/fixture/ap1","synthetic-secret") in calls

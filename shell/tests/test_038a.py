@@ -37,6 +37,17 @@ class HoldTests(unittest.TestCase):
                 request()
                 executor.submit.assert_not_called()
 
+    def test_local_keyboard_does_not_wire_legacy_osk(self):
+        import ast
+        tree=ast.parse((SHELL/"main.py").read_text())
+        run=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="run_qt")
+        self.assertFalse(any(isinstance(n,ast.Call) and isinstance(n.func,ast.Name)
+                             and n.func.id=="connect_shell_keyboard" for n in ast.walk(run)))
+        for path in (SHELL/"qml").rglob("*.qml"):
+            source=path.read_text()
+            self.assertNotRegex(source,r"\bQt\.inputMethod\.show\s*\(",path.name)
+            self.assertNotRegex(source,r"\.showKeyboardRequested\s*\(",path.name)
+
     def test_builtin_pins_are_atomic_and_bounded(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "sklo-shell/user.json"
