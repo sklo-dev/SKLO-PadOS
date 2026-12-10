@@ -51,6 +51,7 @@ Window {
                     color: surfaceTheme.colorFor("backdrop")
                     StatusBar {
                         settings: surface.host.settings; theme: surfaceTheme; live: surface.host.live
+                        timePrefs: surface.host.timePrefs
                         renderScale: surface.unit * surface.screen.devicePixelRatio
                         volume: surface.host.settingsModel.volume; icons: surface.host.settingsModel.icons
                         muted: surface.host.settingsModel.muted

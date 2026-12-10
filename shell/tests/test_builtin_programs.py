@@ -52,8 +52,8 @@ class CalculatorTests(unittest.TestCase):
 
     def test_registry(self):
         self.assertEqual(BUILTIN_IDS, {"sklo-notes", "sklo-calculator", "sklo-stopwatch",
-                                      "sklo-timer", "sklo-alarm", "sklo-files", "sklo-terminal"})
-        self.assertEqual(len({t["icon"] for t in TILES}), 7)
+                                      "sklo-timer", "sklo-alarm", "sklo-calendar", "sklo-files", "sklo-terminal"})
+        self.assertEqual(len({t["icon"] for t in TILES}), 8)
         self.assertTrue(all("command" not in t for t in TILES))
 
 
@@ -411,7 +411,7 @@ class AlarmTests(TempHome):
         self.assertEqual(scheduler.tick(), [])
         self.assertEqual(self.store.load()[0]["last"], "")
 
-    def test_adapter_is_stub_and_future_contract(self):
+    def test_adapter_multiple_occurrences_contract(self):
         class RecordingWake(WakeAdapter):
             def replace(self, entries):
                 self.entries = entries
@@ -420,9 +420,12 @@ class AlarmTests(TempHome):
         wall = FakeClock(self.stamp(2026,12,7,6,0))
         scheduler = AlarmScheduler(self.store,lambda:self.zone,wall,wake)
         scheduler.replace([alarm()])
-        self.assertEqual(wake.entries, [("1"*32,int(self.stamp(2026,12,7,7,0)))])
+        from time_client import occurrence_id
+        times=[int(self.stamp(2026,12,day,7,0)) for day in (7,8,9)]
+        self.assertEqual(wake.entries, [(occurrence_id("a","1"*32,t),t) for t in times])
         self.assertFalse(wake.available)
-        self.assertFalse(WakeAdapter().replace(wake.entries))
+        from time_client import TimeClient
+        self.assertFalse(WakeAdapter(TimeClient(path="/nonexistent/sklo-time.sock")).replace(wake.entries))
 
     def test_local_zone_reads_rules_and_detects_replacement(self):
         path = self.home/"localtime"

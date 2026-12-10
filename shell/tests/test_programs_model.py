@@ -69,9 +69,16 @@ class Timer:
 
 class Process:
     ProcessState = SimpleNamespace(NotRunning=0)
+    ProcessError = SimpleNamespace(FailedToStart=0)
+    ExitStatus = SimpleNamespace(NormalExit=0, CrashExit=1)
 
     def __init__(self, parent):
         self.finished = BoundSignal()
+        self.errorOccurred = BoundSignal()
+        self.starts = []
+
+    def start(self, command, arguments):
+        self.starts.append((command, arguments))
 
     def setStandardOutputFile(self, value):
         pass
@@ -108,6 +115,7 @@ def load_model():
     module = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, {"PySide6":pyside, "PySide6.QtCore":core, "PySide6.QtGui":gui}):
         sys.modules.pop("converter_model", None)
+        sys.modules.pop("calendar_model", None)
         spec.loader.exec_module(module)
     return module.ProgramsModel
 

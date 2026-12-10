@@ -183,7 +183,7 @@ def parser():
     cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3г")
     cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
     cli.add_argument("--screen", choices=("home", "apps", "settings"), default="home")
-    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown","advanced","volume","status","gestures","programs"), default="root",
+    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown","advanced","volume","status","gestures","programs","datetime"), default="root",
                      help="початкова сторінка лише для офлайн-знімка Налаштувань")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
     cli.add_argument("--fake-root", type=Path, help="корінь підроблених sys/proc/run для проб")
@@ -272,7 +272,7 @@ def connect_shell_keyboard(root, observer, launcher, executor):
             launcher.keyboard(True)
 
     def show_shell_keyboard():
-        if (not observer.stopped and root.property("screenName") in ("program", "apps") and
+        if (not observer.stopped and root.property("screenName") in ("program", "apps", "settings") and
                 not root.property("oskBlocked") and root.property("homeWorkspace")):
             executor.submit(show_keyboard_if_home)
 
@@ -326,7 +326,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         return 1
     sources = Sources(fake_root if fake_root is not None else Path("/"))
     tone = Tone(tone_override or config["tone"], config["day_lux"], config["night_lux"], config["hold_s"])
-    live = {**clock_data(), "battery": {"state": "unknown", "percent": -1, "severity": "normal"},
+    live = {"battery": {"state": "unknown", "percent": -1, "severity": "normal"},
             "wifi": {"state": "unknown", "arcs": 0}, "bluetooth": "absent",
             "bluetoothDevices": [], "bluetoothExtra": 0, "wifiBand": "",
             "tone": tone.mode if tone.mode != "auto" else "night"}
@@ -334,8 +334,15 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     view.setFlags(Qt.WindowType.FramelessWindowHint)
     view.setTitle("SKLO Pad OS")
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+    from time_client import TimeClient
     settings_model = SettingsModel(view, fixture=not can_launch,
-                                   audio_enabled=None if can_launch else preview_pipewire)
+                                   audio_enabled=None if can_launch else preview_pipewire,
+                                   time_client=TimeClient() if can_launch else None,
+                                   time_home=Path.home() if can_launch else None)
+    def clock_reading():
+        return clock_data(format24=settings_model.data["timePrefs"]["format24"])
+
+    live.update(clock_reading())
     if can_launch:
         from calibration_model import CalibrationModel
         settings_model.attach_calibration(CalibrationModel(view))
@@ -360,12 +367,13 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     program_model = None
     if can_launch:
         from programs_model import ProgramsModel
-        notify = (lambda summary, body: notifications.bus.submit(
-            ("builtin-notify", summary, body))) if notifications is not None else None
+        notify = (lambda summary, body: notifications.bus.submit_clock(
+            summary, body, acknowledge=summary == "Календар")) if notifications is not None else None
         from files_model import PreviewProvider
         files_provider = PreviewProvider()
         view.engine().addImageProvider("sklo-files", files_provider)
-        program_model = ProgramsModel(view, notify=notify, files_provider=files_provider)
+        from time_client import WakeAdapter
+        program_model = ProgramsModel(view, notify=notify, files_provider=files_provider, wake=WakeAdapter())
         app.aboutToQuit.connect(program_model.stop)
     manager = None
     if can_launch or settings_page=="programs":
@@ -430,6 +438,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         if any(live.get(k) != v for k, v in values.items()):
             live.update(values)
             root.setProperty("live", dict(live))
+
+    settings_model.dataChanged.connect(lambda: update(clock_reading()))
 
     def received(name, value):
         if name == "ambient_lux":
@@ -573,7 +583,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         clock_timer.setSingleShot(True)
         clock_timer.setTimerType(Qt.TimerType.PreciseTimer)
         def tick_clock():
-            update(clock_data())
+            update(clock_reading())
             clock_timer.start(max(1, 1000 - (time.time_ns() // 1_000_000) % 1000))
         clock_timer.timeout.connect(tick_clock)
         tick_clock()

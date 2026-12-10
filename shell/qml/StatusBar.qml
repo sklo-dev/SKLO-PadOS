@@ -8,6 +8,7 @@ Item {
     required property var theme
     required property var live
     required property real renderScale
+    property var timePrefs: ({format24:true,style:"large"})
     property bool compactClock: true
     property real clockExpansion: 0
     readonly property bool clockAnimating: clockMotion.running
@@ -167,7 +168,9 @@ Item {
             objectName: "homeClock"
             anchorX: 384; baselineY: panel.clockTop - largeInk.tightBoundingRect.y
             metric: panel.theme.typeScale.largeTitle
-            logicalSize: 96; rowHeight: 116; weight: 800; tracking: -5.52
+            logicalSize: panel.timePrefs.style==="compact" || panel.timePrefs.format24===false ? 72 : 96
+            rowHeight: 116; weight: panel.timePrefs.style==="compact" ? 600 : 800
+            tracking: -5.52 * logicalSize / 96
             centered: true; color: panel.theme.colorFor("primary")
             typeface: panel.settings.font; text: panel.live.clock
             shown: !panel.compactClock || panel.clockAnimating

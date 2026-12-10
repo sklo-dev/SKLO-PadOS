@@ -14,6 +14,7 @@ import stat
 import time
 import uuid
 from zoneinfo import ZoneInfo
+from time_client import WakeAdapter, occurrence_id
 
 TILES = (
     dict(name="Нотатки", color="#8A672C", icon="sklo-notes", app_id="sklo-notes"),
@@ -21,6 +22,7 @@ TILES = (
     dict(name="Секундомір", color="#345663", icon="sklo-stopwatch", app_id="sklo-stopwatch"),
     dict(name="Таймер", color="#53636A", icon="sklo-timer", app_id="sklo-timer"),
     dict(name="Будильник", color="#895247", icon="sklo-alarm", app_id="sklo-alarm"),
+    dict(name="Календар", color="#F6F4EF", icon="sklo-calendar", app_id="sklo-calendar"),
     dict(name="Файли", color="#327AA7", icon="folder", app_id="sklo-files"),
     dict(name="Термінал", color="#313C48", icon="prompt", app_id="sklo-terminal"),
 )
@@ -491,18 +493,32 @@ class AlarmStore:
             atomic_write(fd, self.filename, data)
 
 
-class WakeAdapter:
-    """Future 023 boundary: list of (id, UTC epoch); never call root in 022a."""
+class NoWake:
     available = False
-
     def replace(self, entries):
         return False
 
 
+def alarm_occurrences(rows, after, zone, count=3):
+    result=[]
+    if zone is None: return result
+    for row in rows:
+        cursor=after
+        for _ in range(count):
+            stamp=next_alarm(row,cursor,zone)
+            if stamp is None: break
+            result.append((occurrence_id("a",row["id"],stamp),stamp))
+            cursor=stamp
+    return result
+
+
 class AlarmScheduler:
-    def __init__(self, store, zone, wall=time.time, wake=None, monotonic=time.monotonic):
+    def __init__(self, store, zone, wall=time.time, wake=None, monotonic=time.monotonic, resume_clock=None):
         self.zone, self.wall, self.monotonic = zone, wall, monotonic
-        self.wake = wake or WakeAdapter()
+        self.wake = wake or NoWake()
+        self.resume_clock = resume_clock
+        self.previous_boot = resume_clock() if resume_clock else None
+        self.startup = resume_clock is not None
         self.rows = store.load()
         self.previous = wall()
         self.previous_mono = monotonic()
@@ -512,24 +528,35 @@ class AlarmScheduler:
         self.rows = rows
         self.previous = self.wall()
         self.previous_mono = self.monotonic()
+        self.previous_boot = self.resume_clock() if self.resume_clock else None
+        self.startup = False
         self.sync_wake()
 
     def sync_wake(self):
         now, zone = self.wall(), self.zone()
         if zone is None:
             return False
-        entries = [(r["id"], next_alarm(r, now, zone)) for r in self.rows]
-        return self.wake.replace([(i, stamp) for i, stamp in entries if stamp is not None])
+        return self.wake.replace(alarm_occurrences(self.rows,now,zone))
 
     def tick(self):
         now, mono = self.wall(), self.monotonic()
         before, self.previous = self.previous, now
         mono_before, self.previous_mono = self.previous_mono, mono
         zone = self.zone()
-        # Do not replay a missed alarm after suspend, a clock jump, or startup.
+        # CLOCK_BOOTTIME includes sleep, unlike monotonic; reject wall-clock jumps.
+        # Only ring recent missed occurrences (120s), not old alarms from a long sleep.
         due = []
-        if (zone is not None and 0 < now - before <= 30 and
-                abs((now - before) - (mono - mono_before)) <= 2):
+        normal = 0 < now-before <= 30 and abs((now-before)-(mono-mono_before)) <= 2
+        resumed = False
+        if self.resume_clock is not None:
+            boot = self.resume_clock()
+            elapsed = boot-self.previous_boot
+            self.previous_boot = boot
+            resumed = 0 < now-before and abs((now-before)-elapsed)<=5 and elapsed-(mono-mono_before)>2
+        startup,self.startup=self.startup,False
+        if resumed or startup:
+            before=now-120 if startup else max(before,now-120)
+        if zone is not None and (normal or resumed or startup):
             rows = []
             for row in self.rows:
                 stamp = next_alarm(row, before, zone)

@@ -151,7 +151,7 @@ Item {
                 x: 0; y: 0; width: parent.width; height: 56
                 theme: clock.theme; typeface: clock.typeface; role: "muted"; metric: theme.typeScale.callout
                 text: clock.controller.wakeAvailable ? "Пробудження зі сну підтримується." :
-                      "Спрацювання лише під час неспання. Пробудження зі сну недоступне в цій збірці."
+                      (clock.controller.wakeError || "Пробудження зі сну ще не підтверджено. Спрацювання під час неспання.")
             }
             SettingButton {
                 x: 0; y: 64; width: 310; height: 48; theme: clock.theme; typeface: clock.typeface
