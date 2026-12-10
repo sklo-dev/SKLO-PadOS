@@ -102,7 +102,7 @@ class ProgramsModel(QObject):
         self._calendar = CalendarModel(
             self, home=home, zone=self.scheduler.zone if self.scheduler else LocalZone(),
             wall=wall or time.time, notify=(lambda body: notify("Календар", body)) if notify else None,
-            on_reminder=lambda body: self._present_alert("sklo-calendar", "Календар", body, notify is not None),
+            on_reminder=lambda body,sent: self._present_alert("sklo-calendar", "Календар", body, sent),
             startup_grace=wake is not None)
         self._calendar.eventsSaved.connect(self._wake_changed)
         self._app = ""

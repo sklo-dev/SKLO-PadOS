@@ -43,6 +43,11 @@ Item {
         boundsBehavior:Flickable.StopAtBounds
         Column {
             id:body;width:parent.width;spacing:12
+            SettingText {
+                objectName:"calendarAlert";width:parent.width;theme:page.theme;typeface:page.typeface
+                role:"accent";visible:!!page.controller&&!!page.controller.alert
+                text:page.controller?page.controller.alert:""
+            }
             Row {
                 width:parent.width;spacing:8;visible:!page.editor&&!page.guide&&!page.importOpen
                 Repeater {

@@ -4,6 +4,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import calendar
+import errno
+import sys
 import os
 import stat
 import time
@@ -27,6 +29,7 @@ class CalendarModel(QObject):
         self._rows=[]
         self._available=False
         self._error=""
+        self._alert=""
         try:
             self._rows=self.store.load()
             self._available=True
@@ -35,6 +38,7 @@ class CalendarModel(QObject):
         self._saved_rows=self._rows
         self._worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix="calendar")
         self._job=None
+        self._reminder_job=None
         self._closed=False
         self._done.connect(self._finish,Qt.ConnectionType.QueuedConnection)
         self._previous=self.wall()-(120 if startup_grace else 0)
@@ -43,6 +47,7 @@ class CalendarModel(QObject):
         self._next_check=None
         self._pending_reminder=None
         self._receipt=None
+        self._receipt_deadline=0
         self._retry_write=0
         self._day=datetime.fromtimestamp(self.wall(),self.zone()).date().isoformat()
         self._mode="month"
@@ -62,6 +67,9 @@ class CalendarModel(QObject):
 
     @Property(str,notify=changed)
     def error(self):return self._error
+
+    @Property(str,notify=changed)
+    def alert(self):return self._alert
 
     @Property(str,notify=viewChanged)
     def day(self):return self._day
@@ -182,13 +190,27 @@ class CalendarModel(QObject):
 
     @staticmethod
     def _read_import(home, parts):
+        # Also validate here: callers must not be able to bypass importFile.
+        if not parts or any(not part or part in (".","..") or "/" in part or "\x00" in part for part in parts):
+            raise ProgramError("Виберіть звичайний файл .ics у домашній теці")
         fd = os.open(home, DIR_FLAGS)
         try:
             for part in parts[:-1]:
-                child = os.open(part, DIR_FLAGS, dir_fd=fd)
+                try:
+                    child = os.open(part, DIR_FLAGS, dir_fd=fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ProgramError("Тека в шляху імпорту є посиланням або не є текою; виберіть звичайну теку") from None
+                    raise
                 os.close(fd)
                 fd = child
-            with os.fdopen(os.open(parts[-1], FILE_FLAGS, dir_fd=fd), "rb") as stream:
+            try:
+                handle = os.open(parts[-1], FILE_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ProgramError("Файл імпорту є символьним посиланням") from None
+                raise
+            with os.fdopen(handle, "rb") as stream:
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE:
                     raise ProgramError("Некоректний файл ICS")
@@ -223,25 +245,44 @@ class CalendarModel(QObject):
             return self._write(rows)
         self._submit(run,"import")
 
+    def _finish_reminder_write(self,future,*,emit=True):
+        if future is not self._reminder_job:return
+        self._reminder_job=None
+        try:
+            rows=future.result()
+        except (OSError,ValueError,TypeError,KeyError,RecursionError):
+            # A background last-write failure must not clear an editor error,
+            # switch on busy, or redeliver the notification.
+            self._retry_write=boottime()+5
+            return
+        changed=rows!=self._saved_rows
+        self._saved_rows=rows
+        self._retry_write=0
+        if changed and emit:self.eventsSaved.emit()
+
     @Slot(object)
     def _finish(self,future):
         if self._closed:return
+        if future is self._reminder_job:
+            self._finish_reminder_write(future)
+            return
+        if self._job is None or future is not self._job[0]:return
+        # The single worker serializes writes. A queued edit can complete before
+        # Qt delivers the earlier reminder callback; settle that snapshot first.
+        if self._reminder_job is not None and self._reminder_job.done():
+            self._finish_reminder_write(self._reminder_job)
         _,kind=self._job
         self._job=None
         try: rows=future.result()
         except (OSError,ValueError,TypeError,KeyError,RecursionError) as exc:
-            if kind == "reminder":
-                self._retry_write = boottime() + 5
             self._fail(exc);return
-        changed = rows != self._saved_rows
-        if rows != self._rows:
-            self._next_check = None
-        self._rows = self._saved_rows = rows
-        self._retry_write = 0
-        if kind != "reminder":
-            self.refresh()
+        changed=rows!=self._saved_rows
+        if rows!=self._rows:self._next_check=None
+        self._rows=self._saved_rows=rows
+        self._retry_write=0
+        self.refresh()
         self.changed.emit()
-        if kind in ("edit","import"):self.saved.emit()
+        self.saved.emit()
         if changed:self.eventsSaved.emit()
 
     def tick(self):
@@ -252,42 +293,63 @@ class CalendarModel(QObject):
             self._previous_zone=zone
             self._next_check=None
             self.refresh()
-        if self._pending_reminder is None:
-            self._collect_reminders(now, boot, zone)
         if self._pending_reminder is not None:
             self._deliver_reminders()
-        if self._rows != self._saved_rows and boot >= self._retry_write:
-            rows = self._rows
-            self._submit(lambda: self._write(rows), "reminder")
+        if self._pending_reminder is None:
+            self._collect_reminders(now,boot,zone)
+            if self._pending_reminder is not None:self._deliver_reminders()
+        if (self._reminder_job is None and self._rows!=self._saved_rows
+                and boot>=self._retry_write):
+            rows=self._rows
+            self._reminder_job=self._worker.submit(self._write,rows)
+            self._reminder_job.add_done_callback(self._done.emit)
 
     def _deliver_reminders(self):
-        due, through, through_boot = self._pending_reminder
-        body = ", ".join(row["title"] for row, _ in due)
-        if self._receipt is None and self.notify is not None:
-            result = self.notify(body)
-            if isinstance(result, Future):
-                self._receipt = result
-            elif not result:
+        due,through,through_boot=self._pending_reminder
+        body=", ".join(row["title"] for row,_ in due)
+        sent=False
+        if self._receipt is None:
+            try: result=self.notify(body) if self.notify is not None else False
+            except Exception: result=False
+            if isinstance(result,Future):
+                self._receipt=result
+                self._receipt_deadline=boottime()+30
+            else:
+                self._complete_reminders(body,bool(result))
                 return
-        if self._receipt is not None:
-            if not self._receipt.done():
-                return
-            receipt, self._receipt = self._receipt, None
-            if receipt.cancelled() or not receipt.result():
-                return
-        self._pending_reminder = None
-        self._previous, self._boot = through, through_boot
-        last = {row["id"]: (row, stamp) for row, stamp in due}
-        rows = []
+        receipt=self._receipt
+        if not receipt.done():
+            if boottime()<self._receipt_deadline:return
+            # The bus honors cancellation before it starts processing the item.
+            # If it is already processing, a late system notice is possible,
+            # but we never submit or present the same batch again in this session.
+            receipt.cancel()
+        if receipt.done() and not receipt.cancelled():
+            try:sent=bool(receipt.result())
+            except Exception:sent=False
+        self._complete_reminders(body,sent)
+
+    def _complete_reminders(self,body,sent,*,present=True):
+        due,through,through_boot=self._pending_reminder
+        # Present before advancing last, so a crash before persistence may
+        # replay, rather than silently consume, an undelivered reminder.
+        if present:
+            self._alert=body+("" if sent else " · сервер сповіщень недоступний")
+            if self.on_reminder is not None:self.on_reminder(body,sent)
+        self._pending_reminder=None
+        self._receipt=None
+        self._receipt_deadline=0
+        self._previous,self._boot=through,through_boot
+        last={row["id"]:(row,stamp) for row,stamp in due}
+        rows=[]
         for row in self._rows:
-            old, stamp = last.get(row["id"], (None, 0))
-            if old and all(row[k] == old[k] for k in ("start", "repeat", "reminder", "zone")):
-                row = dict(row, last=max(row["last"], stamp))
+            old,stamp=last.get(row["id"],(None,0))
+            if old and all(row[k]==old[k] for k in ("start","repeat","reminder","zone")):
+                row=dict(row,last=max(row["last"],stamp))
             rows.append(row)
-        self._rows = rows
-        self._next_check = None
-        if self.on_reminder is not None and not self._closed:
-            self.on_reminder(body)
+        self._rows=rows
+        self._next_check=None
+        if present:self.changed.emit()
 
     def _collect_reminders(self, now, boot, zone):
         before = self._previous
@@ -305,9 +367,27 @@ class CalendarModel(QObject):
         self._previous, self._boot = now, boot
 
     def stop(self):
+        if self._closed:return
         self._closed=True
-        if self._job is None and self._receipt is not None and self._receipt.done():
-            self._deliver_reminders()
-        if self._rows != self._saved_rows and self._job is None:
-            self._worker.submit(self.store.save, self._rows)
+        # Drain the single writer before making a final snapshot; callbacks
+        # queued in Qt after shutdown must not overwrite it.
+        if self._reminder_job is not None:
+            self._finish_reminder_write(self._reminder_job,emit=False)
+        if self._job is not None:
+            future,_=self._job
+            self._job=None
+            try:self._rows=self._saved_rows=future.result()
+            except (OSError,ValueError,TypeError,KeyError,RecursionError):pass
+        if self._pending_reminder is not None and self._receipt is not None:
+            receipt=self._receipt
+            if not receipt.done():receipt.cancel()
+            try:accepted=receipt.done() and not receipt.cancelled() and bool(receipt.result())
+            except Exception:accepted=False
+            if accepted:self._complete_reminders("",True,present=False)
+        if self._rows!=self._saved_rows:
+            try:
+                self._worker.submit(self.store.save,self._rows).result()
+                self._saved_rows=self._rows
+            except (OSError,ValueError,TypeError,KeyError,RecursionError):
+                print("Календар: не вдалося зберегти стан нагадувань перед завершенням",file=sys.stderr)
         self._worker.shutdown(wait=True,cancel_futures=False)

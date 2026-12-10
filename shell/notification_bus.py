@@ -138,6 +138,8 @@ class NotificationBus:
                         # Trusted in-process clock event: use the same bounded
                         # Store and owner thread, never a blocking self D-Bus call.
                         _, summary, body, receipt = command
+                        if receipt is not None and not receipt.set_running_or_notify_cancel():
+                            continue
                         accepted = False
                         try:
                             store.notify(connection.get_unique_name(), 0, "Годинник",
@@ -190,7 +192,8 @@ class NotificationBus:
             while not self.commands.empty():
                 command = self.commands.get_nowait()
                 if command[0] == "builtin-notify" and command[3] is not None:
-                    command[3].set_result(False)
+                    receipt=command[3]
+                    if receipt.set_running_or_notify_cancel():receipt.set_result(False)
             try:
                 if self.snapshot[0]:
                     self.publish(([], {}))

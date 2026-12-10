@@ -120,6 +120,7 @@ class SettingsModel(QObject):
         self.nm=nm or NmModel(self.bus,lambda:fallback_network(live=True))
         self._data=fixture_state() if fixture else deepcopy(EMPTY)
         self.time_client=time_client
+        self._applied_timezone=None
         self.time_prefs=TimePrefs(time_home) if time_home is not None else None
         self._time_prefs_error=""
         if self.time_prefs is not None and not fixture:
@@ -173,7 +174,7 @@ class SettingsModel(QObject):
         state = self._data["time"]
         if state["available"]:
             try:
-                return datetime.fromtimestamp(state["utc"], ZoneInfo(state["timezone"])).strftime("%Y-%m-%d %H:%M")
+                return datetime.fromtimestamp(time.time(), ZoneInfo(state["timezone"])).strftime("%Y-%m-%d %H:%M")
             except (ValueError, KeyError, OSError, OverflowError):
                 pass
         return ""
@@ -507,8 +508,10 @@ class SettingsModel(QObject):
         if any(self._data.get(key)!=value for key,value in values.items()):
             state = values.get("time")
             if (not self.fixture and state and state["available"]
-                    and state["timezone"] != self._data["time"]["timezone"]):
+                    and state["timezone"] != self._applied_timezone):
+                # Remember the last successful zone across unavailable status reads.
                 time.tzset()
+                self._applied_timezone=state["timezone"]
             self._data={**self._data,**deepcopy(values)}
             self.dataChanged.emit()
 
