@@ -118,10 +118,13 @@ class ProgramsModel(QObject):
             if self._converter.active or self._converter.busy:
                 return False
         else:return False
-        self._storage_locked=True
+        self._storage_locked=app_id
         return True
 
     def end_storage(self):
+        # Cleared rate cache must not survive in memory; converter is idle while locked.
+        if self._storage_locked=="sklo-calculator":
+            self._converter.service.record=None
         self._storage_locked=False
 
     @Slot(str, result=bool)

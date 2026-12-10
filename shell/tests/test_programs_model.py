@@ -145,6 +145,18 @@ class ModelTests(unittest.TestCase):
         self.until(lambda: bool(m.selectedNote) and m._note_job is None)
         return m.selectedNote
 
+    def test_storage_lock_blocks_open_and_clears_rate_memory(self):
+        service=self.model.converter.service
+        service.record={"sources":{}}
+        self.assertTrue(self.model.begin_storage("sklo-calculator"))
+        self.assertFalse(self.model.begin_storage("sklo-notes"))
+        self.assertFalse(self.model.open("sklo-calculator"))
+        self.model.end_storage()
+        self.assertIsNone(service.record)
+        self.assertFalse(self.model.begin_storage("sklo-clock"))
+        self.assertTrue(self.model.open("sklo-notes"))
+        self.assertFalse(self.model.begin_storage("sklo-notes"))
+
     def test_note_flush_on_close_and_reopen(self):
         m = self.model
         closes = []
