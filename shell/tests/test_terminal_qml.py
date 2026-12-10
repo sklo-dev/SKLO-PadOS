@@ -91,6 +91,8 @@ with tempfile.TemporaryDirectory() as home:
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     view.resize(768,1024)
     dock = decorated_dock(config, ['qterminal', 'pcmanfm-qt'])
+    from keyboard_bridge import attach_keyboard
+    keyboard_bridge=attach_keyboard(view)
     view.setInitialProperties({'settings':config,'live':live,'screenName':'home','asyncAssets':False,
                                'programModel':model,'programTiles':list(TILES),'dockModel':dock})
     warnings=[]
@@ -135,7 +137,9 @@ with tempfile.TemporaryDirectory() as home:
             tap(row)
             until(lambda:find('terminalContextMenu') is None)
         def special_key(label):
-            return next(i for i in visible_items('terminalSpecialKey') if i.property('label')==label)
+            return next(i for i in visible_items('shellKey') if i.property('label')==label)
+        def keyboard_open():
+            return next(i for i in items(root) if i.objectName()=='shellKeyboard').property('opened')
         def property_value(item, name):
             value = item.property(name)
             return value.toVariant() if hasattr(value, 'toVariant') else value
@@ -241,10 +245,11 @@ with tempfile.TemporaryDirectory() as home:
         until(lambda:find('terminalToEnd') is None)
         tap(find('terminalDisplay'))
         until(lambda:find('terminalInput').hasActiveFocus())
-        assert keyboard == [True], keyboard
-        until(lambda:find('terminalKeyboardBar') is not None)
-        assert [i.property('label') for i in visible_items('terminalSpecialKey')]==['Esc','Tab','Ctrl','Alt','←','↑','↓','→','…']
-        assert find('terminalSymbols') is None
+        assert not keyboard
+        until(keyboard_open)
+        QTest.qWait(150)
+        assert find('terminalKeyboardBar') is None
+        assert {i.property('label') for i in visible_items('shellKey')} >= {'Esc','Tab','Ctrl','Alt','←','↑','↓','→','|','~','/','-'}
         before=len(session.sent)
         hold()
         QTest.keyClick(view,Qt.Key.Key_Escape)
@@ -252,18 +257,23 @@ with tempfile.TemporaryDirectory() as home:
         assert len(session.sent)==before
         page.clearSelection()
         tap(find('terminalBack'))
-        until(lambda:find('terminalKeyboardBar') is None)
+        until(lambda:not keyboard_open())
         assert session.alive and not terminal.confirmation
         tap(find('terminalDisplay'))
-        until(lambda:find('terminalKeyboardBar') is not None)
-        assert keyboard==[True,True]
-        tap(special_key('…'))
-        until(lambda:find('terminalSymbols') is not None)
-        pipe=next(i for i in visible_items('terminalSymbol') if i.property('label')=='|')
-        tap(pipe)
+        until(keyboard_open)
+        QTest.qWait(150)
+        assert not keyboard
+        tap(special_key('|'))
         assert session.sent[-1]==b'|'
-        tap(special_key('…'))
-        until(lambda:find('terminalSymbols') is None)
+        tap(special_key('Esc'))
+        assert session.sent[-1]==b'\x1b'
+        tap(special_key('УКР'))
+        tap(special_key('Ctrl'))
+        tap(special_key('c'))
+        assert session.sent[-1]==b'\x03'
+        tap(special_key('Alt'))
+        tap(special_key('f'))
+        assert session.sent[-1]==b'\x1bf'
         tap(special_key('↑'))
         assert session.sent[-1]==b'\x1b[A'
         tap(special_key('↓'))
@@ -277,14 +287,12 @@ with tempfile.TemporaryDirectory() as home:
         QTest.keyClick(view,Qt.Key.Key_F,Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.ShiftModifier)
         assert session.sent[-1]==b'\x1bF', session.sent
         for label, key, expected in (('Ctrl', Qt.Key.Key_C, b'\x03'), ('Alt', Qt.Key.Key_B, b'\x1bb')):
-            button = next(i for i in items(root) if i.objectName()=='terminalSpecialKey' and i.property('label')==label)
+            button = special_key(label)
             tap(button)
             assert button.property('filled')
             QTest.keyClick(view,key)
             assert session.sent[-1]==expected and not button.property('filled'), session.sent
-        enter = QInputMethodEvent()
-        enter.setCommitString('\n')
-        app.sendEvent(find('terminalInput'), enter)
+        tap(special_key('↵'))
         assert session.sent[-1]==b'\r', session.sent
         before = len(session.sent)
         assert not terminal.key('ї', True, False)
@@ -298,7 +306,7 @@ with tempfile.TemporaryDirectory() as home:
         terminal.requestPaste()
         assert not terminal.confirmation and terminal.message == 'Буфер завеликий'
         assert find('terminalKeyboardBar') is None
-        assert not page.property('keyboardActive')
+        assert not page.property('keyboardActive') and not keyboard_open()
 
         page = find('terminalProgram')
         canvas = find('terminalGrid')

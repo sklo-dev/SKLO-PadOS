@@ -4,7 +4,10 @@ import QtQuick
 FocusScope {
     id: panel
     objectName: "settingsPanel"
-    width: 768; height: 1024
+    width: 768; height: availableHeight
+    property real availableHeight:1024
+    property var keyboardController:null
+    property bool secretVisible:false
     required property var settings
     required property var theme
     property var controller: null
@@ -16,7 +19,7 @@ FocusScope {
     property real renderScale: 1
     signal openApp(string appId)
     signal closeRequested()
-    signal keyboardRequested()
+    signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
     readonly property string typeface: settings.font
     readonly property var emptyData: ({
@@ -34,7 +37,7 @@ FocusScope {
     readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",calibration:"Калібрування батареї",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести",programs:"Програми",datetime:"Дата й час"})
     function navigate(target) {
         if (!titles[target] || modal) return
-        if (page==="datetime") { Qt.inputMethod.commit(); Qt.inputMethod.hide(); keyboardHideRequested() }
+        if (page==="datetime") { keyboardHideRequested() }
         // Explicit deactivation destroys the old page, including delegates.
         pageLoader.active=false
         page=target
@@ -48,6 +51,7 @@ FocusScope {
         if (manager) manager.select(appId)
     }
     function back() {
+        if (keyboardController && keyboardController.opened) {keyboardController.hide();return}
         if (page==="programs" && manager) {
             if (manager.destructiveBusy) return
             if (manager.confirmation.kind) {manager.cancel();return}
@@ -60,18 +64,14 @@ FocusScope {
     }
     function restoreFocus() {
         if (!panel.enabled) return
-        if (modal && ["password","pin","passkey"].includes(dialog.kind)) {
-            secret.forceActiveFocus()
-            Qt.inputMethod.show()
-        } else {
-            Qt.inputMethod.hide()
-            panel.forceActiveFocus()
-        }
+        // A dialog opening or restored focus is not a request for a keyboard.
+        panel.forceActiveFocus()
     }
     function answer(accepted) {
         const value=accepted ? secret.text : ""
+        keyboardHideRequested()
+        secretVisible=false
         secret.text=""
-        Qt.inputMethod.hide()
         if (controller) controller.respond(accepted,value)
         panel.restoreFocus()
     }
@@ -253,7 +253,7 @@ FocusScope {
     Loader {
         id: pageLoader
         objectName: "settingsPageLoader"
-        x: 24; y: 190; width: 720; height: 814
+        x: 24; y: 190; width: 720; height: Math.max(120,panel.height-210)
         sourceComponent: panel.page==="volume" ? volumeComponent : panel.page==="calibration" ? calibrationComponent : panel.page==="programs" ? appsComponent : panel.page==="datetime" ? timeComponent : listComponent
     }
     Component {
@@ -277,7 +277,7 @@ FocusScope {
         id: timeComponent
         TimeSettings {
             theme:panel.theme;typeface:panel.typeface;controller:panel.controller;blocked:panel.modal
-            onKeyboardRequested:panel.keyboardRequested()
+            onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.keyboardRequested(field,purpose,enterLabel,terminalTarget) }
             onKeyboardHideRequested:panel.keyboardHideRequested()
         }
     }
@@ -350,7 +350,7 @@ FocusScope {
         color: "#99000000"
         MouseArea { anchors.fill: parent }
         Rectangle {
-            x: 124; y: 290; width: 520; height: content.height+48
+            x:124; y: Math.max(8,Math.min(290,(panel.height-height)/2)); width:520; height:content.height+48
             radius: panel.theme.cardRadius
             color: panel.theme.colorFor("card")
             border.width: 1; border.color: panel.theme.colorFor("line")
@@ -368,18 +368,47 @@ FocusScope {
                     color: panel.theme.colorFor("accentSoft")
                     border.color: panel.theme.colorFor("line")
                     TextInput {
-                        id: secret
+                        id: secret; property string keyboardPurpose: panel.dialog.kind==="passkey"?"passkey":panel.dialog.kind==="pin"?"pin":"password"; property string keyboardEnter:"Готово"
+                        property var keyboardCompanion:eyeButton
                         objectName: "settingsSecret"
-                        anchors.fill: parent; padding: 12
+                        anchors.fill: parent; anchors.rightMargin:56; padding:12
                         color: panel.theme.colorFor("primary")
                         font.family: panel.typeface; font.pixelSize: 17
-                        echoMode: TextInput.Password
+                        echoMode: panel.secretVisible ? TextInput.Normal : TextInput.Password
+                        onEchoModeChanged:if(typeof shellKeyboardBridge!=="undefined"&&shellKeyboardBridge)shellKeyboardBridge.disableIme(secret)
+                        Keys.priority:Keys.BeforeItem
+                        Keys.onPressed:function(event){
+                            const ctrl=!!(event.modifiers&Qt.ControlModifier),shift=!!(event.modifiers&Qt.ShiftModifier)
+                            if(ctrl&&[Qt.Key_C,Qt.Key_X,Qt.Key_Insert].includes(event.key)||shift&&event.key===Qt.Key_Delete)event.accepted=true
+                        }
                         inputMethodHints: Qt.ImhHiddenText | Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
                         maximumLength: panel.dialog.kind==="passkey" ? 6 : panel.dialog.kind==="pin" ? 16 : 256
                         selectByMouse: true
                         onAccepted: if (secret.text.length > 0) panel.answer(true)
                     }
-                    TextHold { id: secretHold; field: secret; host: panel; theme: panel.theme; typeface: panel.typeface; sensitive: true; onKeyboardRequested: Qt.inputMethod.show() }
+                    TextHold { id: secretHold; field: secret; host: panel; theme: panel.theme; typeface: panel.typeface; sensitive: true; onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.keyboardRequested(field,purpose,enterLabel,terminalTarget) } }
+                    Rectangle {
+                        id:eyeButton;objectName:"settingsSecretEye"
+                        anchors.right:parent.right;anchors.verticalCenter:parent.verticalCenter
+                        width:54;height:48;radius:10;color:eyeTap.pressed?panel.theme.colorFor("accentSoft"):"transparent"
+                        Canvas {
+                            id:eyeCanvas
+                            anchors.centerIn:parent;width:30;height:24
+                            onPaint:{
+                                const ctx=getContext("2d");ctx.clearRect(0,0,width,height)
+                                ctx.strokeStyle=panel.theme.colorFor("primary");ctx.lineWidth=2
+                                ctx.beginPath();ctx.moveTo(2,12);ctx.quadraticCurveTo(15,-3,28,12)
+                                ctx.quadraticCurveTo(15,27,2,12);ctx.stroke()
+                                ctx.beginPath();ctx.arc(15,12,4,0,Math.PI*2);ctx.stroke()
+                                if(!panel.secretVisible){ctx.beginPath();ctx.moveTo(4,22);ctx.lineTo(26,2);ctx.stroke()}
+                            }
+                            Connections {target:panel;function onSecretVisibleChanged(){eyeCanvas.requestPaint()}}
+                            Connections {target:panel.theme;function onBlendChanged(){eyeCanvas.requestPaint()}}
+                        }
+                        TapHandler{id:eyeTap;onTapped:panel.secretVisible=!panel.secretVisible}
+                        Accessible.role:Accessible.Button
+                        Accessible.name:panel.secretVisible?"Приховати пароль":"Показати пароль"
+                    }
                 }
                 Row {
                     width: parent.width; spacing: 16
@@ -393,7 +422,8 @@ FocusScope {
                         objectName: "settingsConfirm"
                         width: (parent.width-16)/2
                         theme: panel.theme; typeface: panel.typeface
-                        label: panel.dialog.kind==="display"?"Готово":"Підтвердити"
+                        label: panel.dialog.source==="wifi-forget"?"Забути":panel.dialog.kind==="display"?"Готово":"Підтвердити"
+                        role:panel.dialog.source==="wifi-forget"?"criticalFill":"accent"
                         filled: true
                         enabled: !["password","pin","passkey"].includes(panel.dialog.kind) || secret.text.length>0
                         onClicked: panel.answer(true)
@@ -402,7 +432,13 @@ FocusScope {
             }
         }
     }
+    Connections {
+        target:panel.keyboardController
+        function onOpenedChanged(){if(panel.keyboardController&&!panel.keyboardController.opened)panel.secretVisible=false}
+    }
     onDialogChanged: {
+        keyboardHideRequested()
+        secretVisible=false
         secretHold.dismiss()
         secret.text=""
         panel.restoreFocus()

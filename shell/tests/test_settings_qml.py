@@ -63,7 +63,13 @@ class Wifi:
         return state["wifi"]
     def connect(self,ident,password):
         calls.append(("wifi",ident,password));return self.refresh()
-    def forget(self,ident):calls.append(("forget",ident));return self.refresh()
+    def forget(self,ident):
+        calls.append(("forget",ident))
+        if ident=="/fixture/saved1":
+            state["wifi"]["saved"]=[]
+            state["wifi"]["networks"][0].update(saved=False,connected=False)
+            state["wifi"]["current"]="Не під’єднано"
+        return self.refresh()
     def scan(self):
         calls.append(("scan",))
         raise BusError("Сканування відхилено")
@@ -100,6 +106,8 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
     live={"clock":"12:34","date":"Неділя, 6 грудня","today":{"day":"6","month":"Грудень","weekday":"Неділя"},
           "tone":"night","battery":{"state":"battery","percent":84,"severity":"normal"},
           "wifi":{"state":"up","arcs":3},"bluetooth":"on"}
+    from keyboard_bridge import attach_keyboard
+    keyboard_bridge=attach_keyboard(view)
     view.setInitialProperties({"settings":load_config(HERE/"config/shell.example.json"),"live":live,
         "screenName":"settings","returnScreen":"apps","settingsModel":controller,"asyncAssets":False})
     warnings=[]
@@ -129,6 +137,13 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         pos=target.mapToItem(root,QPointF(offset if offset is not None else target.width()/2,target.height()/2))
         QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(round(pos.x()),round(pos.y())))
         QTest.qWait(40)
+    def keyboard_open():
+        return next(v for v in items(root) if v.objectName()=="shellKeyboard").property("opened")
+    def key(label):
+        target=next(v for v in named("shellKey") if v.property("label")==label)
+        pos=target.mapToScene(target.boundingRect().center()).toPoint()
+        QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,pos)
+        QTest.qWait(20)
     def page(value):
         wait(lambda:one("settingsPanel").property("page")==value)
         ready()
@@ -280,6 +295,7 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         tap("settingRow-/fixture/ap2",90)
         assert controller.dialog["kind"]=="password"
         secret=one("settingsSecret")
+        assert not keyboard_open() and not secret.hasActiveFocus()
         assert one("settingRow-/fixture/ap2") is delegate
         QTest.keyClick(view,Qt.Key.Key_Return)
         assert controller.dialog["kind"]=="password"
@@ -291,6 +307,8 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         secret.setFocus(False)
         QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,padding)
         assert secret.hasActiveFocus()
+        wait(keyboard_open)
+        padding=secret.mapToScene(QPointF(secret.width()/2,6)).toPoint()
         QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,padding)
         wait(lambda:named("textContextMenu"))
         QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,padding)
@@ -319,8 +337,33 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         assert not named("settingsSecret")
         assert secret.property("text")==""
         tap("settingRow-/fixture/saved1")
+        assert controller.dialog["source"]=="wifi-forget" and not keyboard_open()
+        assert "пароль" in controller.dialog["message"]
+        assert ("forget","/fixture/saved1") not in calls
+        tap("settingsCancel")
+        assert ("forget","/fixture/saved1") not in calls
+        tap("settingRow-/fixture/saved1")
+        tap("settingsConfirm")
         ready()
         assert ("forget","/fixture/saved1") in calls
+        wait(lambda:not named("settingRow-/fixture/saved1"))
+        tap("settingRow-/fixture/ap1",90)
+        assert controller.dialog["kind"]=="password" and not keyboard_open()
+        tap("settingsSecret")
+        wait(keyboard_open)
+        assert one("shellKeyboard").property("purpose")=="password"
+        assert secret.mapToScene(QPointF(0,secret.height())).y()<one("shellKeyboard").mapToScene(QPointF()).y()
+        tap("settingsSecretEye")
+        assert secret.property("echoMode")==0 and keyboard_open()
+        if one("shellKeyboard").property("language")=="uk":key("УКР")
+        for char in "synthetic-secret":key(char)
+        assert secret.property("text")=="synthetic-secret"
+        tap("settingsSecretEye")
+        assert secret.property("echoMode")!=0
+        key("Готово")
+        ready()
+        assert ("wifi","/fixture/ap1","synthetic-secret") in calls
+        assert not controller.dialog and not keyboard_open() and secret.property("text")==""
         back()
         page("root")
         state["wifi"]=dict(available=False,message=FALLBACK,networks=[],saved=[],current="example0",ip="")

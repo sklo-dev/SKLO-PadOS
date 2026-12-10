@@ -10,6 +10,8 @@ Item {
     property var iconSources: ({})
     required property var live
     property bool asyncAssets: true
+    property var keyboardBridge:typeof shellKeyboardBridge!=="undefined"?shellKeyboardBridge:null
+    readonly property real keyboardAvailableHeight: Math.max(240,Math.min(1024,root.height/Math.max(.01,root.designScale))-(keyboard?keyboard.reservedHeight:0))
     Theme { id: shellTheme; day: root.live.tone === "day"; asyncAssets: root.asyncAssets; sceneRoot: scene }
     // Test/standalone QML callers may omit dockModel; production supplies
     // the Python model, not an independently computed running order.
@@ -107,6 +109,7 @@ Item {
     readonly property bool switcherOpen: !!switcherModel && switcherModel.opened
     readonly property bool oskBlocked: switcherOpen || shadeOpen || (!!settingsModel && settingsModel.menuOpen)
     onOskBlockedChanged: {
+        if(oskBlocked&&keyboard)keyboard.hide()
         if (oskBlocked && (screenName === "program" || screenName === "apps" || screenName === "settings")) {
             Qt.inputMethod.commit()
             Qt.inputMethod.hide()
@@ -119,6 +122,7 @@ Item {
     property bool layered: false
     property bool homeWorkspace: true
     onHomeWorkspaceChanged: {
+        if(!homeWorkspace&&keyboard)keyboard.hide()
         if (clockReady && !homeWorkspace) {
             clockUpdate.stop()
             statusBar.setClockCompact(true, false)
@@ -137,6 +141,7 @@ Item {
     signal forceRequested(string appId)
     signal pinRequested(string appId)
     signal hideKeyboardRequested(bool anyWorkspace)
+    // Legacy signal retained for diagnostics only; never connected to Squeekboard.
     signal showKeyboardRequested()
     signal backHomeRequested()
     property string requesting: ""
@@ -145,6 +150,7 @@ Item {
     property bool homeKeyPressed: false
     focus: true
     function restoreFocus() {
+        if(keyboard&&keyboard.opened)return
         if (layered && (shadeOpen || switcherOpen || (settingsModel && settingsModel.menuOpen))) return
         if (powerMenuLoader.item) powerMenuLoader.item.forceActiveFocus()
         else if (switcherLoader.item) switcherLoader.item.forceActiveFocus()
@@ -159,6 +165,7 @@ Item {
         else if (shadeOpen) shadeOpen = false
         else if (dock.menuAppId !== "") dock.dismissMenu()
         else if (screenName === "apps" && appsPanel.textMenuOpen) appsPanel.dismissTextMenu()
+        else if (keyboard.opened) {keyboard.hide();root.restoreFocus()}
         else if (screenName === "settings") {
             if (settingsLoader.item) settingsLoader.item.back()
             else screenName = returnScreen
@@ -170,6 +177,7 @@ Item {
         else if (screenName === "apps") screenName = "home"
     }
     function longBack() {
+        keyboard.hide()
         if (!homeWorkspace && !oskBlocked) return
         // Queue the workspace move before overlay dismissal can restore its previous workspace.
         if (oskBlocked) backHomeRequested()
@@ -177,6 +185,7 @@ Item {
         if (screenName !== "home" || shadeOpen || switcherOpen || dock.menuAppId !== "") goHome()
     }
     function goHome() {
+        keyboard.hide()
         homeArrived(false)
     }
     function homeArrived(returning) {
@@ -308,6 +317,38 @@ Item {
         scale: root.designScale
         transformOrigin: Item.TopLeft
         Background { settings: root.settings; renderScale: root.rasterScale; theme: shellTheme }
+        KeyboardPanel {
+            id:keyboard
+            theme:shellTheme;typeface:root.settings.font;bridge:root.keyboardBridge
+            width:scene.width;y:Math.min(scene.height,root.height/Math.max(.01,root.designScale))-height;z:10
+            blocked:root.oskBlocked||!root.homeWorkspace||!["program","settings","apps"].includes(root.screenName)
+            onEnsureVisible:function(item){
+                // Scroll only enclosing Flickables. For TextEdit use the caret,
+                // not the potentially document-sized item.
+                let current=item.parent
+                while(current && current!==scene){
+                    if(current.contentItem!==undefined && current.contentY!==undefined && current.contentHeight!==undefined){
+                        const caret=item.cursorRectangle
+                        const pt=item.mapToItem(current,0,caret?caret.y:0)
+                        const bottom=pt.y+(caret?caret.height:item.height)
+                        if(bottom>current.height-12)current.contentY=Math.min(Math.max(0,current.contentHeight-current.height),current.contentY+bottom-current.height+12)
+                        else if(pt.y<8)current.contentY=Math.max(0,current.contentY+pt.y-8)
+                    }
+                    current=current.parent
+                }
+            }
+        }
+        TapHandler {
+            gesturePolicy:TapHandler.DragThreshold;longPressThreshold:.5
+            property int revision:0
+            property bool held:false
+            onPressedChanged:if(pressed){revision=keyboard.serial;held=false}
+            onLongPressed:held=true
+            onTapped:function(eventPoint,button){
+                if(!held&&revision===keyboard.serial)keyboard.outsideTap(scene,eventPoint.position)
+            }
+        }
+        Connections{target:root;function onScreenNameChanged(){keyboard.hide()}}
         Home {
             settings: root.settings
             theme: shellTheme
@@ -322,6 +363,7 @@ Item {
             programTiles: root.programTiles
             theme: shellTheme
             renderScale: root.rasterScale
+            availableHeight:root.keyboardAvailableHeight
             opened: root.presentedScreen === "apps"
             animate: root.animateDesktop
             visible: !settingsLoader.active && !programLoader.active && (opened || searchOpacity > 0)
@@ -330,12 +372,8 @@ Item {
             onSettingsRequested: root.showSettings()
             onProgramRequested: function(appId) { root.showProgram(appId) }
             onMenuRequested: function(appId, x, y) { dock.openAppMenu(appId, x, y) }
-            onKeyboardRequested: if (!root.oskBlocked) root.showKeyboardRequested()
-            onKeyboardHideRequested: {
-                Qt.inputMethod.commit()
-                Qt.inputMethod.hide()
-                root.hideKeyboardRequested(false)
-            }
+            onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { if(!root.oskBlocked)keyboard.request(field,purpose,enterLabel,terminalTarget) }
+            onKeyboardHideRequested: keyboard.hide()
         }
         Loader {
             id: settingsLoader
@@ -345,6 +383,8 @@ Item {
             sourceComponent: Component {
                 SettingsPanel {
                     settings: root.settings; theme: shellTheme
+                    availableHeight:root.keyboardAvailableHeight
+                    keyboardController:keyboard
                     controller: root.settingsModel
                     initialPage: root.settingsPage
                     initialApp: root.managedAppId
@@ -352,9 +392,10 @@ Item {
                     iconSources:root.iconSources
                     renderScale:root.rasterScale
                     onOpenApp: function(appId) {root.openManagedApp(appId)}
-                    onKeyboardRequested: if (!root.oskBlocked) root.showKeyboardRequested()
-                    onKeyboardHideRequested: root.hideKeyboardRequested(false)
+                    onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { if(!root.oskBlocked)keyboard.request(field,purpose,enterLabel,terminalTarget) }
+                    onKeyboardHideRequested: keyboard.hide()
                     onCloseRequested: {
+                        keyboard.hide()
                         Qt.inputMethod.hide()
                         root.hideKeyboardRequested(false)
                         root.screenName = root.returnScreen
@@ -373,10 +414,11 @@ Item {
                 ProgramPanel {
                     settings: root.settings; theme: shellTheme
                     controller: root.programModel; appId: root.programId
-                    availableHeight: Math.min(1024, root.height / Math.max(0.01, root.designScale))
+                    availableHeight:root.keyboardAvailableHeight
+                    keyboardController:keyboard
                     onCloseRequested: Qt.callLater(root.closeProgram, root.returnScreen)
-                    onKeyboardRequested: if (!root.oskBlocked) root.showKeyboardRequested()
-                    onKeyboardHideRequested: root.hideKeyboardRequested(false)
+                    onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { if(!root.oskBlocked)keyboard.request(field,purpose,enterLabel,terminalTarget) }
+                    onKeyboardHideRequested: keyboard.hide()
                 }
             }
         }
@@ -408,7 +450,7 @@ Item {
             requestKind: root.requestKind
             theme: shellTheme
             renderScale: root.rasterScale
-            visible: root.screenName !== "settings" && root.screenName !== "program"
+            visible: root.screenName !== "settings" && root.screenName !== "program" && !keyboard.opened
             onLaunchRequested: function(appId) {
                 appsPanel.finishSearch()
                 if (appId === "sklo-settings") root.showSettings()

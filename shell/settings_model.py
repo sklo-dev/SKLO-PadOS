@@ -814,8 +814,11 @@ class SettingsModel(QObject):
 
     @Slot(str)
     def wifiForget(self,ident):
-        if self._page=="wifi" and not self._dialog:
-            self._submit(lambda:({"wifi":self.nm.forget(ident)},""))
+        if self._page!="wifi" or self.busy or self._dialog:return
+        row=next((v for v in self._data["wifi"]["saved"] if v["id"]==ident),None)
+        if row is None:return
+        self._set_dialog(dict(source="wifi-forget",kind="confirm",id=ident,
+            message="Забути мережу «"+row["label"]+"»? З’єднання може перерватися. Для повторного підключення може знадобитися пароль. Переконайтеся, що він вам відомий."))
 
     @Slot()
     def wifiScan(self):
@@ -857,6 +860,10 @@ class SettingsModel(QObject):
             else:self._submit(lambda:self._time_change({"op":"set-time","utc":dialog["utc"]}))
         elif source=="wifi" and accepted and value and self._page=="wifi":
             self._wifi_connect(dialog["id"],value)
+        elif source=="wifi-forget" and accepted and self._page=="wifi" and not self.busy:
+            ident=dialog["id"]
+            if any(row["id"]==ident for row in self._data["wifi"]["saved"]):
+                self._submit(lambda:({"wifi":self.nm.forget(ident)},""))
 
     def _execute_power(self,args):
         if not self.power.execute_confirmed(args):

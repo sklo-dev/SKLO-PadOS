@@ -12,13 +12,17 @@ Item {
     property bool sensitive: false
     property bool opened: false
     property point menuPoint: Qt.point(0, 0)
-    signal keyboardRequested()
+    signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     function dismiss() { opened = false }
+    Component.onCompleted: if (typeof shellKeyboardBridge !== "undefined" && shellKeyboardBridge) shellKeyboardBridge.disableIme(field)
     onVisibleChanged: if (!visible) dismiss()
     onEnabledChanged: if (!enabled) dismiss()
     Connections {
         target: hold.field
-        function onActiveFocusChanged() { if (!hold.field.activeFocus) hold.dismiss() }
+        function onActiveFocusChanged() {
+            if (!hold.field.activeFocus) hold.dismiss()
+            else if(typeof shellKeyboardBridge!=="undefined"&&shellKeyboardBridge)shellKeyboardBridge.disableIme(hold.field)
+        }
     }
     TapHandler {
         id: tap
@@ -39,7 +43,6 @@ Item {
         onLongPressed: {
             held = true
             hold.field.forceActiveFocus()
-            Qt.inputMethod.commit()
             if (selectionAnchor !== selectionCursor) {
                 hold.field.select(selectionAnchor, selectionCursor)
             } else if (hold.field.selectionStart === hold.field.selectionEnd) {
@@ -56,7 +59,7 @@ Item {
                     hold.field.deselect()
                     hold.field.cursorPosition = hold.field.positionAt(eventPoint.position.x, eventPoint.position.y)
                 }
-                if (!hold.field.readOnly) hold.keyboardRequested()
+                if (!hold.field.readOnly) hold.keyboardRequested(hold.field,hold.field.keyboardPurpose||"text",hold.field.keyboardEnter||"",null)
             }
         }
         onDoubleTapped: function(eventPoint, button) {

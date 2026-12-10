@@ -39,6 +39,8 @@ with tempfile.TemporaryDirectory() as tmp:
     model=ProgramsModel(view,home=home,sound=False,files_provider=provider)
     live={'clock':'12:34','date':'Середа','tone':'night','battery':{'state':'battery','percent':84,'severity':'normal'},'wifi':{'state':'up','arcs':3},'bluetooth':'on','volume':10}
     view.resize(768,1024); view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+    from keyboard_bridge import attach_keyboard
+    keyboard_bridge=attach_keyboard(view)
     view.setInitialProperties(dict(settings=config,live=live,screenName='home',asyncAssets=False,
         programModel=model,programTiles=list(TILES),dockModel=decorated_dock(config,[])))
     warnings=[]; view.engine().warnings.connect(lambda es:warnings.extend(e.toString() for e in es))
@@ -94,20 +96,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 field=named('filesNameField')[0]
                 field.setProperty('text','Тек')
                 field.forceActiveFocus()
-                app.sendEvent(field,QInputMethodEvent('а',[]))
-                assert field.property('preeditText')=='а' and field.property('text')=='Тек'
-                visible_at_commit=[]
-                def commit_preedit():
-                    # The offscreen platform has no Squeekboard input context.
-                    visible_at_commit.append(field.isVisible())
-                    event=QInputMethodEvent()
-                    event.setCommitString('а')
-                    app.sendEvent(field,event)
-                page.keyboardHideRequested.connect(commit_preedit)
-                next(x for x in items(page) if x.property('label')=='Готово' and x.isVisible()).clicked.emit()
-                page.keyboardHideRequested.disconnect(commit_preedit)
+                # Direct local key event: no external IME or preedit.
+                assert keyboard_bridge.send(field,"text","а")
+                assert field.property('text')=='Тека'
+                QTest.keyClick(view,Qt.Key.Key_Return)
                 until(lambda:not model.files.busy)
-                assert visible_at_commit==[True]
                 assert (home/'Тека').is_dir() and not (home/'Тек').exists()
                 model.files.open(folder.name)
                 until(lambda:not model.files.busy)

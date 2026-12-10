@@ -7,7 +7,7 @@ Item {
     required property var theme
     required property string typeface
     required property var controller
-    signal keyboardRequested()
+    signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
     Component.onCompleted: controller.activate()
     Component.onDestruction: if (controller) controller.deactivate()
@@ -39,7 +39,7 @@ Item {
             width: parent.width; height: 64; radius: theme.cardRadius; color: theme.colorFor("card")
             border.color: theme.colorFor("line")
             TextInput {
-                id: amountField
+                id: amountField; property string keyboardPurpose: "number"; property string keyboardEnter: "Готово"
                 objectName: "converterAmount"
                 anchors.fill: parent; padding: 16
                 color: converter.theme.colorFor("primary"); font.family: converter.typeface; font.pixelSize: 32
@@ -48,7 +48,7 @@ Item {
                 text: converter.controller.amount
                 onTextEdited: converter.controller.setAmount(text)
                 onAccepted: converter.keyboardHideRequested()
-                TextHold { id: amountHold; field: amountField; host: converter; theme: converter.theme; typeface: converter.typeface; onKeyboardRequested: converter.keyboardRequested() }
+                TextHold { id: amountHold; field: amountField; host: converter; theme: converter.theme; typeface: converter.typeface; onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { converter.keyboardRequested(field,purpose,enterLabel,terminalTarget) } }
             }
         }
         Row {
@@ -141,14 +141,14 @@ Item {
             color: theme.colorFor("card"); border.color: theme.colorFor("line")
             visible: converter.currency && converter.chooser !== "category"
             TextInput {
-                id: search
+                id: search; property string keyboardPurpose: "search"; property string keyboardEnter: "Шукати"
                 objectName: "converterCurrencySearch"
                 anchors.fill: parent; padding: 12
                 color: converter.theme.colorFor("primary"); font.family: converter.typeface; font.pixelSize: 24
                 clip: true; activeFocusOnTab: false; maximumLength: 120; selectByMouse: true
                 text: converter.query
                 onTextEdited: converter.query = text
-                TextHold { id: searchHold; field: search; host: converter; theme: converter.theme; typeface: converter.typeface; onKeyboardRequested: converter.keyboardRequested() }
+                TextHold { id: searchHold; field: search; host: converter; theme: converter.theme; typeface: converter.typeface; onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { converter.keyboardRequested(field,purpose,enterLabel,terminalTarget) } }
                 SettingText {
                     anchors.fill: parent; anchors.margins: 12; theme: converter.theme; typeface: converter.typeface
                     text: "Пошук за кодом або назвою"; role: "muted"; visible: !search.text && !search.activeFocus

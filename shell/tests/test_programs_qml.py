@@ -137,7 +137,19 @@ def exercise(view, model, launcher, worker, fake, alerts):
     first = model.selectedNote
     assert not keyboard and not find("notesEditor").hasActiveFocus()
     write_note("First note")
-    assert keyboard == [True]
+    assert not keyboard and find("shellKeyboard").property("opened")
+    QTest.qWait(150)
+    editor=find("notesEditor")
+    def virtual_key(label):
+        tap(next(item for item in named("shellKey") if item.property("label")==label))
+        QTest.qWait(20)
+    editor.setProperty("cursorPosition",0)
+    virtual_key("ї")
+    assert model.noteText=="їFirst note"
+    editor.select(0,2)
+    virtual_key("ґ")
+    assert model.noteText=="ґirst note"
+    write_note("First note")
     until(lambda: model.noteRows and model.noteRows[0]["title"] == "First note")
     click("+ Нова нотатка")
     until(lambda: model.selectedNote != first and not model.noteBusy)
@@ -243,6 +255,15 @@ def exercise(view, model, launcher, worker, fake, alerts):
     model.converter.setCategory("Температура")
     model.converter.setAmount("100")
     until(lambda: find("converterResult").property("text") == "212")
+    amount=find("converterAmount")
+    tap(amount)
+    until(lambda: named("shellKeyboard") and find("shellKeyboard").property("purpose")=="number")
+    QTest.qWait(150)
+    amount.selectAll()
+    virtual_key("2")
+    assert model.converter.amount=="2"
+    virtual_key("⌄")
+    until(lambda:not named("shellKeyboard"))
     model.converter.setCategory("Валюти")
     model.converter.setAmount("2")
     until(lambda: find("converterResult").property("text") == "96")
@@ -340,6 +361,8 @@ def run(app, tmp):
     live={'clock':'12:34','date':'Субота','tone':'night','battery':{'state':'battery','percent':84,'severity':'normal'},'wifi':{'state':'up','arcs':3},'bluetooth':'on','volume':10}
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     view.resize(768,1024)
+    from keyboard_bridge import attach_keyboard
+    keyboard_bridge=attach_keyboard(view)
     view.setInitialProperties({'settings':filtered,'live':live,'screenName':'apps','asyncAssets':False,
                                'programModel':model,'programTiles':list(TILES)})
     warnings=[]

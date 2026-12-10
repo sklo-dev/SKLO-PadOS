@@ -1,0 +1,182 @@
+{
+  "version": 1,
+  "languages": {
+    "uk": [
+      "йцукенгшщзхї",
+      "фівапролджє",
+      "ґячсмитьбю"
+    ],
+    "en": [
+      "qwertyuiop",
+      "asdfghjkl",
+      "zxcvbnm"
+    ]
+  },
+  "layers": {
+    "123": [
+      "1234567890",
+      "@#$%&-+()",
+      "!\"':;/?*="
+    ],
+    "#+=": [
+      "[]{}#%^*+=",
+      "_\\|~€£<>",
+      "!?.,:;`\""
+    ]
+  },
+  "purposes": {
+    "text": {
+      "extra": [
+        "'",
+        ",",
+        "."
+      ],
+      "enter": "Готово"
+    },
+    "multiline": {
+      "extra": [
+        "'",
+        ",",
+        "."
+      ],
+      "enter": "↵"
+    },
+    "password": {
+      "extra": [
+        "@",
+        "#",
+        "-",
+        "_",
+        "!",
+        "."
+      ],
+      "enter": "Готово"
+    },
+    "url": {
+      "extra": [
+        "/",
+        ".",
+        ":",
+        "$domain"
+      ],
+      "enter": "Перейти"
+    },
+    "email": {
+      "extra": [
+        "@",
+        ".",
+        "_",
+        "-"
+      ],
+      "enter": "Готово"
+    },
+    "search": {
+      "extra": [
+        ",",
+        "."
+      ],
+      "enter": "Шукати"
+    },
+    "path": {
+      "extra": [
+        "/",
+        "~",
+        ".",
+        "_",
+        "-"
+      ],
+      "enter": "Готово"
+    },
+    "number": {
+      "numeric": true,
+      "extra": [
+        "-",
+        ".",
+        ","
+      ],
+      "enter": "Готово"
+    },
+    "integer": {
+      "numeric": true,
+      "extra": [],
+      "enter": "Готово"
+    },
+    "signed": {
+      "numeric": true,
+      "extra": [
+        "-"
+      ],
+      "enter": "Готово"
+    },
+    "pin": {
+      "numeric": true,
+      "extra": [],
+      "enter": "Готово"
+    },
+    "date": {
+      "numeric": true,
+      "extra": [
+        "-"
+      ],
+      "enter": "Готово"
+    },
+    "time": {
+      "numeric": true,
+      "extra": [
+        ":"
+      ],
+      "enter": "Готово"
+    },
+    "datetime": {
+      "numeric": true,
+      "extra": [
+        "-",
+        ":",
+        " "
+      ],
+      "enter": "Готово"
+    },
+    "terminal": {
+      "extra": [
+        "|",
+        "~",
+        "/",
+        "-",
+        "_",
+        "."
+      ],
+      "enter": "↵",
+      "terminal": true
+    },
+    "passkey": {
+      "numeric": true,
+      "extra": [],
+      "enter": "Готово"
+    },
+    "pin-alpha": {
+      "extra": [
+        "@",
+        "-",
+        "_",
+        "."
+      ],
+      "enter": "Готово"
+    }
+  },
+  "terminalKeys": [
+    "Esc",
+    "Tab",
+    "Ctrl",
+    "Alt",
+    "←",
+    "↑",
+    "↓",
+    "→"
+  ],
+  "domains": [
+    ".ua",
+    ".de",
+    ".com",
+    ".org"
+  ]
+}
