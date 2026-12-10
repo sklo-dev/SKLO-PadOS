@@ -8,7 +8,7 @@ Item {
     required property string typeface
     required property var controller
     signal backRequested()
-    signal keyboardRequested()
+    signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
     property bool gridMode: false
     property string dialog: ""
@@ -368,11 +368,11 @@ Item {
                 color: page.theme.colorFor("backdrop")
                 visible: page.naming
                 TextInput {
-                    id: nameField; objectName: "filesNameField"; anchors.fill: parent; padding: 12
+                    id: nameField; property string keyboardPurpose: "text"; property string keyboardEnter: "Готово"; objectName: "filesNameField"; anchors.fill: parent; padding: 12
                     color: page.theme.colorFor("primary"); font.family: page.typeface; font.pixelSize: 20
                     clip: true; maximumLength: 255; selectByMouse: true; activeFocusOnTab: false
                     onAccepted: page.submitDialog()
-                    TextHold { id: nameHold; field: nameField; host: page; theme: page.theme; typeface: page.typeface; onKeyboardRequested: page.keyboardRequested() }
+                    TextHold { id: nameHold; field: nameField; host: page; theme: page.theme; typeface: page.typeface; onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { page.keyboardRequested(field,purpose,enterLabel,terminalTarget) } }
                 }
             }
             SettingText {

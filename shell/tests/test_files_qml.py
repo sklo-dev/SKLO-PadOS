@@ -15,7 +15,7 @@ from PySide6.QtCore import QPointF,QUrl,Qt
 from PySide6.QtGui import QGuiApplication,QImage,QInputMethodEvent
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
-from shiboken6 import delete
+from shiboken6 import delete,isValid
 from builtin_programs import TILES,Notes
 from programs_model import ProgramsModel
 from files_model import PreviewProvider
@@ -39,6 +39,8 @@ with tempfile.TemporaryDirectory() as tmp:
     model=ProgramsModel(view,home=home,sound=False,files_provider=provider)
     live={'clock':'12:34','date':'Середа','tone':'night','battery':{'state':'battery','percent':84,'severity':'normal'},'wifi':{'state':'up','arcs':3},'bluetooth':'on','volume':10}
     view.resize(768,1024); view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+    from keyboard_bridge import attach_keyboard
+    keyboard_bridge=attach_keyboard(view)
     view.setInitialProperties(dict(settings=config,live=live,screenName='home',asyncAssets=False,
         programModel=model,programTiles=list(TILES),dockModel=decorated_dock(config,[])))
     warnings=[]; view.engine().warnings.connect(lambda es:warnings.extend(e.toString() for e in es))
@@ -48,7 +50,8 @@ with tempfile.TemporaryDirectory() as tmp:
         view.show(); until(view.isExposed); root=view.rootObject()
         def items(parent):
             yield parent
-            for child in parent.childItems(): yield from items(child)
+            for child in parent.childItems():
+                if isValid(child): yield from items(child)
         def named(name): return [x for x in items(root) if x.objectName()==name and x.isVisible()]
         def tap(item):
             point=item.mapToScene(item.boundingRect().center()).toPoint()
@@ -94,20 +97,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 field=named('filesNameField')[0]
                 field.setProperty('text','Тек')
                 field.forceActiveFocus()
-                app.sendEvent(field,QInputMethodEvent('а',[]))
-                assert field.property('preeditText')=='а' and field.property('text')=='Тек'
-                visible_at_commit=[]
-                def commit_preedit():
-                    # The offscreen platform has no Squeekboard input context.
-                    visible_at_commit.append(field.isVisible())
-                    event=QInputMethodEvent()
-                    event.setCommitString('а')
-                    app.sendEvent(field,event)
-                page.keyboardHideRequested.connect(commit_preedit)
-                next(x for x in items(page) if x.property('label')=='Готово' and x.isVisible()).clicked.emit()
-                page.keyboardHideRequested.disconnect(commit_preedit)
+                # Direct local key event: no external IME or preedit.
+                assert keyboard_bridge.send(field,"text","а")
+                assert field.property('text')=='Тека'
+                QTest.keyClick(view,Qt.Key.Key_Return)
                 until(lambda:not model.files.busy)
-                assert visible_at_commit==[True]
                 assert (home/'Тека').is_dir() and not (home/'Тек').exists()
                 model.files.open(folder.name)
                 until(lambda:not model.files.busy)
@@ -162,8 +156,25 @@ with tempfile.TemporaryDirectory() as tmp:
         field=named('filesNameField')[0]
         field.setProperty('text','Не створювати')
         field.forceActiveFocus()
+        # Exercise the actual keyboard target, then immediate long Back.
+        tap(field)
+        keyboard=next(x for x in items(root) if x.objectName()=="shellKeyboard")
+        until(lambda:keyboard.property("opened"))
         root.longBack()
+        # The page must be unloaded, NOT the view root.
+        assert isValid(root) and view.rootObject() is not None
         assert root.property('screenName')=='home' and not (home/'Не створювати').exists()
+        QTest.qWait(150)
+        assert not named('filesProgram') and not keyboard.property('opened')
+        # Repeat without a keyboard: programmatic focus must not open it.
+        root.showProgram('sklo-files'); until(lambda:named('filesProgram') and not model.files.busy)
+        named('filesProgram')[0].beginDialog('mkdir')
+        field=named('filesNameField')[0]
+        field.setProperty('text','Не створювати')
+        field.forceActiveFocus()
+        assert not keyboard.property('opened')
+        root.longBack()
+        assert isValid(root) and root.property('screenName')=='home' and not (home/'Не створювати').exists()
     finally:
         model.stop(); view.close(); view.setSource(QUrl()); app.processEvents(); delete(view)
     assert not warnings,warnings

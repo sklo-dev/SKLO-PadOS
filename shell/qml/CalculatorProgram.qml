@@ -7,7 +7,7 @@ Item {
     required property var theme
     required property string typeface
     required property var controller
-    signal keyboardRequested()
+    signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
     property int tab: 0
     function back() {
@@ -42,7 +42,7 @@ Item {
         id: converterPage
         ConverterProgram {
             theme: calc.theme; typeface: calc.typeface; controller: calc.controller.converter
-            onKeyboardRequested: calc.keyboardRequested()
+            onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { calc.keyboardRequested(field,purpose,enterLabel,terminalTarget) }
             onKeyboardHideRequested: calc.keyboardHideRequested()
         }
     }

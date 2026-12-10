@@ -8,20 +8,17 @@ Item {
     required property var theme
     required property string typeface
     required property var controller
-    signal keyboardRequested()
+    signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
     signal backRequested()
-    property real keyboardHeightLimit: 580
+    property var keyboardController:null
+    readonly property alias keyboardInputArea:display
     property bool menuOpen: false
     property bool showHint: false
-    property bool symbolsOpen: false
     property point menuPoint: Qt.point(0,0)
-    readonly property bool keyboardActive: visible && enabled && keyboardWanted && (Qt.inputMethod.visible || (!!input && input.activeFocus))
+    readonly property bool keyboardActive: !!keyboardController&&keyboardController.opened&&keyboardController.terminalTarget===terminal
     readonly property int sessionCount: controller ? controller.tabs.length : 0
     property bool keyboardWanted: false
-    property bool qtKeyboardSeen: false
-    property bool ctrl: false
-    property bool alt: false
     property int fontSize: 18
     property int firstRow: -1
     property int lastRow: -1
@@ -32,29 +29,27 @@ Item {
     readonly property real cell: grid && grid.measuredCell > 0 ? grid.measuredCell : Math.max(1,Math.ceil(metrics ? metrics.advanceWidth("M") : fontSize))
     readonly property real line: Math.max(1, Math.ceil(metrics.height+2))
     function clearSelection() { firstRow = -1; lastRow = -1 }
-    function clearModifiers() { ctrl = false; alt = false }
+    function clearModifiers() {if(keyboardController&&keyboardController.terminalTarget===terminal){keyboardController.ctrl=false;keyboardController.alt=false}}
     function focusInput() {
         if (confirming || !controller || controller.selected < 0) return
         clearSelection()
         showHint=false
-        if (!keyboardWanted) qtKeyboardSeen=Qt.inputMethod.visible
         keyboardWanted = true
         input.forceActiveFocus()
-        keyboardRequested()
+        keyboardRequested(input,"terminal","↵",terminal)
+    }
+    function keyboardClosed() {
+        clearModifiers()
+        keyboardWanted=false
+        if(input){input.text="";input.focus=false}
     }
     function hideInput() {
-        clearModifiers()
-        symbolsOpen=false
-        keyboardWanted = false
-        qtKeyboardSeen=false
-        input.text = ""
-        input.focus = false
+        keyboardClosed()
         keyboardHideRequested()
     }
     function back() {
         if (confirming) { controller.cancel(); return true }
         if (menuOpen) { menuOpen=false; return true }
-        if (symbolsOpen) { symbolsOpen=false; return true }
         if (firstRow >= 0) { clearSelection(); return true }
         if (keyboardWanted) { hideInput(); return true }
         return false
@@ -62,7 +57,7 @@ Item {
     function key(name, physicalCtrl, physicalAlt) {
         if (!controller || confirming || menuOpen) return
         clearSelection()
-        controller.key(name, ctrl || physicalCtrl, alt || physicalAlt)
+        controller.key(name, physicalCtrl || (keyboardActive&&keyboardController.ctrl), physicalAlt || (keyboardActive&&keyboardController.alt))
         clearModifiers()
         if (keyboardWanted) input.forceActiveFocus()
     }
@@ -78,15 +73,11 @@ Item {
     onCellChanged: dimensionsChanged()
     onLineChanged: dimensionsChanged()
     onConfirmingChanged: if (confirming) { menuOpen=false; if (keyboardWanted) hideInput() }
-    onKeyboardActiveChanged: { if (!keyboardActive) { symbolsOpen=false; clearModifiers() }; dimensionsChanged() }
+    onKeyboardActiveChanged: dimensionsChanged()
     onVisibleChanged: if (!visible) { menuOpen=false; if (keyboardWanted) hideInput() }
     onEnabledChanged: if (!enabled) {
         menuOpen=false
-        symbolsOpen=false
-        keyboardWanted = false
-        qtKeyboardSeen=false
-        if(input){input.text = "";input.focus = false}
-        clearModifiers()
+        if(keyboardWanted)hideInput()
     }
     Timer {id:hintTimer;interval:4500;onTriggered:terminal.showHint=false}
     Timer {
@@ -96,13 +87,6 @@ Item {
             Math.floor((display.width-12)/terminal.cell), Math.floor((display.height-12)/terminal.line))
     }
     FontMetrics { id: metrics; font.family: "DejaVu Sans Mono"; font.pixelSize: terminal.fontSize; font.kerning: false }
-    Connections {
-        target:Qt.inputMethod
-        function onVisibleChanged() {
-            if(Qt.inputMethod.visible && terminal.keyboardWanted)terminal.qtKeyboardSeen=true
-            else if(terminal.qtKeyboardSeen && terminal.keyboardWanted)terminal.hideInput()
-        }
-    }
     Connections {
         target: terminal.controller ? terminal.controller.rows : null
         function onDataChanged(first, last) {
@@ -120,7 +104,7 @@ Item {
         // The shell uses fixed 1024-point design coordinates. External OSK
         // may overlay rather than resize the layer surface. Reserve space
         // while requested; actual smaller viewport is also honored.
-        height: terminal.keyboardActive ? Math.min(terminal.height,terminal.keyboardHeightLimit) : terminal.height
+        height: terminal.height
         enabled: !terminal.confirming
         Item {
             id:header; objectName:"terminalHeader"
@@ -189,7 +173,7 @@ Item {
             id: display
             objectName: "terminalDisplay"
             x:0; y:tabs.visible?tabs.y+tabs.height+6:header.height+6; width:parent.width
-            height:Math.max(80,parent.height-y-(special.visible?special.height+8:0)-(symbols.visible?symbols.height+4:0)-(status.visible?status.height+4:0))
+            height:Math.max(80,parent.height-y-(status.visible?status.height+4:0))
             color: terminal.paper; radius: 12; border.width: 1; border.color: terminal.theme.colorFor("line")
             clip: true
             onWidthChanged: terminal.dimensionsChanged()
@@ -467,11 +451,12 @@ Item {
             // IME commits go directly to PTY; no local echo or command history.
             // Keep a visible input item with transparent ink for Wayland IME.
             TextInput {
-                id: input
+                id: input; property string keyboardPurpose: "terminal"; property string keyboardEnter: "↵"
                 objectName: "terminalInput"
                 x: 6; y: Math.min(display.height-24,Math.max(6,6+(terminal.controller ? terminal.controller.cursorY : 0)*terminal.line))
                 width: 12; height: 20; color: "transparent"; cursorVisible: false
                 activeFocusOnTab: false; maximumLength: 64
+                onActiveFocusChanged:if(activeFocus&&typeof shellKeyboardBridge!=="undefined"&&shellKeyboardBridge)shellKeyboardBridge.disableIme(input)
                 inputMethodHints: Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase | Qt.ImhSensitiveData
                 onTextEdited: {
                     const value=text; text=""
@@ -508,44 +493,6 @@ Item {
             elide:Text.ElideRight;wrapMode:Text.NoWrap
             visible:terminal.rowCount>0&&text.length>0
             text:terminal.controller?(terminal.controller.message||(terminal.showHint?"Утримуйте поле, щоб відкрити меню":"")):""
-        }
-        Row {
-            id:symbols;objectName:"terminalSymbols"
-            y:display.y+display.height+4+(status.visible?status.height+4:0);spacing:4;width:parent.width
-            visible:terminal.keyboardActive&&terminal.symbolsOpen;height:visible?48:0
-            Repeater {
-                model:["|","~","/","-","_","\\","&",";","$","=","*"]
-                SettingButton {
-                    required property string modelData
-                    objectName:"terminalSymbol"
-                    theme:terminal.theme;typeface:terminal.typeface;label:modelData
-                    width:(symbols.width-40)/11;height:48
-                    onClicked:terminal.key(modelData,false,false)
-                }
-            }
-        }
-        Row {
-            id:special;objectName:"terminalKeyboardBar"
-            y:display.y+display.height+4+(status.visible?status.height+4:0)+(symbols.visible?symbols.height+4:0)
-            spacing:4;width:parent.width
-            visible:terminal.keyboardActive;height:visible?48:0
-            Repeater {
-                model:["Esc","Tab","Ctrl","Alt","←","↑","↓","→","…"]
-                delegate:SettingButton {
-                    required property string modelData
-                    objectName:"terminalSpecialKey"
-                    theme:terminal.theme;typeface:terminal.typeface;label:modelData
-                    width:(special.width-32)/9;height:48
-                    filled:modelData==="Ctrl"?terminal.ctrl:modelData==="Alt"?terminal.alt:modelData==="…"?terminal.symbolsOpen:false
-                    onClicked:{
-                        if(modelData==="Ctrl")terminal.ctrl=!terminal.ctrl
-                        else if(modelData==="Alt")terminal.alt=!terminal.alt
-                        else if(modelData==="…")terminal.symbolsOpen=!terminal.symbolsOpen
-                        else terminal.key(modelData,false,false)
-                        if(terminal.keyboardWanted)input.forceActiveFocus()
-                    }
-                }
-            }
         }
         Loader {
             anchors.fill:parent;z:20
@@ -602,6 +549,7 @@ Item {
         }
     }
     Component.onCompleted: {
+        if(typeof shellKeyboardBridge!=="undefined"&&shellKeyboardBridge)shellKeyboardBridge.disableIme(input)
         if(controller&&controller.takeHint()){showHint=true;hintTimer.start()}
         dimensionsChanged()
     }

@@ -4,14 +4,15 @@ import QtQuick
 FocusScope {
     id: panel
     objectName: "programPanel"
-    width: 768; height: 1024
+    width: 768; height: availableHeight
     required property var theme
     required property var settings
     required property var controller
     required property string appId
     property real availableHeight: 1024
+    property var keyboardController:null
     signal closeRequested()
-    signal keyboardRequested()
+    signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
     readonly property string typeface: settings.font
     readonly property bool filesOpen: appId === "sklo-files"
@@ -21,20 +22,17 @@ FocusScope {
         "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар"
     })
     function restoreFocus() {
-        Qt.inputMethod.hide()
         panel.forceActiveFocus()
     }
     function back() {
+        if (keyboardController && keyboardController.opened) {keyboardController.hide();return}
         if (page.item && page.item.back && page.item.back()) return
         closeRequested()
     }
-    function showKeyboard() {
-        Qt.inputMethod.show()
-        keyboardRequested()
+    function showKeyboard(field,purpose,enterLabel,terminalTarget) {
+        keyboardRequested(field,purpose,enterLabel,terminalTarget)
     }
     function hideKeyboard() {
-        Qt.inputMethod.commit()
-        Qt.inputMethod.hide()
         keyboardHideRequested()
         panel.forceActiveFocus()
     }
@@ -62,7 +60,7 @@ FocusScope {
         objectName: "programPageLoader"
         x: 24; y: (panel.filesOpen || panel.terminalOpen) ? panel.theme.statusHeight + 8 : 145
         width: 720
-        height: panel.terminalOpen ? Math.max(220, Math.min(945-y, panel.availableHeight-y-15)) : 945 - y
+        height: Math.max(220, Math.min(945-y, panel.availableHeight-y-15))
         sourceComponent: panel.appId === "sklo-notes" ? notesPage :
                          panel.appId === "sklo-calculator" ? calcPage :
                          ["sklo-stopwatch", "sklo-timer", "sklo-alarm"].includes(panel.appId) ? clockPage :
@@ -73,7 +71,7 @@ FocusScope {
         id: notesPage
         NotesProgram {
             theme: panel.theme; typeface: panel.typeface; controller: panel.controller
-            onKeyboardRequested: panel.showKeyboard()
+            onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.showKeyboard(field,purpose,enterLabel,terminalTarget) }
             onKeyboardHideRequested: panel.hideKeyboard()
         }
     }
@@ -81,7 +79,7 @@ FocusScope {
         id: calcPage
         CalculatorProgram {
             theme: panel.theme; typeface: panel.typeface; controller: panel.controller
-            onKeyboardRequested: panel.showKeyboard()
+            onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.showKeyboard(field,purpose,enterLabel,terminalTarget) }
             onKeyboardHideRequested: panel.hideKeyboard()
         }
     }
@@ -89,7 +87,7 @@ FocusScope {
         id: calendarPage
         CalendarProgram {
             theme: panel.theme; typeface: panel.typeface; controller: panel.controller ? panel.controller.calendar : null
-            onKeyboardRequested: panel.showKeyboard()
+            onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.showKeyboard(field,purpose,enterLabel,terminalTarget) }
             onKeyboardHideRequested: panel.hideKeyboard()
         }
     }
@@ -99,7 +97,7 @@ FocusScope {
         FilesProgram {
             theme: panel.theme; typeface: panel.typeface; controller: panel.controller ? panel.controller.files : null
             onBackRequested: panel.back()
-            onKeyboardRequested: panel.showKeyboard()
+            onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.showKeyboard(field,purpose,enterLabel,terminalTarget) }
             onKeyboardHideRequested: panel.hideKeyboard()
         }
     }
@@ -107,14 +105,14 @@ FocusScope {
         id: terminalPage
         TerminalProgram {
             theme: panel.theme; typeface: panel.typeface; controller: panel.controller ? panel.controller.terminal : null
-            keyboardHeightLimit: Math.max(220,625-page.y)
+            keyboardController: panel.keyboardController
             onBackRequested: panel.back()
-            onKeyboardRequested: panel.showKeyboard()
+            onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.showKeyboard(field,purpose,enterLabel,terminalTarget) }
             onKeyboardHideRequested: panel.hideKeyboard()
         }
     }
     SettingText {
-        x: 24; y: 950; width: 720; height: 52
+        x: 24; y: Math.min(950,panel.height-52); width: 720; height: 52
         theme: panel.theme; typeface: panel.typeface; role: "criticalFill"; metric: theme.typeScale.callout
         text: controller ? controller.error : ""; visible: text.length > 0
         elide: Text.ElideRight; maximumLineCount: 2

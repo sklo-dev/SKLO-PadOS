@@ -28,6 +28,7 @@ class BuiltinSettingsTests(unittest.TestCase):
                 view.status.return_value = quick_view.Status.Ready
                 settings = MagicMock()
                 poller_class = MagicMock()
+                attach_keyboard = MagicMock()
 
                 def create_app(argv):
                     self.assertNotIn("QT_WAYLAND_SHELL_INTEGRATION", os.environ)
@@ -41,6 +42,8 @@ class BuiltinSettingsTests(unittest.TestCase):
                     ),
                     "PySide6.QtQuick": SimpleNamespace(QQuickView=quick_view),
                     "polling": SimpleNamespace(SourcePoller=poller_class),
+                    # KeyboardBridge itself is covered by real Qt smoke tests.
+                    "keyboard_bridge": SimpleNamespace(attach_keyboard=attach_keyboard),
                     "desktop_runtime": SimpleNamespace(DesktopRuntime=MagicMock()),
                     "settings_model": SimpleNamespace(SettingsModel=MagicMock(return_value=settings)),
                 }
@@ -48,6 +51,8 @@ class BuiltinSettingsTests(unittest.TestCase):
                 with patch.dict(sys.modules, modules), patch.dict(os.environ, env):
                     with self.assertRaises(KeyboardInterrupt):
                         run_qt(config, "settings", screenshot, fake_root=SHELL)
+                attach_keyboard.assert_called_once_with(view)
+                self.assertIs(view.setInitialProperties.call_args.args[0]["keyboardBridge"],attach_keyboard.return_value)
                 app.exec.assert_called_once_with()
                 settings.stop.assert_called_once_with()
                 readers = poller_class.call_args.args[0]

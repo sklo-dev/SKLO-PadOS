@@ -32,6 +32,8 @@ with tempfile.TemporaryDirectory() as tmp:
     live={"clock":"12:34","date":"Четвер","tone":"night","battery":{"state":"battery","percent":84,"severity":"normal"},"wifi":{"state":"up","arcs":3},"bluetooth":"on","volume":10}
     view.resize(768,1024)
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+    from keyboard_bridge import attach_keyboard
+    keyboard_bridge=attach_keyboard(view)
     view.setInitialProperties(dict(settings=load_config(HERE/"config/shell.example.json"),live=live,
         screenName="apps",programModel=model,programTiles=list(TILES),settingsModel=settings,asyncAssets=False))
     warnings=[]

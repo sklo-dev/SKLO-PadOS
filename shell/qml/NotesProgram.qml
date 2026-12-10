@@ -7,7 +7,7 @@ Item {
     required property var theme
     required property string typeface
     required property var controller
-    signal keyboardRequested()
+    signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
     property string confirmation: ""
     property string targetNote: ""
@@ -30,13 +30,13 @@ Item {
         x: 0; y: 0; width: 270; height: 48; radius: 12
         color: theme.colorFor("card"); border.color: theme.colorFor("line")
         TextInput {
-            id: search
+            id: search; property string keyboardPurpose: "search"; property string keyboardEnter: "Шукати"
             objectName: "notesSearch"
             anchors.fill: parent; padding: 12
             color: notes.theme.colorFor("primary"); font.family: notes.typeface; font.pixelSize: 17
             clip: true; maximumLength: 256; selectByMouse: true; activeFocusOnTab: false
             onTextEdited: searchDelay.restart()
-            TextHold { id: searchHold; field: search; host: notes; theme: notes.theme; typeface: notes.typeface; onKeyboardRequested: notes.keyboardRequested() }
+            TextHold { id: searchHold; field: search; host: notes; theme: notes.theme; typeface: notes.typeface; onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { notes.keyboardRequested(field,purpose,enterLabel,terminalTarget) } }
             SettingText {
                 anchors.fill: parent; anchors.margins: 12; theme: notes.theme; typeface: notes.typeface
                 role: "muted"; text: "Пошук нотаток"; visible: !search.text && !search.activeFocus
@@ -100,7 +100,7 @@ Item {
             contentWidth: width; contentHeight: Math.max(height, editor.implicitHeight + 16)
             boundsBehavior: Flickable.StopAtBounds
             TextEdit {
-                id: editor
+                id: editor; property string keyboardPurpose: "multiline"; property string keyboardEnter: "↵"
                 objectName: "notesEditor"
                 width: editorScroll.width; height: Math.max(editorScroll.height, implicitHeight)
                 color: notes.theme.colorFor("primary"); font.family: notes.typeface; font.pixelSize: 20
@@ -112,7 +112,7 @@ Item {
                     else if (cursorRectangle.y + cursorRectangle.height > editorScroll.contentY + editorScroll.height)
                         editorScroll.contentY = cursorRectangle.y + cursorRectangle.height - editorScroll.height
                 }
-                TextHold { id: editorHold; field: editor; host: notes; theme: notes.theme; typeface: notes.typeface; onKeyboardRequested: notes.keyboardRequested() }
+                TextHold { id: editorHold; field: editor; host: notes; theme: notes.theme; typeface: notes.typeface; onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { notes.keyboardRequested(field,purpose,enterLabel,terminalTarget) } }
             }
             SettingText {
                 width: parent.width; height: 44; theme: notes.theme; typeface: notes.typeface

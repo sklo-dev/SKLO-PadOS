@@ -60,6 +60,8 @@ with tempfile.TemporaryDirectory() as temp:
             "wifi":{"state":"up","arcs":3}, "bluetooth":"on", "volume":10}
     view.resize(768, 1024)
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+    from keyboard_bridge import attach_keyboard
+    keyboard_bridge=attach_keyboard(view)
     view.setInitialProperties(dict(settings=config, live=live, screenName="apps",
         asyncAssets=False, programModel=model, programTiles=list(TILES),
         dockModel=decorated_dock(pins.effective(), [], builtin_tiles=TILES, include_open=True),
@@ -147,6 +149,7 @@ with tempfile.TemporaryDirectory() as temp:
             tap(item)
 
         def close_program(target="apps"):
+            if named("shellKeyboard") and find("shellKeyboard").property("opened"):root.back()
             root.back()
             until(lambda: root.property("screenName") == target)
 
@@ -165,12 +168,15 @@ with tempfile.TemporaryDirectory() as temp:
         assert UserDock(config, path, builtin_tiles=TILES).pins == pins.pins
         search = find("appsSearch")
         tap_touch(center(search))
-        assert search.property("activeFocus") and keyboard_requests[-1] == "show"
+        assert search.property("activeFocus") and find("shellKeyboard").property("opened") and "show" not in keyboard_requests
         search.setProperty("text", "Нотатки")
         keyboard_requests.clear()
+        # The keyboard owns the bottom area; dismiss via its dedicated key.
+        tap_touch(center(next(i for i in named("shellKey") if i.property("actionKey")=="hide")))
+        until(lambda:not named("shellKeyboard"))
         tap_touch(center(tile("dockAppTile", "sklo-notes")))
         until(lambda: named("notesProgram") and not model.noteBusy)
-        assert keyboard_requests == ["hide"]
+        assert "show" not in keyboard_requests
         close_program()
         assert find("appsSearch").property("text") == ""
 
@@ -206,7 +212,7 @@ with tempfile.TemporaryDirectory() as temp:
         keyboard_requests.clear()
         tap_touch(word)
         assert search.property("cursorPosition") == 2 and search.property("activeFocus")
-        assert keyboard_requests == ["show"], keyboard_requests
+        assert find("shellKeyboard").property("opened") and "show" not in keyboard_requests
         tap_touch(word)
         assert search.property("selectedText") == "First"
         hold(search, "textContextMenu", 15, touchscreen=True)
@@ -218,8 +224,10 @@ with tempfile.TemporaryDirectory() as temp:
         tap_touch(center(find("statusGestureTarget")))
         assert not named("textContextMenu") and not root.property("shadeOpen")
         keyboard_requests.clear()
+        assert tile("dockAppTile", external).isVisible()
         hold(tile("dockAppTile", external), "dockContextMenu")
-        assert keyboard_requests == ["hide"] and not search.property("activeFocus")
+        assert "show" not in keyboard_requests and not search.property("activeFocus")
+        assert not named("shellKeyboard") or not find("shellKeyboard").property("opened")
         root.back()
 
         running.append(external)

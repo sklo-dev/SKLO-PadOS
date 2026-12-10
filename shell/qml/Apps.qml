@@ -11,6 +11,7 @@ Item {
     required property var theme
     required property Item menuHost
     required property real renderScale
+    property real availableHeight:1024
     property bool opened: false
     property bool animate: false
     readonly property alias searchOpacity: searchField.opacity
@@ -18,7 +19,7 @@ Item {
     signal settingsRequested()
     signal programRequested(string appId)
     signal menuRequested(string appId, real x, real y)
-    signal keyboardRequested()
+    signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
     readonly property bool textMenuOpen: searchHold.opened
     function dismissTextMenu() { searchHold.dismiss() }
@@ -29,7 +30,7 @@ Item {
             clearSearchFocus()
         }
     }
-    onOpenedChanged: if (!opened) { clearSearchFocus(); searchInput.text = "" }
+    onOpenedChanged: if (!opened) { clearSearchFocus(); searchInput.text = ""; if(appScroll)appScroll.contentY=0 }
     // Legacy fixture/config entry is replaced, not executed. The built-in
     // tile exists even when no external commands are installed.
     readonly property var appTiles: settings.apps.filter(a =>
@@ -55,7 +56,7 @@ Item {
         SvgArt { x: 12; y: 9; width: 18; height: 18; artwork: "search-glyph"; renderScale: panel.renderScale; theme: panel.theme }
         SvgLabel { anchorX: 40; baselineY: 24; maxWidth: searchField.width - anchorX - 16; metric: panel.theme.typeScale.body; centered: false; color: panel.theme.colorFor("search"); typeface: panel.settings.font; text: panel.settings.search; visible: !searchInput.text && !searchInput.activeFocus }
         TextInput {
-            id: searchInput
+            id: searchInput; property string keyboardPurpose: "search"; property string keyboardEnter: "Шукати"
             objectName: "appsSearch"
             anchors.fill: parent; leftPadding: 40; rightPadding: 16
             font.family: panel.settings.font; font.pixelSize: panel.theme.typeScale.body.size
@@ -65,21 +66,24 @@ Item {
             TextHold {
                 id: searchHold
                 field: searchInput; host: panel.menuHost; theme: panel.theme; typeface: panel.settings.font
-                onKeyboardRequested: {
-                    Qt.inputMethod.show()
-                    panel.keyboardRequested()
-                }
+                onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.keyboardRequested(field,purpose,enterLabel,terminalTarget) }
             }
         }
     }
-    Repeater {
+    Flickable {
+        id: appScroll
+        x:0;y:120;width:panel.width;height:Math.max(112,Math.min(738,panel.availableHeight-120))
+        contentWidth:width;contentHeight:Math.max(height,Math.ceil(panel.filteredTiles.length/5)*130)
+        clip:true;boundsBehavior:Flickable.StopAtBounds
+        interactive:contentHeight>height
+        Repeater {
         model: panel.filteredTiles
         Item {
             id: entry
             required property int index
             required property var modelData
             x: panel.theme.screenMargin + (index%5)*panel.cellWidth
-            y: 120 + Math.floor(index/5)*130
+            y: Math.floor(index/5)*130
             width: panel.cellWidth; height: 112
             visible: panel.opened
             AppTile {
@@ -92,7 +96,8 @@ Item {
                 holdEnabled: true
                 onHeld: {
                     panel.finishSearch()
-                    panel.menuRequested(entry.modelData.app_id, entry.x + entry.width/2, entry.y)
+                    const point=entry.mapToItem(panel,entry.width/2,0)
+                    panel.menuRequested(entry.modelData.app_id,point.x,point.y)
                 }
                 onActivated: {
                     panel.finishSearch()
@@ -110,5 +115,6 @@ Item {
             }
         }
     }
-    SvgArt { x: 379; y: 858; width: 10; height: 10; visible: panel.opened; artwork: "page-indicator"; renderScale: panel.renderScale; theme: panel.theme }
+    }
+    SvgArt { x: 379; y: Math.min(858,panel.availableHeight-24); width: 10; height: 10; visible: panel.opened; artwork: "page-indicator"; renderScale: panel.renderScale; theme: panel.theme }
 }

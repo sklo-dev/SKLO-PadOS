@@ -7,7 +7,7 @@ Item {
     required property var theme
     required property string typeface
     property var controller: null
-    signal keyboardRequested()
+    signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
     property string editing: ""
     property string editingZone: ""
@@ -118,32 +118,32 @@ Item {
                 SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;text:"Назва"}
                 Rectangle {
                     width:parent.width;height:54;radius:12;color:page.theme.colorFor("card")
-                    TextInput {id:nameInput;objectName:"calendarTitle";anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:160;clip:true;selectByMouse:true}
-                    TextHold {field:nameInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:page.keyboardRequested()}
+                    TextInput {id:nameInput; property string keyboardPurpose: "text"; property string keyboardEnter: "Далі";property var keyboardNext:dateInput;objectName:"calendarTitle";anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:160;clip:true;selectByMouse:true}
+                    TextHold {field:nameInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:function(field,purpose,enterLabel,terminalTarget){page.keyboardRequested(field,purpose,enterLabel,terminalTarget)}}
                 }
                 SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;text:"Дата (РРРР-ММ-ДД) та час (ГГ:ХХ)"}
                 SettingText {objectName:"calendarEventZone";width:parent.width;theme:page.theme;typeface:page.typeface;visible:!!page.editingZone;text:"Пояс: "+page.editingZone}
                 Row {
                     width:parent.width;spacing:8
                     Rectangle {width:(parent.width-8)/2;height:54;radius:12;color:page.theme.colorFor("card")
-                        TextInput {id:dateInput;anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:10;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
-                        TextHold {field:dateInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:page.keyboardRequested()}
+                        TextInput {id:dateInput; property string keyboardPurpose: "date"; property string keyboardEnter: "Далі";property var keyboardNext:timeInput;anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:10;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
+                        TextHold {field:dateInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:function(field,purpose,enterLabel,terminalTarget){page.keyboardRequested(field,purpose,enterLabel,terminalTarget)}}
                     }
                     Rectangle {width:(parent.width-8)/2;height:54;radius:12;color:page.theme.colorFor("card")
-                        TextInput {id:timeInput;anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:5;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
-                        TextHold {field:timeInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:page.keyboardRequested()}
+                        TextInput {id:timeInput; property string keyboardPurpose: "time"; property string keyboardEnter: "Далі";property var keyboardNext:durationInput;anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:5;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
+                        TextHold {field:timeInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:function(field,purpose,enterLabel,terminalTarget){page.keyboardRequested(field,purpose,enterLabel,terminalTarget)}}
                     }
                 }
                 SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;text:"Тривалість (хв) і нагадування за (хв; −1 — немає)"}
                 Row {
                     width:parent.width;spacing:8
                     Rectangle {width:(parent.width-8)/2;height:54;radius:12;color:page.theme.colorFor("card")
-                        TextInput {id:durationInput;anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:4;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
-                        TextHold {field:durationInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:page.keyboardRequested()}
+                        TextInput {id:durationInput; property string keyboardPurpose: "integer"; property string keyboardEnter: "Далі";property var keyboardNext:reminderInput;anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:4;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
+                        TextHold {field:durationInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:function(field,purpose,enterLabel,terminalTarget){page.keyboardRequested(field,purpose,enterLabel,terminalTarget)}}
                     }
                     Rectangle {width:(parent.width-8)/2;height:54;radius:12;color:page.theme.colorFor("card")
-                        TextInput {id:reminderInput;anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:5;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
-                        TextHold {field:reminderInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:page.keyboardRequested()}
+                        TextInput {id:reminderInput; property string keyboardPurpose: "signed"; property string keyboardEnter: "Готово";anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:5;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
+                        TextHold {field:reminderInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:function(field,purpose,enterLabel,terminalTarget){page.keyboardRequested(field,purpose,enterLabel,terminalTarget)}}
                     }
                 }
                 Flow {
@@ -161,8 +161,8 @@ Item {
                 width:parent.width;spacing:12;visible:page.importOpen
                 SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;text:"Збережіть .ics у домашній теці. Введіть шлях до файла, наприклад Downloads/calendar.ics. Імпорт додає копії; синхронізації немає. Складні повторення й події без часу відхиляються."}
                 Rectangle {width:parent.width;height:56;radius:12;color:page.theme.colorFor("card")
-                    TextInput {id:importPath;anchors.fill:parent;padding:12;font.pixelSize:18;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:2048;clip:true}
-                    TextHold {field:importPath;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:page.keyboardRequested()}
+                    TextInput {id:importPath; property string keyboardPurpose: "path"; property string keyboardEnter: "Готово";anchors.fill:parent;padding:12;font.pixelSize:18;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:2048;clip:true}
+                    TextHold {field:importPath;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:function(field,purpose,enterLabel,terminalTarget){page.keyboardRequested(field,purpose,enterLabel,terminalTarget)}}
                 }
                 SettingButton {width:parent.width;height:56;theme:page.theme;typeface:page.typeface;label:"Імпортувати";filled:true;enabled:!!page.controller&&!page.controller.busy&&!!importPath.text;onClicked:{page.keyboardHideRequested();page.controller.importFile(importPath.text)}}
                 SettingButton {width:parent.width;height:52;theme:page.theme;typeface:page.typeface;label:"Назад";onClicked:page.back()}

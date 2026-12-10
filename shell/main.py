@@ -264,6 +264,11 @@ def external_settings(config):
 
 
 def connect_shell_keyboard(root, observer, launcher, executor):
+    """Legacy OSK route, intentionally NOT wired for local 029a fields.
+
+    Retained for compatibility and the 038a guard tests; external protocol
+    routing is a separate task, not enabled by this helper's presence.
+    """
     def keyboard_allowed():
         return not (observer.stopped or observer.osk_blocked or launcher.stopping.is_set())
 
@@ -306,6 +311,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         from polling import SourcePoller
         from settings_model import SettingsModel
         from desktop_runtime import DesktopRuntime
+        from keyboard_bridge import attach_keyboard
     except ImportError as error:
         print(f"Помилка: потрібні PySide6 та Qt Quick: {error}", file=sys.stderr)
         return 1
@@ -382,7 +388,9 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                              tiles=TILES, programs=program_model, fixture=not can_launch)
         manager.syncDock(config)
         app.aboutToQuit.connect(manager.stop)
+    keyboard_bridge = attach_keyboard(view)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
+                               "keyboardBridge": keyboard_bridge,
                                "appManager": manager,
                                "programModel": program_model, "programTiles": list(TILES),
                                "iconSources": icon_sources(user_dock.config if user_dock is not None else config),
@@ -564,7 +572,6 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             observer.result.connect(lambda _ids: switcher.refresh())
             app.aboutToQuit.connect(switcher.stop)
             root.hideKeyboardRequested.connect(observer.hide_keyboard)
-            connect_shell_keyboard(root, observer, launcher, executor)
             observer.home_arrived.connect(root.homeArrived, Qt.ConnectionType.QueuedConnection)
             observer.workspace_visible.connect(lambda name: root.setProperty("homeWorkspace", name == "дім"))
             if layers is not None:

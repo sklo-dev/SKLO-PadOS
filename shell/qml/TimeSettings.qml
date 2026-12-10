@@ -8,7 +8,7 @@ Flickable {
     required property string typeface
     property var controller:null
     property bool blocked:false
-    signal keyboardRequested()
+    signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
     readonly property var clockState:controller&&controller.data.time?controller.data.time:({available:false,ntp:false,synchronized:false,timezone:"",timezone_mode:"manual",location_current:false,utc:0})
     readonly property var prefs:controller&&controller.data.timePrefs?controller.data.timePrefs:({format24:true,style:"large"})
@@ -18,8 +18,8 @@ Flickable {
     property bool manual:false
     contentWidth:width;contentHeight:body.height;clip:true;boundsBehavior:Flickable.StopAtBounds
     function updateZones() { zones=controller?controller.timeZones(zoneInput.text):[] }
-    function showKeyboard() {Qt.inputMethod.show();page.keyboardRequested()}
-    function hideKeyboard() {Qt.inputMethod.commit();Qt.inputMethod.hide();page.keyboardHideRequested();page.forceActiveFocus()}
+    function showKeyboard(field,purpose,enterLabel,terminalTarget) {page.keyboardRequested(field,purpose,enterLabel,terminalTarget)}
+    function hideKeyboard() {page.keyboardHideRequested();page.forceActiveFocus()}
     Column {
         id:body;width:parent.width;spacing:14
         SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;metric:theme.typeScale.headline;text:"Системний час"}
@@ -31,8 +31,8 @@ Flickable {
             SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;text:"РРРР-ММ-ДД ГГ:ХХ · місцевий час у вибраному поясі"}
             Rectangle {
                 width:parent.width;height:56;radius:12;color:page.theme.colorFor("card")
-                TextInput {id:manualInput;objectName:"manualTime";anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:16;clip:true;selectByMouse:true}
-                TextHold {field:manualInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:page.showKeyboard()}
+                TextInput {id:manualInput; property string keyboardPurpose: "datetime"; property string keyboardEnter: "Готово";objectName:"manualTime";anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:16;clip:true;selectByMouse:true}
+                TextHold {field:manualInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { page.showKeyboard(field,purpose,enterLabel,terminalTarget) }}
             }
             SettingButton {width:parent.width;height:56;theme:page.theme;typeface:page.typeface;label:"Підтвердити зміну часу";filled:true;enabled:!page.busy&&page.clockState.available&&!page.clockState.ntp&&manualInput.text.length===16;onClicked:{page.hideKeyboard();page.controller.prepareTime(manualInput.text.replace(" ","T"))}}
         }
@@ -44,8 +44,8 @@ Flickable {
             width:parent.width;spacing:8;visible:page.searching
             Rectangle {
                 width:parent.width;height:56;radius:12;color:page.theme.colorFor("card")
-                TextInput {id:zoneInput;objectName:"zoneQuery";anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:128;clip:true;selectByMouse:true;onTextChanged:zoneDelay.restart()}
-                TextHold {field:zoneInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:page.showKeyboard()}
+                TextInput {id:zoneInput; property string keyboardPurpose: "search"; property string keyboardEnter: "Шукати";objectName:"zoneQuery";anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:128;clip:true;selectByMouse:true;onTextChanged:zoneDelay.restart()}
+                TextHold {field:zoneInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { page.showKeyboard(field,purpose,enterLabel,terminalTarget) }}
                 Timer {id:zoneDelay;interval:250;onTriggered:page.updateZones()}
             }
             ListView {
