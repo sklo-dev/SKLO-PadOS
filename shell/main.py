@@ -336,6 +336,9 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     settings_model = SettingsModel(view, fixture=not can_launch,
                                    audio_enabled=None if can_launch else preview_pipewire)
+    if can_launch:
+        from calibration_model import CalibrationModel
+        settings_model.attach_calibration(CalibrationModel(view))
     app.aboutToQuit.connect(settings_model.stop)
     runtime = DesktopRuntime(view) if can_launch else None
     if runtime is not None:
