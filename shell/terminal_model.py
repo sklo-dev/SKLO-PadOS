@@ -83,6 +83,8 @@ class TerminalModel(QObject):
         self._confirm = ""
         self._paste = None
         self._active = False
+        self._hint_seen = False
+        self._close_index = -1
         self._timer = QTimer(self)
         self._timer.setInterval(50)
         self._timer.timeout.connect(self.poll)
@@ -110,6 +112,12 @@ class TerminalModel(QObject):
     def confirmation(self):
         return self._confirm
 
+    @Property(str, notify=changed)
+    def closeLabel(self):
+        if self._confirm == "tab" and 0 <= self._close_index < len(self._sessions):
+            return str(self._sessions[self._close_index][0])
+        return ""
+
     @Property(int, notify=positionChanged)
     def cursorX(self):
         return self._cursor[0]
@@ -130,6 +138,13 @@ class TerminalModel(QObject):
     def canAdd(self):
         return self._active and len(self._sessions)+len(self._retiring) < 4 and not self._confirm
 
+    @Slot(result=bool)
+    def takeHint(self):
+        if self._hint_seen:
+            return False
+        self._hint_seen = True
+        return True
+
     def activate(self):
         self._active = True
         self._message = ""
@@ -147,6 +162,7 @@ class TerminalModel(QObject):
         self._sessions.clear()
         self._index = -1
         self._tabs = []
+        self._close_index = -1
         self._confirm = ""
         self._paste = None
         self._snapshot = None
@@ -298,24 +314,38 @@ class TerminalModel(QObject):
 
     @Slot()
     def requestClose(self):
-        session = self.current()
-        if self._confirm or session is None:
+        self.requestCloseTab(self._index)
+
+    @Slot(int)
+    def requestCloseTab(self, index):
+        if self._confirm or not 0 <= index < len(self._sessions):
             return
+        session = self._sessions[index][1]
         if session.state()[1]:
+            self._close_index = index
             self._confirm = "tab"
             self.changed.emit()
         else:
-            self._remove()
+            self._remove(index)
 
-    def _remove(self):
-        _, session = self._sessions.pop(self._index)
+    def _remove(self, index):
+        if not 0 <= index < len(self._sessions):
+            return
+        _, session = self._sessions.pop(index)
         session.close()
         self._retiring.append(session)
-        self.select(min(self._index, len(self._sessions)-1))
+        if index == self._index:
+            self.select(min(index, len(self._sessions)-1))
+        else:
+            if index < self._index:
+                self._index -= 1
+            self.poll()
+            self.changed.emit()
 
     def prepareExit(self):
         if any(s.state()[1] for _, s in self._sessions):
             self._paste = None
+            self._close_index = -1
             self._confirm = "exit"
             self.changed.emit()
             return False
@@ -324,6 +354,7 @@ class TerminalModel(QObject):
     @Slot()
     def cancel(self):
         was_exit = self._confirm == "exit"
+        self._close_index = -1
         self._confirm = ""
         self._paste = None
         self.changed.emit()
@@ -333,12 +364,13 @@ class TerminalModel(QObject):
     @Slot()
     def accept(self):
         action, self._confirm = self._confirm, ""
+        index, self._close_index = self._close_index, -1
         if action == "exit":
             self._paste = None
             self.changed.emit()
             self.exitReady.emit(True)
-        elif action == "tab" and self.current():
-            self._remove()
+        elif action == "tab":
+            self._remove(index)
         elif action == "paste" and self.current() and self._paste is not None:
             text, self._paste = self._paste, None
             try:

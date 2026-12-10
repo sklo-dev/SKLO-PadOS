@@ -47,22 +47,22 @@ FocusScope {
     Rectangle { anchors.fill: parent; color: theme.colorFor("backdrop") }
     SettingButton {
         x: 24; y: panel.theme.statusHeight + 8
-        visible: !panel.filesOpen
+        visible: !panel.filesOpen && !panel.terminalOpen
         theme: panel.theme; typeface: panel.typeface; label: "‹ Назад"
         onClicked: panel.back()
     }
     SettingText {
         x: 24; y: panel.theme.statusHeight + 60; width: 720; height: 48
-        visible: !panel.filesOpen
+        visible: !panel.filesOpen && !panel.terminalOpen
         theme: panel.theme; typeface: panel.typeface; metric: theme.typeScale.largeTitle
         text: panel.titles[panel.appId] || ""
     }
     Loader {
         id: page
         objectName: "programPageLoader"
-        x: 24; y: panel.filesOpen ? panel.theme.statusHeight + 8 : 145
+        x: 24; y: (panel.filesOpen || panel.terminalOpen) ? panel.theme.statusHeight + 8 : 145
         width: 720
-        height: panel.terminalOpen ? Math.max(220, Math.min(800, panel.availableHeight - 160)) : 945 - y
+        height: panel.terminalOpen ? Math.max(220, Math.min(945-y, panel.availableHeight-y-15)) : 945 - y
         sourceComponent: panel.appId === "sklo-notes" ? notesPage :
                          panel.appId === "sklo-calculator" ? calcPage :
                          ["sklo-stopwatch", "sklo-timer", "sklo-alarm"].includes(panel.appId) ? clockPage :
@@ -107,6 +107,8 @@ FocusScope {
         id: terminalPage
         TerminalProgram {
             theme: panel.theme; typeface: panel.typeface; controller: panel.controller ? panel.controller.terminal : null
+            keyboardHeightLimit: Math.max(220,625-page.y)
+            onBackRequested: panel.back()
             onKeyboardRequested: panel.showKeyboard()
             onKeyboardHideRequested: panel.hideKeyboard()
         }
