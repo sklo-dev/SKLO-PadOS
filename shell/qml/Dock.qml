@@ -17,6 +17,13 @@ Item {
     signal quitRequested(string appId)
     signal forceRequested(string appId)
     signal pinRequested(string appId)
+    property var appManager:null
+    signal manageRequested(string appId)
+    function managementRows(item) {
+        const rows=item && item.menu ? item.menu : []
+        if (!item || !appManager || !appManager.contains(item.app_id)) return rows
+        return rows.concat([{action:"manageDelete",label:"Видалити…",enabled:true,conId:""}])
+    }
     signal tileMenuOpening()
     property string requesting: ""
     property string requestKind: ""
@@ -128,7 +135,7 @@ Item {
         objectName: "dockContextMenu"
         anchors.fill: parent
         visible: panel.menuAppId !== "" && panel.menuItem !== null
-        rows: panel.menuItem && panel.menuItem.menu ? panel.menuItem.menu : []
+        rows: panel.managementRows(panel.menuItem)
         title: panel.menuItem ? panel.menuItem.name : ""
         anchorX: panel.appMenuMode ? panel.appAnchorX : panel.menuIndex >= 0 ? panel.tileX(panel.menuIndex + 1) + panel.iconSize/2 : 384
         bottomLimit: panel.appMenuMode ? panel.appBottomLimit : panel.panelY - 10
@@ -144,6 +151,7 @@ Item {
             else if (action === "focus") panel.focusWindowRequested(appId, conId)
             else if (action === "close") panel.quitRequested(appId)
             else if (action === "force") panel.forceRequested(appId)
+            else if (action === "manageDelete") panel.manageRequested(appId)
         }
     }
 

@@ -78,6 +78,7 @@ class ProgramsModel(QObject):
         self.sound.finished.connect(self.sound_limit.stop)
         self._clock_alerts = {"sklo-timer": "", "sklo-alarm": ""}
         self._app = ""
+        self._storage_locked = False
         self._notes, self._query, self._selected, self._text = [], "", "", ""
         self._saved_text = self._notes_warning = ""
         self._notes_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="notes")
@@ -106,9 +107,29 @@ class ProgramsModel(QObject):
         self.changed.emit()
         return False
 
+    def begin_storage(self, app_id):
+        # GUI thread, before the worker touches data. No live app or pending writer.
+        if self.stopped or self._storage_locked or self._app:
+            return False
+        if app_id=="sklo-notes":
+            if self._note_job is not None or self._note_request is not None or self._dirty or self._save_requested:
+                return False
+        elif app_id=="sklo-calculator":
+            if self._converter.active or self._converter.busy:
+                return False
+        else:return False
+        self._storage_locked=app_id
+        return True
+
+    def end_storage(self):
+        # Cleared rate cache must not survive in memory; converter is idle while locked.
+        if self._storage_locked=="sklo-calculator":
+            self._converter.service.record=None
+        self._storage_locked=False
+
     @Slot(str, result=bool)
     def open(self, app_id):
-        if self.stopped or app_id not in BUILTIN_IDS:
+        if self.stopped or self._storage_locked or app_id not in BUILTIN_IDS:
             return False
         if app_id == self._app:
             return True
