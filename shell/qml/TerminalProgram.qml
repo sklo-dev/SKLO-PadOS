@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import QtQuick
+import "TerminalGrid.js" as GridMetrics
 
 Item {
     id: terminal
@@ -9,7 +10,16 @@ Item {
     required property var controller
     signal keyboardRequested()
     signal keyboardHideRequested()
+    signal backRequested()
+    property real keyboardHeightLimit: 580
+    property bool menuOpen: false
+    property bool showHint: false
+    property bool symbolsOpen: false
+    property point menuPoint: Qt.point(0,0)
+    readonly property bool keyboardActive: visible && enabled && keyboardWanted && (Qt.inputMethod.visible || (!!input && input.activeFocus))
+    readonly property int sessionCount: controller ? controller.tabs.length : 0
     property bool keyboardWanted: false
+    property bool qtKeyboardSeen: false
     property bool ctrl: false
     property bool alt: false
     property int fontSize: 18
@@ -19,32 +29,38 @@ Item {
     readonly property color paper: theme.colorFor("backdrop")
     readonly property int rowCount: controller ? controller.rows.count : 0
     readonly property bool confirming: !!controller && controller.confirmation !== ""
-    readonly property real cell: Math.max(1, metrics.advanceWidth("MMMMMMMMMM") / 10)
+    readonly property real cell: grid && grid.measuredCell > 0 ? grid.measuredCell : Math.max(1,Math.ceil(metrics ? metrics.advanceWidth("M") : fontSize))
     readonly property real line: Math.max(1, Math.ceil(metrics.height+2))
     function clearSelection() { firstRow = -1; lastRow = -1 }
     function clearModifiers() { ctrl = false; alt = false }
     function focusInput() {
         if (confirming || !controller || controller.selected < 0) return
         clearSelection()
+        showHint=false
+        if (!keyboardWanted) qtKeyboardSeen=Qt.inputMethod.visible
         keyboardWanted = true
         input.forceActiveFocus()
         keyboardRequested()
     }
     function hideInput() {
         clearModifiers()
+        symbolsOpen=false
         keyboardWanted = false
+        qtKeyboardSeen=false
         input.text = ""
         input.focus = false
         keyboardHideRequested()
     }
     function back() {
         if (confirming) { controller.cancel(); return true }
+        if (menuOpen) { menuOpen=false; return true }
+        if (symbolsOpen) { symbolsOpen=false; return true }
         if (firstRow >= 0) { clearSelection(); return true }
         if (keyboardWanted) { hideInput(); return true }
         return false
     }
     function key(name, physicalCtrl, physicalAlt) {
-        if (!controller || confirming) return
+        if (!controller || confirming || menuOpen) return
         clearSelection()
         controller.key(name, ctrl || physicalCtrl, alt || physicalAlt)
         clearModifiers()
@@ -55,26 +71,38 @@ Item {
         clearSelection()
     }
     function dimensionsChanged() {
-        if (controller && display.width > 0 && display.height > 0)
+        if (controller && display && resizeTimer && display.width > 0 && display.height > 0)
             resizeTimer.restart()
     }
     onControllerChanged: dimensionsChanged()
     onCellChanged: dimensionsChanged()
     onLineChanged: dimensionsChanged()
-    onConfirmingChanged: if (confirming && keyboardWanted) hideInput()
+    onConfirmingChanged: if (confirming) { menuOpen=false; if (keyboardWanted) hideInput() }
+    onKeyboardActiveChanged: { if (!keyboardActive) { symbolsOpen=false; clearModifiers() }; dimensionsChanged() }
+    onVisibleChanged: if (!visible) { menuOpen=false; if (keyboardWanted) hideInput() }
     onEnabledChanged: if (!enabled) {
+        menuOpen=false
+        symbolsOpen=false
         keyboardWanted = false
-        input.text = ""
-        input.focus = false
+        qtKeyboardSeen=false
+        if(input){input.text = "";input.focus = false}
         clearModifiers()
     }
+    Timer {id:hintTimer;interval:4500;onTriggered:terminal.showHint=false}
     Timer {
         id: resizeTimer
         interval: 100
-        onTriggered: if (terminal.controller) terminal.controller.resize(
+        onTriggered: if (terminal.controller && grid.measuredPixels===terminal.fontSize && grid.measuredCell>0) terminal.controller.resize(
             Math.floor((display.width-12)/terminal.cell), Math.floor((display.height-12)/terminal.line))
     }
-    FontMetrics { id: metrics; font.family: "monospace"; font.pixelSize: terminal.fontSize; font.kerning: false }
+    FontMetrics { id: metrics; font.family: "DejaVu Sans Mono"; font.pixelSize: terminal.fontSize; font.kerning: false }
+    Connections {
+        target:Qt.inputMethod
+        function onVisibleChanged() {
+            if(Qt.inputMethod.visible && terminal.keyboardWanted)terminal.qtKeyboardSeen=true
+            else if(terminal.qtKeyboardSeen && terminal.keyboardWanted)terminal.hideInput()
+        }
+    }
     Connections {
         target: terminal.controller ? terminal.controller.rows : null
         function onDataChanged(first, last) {
@@ -92,73 +120,76 @@ Item {
         // The shell uses fixed 1024-point design coordinates. External OSK
         // may overlay rather than resize the layer surface. Reserve space
         // while requested; actual smaller viewport is also honored.
-        height: terminal.keyboardWanted ? Math.min(terminal.height, 480) : terminal.height
+        height: terminal.keyboardActive ? Math.min(terminal.height,terminal.keyboardHeightLimit) : terminal.height
         enabled: !terminal.confirming
-        Row {
-            id: tabs
-            spacing: 6; height: 48; width: parent.width
-            Repeater {
-                model: terminal.controller ? terminal.controller.tabs : []
-                delegate: SettingButton {
-                    required property int index
-                    required property var modelData
-                    objectName: "terminalTab"
-                    theme: terminal.theme; typeface: terminal.typeface
-                    width: 100; label: modelData.label + (modelData.alive ? "" : " · ×")
-                    filled: terminal.controller && index === terminal.controller.selected
-                    onClicked: {
-                        terminal.clearSelection(); terminal.clearModifiers()
-                        terminal.controller.choose(index)
-                        if (terminal.keyboardWanted) input.forceActiveFocus()
-                    }
-                }
+        Item {
+            id:header; objectName:"terminalHeader"
+            width:parent.width;height:56
+            SettingButton {
+                objectName:"terminalBack"
+                anchors.left:parent.left;anchors.verticalCenter:parent.verticalCenter
+                theme:terminal.theme;typeface:terminal.typeface;label:"‹ Назад"
+                onClicked:terminal.backRequested()
+            }
+            SettingText {
+                anchors.centerIn:parent;width:parent.width-240;height:52
+                theme:terminal.theme;typeface:terminal.typeface;metric:theme.typeScale.title2
+                horizontalAlignment:Text.AlignHCenter;text:"Термінал"
             }
             SettingButton {
-                objectName: "terminalAdd"
-                theme: terminal.theme; typeface: terminal.typeface; label: "+"; width: 52
-                enabled: !!terminal.controller && terminal.controller.canAdd
-                onClicked: {
-                    terminal.clearSelection(); terminal.clearModifiers()
+                objectName:"terminalAdd"
+                anchors.right:parent.right;anchors.verticalCenter:parent.verticalCenter
+                theme:terminal.theme;typeface:terminal.typeface;label:"＋";width:56;height:52
+                enabled:!!terminal.controller&&terminal.controller.canAdd
+                onClicked:{
+                    terminal.clearSelection();terminal.clearModifiers()
                     terminal.controller.add()
-                    if (terminal.keyboardWanted) input.forceActiveFocus()
+                    if(terminal.keyboardWanted)input.forceActiveFocus()
                 }
-            }
-            SettingButton {
-                theme: terminal.theme; typeface: terminal.typeface; label: "Закрити"; width: 112
-                enabled: !!terminal.controller && terminal.controller.selected >= 0
-                onClicked: terminal.controller.requestClose()
             }
         }
         Row {
-            id: actions
-            y: 50; height: 44; spacing: 4
-            SettingButton {
-                theme: terminal.theme; typeface: terminal.typeface; label: "Копіювати"; width: 112
-                enabled: terminal.firstRow >= 0
-                onClicked: terminal.copy()
+            id:tabs;objectName:"terminalTabs"
+            y:header.height+4;width:parent.width;spacing:6
+            visible:terminal.sessionCount>1;height:visible?48:0
+            Repeater {
+                model:terminal.controller?terminal.controller.tabs:[]
+                delegate:Rectangle {
+                    required property int index
+                    required property var modelData
+                    width:Math.min(176,(tabs.width-6*Math.max(0,terminal.sessionCount-1))/Math.max(1,terminal.sessionCount))
+                    height:48;radius:12
+                    color:terminal.theme.colorFor(index===terminal.controller.selected?"accentSoft":"card")
+                    SettingButton {
+                        objectName:"terminalTab"
+                        width:parent.width-48;height:48
+                        theme:terminal.theme;typeface:terminal.typeface
+                        label:modelData.label+(modelData.alive?"":" · ×")
+                        onClicked:{
+                            terminal.clearSelection();terminal.clearModifiers()
+                            terminal.controller.choose(index)
+                            if(terminal.keyboardWanted)input.forceActiveFocus()
+                        }
+                    }
+                    SettingButton {
+                        objectName:"terminalTabClose"
+                        property int tabIndex:index
+                        x:parent.width-48;width:48;height:48
+                        theme:terminal.theme;typeface:terminal.typeface;label:"×"
+                        Accessible.name:"Закрити сеанс "+modelData.label
+                        onClicked:{
+                            terminal.clearSelection();terminal.clearModifiers()
+                            terminal.controller.requestCloseTab(index)
+                        }
+                    }
+                }
             }
-            SettingButton {
-                theme: terminal.theme; typeface: terminal.typeface; label: "Вставити"; width: 104
-                enabled: !!terminal.controller && terminal.controller.selected >= 0
-                onClicked: terminal.controller.requestPaste()
-            }
-            SettingButton { theme: terminal.theme; typeface: terminal.typeface; label: "↑ Історія"; width: 110
-                onClicked: if (terminal.controller) terminal.controller.page(-1) }
-            SettingButton { theme: terminal.theme; typeface: terminal.typeface; label: "↓"; width: 48
-                onClicked: if (terminal.controller) terminal.controller.page(1) }
-            SettingButton { theme: terminal.theme; typeface: terminal.typeface; label: "До кінця"; width: 108
-                onClicked: if (terminal.controller) terminal.controller.page(0) }
-            SettingButton { theme: terminal.theme; typeface: terminal.typeface; label: "A−"; width: 48
-                onClicked: terminal.fontSize = Math.max(12,terminal.fontSize-1) }
-            SettingButton { theme: terminal.theme; typeface: terminal.typeface; label: "A+"; width: 48
-                onClicked: terminal.fontSize = Math.min(30,terminal.fontSize+1) }
-            SettingButton { theme: terminal.theme; typeface: terminal.typeface; label: "⌨"; width: 48
-                visible: terminal.keyboardWanted; onClicked: terminal.hideInput() }
         }
         Rectangle {
             id: display
             objectName: "terminalDisplay"
-            x: 0; y: 100; width: parent.width; height: Math.max(80, parent.height-y-83)
+            x:0; y:tabs.visible?tabs.y+tabs.height+6:header.height+6; width:parent.width
+            height:Math.max(80,parent.height-y-(special.visible?special.height+8:0)-(symbols.visible?symbols.height+4:0)-(status.visible?status.height+4:0))
             color: terminal.paper; radius: 12; border.width: 1; border.color: terminal.theme.colorFor("line")
             clip: true
             onWidthChanged: terminal.dimensionsChanged()
@@ -173,6 +204,30 @@ Item {
                 property color ink: terminal.ink
                 property color paper: terminal.paper
                 property real step: terminal.cell
+                property real measuredCell: 0
+                property int measuredPixels: 0
+                readonly property string fontFamily: "DejaVu Sans Mono"
+                property real widestAdvance: 0
+                function fontString(bold,italic) {
+                    return GridMetrics.fontString(pixels,fontFamily,bold,italic)
+                }
+                function measureStep(ctx) {
+                    const measured=GridMetrics.measureCell(ctx,pixels,fontFamily)
+                    widestAdvance=measured.widest
+                    measuredCell=measured.step
+                    measuredPixels=pixels
+                    terminal.dimensionsChanged()
+                }
+                // Independent probe of the same context, used by regression tests.
+                function probeAdvance(text,bold,italic) {
+                    if(!available)return 0
+                    const ctx=getContext("2d")
+                    ctx.save()
+                    ctx.font=fontString(bold,italic)
+                    const width=ctx.measureText(text).width
+                    ctx.restore()
+                    return width
+                }
                 property real line: terminal.line
                 property int pixels: terminal.fontSize
                 property bool fullPaint: true
@@ -217,20 +272,18 @@ Item {
                     }
                     return [fg, bg]
                 }
-                function fitsGrid(ctx, text, fit) {
-                    if (!/[^\x20-\x7e]/.test(text)) {
-                        if (!("latin" in fit))
-                            fit.latin = Math.abs(ctx.measureText("MMMMMMMMMM").width/10-step) < 0.001
-                        return fit.latin
+                function fitsGrid(ctx,text,fit) {
+                    // A font fallback or proportional face must not move any
+                    // subsequent glyph away from the PTY grid.
+                    for(const glyph of text) {
+                        if(!(glyph in fit))fit[glyph]=ctx.measureText(glyph).width
+                        if(Math.abs(fit[glyph]-step)>=0.001)return false
                     }
-                    // Font fallback can select a different font for Cyrillic.
-                    // Measure each distinct glyph once per font in this paint.
-                    for (const glyphText of text) {
-                        if (!(glyphText in fit))
-                            fit[glyphText] = Math.abs(ctx.measureText(glyphText).width-step) < 0.001
-                        if (!fit[glyphText]) return false
-                    }
-                    return Math.abs(ctx.measureText(text).width-text.length*step) < 0.01
+                    return Math.abs(ctx.measureText(text).width-text.length*step)<0.01
+                }
+                function advance(ctx,glyph,fit) {
+                    if(!(glyph in fit))fit[glyph]=ctx.measureText(glyph).width
+                    return fit[glyph]
                 }
                 function queueRows(first, last) {
                     if (!fullPaint)
@@ -250,13 +303,15 @@ Item {
                 onPixelsChanged: repaintAll()
                 onWidthChanged: repaintAll()
                 onHeightChanged: repaintAll()
-                onAvailableChanged: if (available) repaintAll()
+                onAvailableChanged: if (available) { measuredPixels=0; repaintAll() }
                 onVisibleChanged: if (visible) repaintAll()
                 onPaint: {
                     if (!visible || !available) return
                     const ctx = getContext("2d")
+                    const needsMeasure=measuredPixels!==pixels || measuredCell<=0
+                    if(needsMeasure)measureStep(ctx)
                     const dirty = pendingRows
-                    const all = fullPaint
+                    const all = fullPaint || needsMeasure
                     pendingRows = ({})
                     fullPaint = false
                     if (all) ctx.clearRect(0, 0, width, height)
@@ -288,18 +343,20 @@ Item {
                             const x = run[0]*step, w = run[1]*step
                             ctx.fillStyle = inks[i]
                             if (run[2].trim().length) {
-                                const font = (run[6] ? "italic " : "") + (run[5] ? "bold " : "") + pixels + "px monospace"
+                                const font = fontString(run[5],run[6])
                                 if (currentFont !== font) {
                                     ctx.font = font
                                     currentFont = font
                                 }
                                 const baseline = top + line/2
+                                if (!(font in fits)) fits[font] = ({})
+                                const fit=fits[font]
                                 if (run[10].length) {
                                     for (const glyph of run[10]) {
                                         const gx = x + glyph[0]*step
                                         const text = glyph[1]
                                         const complex = glyph[2] > 1 || text.length > (text.codePointAt(0) > 0xffff ? 2 : 1)
-                                        if (complex) {
+                                        if (complex || advance(ctx,text,fit)>glyph[2]*step || run[6]) {
                                             ctx.save()
                                             ctx.beginPath()
                                             ctx.rect(gx, top, Math.min(glyph[2]*step, x+w-gx), line)
@@ -311,13 +368,18 @@ Item {
                                         }
                                     }
                                 } else {
-                                    if (!(font in fits)) fits[font] = ({})
-                                    if (fitsGrid(ctx, run[2], fits[font]))
+                                    if (!run[6] && fitsGrid(ctx, run[2], fit))
                                         ctx.fillText(run[2], x, baseline)
                                     else
-                                        for (let column = 0; column < run[2].length; ++column)
-                                            if (run[2][column] !== " ")
-                                                ctx.fillText(run[2][column], x + column*step, baseline)
+                                        for (let column = 0; column < run[2].length; ++column) {
+                                            const glyph=run[2][column]
+                                            if(glyph===" ")continue
+                                            const gx=x+column*step
+                                            if(advance(ctx,glyph,fit)>step || run[6]) {
+                                                ctx.save();ctx.beginPath();ctx.rect(gx,top,step,line);ctx.clip()
+                                                ctx.fillText(glyph,gx,baseline);ctx.restore()
+                                            } else ctx.fillText(glyph,gx,baseline)
+                                        }
                                 }
                             }
                             if (run[7]) ctx.fillRect(x, top+line-2, w, 1)
@@ -357,10 +419,13 @@ Item {
                 onLongPressed: {
                     held = true
                     const i=Math.floor((point.position.y-6)/terminal.line)
-                    if (i>=0 && i<terminal.rowCount) { terminal.firstRow=i; terminal.lastRow=i }
+                    if (terminal.firstRow<0 && i>=0 && i<terminal.rowCount) {terminal.firstRow=i;terminal.lastRow=i}
+                    terminal.menuPoint=display.mapToItem(layout,point.position.x,point.position.y)
+                    terminal.showHint=false
+                    terminal.menuOpen=true
                 }
                 onTapped: {
-                    if (held) return
+                    if (held || terminal.menuOpen) return
                     if (terminal.firstRow>=0) {
                         const i=Math.floor((point.position.y-6)/terminal.line)
                         if (i>=0 && i<terminal.rowCount) terminal.lastRow=i
@@ -387,6 +452,15 @@ Item {
                 onActiveChanged: if (active) startSize=terminal.fontSize
                 onActiveScaleChanged: if (active) terminal.fontSize=Math.max(12,Math.min(30,Math.round(startSize*activeScale)))
             }
+            SettingButton {
+                objectName:"terminalToEnd"
+                anchors.right:parent.right;anchors.bottom:parent.bottom;anchors.margins:12
+                width:52;height:52;radius:26;filled:true
+                theme:terminal.theme;typeface:terminal.typeface;label:"⌄"
+                Accessible.name:"До кінця"
+                visible:!!terminal.controller&&terminal.controller.historyView
+                onClicked:{terminal.clearSelection();terminal.controller.page(0)}
+            }
             // IME commits go directly to PTY; no local echo or command history.
             // Keep a visible input item with transparent ink for Wayland IME.
             TextInput {
@@ -402,6 +476,11 @@ Item {
                 }
                 Keys.priority: Keys.BeforeItem
                 Keys.onPressed: function(event) {
+                    if(terminal.menuOpen){
+                        if(event.key===Qt.Key_Escape || event.key===Qt.Key_Back)terminal.menuOpen=false
+                        event.accepted=true
+                        return
+                    }
                     const ctrl=!!(event.modifiers & Qt.ControlModifier), alt=!!(event.modifiers & Qt.AltModifier)
                     const shift=!!(event.modifiers & Qt.ShiftModifier)
                     if (ctrl && shift && event.key===Qt.Key_V) { terminal.controller.requestPaste(); event.accepted=true; return }
@@ -419,32 +498,80 @@ Item {
                 }
             }
         }
+        SettingText {
+            id:status;objectName:"terminalMessage"
+            y:display.y+display.height+4;width:parent.width;height:32
+            theme:terminal.theme;typeface:terminal.typeface;role:"muted"
+            elide:Text.ElideRight;wrapMode:Text.NoWrap
+            visible:terminal.rowCount>0&&text.length>0
+            text:terminal.controller?(terminal.controller.message||(terminal.showHint?"Утримуйте поле, щоб відкрити меню":"")):""
+        }
         Row {
-            id: special
-            y: display.y+display.height+4; spacing: 3; height: 48
+            id:symbols;objectName:"terminalSymbols"
+            y:display.y+display.height+4+(status.visible?status.height+4:0);spacing:4;width:parent.width
+            visible:terminal.keyboardActive&&terminal.symbolsOpen;height:visible?48:0
             Repeater {
-                model: ["Esc","Tab","Ctrl","Alt","↑","↓","←","→","|","~","/","-","↵","⌫"]
-                delegate: SettingButton {
+                model:["|","~","/","-","_","\\","&",";","$","=","*"]
+                SettingButton {
                     required property string modelData
-                    objectName: "terminalSpecialKey"
-                    theme: terminal.theme; typeface: terminal.typeface
-                    label: modelData; width: 48; height: 48
-                    filled: modelData==="Ctrl" ? terminal.ctrl : modelData==="Alt" ? terminal.alt : false
-                    onClicked: {
-                        if (modelData==="Ctrl") terminal.ctrl=!terminal.ctrl
-                        else if (modelData==="Alt") terminal.alt=!terminal.alt
-                        else terminal.key(modelData==="↵"?"Enter":modelData==="⌫"?"Backspace":modelData,false,false)
-                        if (terminal.keyboardWanted) input.forceActiveFocus()
+                    objectName:"terminalSymbol"
+                    theme:terminal.theme;typeface:terminal.typeface;label:modelData
+                    width:(symbols.width-40)/11;height:48
+                    onClicked:terminal.key(modelData,false,false)
+                }
+            }
+        }
+        Row {
+            id:special;objectName:"terminalKeyboardBar"
+            y:display.y+display.height+4+(status.visible?status.height+4:0)+(symbols.visible?symbols.height+4:0)
+            spacing:4;width:parent.width
+            visible:terminal.keyboardActive;height:visible?48:0
+            Repeater {
+                model:["Esc","Tab","Ctrl","Alt","←","↑","↓","→","…"]
+                delegate:SettingButton {
+                    required property string modelData
+                    objectName:"terminalSpecialKey"
+                    theme:terminal.theme;typeface:terminal.typeface;label:modelData
+                    width:(special.width-32)/9;height:48
+                    filled:modelData==="Ctrl"?terminal.ctrl:modelData==="Alt"?terminal.alt:modelData==="…"?terminal.symbolsOpen:false
+                    onClicked:{
+                        if(modelData==="Ctrl")terminal.ctrl=!terminal.ctrl
+                        else if(modelData==="Alt")terminal.alt=!terminal.alt
+                        else if(modelData==="…")terminal.symbolsOpen=!terminal.symbolsOpen
+                        else terminal.key(modelData,false,false)
+                        if(terminal.keyboardWanted)input.forceActiveFocus()
                     }
                 }
             }
         }
-        SettingText {
-            x: 4; y: special.y+special.height+3; width: parent.width-8; height: 26
-            theme: terminal.theme; typeface: terminal.typeface; role: "muted"
-            metric: theme.typeScale.footnote; elide: Text.ElideRight
-            text: terminal.controller ? (terminal.controller.message || (terminal.controller.historyView ?
-                "Історія · новий вивід повертає до кінця" : "Довге натискання — вибір рядків")) : ""
+        Loader {
+            anchors.fill:parent;z:20
+            active:terminal.menuOpen&&!terminal.confirming
+            sourceComponent:DockContextMenu {
+                objectName:"terminalContextMenu"
+                title:"Термінал";theme:terminal.theme;typeface:terminal.typeface
+                takeFocus:false;anchorX:terminal.menuPoint.x
+                bottomLimit:Math.min(height-8,Math.max(440,terminal.menuPoint.y+220))
+                rows:[
+                    {action:"rows",label:"Вибрати рядки",enabled:terminal.firstRow>=0,conId:""},
+                    {action:"all",label:"Виділити все",enabled:terminal.rowCount>0,conId:""},
+                    {action:"copy",label:"Копіювати",enabled:terminal.firstRow>=0,conId:""},
+                    {action:"paste",label:"Вставити",enabled:!!terminal.controller&&terminal.controller.selected>=0,conId:""},
+                    {action:"smaller",label:"Аа: менше",enabled:terminal.fontSize>12,conId:""},
+                    {action:"larger",label:"Аа: більше",enabled:terminal.fontSize<30,conId:""},
+                    {action:"closeTab",label:"Закрити сеанс…",enabled:terminal.sessionCount===1,conId:""}
+                ]
+                onDismissed:terminal.menuOpen=false
+                onChosen:function(action,conId){
+                    terminal.menuOpen=false
+                    if(action==="all"){terminal.firstRow=0;terminal.lastRow=terminal.rowCount-1}
+                    else if(action==="copy")terminal.copy()
+                    else if(action==="paste"){terminal.clearSelection();terminal.controller.requestPaste()}
+                    else if(action==="smaller")terminal.fontSize=Math.max(12,terminal.fontSize-1)
+                    else if(action==="larger")terminal.fontSize=Math.min(30,terminal.fontSize+1)
+                    else if(action==="closeTab")terminal.controller.requestClose()
+                }
+            }
         }
     }
     Rectangle {
@@ -459,7 +586,7 @@ Item {
                 theme: terminal.theme; typeface: terminal.typeface; wrapMode: Text.Wrap
                 text: !terminal.controller ? "" : terminal.controller.confirmation==="exit" ?
                     "Закрити всі сеанси? Незавершені команди можуть бути перервані." :
-                    terminal.controller.confirmation==="tab" ? "Завершити цей активний сеанс?" :
+                    terminal.controller.confirmation==="tab" ? "Завершити сеанс "+terminal.controller.closeLabel+"? Незавершені команди можуть бути перервані." :
                     "Вставити вміст буфера? Він може виконати команди, зокрема кілька рядків."
             }
             Row {
@@ -471,5 +598,8 @@ Item {
             }
         }
     }
-    Component.onCompleted: dimensionsChanged()
+    Component.onCompleted: {
+        if(controller&&controller.takeHint()){showHint=true;hintTimer.start()}
+        dimensionsChanged()
+    }
 }

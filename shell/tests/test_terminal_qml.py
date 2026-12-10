@@ -114,8 +114,28 @@ with tempfile.TemporaryDirectory() as home:
         def find(name):
             return next((i for i in items(root) if i.objectName()==name and i.isVisible()),None)
         def tap(item):
+            assert item is not None
             point=item.mapToScene(item.boundingRect().center()).toPoint()
             QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
+            QTest.qWait(20)
+        def visible_items(name):
+            return [i for i in items(root) if i.objectName()==name and i.isVisible()]
+        def hold(row_index=0):
+            from PySide6.QtCore import QPointF
+            display=find('terminalDisplay')
+            page=find('terminalProgram')
+            point=display.mapToScene(QPointF(40,6+(row_index+.5)*page.property('line'))).toPoint()
+            QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
+            until(lambda:find('terminalContextMenu') is not None)
+            QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
+            QTest.qWait(30)
+        def menu_action(key):
+            row=next(i for i in visible_items('dockMenuRow') if i.property('actionKey')==key)
+            assert row.property('actionEnabled'),key
+            tap(row)
+            until(lambda:find('terminalContextMenu') is None)
+        def special_key(label):
+            return next(i for i in visible_items('terminalSpecialKey') if i.property('label')==label)
         def property_value(item, name):
             value = item.property(name)
             return value.toVariant() if hasattr(value, 'toVariant') else value
@@ -159,9 +179,94 @@ with tempfile.TemporaryDirectory() as home:
         assert sum(i.objectName() == 'terminalGrid' for i in items(root)) == 1
         session=terminal.current()
         assert not find('terminalInput').hasActiveFocus()
+        assert find('terminalHeader') and find('terminalBack') and find('terminalAdd')
+        assert find('terminalTabs') is None and not visible_items('terminalTabClose')
+        assert find('terminalKeyboardBar') is None and find('terminalToEnd') is None
+        page=find('terminalProgram')
+        assert page.property('showHint')
+        tap(find('terminalAdd'))
+        until(lambda:len(terminal.tabs)==2 and len(visible_items('terminalTabClose'))==2)
+        second=terminal.current()
+        close_first=next(i for i in visible_items('terminalTabClose') if i.property('tabIndex')==0)
+        tap(close_first)
+        assert terminal.confirmation=='tab' and terminal.current() is second and session.alive
+        assert terminal.closeLabel==terminal.tabs[0]['label']
+        terminal.cancel()
+        assert terminal.current() is second and session.alive
+        # Closing the inactive second session must not close or switch the first.
+        terminal.choose(0)
+        close_second=next(i for i in visible_items('terminalTabClose') if i.property('tabIndex')==1)
+        tap(close_second)
+        assert terminal.confirmation=='tab' and terminal.current() is session
+        assert terminal.closeLabel==terminal.tabs[1]['label']
+        terminal.accept()
+        until(lambda:len(terminal.tabs)==1 and find('terminalTabs') is None)
+        assert not second.alive and session.alive and terminal.current() is session
+        hold()
+        assert not page.property('showHint')
+        assert {i.property('actionKey') for i in visible_items('dockMenuRow')} >= {'rows','all','copy','paste','smaller','larger'}
+        menu_action('rows')
+        assert page.property('firstRow')==0
+        # Next tap chooses end of selection; holding again preserves it.
+        from PySide6.QtCore import QPointF
+        p=find('terminalDisplay').mapToScene(QPointF(40,6+1.5*page.property('line'))).toPoint()
+        QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,p)
+        assert page.property('lastRow')==1
+        hold()
+        menu_action('copy')
+        assert app.clipboard().text()=='test\n'
+        hold()
+        menu_action('all')
+        assert page.property('firstRow')==0 and page.property('lastRow')==1
+        hold()
+        before=page.property('fontSize')
+        menu_action('larger')
+        assert page.property('fontSize')==before+1
+        hold()
+        menu_action('smaller')
+        assert page.property('fontSize')==before
+        app.clipboard().setText('echo from menu')
+        hold()
+        menu_action('paste')
+        assert terminal.confirmation=='paste'
+        terminal.cancel()
+        session.snap=(99,session.snap[1],4,0,False,True)
+        terminal.poll()
+        until(lambda:find('terminalToEnd') is not None)
+        tap(find('terminalToEnd'))
+        assert session.pages[-1]==0
+        session.snap=(100,session.snap[1],4,0,False,False)
+        terminal.poll()
+        until(lambda:find('terminalToEnd') is None)
         tap(find('terminalDisplay'))
         until(lambda:find('terminalInput').hasActiveFocus())
         assert keyboard == [True]
+        until(lambda:find('terminalKeyboardBar') is not None)
+        assert [i.property('label') for i in visible_items('terminalSpecialKey')]==['Esc','Tab','Ctrl','Alt','←','↑','↓','→','…']
+        assert find('terminalSymbols') is None
+        before=len(session.sent)
+        hold()
+        QTest.keyClick(view,Qt.Key.Key_Escape)
+        until(lambda:find('terminalContextMenu') is None)
+        assert len(session.sent)==before
+        page.clearSelection()
+        tap(find('terminalBack'))
+        until(lambda:find('terminalKeyboardBar') is None)
+        assert session.alive and not terminal.confirmation
+        tap(find('terminalDisplay'))
+        until(lambda:find('terminalKeyboardBar') is not None)
+        assert keyboard==[True,True]
+        tap(special_key('…'))
+        until(lambda:find('terminalSymbols') is not None)
+        pipe=next(i for i in visible_items('terminalSymbol') if i.property('label')=='|')
+        tap(pipe)
+        assert session.sent[-1]==b'|'
+        tap(special_key('…'))
+        until(lambda:find('terminalSymbols') is None)
+        tap(special_key('↑'))
+        assert session.sent[-1]==b'\x1b[A'
+        tap(special_key('↓'))
+        assert session.sent[-1]==b'\x1b[B'
         QTest.keyClick(view,Qt.Key.Key_C,Qt.KeyboardModifier.ControlModifier)
         assert session.sent[-1]==b'\x03',session.sent
         QTest.keyClick(view,Qt.Key.Key_Escape)
@@ -191,19 +296,35 @@ with tempfile.TemporaryDirectory() as home:
         app.clipboard().setText('x' * (65536-11))
         terminal.requestPaste()
         assert not terminal.confirmation and terminal.message == 'Буфер завеликий'
+        assert find('terminalKeyboardBar') is None
+        assert not page.property('keyboardActive')
 
         page = find('terminalProgram')
         canvas = find('terminalGrid')
         cursor = find('terminalCursor')
-        fractional = False
-        for size in range(12, 31):
-            page.setProperty('fontSize', size)
-            cell = page.property('cell')
-            fractional |= cell != round(cell)
-            assert abs(cursor.x() - 6 - 4*cell) < 0.001
-            assert abs(cursor.width() - cell) < 0.001
-        assert fractional
-        page.setProperty('fontSize', 18)
+        # The old FontMetrics step could be smaller than the Canvas glyph.
+        # Probe the context itself, including bold/italic and the actual prompt.
+        for width,height in ((768,1024),(1536,2048)):
+            view.resize(width,height)
+            QTest.qWait(40)
+            for size in (12,18,24,30):
+                page.setProperty('fontSize',size)
+                until(lambda:canvas.property('measuredPixels')==size)
+                cell=page.property('cell')
+                assert cell==round(cell) and cell>=canvas.property('widestAdvance')>0
+                for bold,italic in ((False,False),(True,False),(False,True),(True,True)):
+                    for char in 'andriy@SKLO-Pad:~$MW':
+                        advance=canvas.probeAdvance(char,bold,italic)
+                        assert 0<advance<=cell,(width,size,char,advance,cell)
+                assert abs(cursor.x()-6-4*cell)<.001
+                assert abs(cursor.width()-cell)<.001
+                assert abs(canvas.property('step')-cell)<.001
+                QTest.qWait(120)
+                assert session.size[0]==max(10,min(160,int(canvas.width()/cell)))
+        view.resize(768,1024)
+        page.setProperty('fontSize',18)
+        until(lambda:canvas.property('measuredPixels')==18)
+        QTest.qWait(150)
         grid_origin = canvas.mapToScene(canvas.boundingRect().topLeft())
         line = page.property('line')
         def sample(row):
@@ -303,6 +424,8 @@ with tempfile.TemporaryDirectory() as home:
 
         root.showProgram('sklo-terminal')
         until(lambda:find('terminalProgram') is not None)
+        assert not find('terminalProgram').property('showHint')
+        assert find('terminalKeyboardBar') is None
         terminal.current().close()
         observer.shortcut_requested(SHELL_BACK)
         assert root.property('screenName')=='home'
@@ -322,6 +445,6 @@ class TerminalQml(unittest.TestCase):
         result=subprocess.run([sys.executable,'-B','-X','faulthandler','-c',SCRIPT],cwd=SHELL,
                               env={**os.environ,'QT_QPA_PLATFORM':'offscreen','QT_QUICK_BACKEND':'software',
                                    'QT_SCALE_FACTOR':'1','QML_DISABLE_DISK_CACHE':'1'},
-                              capture_output=True,text=True,timeout=35)
+                              capture_output=True,text=True,timeout=60)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertNotIn('.qml:',result.stderr)
