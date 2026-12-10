@@ -139,7 +139,7 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         QTest.qWait(40)
     def keyboard_open():
         return next(v for v in items(root) if v.objectName()=="shellKeyboard").property("opened")
-    def key(label):
+    def press_key(label):
         target=next(v for v in named("shellKey") if v.property("label")==label)
         pos=target.mapToScene(target.boundingRect().center()).toPoint()
         QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,pos)
@@ -355,12 +355,12 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         assert secret.mapToScene(QPointF(0,secret.height())).y()<one("shellKeyboard").mapToScene(QPointF()).y()
         tap("settingsSecretEye")
         assert secret.property("passwordRevealed") and keyboard_open()
-        if one("shellKeyboard").property("language")=="uk":key("УКР")
-        for char in "synthetic-secret":key(char)
+        if one("shellKeyboard").property("language")=="uk":press_key("УКР")
+        for char in "synthetic-secret":press_key(char)
         assert secret.property("text")=="synthetic-secret"
         tap("settingsSecretEye")
         assert not secret.property("passwordRevealed") and keyboard_open()
-        key("Готово")
+        press_key("Готово")
         ready()
         assert ("wifi","/fixture/ap1","synthetic-secret") in calls
         assert not controller.dialog and not keyboard_open() and secret.property("text")==""

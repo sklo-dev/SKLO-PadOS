@@ -214,7 +214,8 @@ Item {
                     objectName:"shellDomain"
                     x:index*(width+5);y:0;width:(domainArea.width-15)/4;height:56;radius:8;color:panel.theme.colorFor("accentSoft")
                     Text{anchors.centerIn:parent;text:parent.modelData;color:panel.theme.colorFor("primary");font.pixelSize:20}
-                    TapHandler{onTapped:{panel.domainOpen=false;panel.send("text",parent.modelData)}}
+                    // MouseArea accepts the press, so the key under the popup never sees it.
+                    MouseArea{anchors.fill:parent;onClicked:{panel.domainOpen=false;panel.send("text",parent.modelData)}}
                 }
             }
         }

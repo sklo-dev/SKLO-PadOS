@@ -15,7 +15,7 @@ from PySide6.QtCore import QPointF,QUrl,Qt
 from PySide6.QtGui import QGuiApplication,QImage,QInputMethodEvent
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
-from shiboken6 import delete,isValid,getCppPointer
+from shiboken6 import delete,isValid
 from builtin_programs import TILES,Notes
 from programs_model import ProgramsModel
 from files_model import PreviewProvider
@@ -50,7 +50,8 @@ with tempfile.TemporaryDirectory() as tmp:
         view.show(); until(view.isExposed); root=view.rootObject()
         def items(parent):
             yield parent
-            for child in parent.childItems(): yield from items(child)
+            for child in parent.childItems():
+                if isValid(child): yield from items(child)
         def named(name): return [x for x in items(root) if x.objectName()==name and x.isVisible()]
         def tap(item):
             point=item.mapToScene(item.boundingRect().center()).toPoint()
@@ -156,23 +157,15 @@ with tempfile.TemporaryDirectory() as tmp:
         field.setProperty('text','Не створювати')
         field.forceActiveFocus()
         # Exercise the actual keyboard target, then immediate long Back.
-        destroyed=[]
-        root.destroyed.connect(lambda:destroyed.append(True))
-        root_address=getCppPointer(root)[0]
         tap(field)
         keyboard=next(x for x in items(root) if x.objectName()=="shellKeyboard")
         until(lambda:keyboard.property("opened"))
         root.longBack()
-        # The page must be unloaded, NOT the view root. Reacquire from the
-        # owning view to distinguish wrapper invalidation from QObject deletion.
-        current=view.rootObject()
-        assert current is not None and isValid(current) and not destroyed
-        assert getCppPointer(current)[0]==root_address
-        root=current
+        # The page must be unloaded, NOT the view root.
+        assert isValid(root) and view.rootObject() is not None
         assert root.property('screenName')=='home' and not (home/'Не створювати').exists()
         QTest.qWait(150)
         assert not named('filesProgram') and not keyboard.property('opened')
-        assert not destroyed and view.rootObject() is not None
         # Repeat without a keyboard: programmatic focus must not open it.
         root.showProgram('sklo-files'); until(lambda:named('filesProgram') and not model.files.busy)
         named('filesProgram')[0].beginDialog('mkdir')
@@ -181,11 +174,7 @@ with tempfile.TemporaryDirectory() as tmp:
         field.forceActiveFocus()
         assert not keyboard.property('opened')
         root.longBack()
-        current=view.rootObject()
-        assert current is not None and isValid(current) and not destroyed
-        assert getCppPointer(current)[0]==root_address
-        root=current
-        assert root.property('screenName')=='home' and not (home/'Не створювати').exists()
+        assert isValid(root) and root.property('screenName')=='home' and not (home/'Не створювати').exists()
     finally:
         model.stop(); view.close(); view.setSource(QUrl()); app.processEvents(); delete(view)
     assert not warnings,warnings

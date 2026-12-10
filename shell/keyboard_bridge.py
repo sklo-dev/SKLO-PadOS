@@ -24,8 +24,12 @@ class KeyboardBridge(QObject):
             field.setFlag(QQuickItem.Flag.ItemAcceptsInputMethod,False)
     @Slot(QObject,str,str,result=bool)
     def send(self,field,action,text):
+        # No field.window() here: in PySide 6.8 it creates a second wrapper for the
+        # Python-owned QQuickView and dropping it invalidates the view root's
+        # wrapper (main.py keeps `root`). The bridge is a per-view context
+        # property, so only items of this view can reach it.
         if (not isinstance(field,QQuickItem) or not isValid(field) or field.property("keyboardPurpose") not in PURPOSES
-                or field.window()!=self.parent() or not field.isVisible() or not field.isEnabled()
+                or not field.isVisible() or not field.isEnabled()
                 or not field.hasActiveFocus() or field.property("readOnly")):return False
         if action=="text":
             if not text or len(text)>16 or not all(c.isprintable() for c in text):return False
@@ -37,7 +41,7 @@ class KeyboardBridge(QObject):
         # maxLength, textEdited/accepted and undo. No clipboard or global keys.
         event=QKeyEvent(QEvent.Type.KeyPress,int(code),Qt.KeyboardModifier.NoModifier,text)
         QCoreApplication.sendEvent(field,event)
-        if (isValid(field) and field.window()==self.parent() and field.isVisible()
+        if (isValid(field) and field.isVisible()
                 and field.isEnabled() and field.hasActiveFocus()):
             QCoreApplication.sendEvent(field,QKeyEvent(QEvent.Type.KeyRelease,int(code),Qt.KeyboardModifier.NoModifier,text))
         return event.isAccepted()
