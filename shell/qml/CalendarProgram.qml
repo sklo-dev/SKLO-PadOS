@@ -101,7 +101,7 @@ Item {
                         required property var modelData
                         width:body.width;height:70;radius:12;color:page.theme.colorFor("card")
                         SettingText {x:12;width:parent.width-24;height:35;theme:page.theme;typeface:page.typeface;text:modelData.title;elide:Text.ElideRight;wrapMode:Text.NoWrap}
-                        SettingText {x:12;y:35;width:parent.width-24;height:30;theme:page.theme;typeface:page.typeface;role:"muted";text:modelData.date+" · "+modelData.time+" · "+modelData.minutes+" хв"+(modelData.reminder>=0?" · 🔔":"")}
+                        SettingText {x:12;y:35;width:parent.width-24;height:30;theme:page.theme;typeface:page.typeface;role:"muted";text:modelData.date+" · "+modelData.time+" · "+modelData.minutes+" хв"+(modelData.reminder>=0?" · нагадування":"")}
                         TapHandler {enabled:!!page.controller&&!page.controller.busy;onTapped:page.edit(modelData)}
                     }
                 }

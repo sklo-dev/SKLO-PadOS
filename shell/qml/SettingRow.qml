@@ -107,11 +107,25 @@ Item {
         anchors.verticalCenter:parent.verticalCenter
         width:48;height:48;radius:24
         theme:row.theme;typeface:row.typeface
-        label:"ⓘ";metric:theme.typeScale.title1
+        label:""
         visible:row.spec.info===true
         enabled:!row.busy
         Accessible.name:"Інформація про "+row.spec.label
         onClicked:row.extraActivated(row.spec)
+    }
+    // Drawn «i» in a circle: the tablet fonts have no U+24D8 glyph (rendered as □).
+    Rectangle {
+        objectName:"settingInfoIcon-"+row.spec.id
+        anchors.centerIn:info
+        visible:info.visible
+        width:26;height:26;radius:13
+        color:"transparent";border.width:2
+        border.color:row.theme.colorFor(info.enabled?"accent":"muted")
+        Text {
+            anchors.centerIn:parent
+            text:"i";font.family:row.typeface;font.pixelSize:17;font.bold:true
+            color:parent.border.color
+        }
     }
     SettingButton {
         id: extra
