@@ -123,7 +123,7 @@ Item {
             SettingButton {
                 objectName:"terminalAdd"
                 anchors.right:parent.right;anchors.verticalCenter:parent.verticalCenter
-                theme:terminal.theme;typeface:terminal.typeface;label:"＋";width:56;height:52
+                theme:terminal.theme;typeface:terminal.typeface;label:"+";width:56;height:52
                 enabled:!!terminal.controller&&terminal.controller.canAdd
                 onClicked:{
                     terminal.clearSelection();terminal.clearModifiers()
