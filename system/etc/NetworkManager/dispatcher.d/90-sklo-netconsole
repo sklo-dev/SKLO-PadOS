@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -u
+root=${SKLO_NETCONSOLE_ROOT:-/}
+case "$root" in /*) ;; *) exit 0;; esac
+root=${root%/}
+if [ -z "$root" ]; then PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH; fi
+helper="$root/usr/local/sbin/sklo-netconsole"
+iface=${1:-}; action=${2:-}
+case "$action" in
+    up|dhcp4-change) [ -n "$iface" ] || exit 0; op=event-up; seconds=10;;
+    connectivity-change) iface=; op=event-up; seconds=10;;
+    down|pre-down) [ -n "$iface" ] || exit 0; op=event-down; seconds=7;;
+    *) exit 0;;
+esac
+# Up/DHCP/connectivity are post-activation dispatch events. pre-down is
+# synchronous by NM design; bound it, and never fail the network operation.
+if ! timeout -k 1s "${seconds}s" "$helper" "$op" "$iface" >/dev/null 2>&1; then
+    timeout -k 1s 1s logger -t sklo-netconsole -- "dispatcher $action: helper failed or timed out" 2>/dev/null || :
+fi
+exit 0

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copy to /etc/sklo/netconsole.conf (root:root, 0644); data, not shell code.
+# Opt in only on a trusted home network. IPv4 RFC1918 destination only.
+ENABLED=0
+TARGET_IP=
+TARGET_PORT=6666
+LOCAL_PORT=6665
+# Empty: IPv4 default route (lowest metric).
+IFACE=
+# Empty: resolve the destination or next-hop router with one bounded ping/ARP.
+TARGET_MAC=
+CONSOLE_LOGLEVEL=7
+# pause disables transmission around system sleep; keep is experimental.
+SLEEP_POLICY=pause
