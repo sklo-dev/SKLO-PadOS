@@ -103,7 +103,14 @@ FocusScope {
             onKeyboardHideRequested:panel.hideKeyboard()
         }
     }
-    Component { id: clockPage; ClockProgram { kind: panel.appId; theme: panel.theme; typeface: panel.typeface; controller: panel.controller } }
+    Component {
+        id: clockPage
+        ClockProgram {
+            kind:panel.appId;theme:panel.theme;typeface:panel.typeface;controller:panel.controller
+            onKeyboardRequested:function(f,p,e,t){panel.showKeyboard(f,p,e,t)}
+            onKeyboardHideRequested:panel.hideKeyboard()
+        }
+    }
     Component {
         id: filesPage
         FilesProgram {

@@ -2,6 +2,7 @@
 """Exercise Python controller transitions with fake Qt; not a QML or Qt test."""
 import importlib.util
 from contextlib import redirect_stderr
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from io import StringIO
 import json
@@ -600,3 +601,66 @@ class ModelTests(unittest.TestCase):
         m.close()
         m.open("sklo-alarm")
         self.assertIn("Не вдалося зберегти зміни будильника", m.error)
+
+    def test_snooze_persists_and_waits_for_exact_rtc_plan(self):
+        m=self.model
+        self.alarm_due_next_minute()
+        self.advance_alarm(1)
+        self.until(lambda: not m.alarmSaving)
+        self.assertTrue(m.ringing)
+        ident=m.ringingAlarm["id"]
+        class Wake:
+            available=True
+            error=""
+            status=None
+            def replace(self, entries):
+                self.status={"alarms":[dict(id=i,utc=t) for i,t in entries]}
+                return True
+        m._wake=Wake()
+        m._wake_worker=ThreadPoolExecutor(max_workers=1)
+        expected=int(self.wall)+540
+        m.silenceAlarm()
+        self.assertTrue(m.ringMuted and m.ringing)
+        m.snoozeAlarm()
+        self.assertTrue(m.snoozePending and m.ringing)
+        self.until(lambda:not m.snoozePending and not m.alarmSaving)
+        self.assertFalse(m.ringing)
+        self.assertEqual(m.store.load()[0]["snooze_until"],expected)
+        self.assertEqual(m.store.load()[0]["snooze_count"],1)
+        from time_client import occurrence_id
+        self.assertIn(dict(id=occurrence_id("a",ident,expected),utc=expected),m._wake.status["alarms"])
+        self.assertIn("RTC підтверджено",m.alarmAlert)
+        for _ in range(18):
+            self.advance_alarm(30)
+        self.until(lambda:not m.alarmSaving and m._wake_job is None)
+        self.assertTrue(m.ringing)
+        self.assertEqual(m.ringingAlarm["snooze_count"],1)
+        self.assertEqual(m.store.load()[0]["snooze_until"],0)
+        m.dismissAlarm()
+        self.assertFalse(m.ringing)
+
+    def test_snooze_storage_failure_keeps_ring_actionable(self):
+        m=self.model
+        self.alarm_due_next_minute()
+        self.advance_alarm(1)
+        self.until(lambda:not m.alarmSaving)
+        with patch.object(m.store,"save",side_effect=OSError("test")):
+            m.snoozeAlarm()
+            self.until(lambda:not m.alarmSaving)
+        self.assertTrue(m.ringing)
+        self.assertFalse(m.snoozePending)
+        self.assertIn("Не вдалося зберегти відкладення",m.ringAudioError)
+        m.dismissAlarm()
+        self.assertFalse(m.ringing)
+
+    def test_ringing_deadline_sends_missed_notice(self):
+        m=self.model
+        m._ring.clock=lambda:self.mono
+        self.alarm_due_next_minute()
+        self.advance_alarm(1)
+        self.until(lambda:not m.alarmSaving)
+        self.mono+=600
+        m._alarm_audio_tick()
+        self.assertFalse(m.ringing)
+        self.assertFalse(m._alarm_audio_timer.running)
+        self.assertTrue(self.notifications[-1][1].startswith("Пропущено:"))

@@ -381,7 +381,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         from time_client import WakeAdapter
         program_model = ProgramsModel(view, notify=notify, files_provider=files_provider, wake=WakeAdapter(),
                                       vault_screen_on=sources.screen_on if app.platformName().startswith("wayland") else lambda: True,
-                                      vault_can_open=lambda: screenshot_model is None or not screenshot_model.busy)
+                                      vault_can_open=lambda: screenshot_model is None or not screenshot_model.busy,
+                                      capture_alarm_keys=settings_model.audioEnabled)
         app.aboutToQuit.connect(program_model.stop)
     manager = None
     if can_launch or settings_page=="programs":
@@ -397,7 +398,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             view, notify=(lambda summary, body: notifications.bus.submit(
                 ("back-notify", summary, body))) if notifications is not None else None,
             audible=lambda: not settings_model.muted and settings_model.volume > 0,
-            allowed=lambda: program_model is None or not program_model.vault_active())
+            allowed=lambda: program_model is None or (not program_model.vault_active() and not program_model.ringing))
         app.aboutToQuit.connect(screenshot_model.stop)
     keyboard_bridge = attach_keyboard(view, home=Path.home() if can_launch else None)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
@@ -578,7 +579,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                     switcher.close_for_power()
                 observer.show_power_menu(opened)
             settings_model.menuWorkspaceRequested.connect(power_changed)
-            observer.switcher_requested.connect(switcher.toggle)
+            observer.switcher_requested.connect(lambda: switcher.toggle() if not program_model.ringing else None)
             observer.dock_requested.connect(root.showDockOverlay)
             observer.home_shortcut.connect(root.closeDockOverlay)
             observer.home_shortcut.connect(root.cancelDockSelection)

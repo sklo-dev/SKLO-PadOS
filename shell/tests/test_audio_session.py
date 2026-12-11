@@ -384,3 +384,17 @@ class SessionTests(unittest.TestCase):
                         session.tick()
                         session.popen.assert_called_once()
                         self.clock.advance(1)
+
+    def test_alarm_lock_suppresses_volume_key_batch(self):
+        from alarm_ring import key_fd
+        import fcntl
+        fd=key_fd(self.root,create=True)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with patch.object(audio_session,"read_keys",return_value=(42,[{"op":"up"}])), patch.object(self.session,"audio_running",return_value=True):
+                self.session.keys()
+            self.session.controller.apply_keys.assert_not_called()
+            self.assertEqual(self.session.key_cursor,42)
+        finally:
+            os.close(fd)
+
