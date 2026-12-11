@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -u
+root=${SKLO_NETCONSOLE_ROOT:-/}
+case "$root" in /*) ;; *) exit 0;; esac
+root=${root%/}
+if [ -z "$root" ]; then PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH; fi
+case ${1:-} in pre|post) phase=$1;; *) exit 0;; esac
+case ${2:-} in suspend|hibernate|hybrid-sleep|suspend-then-hibernate) ;; *) exit 0;; esac
+# pre must be allowed to wait for an in-flight dispatcher operation, then
+# disable the target. post rechecks route/neighbor; no retry loop here.
+if ! timeout -k 1s 14s "$root/usr/local/sbin/sklo-netconsole" "$phase" >/dev/null 2>&1; then
+    timeout -k 1s 1s logger -t sklo-netconsole -- "sleep $phase: helper failed or timed out; inspect status" 2>/dev/null || :
+fi
+exit 0

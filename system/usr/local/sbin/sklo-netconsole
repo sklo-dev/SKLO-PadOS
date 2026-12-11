@@ -1,0 +1,230 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Own only the dynamic configfs target named sklo. Configuration is data.
+set -u
+umask 077
+LC_ALL=C
+export LC_ALL
+root=${SKLO_NETCONSOLE_ROOT:-/}
+case "$root" in /*) ;; *) exit 1 ;; esac
+while [ "${root%/}" != "$root" ]; do root=${root%/}; done
+if [ -z "$root" ]; then PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH; fi
+config="$root/etc/sklo/netconsole.conf"
+fs="$root/sys/kernel/config"
+target="$fs/netconsole/sklo"
+state="$root/run/sklo-netconsole"
+paused="$state/paused"
+
+log() { timeout --foreground -k 1s 1s logger -t sklo-netconsole -- "$*" 9<&- 2>/dev/null || :; }
+fail() { log "$*"; exit 1; }
+bounded() { timeout --foreground -k 1s 2s "$@" 9<&-; }
+valid_ip() {
+    printf '%s\n' "$1" | awk -F. 'NF==4 { for(i=1;i<=4;i++) if($i !~ /^(0|[1-9][0-9]?[0-9]?)$/ || $i>255) exit 1; ok=1 } END { if(!ok) exit 1 }'
+}
+private_ip() {
+    valid_ip "$1" && printf '%s\n' "$1" | awk -F. '$1==10 || ($1==172 && $2>=16 && $2<=31) || ($1==192 && $2==168) {ok=1} END{exit !ok}'
+}
+valid_port() {
+    case "$1" in ''|*[!0-9]*|0*) return 1;; esac
+    [ "${#1}" -le 5 ] && [ "$1" -le 65535 ]
+}
+valid_iface() {
+    case "$1" in ''|-*|.|..|*[!a-zA-Z0-9_.-]*) return 1;; esac
+    [ "${#1}" -le 15 ]
+}
+valid_mac() {
+    printf '%s\n' "$1" | grep -Eq '^[0-9a-fA-F][02468aAcCeE](:[0-9a-fA-F]{2}){5}$' && [ "$1" != 00:00:00:00:00:00 ]
+}
+load_config() {
+    ENABLED=0 TARGET_IP= TARGET_PORT=6666 LOCAL_PORT=6665 IFACE= TARGET_MAC= CONSOLE_LOGLEVEL=7 SLEEP_POLICY=pause
+    seen=' '
+    if [ -e "$config" ] || [ -L "$config" ]; then
+        [ -f "$config" ] && [ ! -L "$config" ] && [ -r "$config" ] || return 1
+        case $(stat -c '%u:%a' -- "$config") in
+            "$(id -u)":600|"$(id -u)":640|"$(id -u)":644) ;; *) return 1;;
+        esac
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in ''|\#*) continue;; *=*) ;; *) return 1;; esac
+            key=${line%%=*}; value=${line#*=}
+            case "$seen" in *" $key "*) return 1;; esac
+            case "$key" in
+                ENABLED) ENABLED=$value;; TARGET_IP) TARGET_IP=$value;;
+                TARGET_PORT) TARGET_PORT=$value;; LOCAL_PORT) LOCAL_PORT=$value;;
+                IFACE) IFACE=$value;; TARGET_MAC) TARGET_MAC=$value;;
+                CONSOLE_LOGLEVEL) CONSOLE_LOGLEVEL=$value;; SLEEP_POLICY) SLEEP_POLICY=$value;;
+                *) return 1;;
+            esac
+            seen="$seen$key "
+        done < "$config"
+    fi
+    case "$ENABLED" in 0|1) ;; *) return 1;; esac
+    if [ "$ENABLED" = 1 ] || [ -n "$TARGET_IP" ]; then private_ip "$TARGET_IP" || return 1; fi
+    valid_port "$TARGET_PORT" && valid_port "$LOCAL_PORT" || return 1
+    [ -z "$IFACE" ] || valid_iface "$IFACE" || return 1
+    [ -z "$TARGET_MAC" ] || valid_mac "$TARGET_MAC" || return 1
+    case "$CONSOLE_LOGLEVEL" in [1-8]) ;; *) return 1;; esac
+    case "$SLEEP_POLICY" in pause|keep) ;; *) return 1;; esac
+}
+read_attr() { bounded cat "$target/$1" 2>/dev/null; }
+write_attr() {
+    # Redirection happens in the timed child, not in this parent.
+    [ -f "$target/$1" ] && bounded /bin/sh -c 'printf "%s\n" "$1" > "$2"' sh "$2" "$target/$1"
+}
+fs_type() { bounded findmnt -rn -M "$fs" -o FSTYPE 2>/dev/null; }
+owned() { [ -d "$target" ] && [ "$(fs_type)" = configfs ]; }
+disable() {
+    [ -d "$target" ] || return 0
+    owned || return 1
+    case $(read_attr enabled) in
+        0) return 0;; 1) write_attr enabled 0 && [ "$(read_attr enabled)" = 0 ];; *) return 1;;
+    esac
+}
+remove_target() {
+    [ -d "$target" ] || return 0
+    owned && disable && bounded rmdir "$target"
+}
+prepare_fs() {
+    kind=$(fs_type)
+    case "$kind" in
+        configfs) ;;
+        '') bounded mount -t configfs configfs "$fs" || return 1;;
+        *) return 1;;
+    esac
+    [ "$(fs_type)" = configfs ] || return 1
+    [ -d "$fs/netconsole" ] || bounded modprobe netconsole || return 1
+    [ -d "$fs/netconsole" ]
+}
+select_iface() {
+    selected=$IFACE
+    if [ -z "$selected" ]; then
+        routes=$(bounded ip -4 route show default 2>/dev/null) || return 1
+        selected=$(printf '%s\n' "$routes" | awk '$1=="default" {d=""; m=0; multi=0; for(i=2;i<=NF;i++){if($i=="dev")d=$(i+1); if($i=="metric")m=$(i+1)+0; if($i=="nexthop")multi=1} if(!multi && d!="" && (!found || m<best)){found=1;best=m;dev=d}} END{if(found)print dev}')
+    fi
+    valid_iface "$selected"
+}
+resolve_route() {
+    if [ -n "$IFACE" ]; then
+        route=$(bounded ip -4 route get "$TARGET_IP" oif "$selected" 2>/dev/null) || return 1
+    else
+        route=$(bounded ip -4 route get "$TARGET_IP" 2>/dev/null) || return 1
+    fi
+    # First line only; reject local/broadcast/unreachable routes and wrong device.
+    fields=$(printf '%s\n' "$route" | awk -v t="$TARGET_IP" 'NR==1 && $1==t {for(i=2;i<NF;i++){if($i=="dev")d=$(i+1); if($i=="src")s=$(i+1); if($i=="via")g=$(i+1)} if(d!="" && s!="")print d,s,(g==""?t:g)}')
+    # Word splitting here is intentional; globbing is disabled globally below.
+    set -- $fields
+    [ "$#" = 3 ] && [ "$1" = "$selected" ] || return 1
+    local_ip=$2; next_hop=$3
+    valid_ip "$local_ip" && valid_ip "$next_hop" && [ "$local_ip" != 0.0.0.0 ] || return 1
+    mac=$TARGET_MAC
+    if [ -z "$mac" ]; then
+        # Ping only the configured destination on-link, or its next-hop router.
+        bounded ping -n -I "$selected" -c 1 -W 1 "$next_hop" >/dev/null 2>&1 || :
+        neighbor=$(bounded ip -4 neigh show to "$next_hop" dev "$selected" 2>/dev/null) || return 1
+        mac=$(printf '%s\n' "$neighbor" | awk -v t="$next_hop" '$1==t && $NF~/^(REACHABLE|STALE|DELAY|PROBE|PERMANENT)$/ {for(i=2;i<NF;i++) if($i=="lladdr"){print $(i+1);exit}}')
+    fi
+    valid_mac "$mac" || return 1
+    mac=$(printf '%s' "$mac" | tr A-F a-f)
+}
+level() {
+    # printk is global, not specific to this target. Avoid a redundant write.
+    current=$(awk 'NR==1{print $1;exit}' "$root/proc/sys/kernel/printk" 2>/dev/null)
+    [ "$current" = "$CONSOLE_LOGLEVEL" ] || bounded dmesg -n "$CONSOLE_LOGLEVEL"
+}
+up() {
+    if [ -f "$paused" ]; then log 'up deferred during sleep'; return 0; fi
+    if [ "$ENABLED" = 0 ]; then remove_target || fail 'disabled: removal failed'; log 'disabled by configuration'; return 0; fi
+    if ! select_iface; then
+        disable || fail 'default route unavailable; disable failed'
+        log 'default route unavailable; target disabled'; return 1
+    fi
+    if [ "$action" = event-up ] && [ -n "$iface" ] && [ "$selected" != "$iface" ]; then
+        log 'event ignored: route changed'; return 0
+    fi
+    if ! resolve_route; then
+        disable || fail 'network unavailable; disable failed'
+        log 'network or neighbor unavailable; target disabled; retry on next event'; return 1
+    fi
+    prepare_fs || fail 'configfs or dynamic netconsole unavailable'
+    if [ ! -d "$target" ]; then bounded mkdir "$target" || fail 'target creation failed'; fi
+    if [ "$(read_attr enabled)" = 1 ] && [ "$(read_attr dev_name)" = "$selected" ] &&
+       [ "$(read_attr local_ip)" = "$local_ip" ] && [ "$(read_attr local_port)" = "$LOCAL_PORT" ] &&
+       [ "$(read_attr remote_ip)" = "$TARGET_IP" ] && [ "$(read_attr remote_port)" = "$TARGET_PORT" ] &&
+       [ "$(read_attr remote_mac)" = "$mac" ]; then
+        level || { disable || :; fail 'loglevel failed'; }
+        log "unchanged: $selected -> $TARGET_IP:$TARGET_PORT"; return 0
+    fi
+    disable || fail 'cannot disable existing target'
+    if ! write_attr dev_name "$selected" || ! write_attr local_ip "$local_ip" ||
+       ! write_attr local_port "$LOCAL_PORT" || ! write_attr remote_ip "$TARGET_IP" ||
+       ! write_attr remote_port "$TARGET_PORT" || ! write_attr remote_mac "$mac" ||
+       ! write_attr enabled 1 || [ "$(read_attr enabled)" != 1 ] || ! level; then
+        disable || :; fail 'target setup failed; attempted disable'
+    fi
+    log "enabled: $selected $local_ip -> $TARGET_IP:$TARGET_PORT"
+}
+remember() { printf '%s\n' "$1" > "$state/.paused" && mv -fT -- "$state/.paused" "$paused"; }
+pre() {
+    [ "$SLEEP_POLICY" = pause ] || { log 'sleep keep: unchanged'; return 0; }
+    if [ ! -f "$paused" ]; then
+        prior=idle
+        if [ -d "$target" ]; then
+            owned || fail 'cannot verify configfs before sleep'
+            case $(read_attr enabled) in 1) prior=resume;; 0) ;; *) fail 'cannot read target before sleep';; esac
+        fi
+        remember "$prior" || fail 'cannot record sleep state'
+    fi
+    disable || fail 'sleep pause failed; target may still be active'
+    log 'sleep pause: target disabled'
+}
+post() {
+    if [ ! -f "$paused" ]; then log 'sleep post: no pause state'; return 0; fi
+    prior=$(cat "$paused") || fail 'cannot read sleep state'
+    case "$prior" in resume|idle) ;; *) fail 'invalid sleep state';; esac
+    rm -f -- "$paused" || fail 'cannot release sleep state'
+    if [ "$prior" = resume ] && [ "$ENABLED" = 1 ]; then up; else log 'sleep post: not previously enabled or now disabled'; fi
+}
+locked() {
+    case "$action" in
+        up) up;;
+        down)
+            if [ -f "$paused" ]; then remember idle || fail 'cannot cancel sleep restoration'; fi
+            remove_target || fail 'down failed'; log 'down: target removed';;
+        status)
+            if [ -d "$target" ]; then
+                owned || fail 'cannot verify configfs'
+                printf 'enabled=%s\ndev_name=%s\nremote_ip=%s\nremote_port=%s\n' "$(read_attr enabled)" "$(read_attr dev_name)" "$(read_attr remote_ip)" "$(read_attr remote_port)"
+            else printf 'enabled=0\n'; fi
+            log 'status';;
+        event-up)
+            if [ -n "$iface" ]; then select_iface && [ "$selected" = "$iface" ] || { log 'event ignored: other interface'; return 0; }; fi
+            up;;
+        event-down)
+            # The default route is often already gone on down. Match the
+            # actual owned target, not a new default or stale config value.
+            if owned && [ "$(read_attr dev_name)" = "$iface" ]; then
+                remove_target || fail 'event down failed'; log "event down: $iface"
+            else log 'event ignored: no matching target'; fi;;
+        pre) pre;; post) post;;
+    esac
+}
+set -f
+action=${1:-}; iface=${2:-}
+case "$action" in
+    up|down|status|pre|post) [ "$#" = 1 ] || fail 'unexpected argument';;
+    event-up) [ "$#" = 2 ] && { [ -z "$iface" ] || valid_iface "$iface"; } || fail 'invalid event interface';;
+    event-down) [ "$#" = 2 ] && valid_iface "$iface" || fail 'invalid event interface';;
+    *) fail 'usage: up|down|status';;
+esac
+load_config || fail 'invalid configuration; no changes made'
+# No following runtime-directory symlinks. Production runs as root, tests
+# use a synthetic root owned by the unprivileged caller.
+[ ! -L "$state" ] || fail 'unsafe runtime directory'
+mkdir -m 700 -- "$state" 2>/dev/null || [ -d "$state" ] || fail 'runtime directory unavailable'
+[ ! -L "$state" ] && [ "$(stat -c '%u:%a' -- "$state")" = "$(id -u):700" ] || fail 'unsafe runtime directory'
+wait=3
+[ "$action" != pre ] || wait=10
+(
+    flock -w "$wait" 9 || fail 'lock busy; skipped'
+    [ ! -L "$paused" ] && [ ! -L "$state/.paused" ] || fail 'unsafe sleep state'
+    locked
+) 9< "$state"
