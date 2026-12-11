@@ -4,7 +4,7 @@ import sys
 from threading import Thread
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
 from launcher import HomeNavigation
-from sway_ipc import HOME_TICK, OSK_TICK, SWITCHER_TICK, OSK_HIDE_TICK, CHROME_NEW_TICK
+from sway_ipc import HOME_TICK, OSK_TICK, SWITCHER_TICK, DOCK_TICK, FOCUS_APP_PREFIX, OSK_HIDE_TICK, CHROME_NEW_TICK
 from back_button import PREFIX, SHELL_BACK, close_focused, modal_blocked
 
 
@@ -20,6 +20,9 @@ class WindowObserver(QObject):
     home_shortcut = Signal()
     long_back_requested = Signal()
     switcher_requested = Signal()
+    dock_requested = Signal()
+    dock_home_ready = Signal(int, bool)
+    _switcher_ready = Signal(int)
     workspace_visible = Signal(str)
 
     def __init__(self, launcher, executor, requests, order, parent=None, *, workspace_watch=None,
@@ -32,6 +35,7 @@ class WindowObserver(QObject):
         self.stopped = False
         self.refresh_pending = False
         self.workspace_epoch = 0
+        self.shortcut_epoch = 0
         self.snapshot_epoch = 0
         self.osk_blocked = False
         self.focus_hide_busy = False
@@ -48,6 +52,7 @@ class WindowObserver(QObject):
         self.operation_completed.connect(self.operation_done, Qt.ConnectionType.QueuedConnection)
         self._workspace_changed.connect(self.workspace_changed, Qt.ConnectionType.QueuedConnection)
         self._shortcut_requested.connect(self.shortcut_requested, Qt.ConnectionType.QueuedConnection)
+        self._switcher_ready.connect(self.switcher_ready, Qt.ConnectionType.QueuedConnection)
         self._focus_hide_completed.connect(self.focus_hide_completed, Qt.ConnectionType.QueuedConnection)
         self._back_close_started.connect(self.refresh, Qt.ConnectionType.QueuedConnection)
 
@@ -67,6 +72,17 @@ class WindowObserver(QObject):
     def return_home_from_overlay(self):
         if not self.stopped:
             self.executor.submit(self.launcher.go_home, dismiss_overlay=True)
+
+    @Slot(int)
+    def return_home_for_dock(self, token):
+        if not self.stopped:
+            def go_home():
+                try:
+                    ok = self.launcher.go_home(dismiss_overlay=True) is not None
+                except Exception:
+                    ok = False
+                self.dock_home_ready.emit(token, ok)
+            self.executor.submit(go_home)
 
     @Slot(bool)
     def hide_keyboard(self, any_workspace=False):
@@ -91,6 +107,7 @@ class WindowObserver(QObject):
         if self.stopped:
             return
         if action == HOME_TICK:
+            self.shortcut_epoch += 1
             self.home_shortcut.emit()
             def go_home():
                 navigation = self.launcher.go_home(received_at)
@@ -101,9 +118,22 @@ class WindowObserver(QObject):
             if not self.osk_blocked:
                 self.executor.submit(self.launcher.toggle_keyboard)
         elif action == SWITCHER_TICK:
-            self.switcher_requested.emit()
+            self.shortcut_epoch += 1
+            epoch = self.shortcut_epoch
+            # Serialize after earlier Home/workspace jobs. Their queued
+            # home_arrived signals reach the GUI before this ready signal.
+            self.executor.submit(lambda: self._switcher_ready.emit(epoch))
+        elif action == DOCK_TICK:
+            self.shortcut_epoch += 1
+            self.dock_requested.emit()
         elif action == SHELL_BACK:
+            self.shortcut_epoch += 1
             self.long_back_requested.emit()
+        elif action.startswith(FOCUS_APP_PREFIX):
+            app_id = action[len(FOCUS_APP_PREFIX):]
+            if self.order is not None and app_id in self.order.app_ids:
+                self.executor.submit(self.order.note_focus, app_id)
+                self.refresh()
         elif action == OSK_HIDE_TICK:
             if self.focus_hide_busy:
                 self.latest_focus_hide = received_at
@@ -114,6 +144,11 @@ class WindowObserver(QObject):
                 self.executor.submit(self.close_back, action)
         elif action == CHROME_NEW_TICK:
             self.refresh()
+
+    @Slot(int)
+    def switcher_ready(self, epoch):
+        if not self.stopped and epoch == self.shortcut_epoch:
+            self.switcher_requested.emit()
 
     def close_back(self, action):
         if close_focused(self.launcher, self.requests.programs, action,

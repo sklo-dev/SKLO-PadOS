@@ -243,6 +243,10 @@ def exercise(view, model, launcher, worker, fake, alerts):
     open_program("sklo-calculator", "calculatorProgram")
     assert not find("calculatorKeys").property("historyOpen") and not named("calculatorHistory")
     wide=find("calculatorKey-7").width()
+    eq=find("calculatorKey-="); percent=find("calculatorKey-%")
+    assert abs(eq.width()-(3*wide+20))<.1
+    assert abs(eq.x()+eq.width()-find("calculatorKeys").width())<.1
+    assert eq.y()==percent.y() and abs(eq.x()-percent.width()-10)<.1
     assert wide>=160 and find("calculatorKey-7").height()>=80
     tap(find("calculatorHistoryButton"))
     until(lambda:named("calculatorHistory"))

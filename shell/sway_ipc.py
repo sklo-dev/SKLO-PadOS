@@ -18,6 +18,8 @@ WINDOW_EVENT = WORKSPACE_EVENT | 3
 BINDING_EVENT = WORKSPACE_EVENT | 5
 HOME_TICK = "sklo-home"
 SWITCHER_TICK = "sklo-switcher"
+DOCK_TICK = "sklo-dock"
+FOCUS_APP_PREFIX = "sklo-focus-app:"  # internal window-event notification, not accepted as a tick
 OSK_TICK = "sklo-osk-toggle"
 OSK_HIDE_TICK = "sklo-osk-focus"
 CHROME_NEW_TICK = "sklo-chrome-new"
@@ -102,13 +104,16 @@ def watch_workspace_focus(stopped, changed, requested=None):
                         if (event.get("change") == "focus" and isinstance(node, dict)
                                 and node.get("app_id") not in (None, "python3", "sklo-shell")):
                             requested(OSK_HIDE_TICK)
+                            app_id = node.get("app_id")
+                            if isinstance(app_id, str) and 0 < len(app_id) <= 256:
+                                requested(FOCUS_APP_PREFIX + app_id)
                         elif (event.get("change") == "new" and isinstance(node, dict)
                               and node.get("app_id") == "google-chrome"):
                             requested(CHROME_NEW_TICK)
                         continue
                     if kind == TICK_EVENT:
                         payload = event.get("payload")
-                        if event.get("first") is False and (payload in (HOME_TICK, OSK_TICK, SWITCHER_TICK, SHELL_BACK)
+                        if event.get("first") is False and (payload in (HOME_TICK, OSK_TICK, SWITCHER_TICK, DOCK_TICK, SHELL_BACK)
                                                            or decode_back(payload, time.monotonic()) is not None):
                             requested(payload)
                         continue

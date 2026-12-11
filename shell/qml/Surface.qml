@@ -21,11 +21,12 @@ Window {
     readonly property bool powerOpen: !!host.settingsModel && host.settingsModel.menuOpen
     readonly property bool switcherOpen: host.switcherOpen && !powerOpen
     readonly property bool shadeOpen: host.shadeOpen && !powerOpen && !switcherOpen
+    readonly property bool dockOpen: host.dockOverlayOpen && !powerOpen && !switcherOpen && !shadeOpen
     readonly property bool wanted: statusSurface ? !host.homeWorkspace :
                                     popupSurface ? !!host.settingsModel && host.settingsModel.popup && !powerOpen && !switcherOpen :
                                     bannerSurface ? host.bannerWanted :
                                     screenshotSurface ? host.screenshotThumbWanted :
-                                    flashSurface ? host.screenshotFlashWanted : powerOpen || shadeOpen || switcherOpen
+                                    flashSurface ? host.screenshotFlashWanted : powerOpen || shadeOpen || switcherOpen || dockOpen
     width: screenshotSurface ? Math.round(184 * unit) : bannerSurface ? Math.round(672 * unit) : popupSurface ? Math.round(94 * unit) : screen.width
     height: screenshotSurface ? Math.round(248 * unit) : bannerSurface ? Math.round(144 * unit) : statusSurface ? reservedHeight : popupSurface ? Math.round((surfaceTheme.statusHeight + 236) * unit) : screen.height
     color: "transparent"
@@ -78,8 +79,12 @@ Window {
         }
         Loader {
             active: surface.modalSurface && surface.armed && surface.wanted
-            sourceComponent: surface.powerOpen ? powerComponent : surface.switcherOpen ? switcherComponent : shadeComponent
+            sourceComponent: surface.powerOpen ? powerComponent : surface.switcherOpen ? switcherComponent : surface.shadeOpen ? shadeComponent : dockComponent
             onLoaded: item.forceActiveFocus()
+        }
+        Component {
+            id: dockComponent
+            DockOverlay { host: surface.host; theme: surfaceTheme; renderScale: surface.unit * surface.screen.devicePixelRatio }
         }
         Component {
             id: powerComponent

@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from osk_block import OskBlock
 from runtime_lock import acquire_lock, session_path
-from sway_ipc import BINDING_EVENT, HOME_TICK, RUN_COMMAND, SEND_TICK, SUBSCRIBE, SWITCHER_TICK
+from sway_ipc import BINDING_EVENT, HOME_TICK, RUN_COMMAND, SEND_TICK, SUBSCRIBE, SWITCHER_TICK, DOCK_TICK
 
 
 BIN = Path(__file__).resolve().parents[1] / "bin"
@@ -45,7 +45,7 @@ class HomeTimingTests(unittest.TestCase):
         self.assertEqual(button.binding(home.RELEASE, 1.499), HOME_TICK)
         self.assertIsNone(button.due(3))
         self.assertIsNone(button.binding(home.PRESS, 4))
-        self.assertEqual(button.binding(home.RELEASE, 4.5), SWITCHER_TICK)
+        self.assertEqual(button.binding(home.RELEASE, 4.5), DOCK_TICK)
         self.assertIsNone(button.due(5))
 
     def test_orphan_release_does_not_invert_the_next_press(self):
@@ -61,9 +61,40 @@ class HomeTimingTests(unittest.TestCase):
         self.assertIsNone(button.binding(home.PRESS, 1))
         self.assertIsNone(button.binding(home.PRESS, 1.25))
         self.assertIsNone(button.due(1.5))
-        self.assertEqual(button.binding("unrelated binding", 1.75), SWITCHER_TICK)
+        self.assertEqual(button.binding("unrelated binding", 1.75), DOCK_TICK)
         self.assertIsNone(button.due(2))
         self.assertIsNone(button.binding(home.RELEASE, 2))
+
+    def test_double_is_immediate_home_then_switcher(self):
+        b = home.HomeButton()
+        self.assertIsNone(b.binding(home.PRESS, 1))
+        self.assertEqual(b.binding(home.RELEASE, 1.1), HOME_TICK)
+        self.assertIsNone(b.binding(home.PRESS, 1.2))
+        self.assertEqual(b.binding(home.RELEASE, 1.3), SWITCHER_TICK)
+        self.assertIsNone(b.binding(home.PRESS, 1.4))
+        self.assertEqual(b.binding(home.RELEASE, 1.5), HOME_TICK)
+
+    def test_double_boundary_and_late_release(self):
+        for end, expected in ((1.35, SWITCHER_TICK), (1.351, HOME_TICK)):
+            with self.subTest(end=end):
+                b = home.HomeButton()
+                b.binding(home.PRESS, .9)
+                self.assertEqual(b.binding(home.RELEASE, 1), HOME_TICK)
+                b.binding(home.PRESS, 1.1)
+                self.assertEqual(b.binding(home.RELEASE, end), expected)
+
+    def test_second_hold_clears_double_and_missing_release(self):
+        b = home.HomeButton()
+        b.binding(home.PRESS, 1)
+        self.assertEqual(b.binding(home.RELEASE, 1.1), HOME_TICK)
+        b.binding(home.PRESS, 1.2)
+        self.assertEqual(b.due(1.7), DOCK_TICK)
+        b.binding(home.PRESS, 1.8)  # missed hold release
+        self.assertEqual(b.binding(home.RELEASE, 1.9), HOME_TICK)
+        b.binding(home.PRESS, 2)
+        b.binding(home.PRESS, 2.1)  # missed short release
+        self.assertEqual(b.binding(home.RELEASE, 2.2), HOME_TICK)
+        self.assertIsNone(b.due(3))
 
     def test_sway_bindings_match_subscriber(self):
         config = (BIN.parent / "config/sway.conf").read_text().splitlines()
@@ -132,7 +163,7 @@ class ButtonTests(unittest.TestCase):
             self.assertFalse(calls.exists())
 
             binding(home.PRESS)
-            expect_command(SEND_TICK, SWITCHER_TICK)  # Release has not been sent yet.
+            expect_command(SEND_TICK, DOCK_TICK)  # Release has not been sent yet.
             binding(home.RELEASE)
             binding(home.PRESS)
             binding(home.RELEASE)

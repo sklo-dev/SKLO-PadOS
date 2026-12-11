@@ -1,40 +1,58 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Stable running application order from successive sway snapshots."""
-from launcher import windows
+"""Most-recent running applications from successive sway snapshots."""
+from window_tree import matching_windows
 
 
 class RunningOrder:
     def __init__(self, app_ids):
         self.app_ids = tuple(dict.fromkeys(app_ids))
         self.ids = []
+        self.focus_events = []
+
+    def note_focus(self, app_id):
+        if app_id not in self.app_ids:
+            return
+        self.focus_events = [app_id] + [i for i in self.focus_events if i != app_id]
 
     def update(self, tree):
-        # Keep previous order across focus/workspace changes. A snapshot
-        # cannot establish exact launch time for windows between samples.
-        # Container ID is a deterministic tie breaker, not a timestamp.
-        found = {}
+        # Newly seen apps first, then retain previous recency. A focused
+        # configured window is strongest evidence of recent use. Container
+        # IDs only break ties for apps first seen in the same snapshot.
+        found, focused = {}, []
         for app_id in self.app_ids:
-            ids = list(windows(tree, app_id))
-            if ids:
-                found[app_id] = min(ids)
-        self.ids = [app_id for app_id in self.ids if app_id in found]
-        self.ids.extend(sorted((i for i in found if i not in self.ids),
-                               key=lambda i: (found[i], i)))
+            nodes = list(matching_windows(tree, app_id))
+            if nodes:
+                found[app_id] = max(n["id"] for n in nodes)
+                if any(n.get("focused") is True for n in nodes):
+                    focused.append(app_id)
+        known = [i for i in self.ids if i in found]
+        new = sorted((i for i in found if i not in known),
+                     key=lambda i: (-found[i], i))
+        self.ids = new + known
+        for app_id in reversed(self.focus_events):
+            if app_id in self.ids:
+                self.ids.remove(app_id)
+                self.ids.insert(0, app_id)
+        self.focus_events.clear()
+        if len(focused) == 1:
+            self.ids.remove(focused[0])
+            self.ids.insert(0, focused[0])
         return list(self.ids)
 
 
 def dock_entries(config, running_ids):
-    """Pinned first, at most five apps in total, then running unpinned."""
-    pinned = config["dock"]["apps"]
+    """Up to five pins, followed by up to three unpinned running apps."""
+    pinned = config["dock"]["apps"][:5]
     by_id = {a["app_id"]: a for a in config["apps"]}
     pinned_ids = {a["app_id"] for a in pinned}
     running = set(running_ids)
     extra = [by_id[i] for i in dict.fromkeys(running_ids)
-             if i in by_id and i not in pinned_ids][:max(0, 5-len(pinned))]
+             if i in by_id and i not in pinned_ids][:3]
     return {
         "items": [dict(a, running=a["app_id"] in running) for a in pinned+extra],
         "pinnedCount": len(pinned),
         "hasExtra": bool(extra),
+        "recentIds": list(dict.fromkeys(running_ids)),
     }
 
 
@@ -72,7 +90,7 @@ def decorated_dock(config, running_ids, snapshot=None, pin_count=None, *, builti
     states = snapshot.get("states", {})
     windows_by_app = snapshot.get("windows", {})
     # Keep an unpinned app visible during its pending open/close even if its
-    # last window has disappeared, subject to the existing five-tile limit.
+    # last window has disappeared, subject to the independent three-extra limit.
     ids = list(dict.fromkeys([*running_ids, *states]))
     model = dock_entries(config, ids)
     pinned = {a["app_id"] for a in config["dock"]["apps"]}

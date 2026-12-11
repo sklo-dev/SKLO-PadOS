@@ -139,11 +139,13 @@ FocusScope {
                        {id:"current",label:"Поточна мережа",detail:w.current+(w.ip?" · IP "+w.ip:""),info:!!active,detailId:active?(active.savedId||active.id):""}])]
             if (!w.available) return groups.concat([group([{id:"unavailable",label:w.message}])])
             groups.push(group([{id:"scan",label:"Оновити список",action:"wifiScan",enabled:snapshot.radio.wifi}]))
-            groups.push(group(w.networks.length ? w.networks.map(n=>({id:n.id,label:n.label,
+            const available = w.networks.filter(n=>!n.connected)
+            const saved = w.saved.filter(n=>!n.connected)
+            groups.push(group(available.length ? available.map(n=>({id:n.id,label:n.label,
                 detail:(n.connected?"Під’єднано · ":"")+n.strength+" % · "+(n.secure?"Захищена":"Відкрита"),
                 info:!!n.saved||!!n.connected,detailId:n.savedId||n.id,action:"wifiConnect",chevron:!n.connected,enabled:!n.connected && n.connectable!==false && snapshot.radio.wifi})) :
                 [{id:"none",label:"Мереж не знайдено"}],"Доступні мережі"))
-            groups.push(group(w.saved.length?w.saved.map(n=>({id:n.id,label:n.label,
+            groups.push(group(saved.length?saved.map(n=>({id:n.id,label:n.label,
                 detail:n.connected?"Під’єднано · Збережено":"Збережено",info:true,apId:n.apId||"",action:n.apId?"wifiConnectSaved":"",enabled:!!n.apId&&!n.connected&&snapshot.radio.wifi})):
                 [{id:"noneSaved",label:"Немає збережених мереж"}],"Збережені мережі"))
             return groups

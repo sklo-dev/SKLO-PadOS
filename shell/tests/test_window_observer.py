@@ -44,6 +44,44 @@ class ObserverTests(unittest.TestCase):
             finally:
                 observer.stop()
 
+    def test_home_then_double_switcher_is_serialized_and_stale_double_cancelled(self):
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtTest import QTest
+        from launcher import HomeNavigation
+        from sway_ipc import HOME_TICK, SWITCHER_TICK, DOCK_TICK
+        from window_observer import WindowObserver
+        app=QCoreApplication.instance() or QCoreApplication([])
+        launcher=Mock()
+        launcher.go_home.return_value=HomeNavigation.RETURNED
+        events=[]
+        block=threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            observer=WindowObserver(launcher,executor,SimpleNamespace(launch_future=None),RunningOrder([]))
+            observer.home_arrived.connect(lambda returning: events.append(("home",returning)))
+            observer.switcher_requested.connect(lambda:events.append(("switcher",)))
+            observer.dock_requested.connect(lambda:events.append(("dock",)))
+            try:
+                executor.submit(block.wait,2)
+                observer.shortcut_requested(HOME_TICK,1)
+                observer.shortcut_requested(SWITCHER_TICK,1.3)
+                QTest.qWait(20)
+                self.assertEqual(events,[])
+                block.set()
+                executor.submit(lambda:None).result(2)
+                QTest.qWait(30)
+                self.assertEqual(events,[("home",True),("switcher",)])
+                block.clear()
+                executor.submit(block.wait,2)
+                observer.shortcut_requested(SWITCHER_TICK,2)
+                observer.shortcut_requested(DOCK_TICK,3)
+                block.set()
+                executor.submit(lambda:None).result(2)
+                QTest.qWait(30)
+                self.assertEqual(events,[("home",True),("switcher",),("dock",)])
+            finally:
+                block.set()
+                observer.stop()
+
     def test_focus_hides_keep_only_latest_event_while_busy(self):
         from PySide6.QtCore import QCoreApplication
         from PySide6.QtTest import QTest

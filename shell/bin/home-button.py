@@ -10,19 +10,22 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from runtime_lock import acquire_lock, session_path
-from sway_ipc import BINDING_EVENT, HOME_TICK, RUN_COMMAND, SEND_TICK, SWITCHER_TICK
+from sway_ipc import BINDING_EVENT, HOME_TICK, RUN_COMMAND, SEND_TICK, SWITCHER_TICK, DOCK_TICK
 from sway_ipc import _message, request, subscribe
 
 PRESS = "nop sklo-home-press"
 RELEASE = "exec /opt/sklo-shell/shell/bin/home-button-fallback.sh"
 HOME_WORKSPACE = 'workspace --no-auto-back-and-forth "дім"'
 HOLD_SECONDS = .5
+DOUBLE_SECONDS = .35
 
 
 class HomeButton:
     def __init__(self):
         self.deadline = None
         self.fired = False
+        self.last_short = None
+        self.second = False
 
     def wait_time(self, now):
         return None if self.deadline is None else max(0, self.deadline - now)
@@ -31,19 +34,41 @@ class HomeButton:
         if self.deadline is not None and now >= self.deadline:
             self.deadline = None
             self.fired = True
-            return SWITCHER_TICK
+            self.last_short = None
+            self.second = False
+            return DOCK_TICK
         return None
 
     def binding(self, command, now):
         if command == PRESS:
-            # A fresh press replaces a hold with a missing release.
+            # Fresh press replaces a missing release. A double consists of
+            # two complete short presses, with releases no more than 350 ms apart.
+            if self.deadline is not None or self.fired:
+                self.last_short = None
+            self.second = (self.last_short is not None and
+                           self.last_short <= now <= self.last_short + DOUBLE_SECONDS)
             self.deadline = now + HOLD_SECONDS
             self.fired = False
         elif command == RELEASE:
+            if self.deadline is None and not self.fired:
+                # An orphan release retains the old Home fallback but cannot
+                # start or complete a double.
+                self.last_short = None
+                self.second = False
+                return HOME_TICK
             elapsed = self.due(now)
-            action = elapsed if self.fired else HOME_TICK
+            if self.fired:
+                action = elapsed
+                self.last_short = None
+            elif (self.second and self.last_short is not None and
+                  now <= self.last_short + DOUBLE_SECONDS):
+                action = SWITCHER_TICK
+                self.last_short = None
+            else:
+                action = HOME_TICK
+                self.last_short = now
             self.deadline = None
-            self.fired = False
+            self.fired = self.second = False
             return action
         return self.due(now)
 

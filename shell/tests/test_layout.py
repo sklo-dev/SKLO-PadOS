@@ -281,6 +281,23 @@ assert named("compactDockPanel")[0].isVisible()
 assert sum(o.isVisible() for o in named("runningDot"))==1
 print("PASS Dock layout 0/1/2/5, full geometry with 4 pinned + 1 extra, concentric radius and lower 20pt inset")
 
+# The full Dock includes the catalog plus eight app tiles, with no overflow.
+config=copy.deepcopy(full)
+pins={a["app_id"] for a in config["dock"]["apps"]}
+extra=[a["app_id"] for a in config["apps"] if a["app_id"] not in pins][:3]
+assert len(extra)==3
+assert root.setProperty("settings",config)
+assert root.setProperty("dockModel",dock_entries(config,extra))
+wait_ready()
+tiles=named("dockAppTile")
+assert len(tiles)==8
+panel=named("compactDockPanel")[0]
+assert panel.x()>=16-.001 and panel.x()+panel.width()<=752+.001
+assert all(t.width()>=44 for t in tiles)
+assert sum(o.isVisible() for o in named("runningDot"))==3
+assert next(o for o in named("svgAsset") if o.property("artwork")=="dock-divider").isVisible()
+print("PASS Dock 5+3")
+
 screen("apps")
 empty_apps=copy.deepcopy(full)
 empty_apps["apps"]=[]
