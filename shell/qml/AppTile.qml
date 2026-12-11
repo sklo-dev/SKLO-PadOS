@@ -10,7 +10,7 @@ Item {
     required property real renderScale
     property bool asyncAssets: true
     property string externalSource: ""
-    readonly property var ownIcons: ["house", "sunburst", "prompt", "shield", "server", "remote", "layers", "folder", "compass", "gear", "sklo-notes", "sklo-calculator", "sklo-clock", "sklo-video", "sklo-stopwatch", "sklo-timer", "sklo-alarm", "sklo-calendar"]
+    readonly property var ownIcons: ["house", "sunburst", "prompt", "shield", "server", "remote", "layers", "folder", "compass", "gear", "sklo-notes", "sklo-calculator", "sklo-clock", "sklo-video", "sklo-stopwatch", "sklo-timer", "sklo-alarm", "sklo-calendar", "sklo-vault"]
     readonly property string builtinIcon: tileKind === "dock" && tileData.icon === "grid" ? "grid" :
         ownIcons.includes(tileData.fallback_icon) ? tileData.fallback_icon :
         ownIcons.includes(tileData.icon) ? tileData.icon : "prompt"
@@ -18,7 +18,7 @@ Item {
     readonly property var tilePalette: ({"gear":"#B9C1CA", "sklo-notes":"#F5F0DC",
         "sklo-calculator":"#343B45", "sklo-clock":"#222831", "folder":"#F5F8FC",
         "prompt":"#313C48", "sklo-video":"#305C65",
-        "sklo-stopwatch":"#345663", "sklo-timer":"#53636A", "sklo-alarm":"#895247", "sklo-calendar":"#F6F4EF"})
+        "sklo-stopwatch":"#345663", "sklo-timer":"#53636A", "sklo-alarm":"#895247", "sklo-calendar":"#F6F4EF", "sklo-vault":"#385566"})
     readonly property bool redesigned: tilePalette[builtinIcon] !== undefined
     readonly property bool showFallback: !externalSource || externalImage.status === Image.Error
     readonly property color tileBackground: !showFallback ? "#F6F7F9" :
@@ -74,8 +74,22 @@ Item {
         artwork: tile.redesigned ? "tile-" + tile.builtinIcon : (tile.tileKind === "dock" &&
                   ["grid", "house", "sunburst", "prompt", "folder", "compass"].indexOf(tile.builtinIcon) < 0
                   ? "app" : tile.tileKind) + "-" + tile.builtinIcon
-        visible: tile.showFallback
+        visible: tile.showFallback && tile.builtinIcon !== "sklo-vault"
         renderScale: tile.renderScale
+    }
+    Item {
+        width:tile.width;height:tile.height
+        visible:tile.showFallback && tile.builtinIcon==="sklo-vault"
+        Rectangle {
+            anchors.centerIn:parent;width:parent.width*.64;height:parent.height*.64
+            radius:width*.15;color:"#dce6ea";border.color:"#9fb3bc";border.width:Math.max(1,width*.035)
+            Rectangle {
+                anchors.centerIn:parent;width:parent.width*.64;height:width
+                radius:width/2;color:"#385566";border.color:"#819ba5";border.width:Math.max(1,width*.07)
+                Rectangle{anchors.centerIn:parent;width:parent.width*.75;height:Math.max(2,width*.16);radius:height/2;color:"#dce6ea";rotation:45}
+                Rectangle{anchors.centerIn:parent;width:parent.width*.75;height:Math.max(2,width*.16);radius:height/2;color:"#dce6ea";rotation:135}
+            }
+        }
     }
     Image {
         id: externalImage

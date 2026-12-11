@@ -16,11 +16,12 @@ class ScreenshotModel(QObject):
     _done = Signal(object)
 
     def __init__(self, parent=None, *, home=None, notify=None, audible=lambda: False,
-                 take=capture, event=read_request):
+                 take=capture, event=read_request, allowed=lambda: True):
         super().__init__(parent)
         self.home = Path.home() if home is None else Path(home)
         self.notify = notify
         self.audible = audible
+        self.allowed = allowed
         self.take = take
         self._read_request = event  # not `self.event`: that would override QObject.event()
         self.gate = CaptureGate()
@@ -79,7 +80,7 @@ class ScreenshotModel(QObject):
 
     @Slot()
     def request(self):
-        if self.closed or self.busy or not self.gate.allow():
+        if self.closed or self.busy or not self.allowed() or not self.gate.allow():
             return
         self.flash_timer.stop()
         self.thumb_timer.stop()
@@ -108,7 +109,8 @@ class ScreenshotModel(QObject):
             pass
 
     def _start(self):
-        if self.closed:
+        if self.closed or not self.allowed():
+            self.changed.emit()
             return
         self.job = self.worker.submit(self.take, self.home)
         self.job.add_done_callback(self._deliver)

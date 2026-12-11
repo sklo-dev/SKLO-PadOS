@@ -34,7 +34,8 @@ class ProgramsModel(QObject):
     _wake_done = Signal(object)
 
     def __init__(self, parent=None, *, home=None, notify=None, sound=True,
-                 monotonic=None, countdown_clock=None, wall=None, zone=None, files_provider=None, rate_service=None, wake=None):
+                 monotonic=None, countdown_clock=None, wall=None, zone=None, files_provider=None, rate_service=None, wake=None,
+                 vault_screen_on=lambda: True, vault_can_open=lambda: True):
         super().__init__(parent)
         home = Path.home() if home is None else Path(home)
         self._files_home = home
@@ -42,6 +43,10 @@ class ProgramsModel(QObject):
         self._files = None
         self._terminal_home = home
         self._terminal = None
+        self._vault_home = home
+        self._vault_screen_on = vault_screen_on
+        self._vault_can_open = vault_can_open
+        self._vault = None
         self.notes = Notes(home)
         self.calc = Calculator()
         self._converter = ConverterModel(self, home=home, service=rate_service)
@@ -237,6 +242,13 @@ class ProgramsModel(QObject):
                 self._terminal = TerminalModel(self, home=self._terminal_home)
                 self._terminal.exitReady.connect(self.closeReady.emit)
             self._terminal.activate()
+        elif app_id == "sklo-vault":
+            if not self._vault_can_open():
+                return False
+            if self._vault is None:
+                from vault_model import VaultModel
+                self._vault = VaultModel(self, home=self._vault_home, screen_on=self._vault_screen_on)
+            self._vault.activate()
         self._app = app_id
         self._error = ""
         if app_id == "sklo-notes":
@@ -254,8 +266,18 @@ class ProgramsModel(QObject):
     def terminal(self):
         return self._terminal
 
+    @Property(QObject, notify=changed)
+    def vault(self):
+        return self._vault
+
+    def vault_active(self):
+        return self._app == "sklo-vault"
+
     @Slot(result=bool)
     def prepareClose(self):
+        if self._app == "sklo-vault" and self._vault is not None:
+            self._vault.lock()
+            return True
         if self._app == "sklo-files":
             return True
         if self._app == "sklo-terminal" and self._terminal is not None:
@@ -281,6 +303,8 @@ class ProgramsModel(QObject):
 
     @Slot()
     def close(self):
+        if self._app == "sklo-vault" and self._vault is not None:
+            self._vault.deactivate()
         if self._app == "sklo-files" and self._files is not None:
             self._files.deactivate()
         if self._app == "sklo-calculator":
@@ -866,6 +890,8 @@ class ProgramsModel(QObject):
         if self.stopped:
             return
         self.stopped = True
+        if self._vault is not None:
+            self._vault.stop()
         if self._files is not None:
             self._files.stop()
         self._converter.stop()

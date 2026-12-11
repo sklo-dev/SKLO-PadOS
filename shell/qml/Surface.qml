@@ -108,7 +108,7 @@ Window {
                 theme: surfaceTheme; typeface: surface.host.settings.font
                 controller: surface.host.settingsModel
                 notifications: surface.host.notificationModel
-                screenshotAvailable: !!surface.host.screenshotModel
+                screenshotAvailable: !!surface.host.screenshotModel && surface.host.programId !== "sklo-vault"
                 screenshotBusy: !!surface.host.screenshotModel && surface.host.screenshotModel.busy
                 onScreenshotRequested: surface.host.screenshotFromShade()
                 onCloseRequested: surface.host.shadeOpen = false

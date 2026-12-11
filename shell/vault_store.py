@@ -1,0 +1,613 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""KDBX storage for SKLO Vault. No Qt, network access or secret logging."""
+import base64
+import binascii
+import hashlib
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import string
+import time
+from datetime import datetime, timezone
+from urllib.parse import urlsplit, parse_qsl
+import fcntl
+from files_backend import checked_dir, no_replace
+
+GROUPS = {"password": "Паролі", "key": "Ключі", "totp": "Коди"}
+KEY_TYPES = ("SSH приватний", "SSH публічний", "API-токен", "Ключ відновлення", "Інше")
+CLASSES = (string.ascii_lowercase, string.ascii_uppercase, string.digits, "!@#$%^&*()-_=+[]{}:;,.?")
+DIGESTS = {"SHA1": hashlib.sha1, "SHA256": hashlib.sha256, "SHA512": hashlib.sha512}
+MEMORY = 64 * 1024 * 1024
+ITERATIONS, PARALLELISM = 3, 1
+MAX_FILE = 16 * 1024 * 1024
+MAX_ENTRIES = 512
+BACKUP_RE = re.compile(r"vault\.kdbx\.bak-\d{14}(?:-\d{3})?\Z")
+NAME = "vault.kdbx"
+
+
+class VaultError(Exception):
+    """Only fixed, user-facing messages, never exception repr or entry data."""
+
+
+class WrongPassword(VaultError):
+    pass
+
+
+def libraries():
+    # Upstream debug messages can include entry titles and XPath queries.
+    # Silence the entire library namespace (no propagation to shell logs).
+    log = logging.getLogger("pykeepass")
+    log.setLevel(logging.CRITICAL + 1)
+    log.handlers[:] = [logging.NullHandler()]
+    log.propagate = False
+    try:
+        from pykeepass import PyKeePass
+        from pykeepass.pykeepass import BLANK_DATABASE_LOCATION, BLANK_DATABASE_PASSWORD
+        from pykeepass.kdbx_parsing import kdf_uuids
+        from pykeepass.exceptions import CredentialsError
+        import pyotp
+    except ImportError:
+        raise VaultError("Потрібні пакети python3-pykeepass і python3-pyotp") from None
+    return PyKeePass, BLANK_DATABASE_LOCATION, BLANK_DATABASE_PASSWORD, kdf_uuids, CredentialsError, pyotp
+
+
+def password_strength(value):
+    count = sum(any(c in group for c in value) for group in CLASSES)
+    return min(4, int(len(value) >= 12) + int(len(value) >= 16) +
+               int(len(value) >= 24) + int(count >= 3))
+
+
+def generate_password(length=24, lower=True, upper=True, digits=True, symbols=True):
+    groups = [g for g, enabled in zip(CLASSES, (lower, upper, digits, symbols)) if enabled]
+    if type(length) is not int or not 12 <= length <= 128 or not groups:
+        raise VaultError("Виберіть довжину 12–128 і хоча б один клас символів")
+    alphabet = "".join(groups)
+    # Rejection sampling retains uniformity among strings satisfying the policy.
+    while True:
+        value = "".join(secrets.choice(alphabet) for _ in range(length))
+        if all(any(c in g for c in value) for g in groups):
+            return value
+
+
+def _text(value, limit, required=False):
+    if not isinstance(value, str) or len(value) > limit or (required and not value.strip()):
+        raise VaultError("Перевірте заповнення та довжину полів")
+    if any(ord(c) < 32 and c not in "\n\r\t" for c in value):
+        raise VaultError("Поле містить неприпустимі символи")
+    return value
+
+
+def _otp_module():
+    try:
+        import pyotp
+    except ImportError:
+        raise VaultError("Потрібен пакет python3-pyotp") from None
+    return pyotp
+
+
+def totp_uri(secret, issuer, account, digits=6, period=30, algorithm="SHA1"):
+    raw = _text(secret, 1024, True).replace(" ", "").upper()
+    if not re.fullmatch(r"[A-Z2-7]+={0,6}", raw):
+        raise VaultError("Некоректний секрет Base32")
+    unpadded = raw.rstrip("=")
+    try:
+        decoded = base64.b32decode(unpadded + "=" * (-len(unpadded) % 8))
+        if len(decoded) < 10 or base64.b32encode(decoded).decode().rstrip("=") != unpadded:
+            raise ValueError()
+    except (ValueError, binascii.Error):
+        raise VaultError("Некоректний або надто короткий секрет Base32") from None
+    issuer, account = _text(issuer, 256), _text(account, 256, True)
+    if ":" in issuer or ":" in account:
+        raise VaultError("Видавець та обліковий запис не повинні містити двокрапку")
+    if digits not in (6, 8) or period not in (30, 60) or algorithm not in DIGESTS:
+        raise VaultError("Непідтримувані параметри TOTP")
+    return _otp_module().TOTP(unpadded, name=account, issuer=issuer or None,
+                              digits=digits, interval=period, digest=DIGESTS[algorithm]).provisioning_uri()
+
+
+def parse_totp(uri):
+    uri = _text(uri, 4096, True)
+    try:
+        u = urlsplit(uri)
+        if u.scheme != "otpauth" or u.netloc != "totp" or not u.path or u.fragment:
+            raise ValueError()
+        pairs = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, max_num_fields=12)
+        names = [k for k, _ in pairs]
+        if len(set(names)) != len(names) or not set(names) <= {"secret", "issuer", "digits", "period", "algorithm", "image"}:
+            raise ValueError()
+        otp = _otp_module().parse_uri(uri)
+        if not isinstance(otp, _otp_module().TOTP):
+            raise ValueError()
+        values = dict(secret=otp.secret, issuer=otp.issuer or "", account=otp.name or "",
+                      digits=otp.digits, period=otp.interval, algorithm=otp.digest().name.upper())
+        values["uri"] = totp_uri(**values)
+        return values
+    except VaultError:
+        raise
+    except Exception:
+        raise VaultError("Некоректне або непідтримуване посилання TOTP") from None
+
+
+def totp_code(uri, now=None):
+    info = parse_totp(uri)
+    now = time.time() if now is None else now
+    otp = _otp_module().TOTP(info["secret"], digits=info["digits"], interval=info["period"], digest=DIGESTS[info["algorithm"]])
+    return otp.at(datetime.fromtimestamp(now, timezone.utc)), info["period"] - int(now) % info["period"], info["period"]
+
+
+def _directory(home, create=True):
+    # Traverse each component without symlinks. Existing .local/share may
+    # be group-writable in the user's private group; the vault itself is 0700.
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        checked_dir(fd, writable=True)
+        for component in (".local", "share", "sklo-vault"):
+            if create:
+                try:
+                    os.mkdir(component, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            s = checked_dir(fd, writable=True)
+            if component == "sklo-vault" and stat.S_IMODE(s.st_mode) != 0o700:
+                raise VaultError("Тека сховища повинна мати права 0700")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read(fd, name):
+    filefd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    with os.fdopen(filefd, "rb") as f:
+        s = os.fstat(f.fileno())
+        if (not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid() or s.st_nlink != 1
+                or stat.S_IMODE(s.st_mode) != 0o600 or s.st_size > MAX_FILE):
+            raise VaultError("Небезпечні права або розмір файла сховища")
+        data = f.read(MAX_FILE + 1)
+        if len(data) > MAX_FILE:
+            raise VaultError("Файл сховища завеликий")
+        return data
+
+
+def _write_new(fd, name, data):
+    filefd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    try:
+        with os.fdopen(filefd, "wb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        os.unlink(name, dir_fd=fd)
+        raise
+
+
+class VaultStore:
+    """One serialized owner; all methods except exists run on the vault worker."""
+    def __init__(self, home):
+        self.home = Path(home)
+        self.path = self.home / ".local/share/sklo-vault" / NAME
+        self.fd = self.lockfd = None
+        self.db = self.raw = None
+        self.warning = ""
+
+    def exists(self):
+        # A symlink/invalid file is treated as existing, never recreated.
+        return os.path.lexists(self.path)
+
+    def lock(self):
+        self.db = self.raw = None
+        self.warning = ""
+        if self.lockfd is not None:
+            os.close(self.lockfd)
+            self.lockfd = None
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def _begin(self):
+        self.lock()
+        self.fd = _directory(self.home)
+        try:
+            self.lockfd = os.open(".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                  0o600, dir_fd=self.fd)
+            s = os.fstat(self.lockfd)
+            if (not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid() or
+                    stat.S_IMODE(s.st_mode) != 0o600 or s.st_nlink != 1):
+                raise VaultError("Небезпечний файл блокування")
+            fcntl.flock(self.lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.lock()
+            raise VaultError("Сховище вже відкрите іншим процесом") from None
+        except BaseException:
+            self.lock()
+            raise
+
+    @staticmethod
+    def _params(db):
+        return db.kdbx.header.value.dynamic_header.kdf_parameters.data.dict
+
+    @classmethod
+    def _validate_header(cls, db):
+        _, _, _, uuids, _, _ = libraries()
+        if db.version[0] != 4 or db.encryption_algorithm not in ("aes256", "chacha20"):
+            raise VaultError("Потрібен KDBX 4 з AES-256 або ChaCha20")
+        p = cls._params(db)
+        if (p["$UUID"].value != uuids["argon2id"] or not 8*1024*1024 <= p["M"].value <= MEMORY
+                or p["M"].value % 1024 or not 2 <= p["I"].value <= 6
+                or not 1 <= p["P"].value <= 4 or p["V"].value != 19
+                or not 16 <= len(p["S"].value) <= 64):
+            raise VaultError("Параметри KDF не підтримуються на цьому планшеті")
+
+    @classmethod
+    def _open(cls, raw, *, password=None, key=None):
+        PyKeePass, _, _, _, CredentialsError, _ = libraries()
+        try:
+            # decrypt=False still computes the transformed key in 4.1.1.
+            # Supply a dummy precomputed value for header inspection before
+            # allowing untrusted file parameters to allocate KDF memory.
+            header = PyKeePass(io.BytesIO(raw), transformed_key=bytes(32), decrypt=False)
+            cls._validate_header(header)
+            db = PyKeePass(io.BytesIO(raw), password=password, transformed_key=key)
+            db._password = None  # drop plaintext master password, retain only session key
+            db.filename = None
+            return db
+        except CredentialsError:
+            raise WrongPassword("Невірний пароль або пошкоджений заголовок") from None
+        except VaultError:
+            raise
+        except Exception:
+            raise VaultError("Не вдалося прочитати базу KDBX") from None
+
+    def unlock(self, password):
+        _text(password, 256, True)
+        try:
+            self._begin()
+            raw = _read(self.fd, NAME)
+            self.db = self._open(raw, password=password)
+            self.raw = raw
+        except BaseException:
+            self.lock()
+            raise
+
+    def create(self, password):
+        _text(password, 256, True)
+        if len(password) < 12:
+            raise VaultError("Головний пароль має містити щонайменше 12 символів")
+        PyKeePass, template, template_password, uuids, _, _ = libraries()
+        try:
+            self._begin()
+            if self.exists():
+                raise VaultError("База вже існує")
+            db = PyKeePass(template, password=template_password)
+            if db.version[0] != 4:
+                raise VaultError("Бібліотека не має шаблону KDBX 4")
+            p = self._params(db)
+            for name, value in (("$UUID", uuids["argon2id"]), ("M", MEMORY),
+                                ("I", ITERATIONS), ("P", PARALLELISM), ("V", 19),
+                                ("S", secrets.token_bytes(32))):
+                p[name].value = value
+            db.password = password
+            db.kdbx.header.value.dynamic_header.cipher_id.data = "aes256"
+            for name in GROUPS.values():
+                db.add_group(db.root_group, name)
+            recycle = db._create_or_get_recyclebin_group(group_name="Нещодавно видалені")
+            recycle.name = "Нещодавно видалені"
+            # Mark actual KeePass recycle bin enabled (template may disable it).
+            from lxml.etree import SubElement
+            enabled = db.tree.find("Meta/RecycleBinEnabled")
+            if enabled is None:
+                enabled = SubElement(db.tree.find("Meta"), "RecycleBinEnabled")
+            enabled.text = "True"
+            self.db = db
+            self._commit(password=password)
+        except BaseException:
+            self.lock()
+            raise
+
+    def _encode(self, password=None):
+        db = self.db
+        h = db.kdbx.header.value.dynamic_header
+        # PyKeePass 4.1.1 saves the header as RawCopy and does not rotate
+        # these values itself. Fresh random seed/IV/inner key every write.
+        h.master_seed.data = secrets.token_bytes(32)
+        h.encryption_iv.data = secrets.token_bytes(16 if db.encryption_algorithm == "aes256" else 12)
+        inner = db.payload.inner_header.protected_stream_key
+        inner.data = secrets.token_bytes(len(inner.data))
+        db.kdbx.header.pop("data", None)
+        with io.BytesIO() as stream:
+            db.save(stream, transformed_key=None if password is not None else db.transformed_key)
+            raw = stream.getvalue()
+        if len(raw) > MAX_FILE:
+            raise VaultError("База досягла обмеження розміру")
+        return raw
+
+    def _backup(self, data):
+        stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        for i in range(1000):
+            name = NAME + ".bak-" + stamp + (f"-{i:03d}" if i else "")
+            try:
+                _write_new(self.fd, name, data)
+                os.fsync(self.fd)
+                return name
+            except FileExistsError:
+                continue
+        raise VaultError("Не вдалося створити резервну копію")
+
+    def _rotate(self):
+        names = []
+        for name in os.listdir(self.fd):
+            if BACKUP_RE.fullmatch(name):
+                s = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+                if (stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid()
+                        and stat.S_IMODE(s.st_mode) == 0o600 and s.st_nlink == 1):
+                    names.append((s.st_mtime_ns, name))
+        for _, name in sorted(names, reverse=True)[10:]:
+            os.unlink(name, dir_fd=self.fd)
+        os.fsync(self.fd)
+
+    def _commit(self, password=None):
+        """Backup previous ciphertext, verify staged and published ciphertext."""
+        old = self.raw
+        old_key = self.db.transformed_key if old is not None else None
+        tmp = ".vault-" + secrets.token_hex(16)
+        staged = published = False
+        stage_identity = None
+        backup = None
+        self.warning = ""
+        cleanup_fd = os.dup(self.fd)
+        try:
+            if old is not None:
+                if _read(self.fd, NAME) != old:
+                    raise VaultError("Файл змінено іншою програмою; відкрийте сховище повторно")
+                backup = self._backup(old)
+            raw = self._encode(password)
+            _write_new(self.fd, tmp, raw)
+            staged = True
+            stage_stat = os.stat(tmp, dir_fd=self.fd, follow_symlinks=False)
+            stage_identity = (stage_stat.st_dev, stage_stat.st_ino)
+            checked = self._open(_read(self.fd, tmp), password=password, key=old_key)
+            # Verify the exact staged ciphertext; then publish in the same directory.
+            if old is not None:
+                if _read(self.fd, NAME) != old:
+                    raise VaultError("Файл змінено іншою програмою; відкрийте сховище повторно")
+                os.replace(tmp, NAME, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+                staged = False
+                published = True
+            else:
+                # Existing shell Linux renameat2(RENAME_NOREPLACE) helper.
+                no_replace(tmp, NAME, self.fd, self.fd)
+                published = True
+                staged = False
+            os.fsync(self.fd)
+            actual = _read(self.fd, NAME)
+            if actual != raw:
+                raise VaultError("Запис не пройшов перевірку")
+            self.db = self._open(actual, key=checked.transformed_key)
+            self.raw = actual
+        except Exception as failure:
+            # Do not echo third-party exceptions (may include XML/secret data).
+            conflict = not published and old is not None and isinstance(failure, VaultError) and str(failure).startswith("Файл змінено")
+            try:
+                if published:
+                    current = os.stat(NAME, dir_fd=self.fd, follow_symlinks=False)
+                    if (current.st_dev, current.st_ino) != stage_identity:
+                        # Another application replaced our published inode.
+                        # Keep its file and all previous copies, never clobber it.
+                        raise VaultError("Файл змінено іншою програмою")
+                if published and old is not None:
+                    # Restore from the durable previous encrypted copy, not
+                    # the mutated in-memory XML. Keep backup intact.
+                    restored = _read(self.fd, backup)
+                    if restored != old:
+                        raise VaultError("Резервна копія пошкоджена")
+                    self._open(restored, key=old_key)
+                    rollback = ".vault-" + secrets.token_hex(16)
+                    _write_new(self.fd, rollback, restored)
+                    try:
+                        os.replace(rollback, NAME, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+                        os.fsync(self.fd)
+                    finally:
+                        try:
+                            os.unlink(rollback, dir_fd=self.fd)
+                        except FileNotFoundError:
+                            pass
+                    self.db = self._open(_read(self.fd, NAME), key=old_key)
+                    self.raw = old
+                elif published:
+                    os.unlink(NAME, dir_fd=self.fd)
+                    os.fsync(self.fd)
+                    self.lock()
+                elif old is not None and not conflict and _read(self.fd, NAME) == old:
+                    self.db = self._open(old, key=old_key)
+                else:
+                    self.lock()
+            except BaseException:
+                self.lock()
+                raise VaultError("Запис не вдався. Перевірте резервні копії перед наступним відкриттям") from None
+            if self.fd is not None:
+                try:
+                    self._rotate()
+                except OSError:
+                    pass
+            if conflict:
+                raise VaultError("Файл змінено іншою програмою; відкрийте сховище повторно") from None
+            raise VaultError("Запис не вдався; попередній стан збережено") from None
+        finally:
+            if staged:
+                try:
+                    os.unlink(tmp, dir_fd=cleanup_fd)
+                except OSError:
+                    pass
+            os.close(cleanup_fd)
+        try:
+            self._rotate()
+        except OSError:
+            self.warning = "Записано, але не вдалося очистити старі резервні копії"
+
+    def _group(self, kind, create=False):
+        if self.db is None or kind not in GROUPS:
+            raise VaultError("Сховище заблоковано")
+        matches = [g for g in self.db.root_group.subgroups if g.name == GROUPS[kind]]
+        if len(matches) > 1:
+            raise VaultError("Неоднозначні групи бази")
+        if matches:
+            return matches[0]
+        if create:
+            return self.db.add_group(self.db.root_group, GROUPS[kind])
+        return None
+
+    def _entries(self, kind):
+        if self.db is None:
+            raise VaultError("Сховище заблоковано")
+        group = self.db.recyclebin_group if kind == "trash" else self._group(kind)
+        return group.entries if group is not None else []
+
+    def _entry(self, ident, kind):
+        result = [e for e in self._entries(kind) if str(e.uuid) == ident]
+        if len(result) != 1:
+            raise VaultError("Запис не знайдено")
+        return result[0]
+
+    def load_idle(self):
+        try:
+            fd = _directory(self.home, create=False)
+            try:
+                raw = _read(fd, "preferences.json")
+                if len(raw) > 1024:
+                    return 5
+                minutes = json.loads(raw)["idleMinutes"]
+                return minutes if type(minutes) is int and 1 <= minutes <= 30 else 5
+            finally:
+                os.close(fd)
+        except Exception:
+            return 5
+
+    def save_idle(self, minutes):
+        if type(minutes) is not int or not 1 <= minutes <= 30 or self.db is None:
+            raise VaultError("Виберіть від 1 до 30 хвилин")
+        try:
+            _read(self.fd, "preferences.json")
+        except FileNotFoundError:
+            pass
+        tmp = ".prefs-" + secrets.token_hex(16)
+        _write_new(self.fd, tmp, json.dumps({"idleMinutes": minutes}).encode())
+        try:
+            os.replace(tmp, "preferences.json", src_dir_fd=self.fd, dst_dir_fd=self.fd)
+            os.fsync(self.fd)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=self.fd)
+            except FileNotFoundError:
+                pass
+        return minutes
+
+    def rows(self, kind, query="", now=None):
+        query = _text(query, 256).casefold()
+        kinds = list(GROUPS) if query and kind != "trash" else [kind]
+        rows = []
+        for k in kinds:
+            for e in self._entries(k):
+                actual = e.get_custom_property("SkloKind") if k == "trash" else k
+                if actual not in GROUPS:
+                    continue
+                title, username = e.title or "", e.username or ""
+                if query not in (title+" "+username+" "+(e.url or "")).casefold():
+                    continue
+                row = dict(id=str(e.uuid), kind=actual, title=title, login=username,
+                           keyType=e.get_custom_property("SkloKeyType") or "")
+                rows.append(row)
+        return sorted(rows, key=lambda row: (row["title"].casefold(), row["id"]))[:MAX_ENTRIES]
+
+    def codes(self, now=None):
+        rows = {}
+        for e in self._entries("totp")[:MAX_ENTRIES]:
+            try:
+                code, remaining, period = totp_code(e.otp, now)
+            except VaultError:
+                code, remaining, period = "—", 0, 30
+            rows[str(e.uuid)] = dict(code=code, remaining=remaining, period=period)
+        return rows
+
+    def detail(self, ident, kind):
+        e = self._entry(ident, kind)
+        result = dict(id=ident, kind=kind, title=e.title or "", login=e.username or "",
+                      secret=e.password or "", url=e.url or "", note=e.notes or "",
+                      keyType=e.get_custom_property("SkloKeyType") or KEY_TYPES[-1])
+        if kind == "totp":
+            result.update(parse_totp(e.otp))
+            result.pop("uri", None)
+        return result
+
+    def save_entry(self, kind, fields):
+        if kind not in GROUPS:
+            raise VaultError("Невідомий тип запису")
+        ident = _text(fields.get("id", ""), 64)
+        title = _text(fields.get("title", ""), 256, kind != "totp")
+        login = _text(fields.get("login", ""), 1024) if kind == "password" else ""
+        secret = _text(fields.get("secret", ""), 65536, True) if kind != "totp" else ""
+        url = _text(fields.get("url", ""), 4096) if kind == "password" else ""
+        note = _text(fields.get("note", ""), 16384)
+        key_type = fields.get("keyType", KEY_TYPES[-1])
+        if kind == "key" and key_type not in KEY_TYPES:
+            raise VaultError("Невідомий тип ключа")
+        otp = None
+        if kind == "totp":
+            otp = (parse_totp(fields["uri"])["uri"] if fields.get("uri") else
+                   totp_uri(fields.get("secret", ""), fields.get("issuer", ""), fields.get("account", ""),
+                            fields.get("digits", 6), fields.get("period", 30), fields.get("algorithm", "SHA1")))
+            info = parse_totp(otp)
+            login = info["account"]
+            if not title.strip():
+                title = (info["issuer"] + " · " + info["account"] if info["issuer"] else info["account"])[:256]
+        if ident:
+            e = self._entry(ident, kind)
+            e.title, e.username, e.password, e.url, e.notes = title, login, secret, url, note
+        else:
+            if sum(len(self._entries(k)) for k in [*GROUPS, "trash"]) >= MAX_ENTRIES:
+                raise VaultError("Досягнуто обмеження кількості записів")
+            e = self.db.add_entry(self._group(kind, create=True), title, login, secret,
+                                  url=url, notes=note, force_creation=True)
+        e.set_custom_property("SkloKind", kind)
+        if kind == "key":
+            e.set_custom_property("SkloKeyType", key_type)
+        if otp:
+            e.otp = otp
+        self._commit()
+
+    def copy_value(self, kind, ident, field):
+        e = self._entry(ident, kind)
+        if kind == "totp" and field == "code":
+            return totp_code(e.otp)[0]
+        if kind == "password" and field == "login":
+            return e.username or ""
+        if kind in ("key", "password") and field == "secret":
+            return e.password or ""
+        raise VaultError("Непідтримуване поле")
+
+    def trash(self, kind, ident):
+        e = self._entry(ident, kind)
+        e.set_custom_property("SkloKind", kind)
+        self.db.trash_entry(e)
+        self._commit()
+
+    def restore(self, ident):
+        e = self._entry(ident, "trash")
+        kind = e.get_custom_property("SkloKind")
+        self.db.move_entry(e, self._group(kind, create=True))
+        self._commit()
+
+    def delete(self, ident):
+        e = self._entry(ident, "trash")
+        if e.get_custom_property("SkloKind") not in GROUPS:
+            raise VaultError("Невідомий тип запису")
+        self.db.delete_entry(e)
+        self._commit()
