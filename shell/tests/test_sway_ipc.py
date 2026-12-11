@@ -11,7 +11,7 @@ from unittest.mock import patch
 from back_button import SHELL_BACK
 from sway_ipc import (request, watch_workspace_focus, GET_TREE, RUN_COMMAND,
                       SUBSCRIBE, WORKSPACE_EVENT, TICK_EVENT, HOME_TICK, OSK_TICK,
-                      SWITCHER_TICK, WINDOW_EVENT, OSK_HIDE_TICK, CHROME_NEW_TICK)
+                      SWITCHER_TICK, DOCK_TICK, FOCUS_APP_PREFIX, WINDOW_EVENT, OSK_HIDE_TICK, CHROME_NEW_TICK)
 
 
 class IpcTests(unittest.TestCase):
@@ -106,6 +106,8 @@ class IpcTests(unittest.TestCase):
                     (WINDOW_EVENT, {"change":"focus","container":{"app_id":"qterminal"}}),
                     (WINDOW_EVENT, {"change":"new","container":{"app_id":"google-chrome"}}),
                     (TICK_EVENT, {"first": False, "payload": SWITCHER_TICK}),
+                    (TICK_EVENT, {"first": False, "payload": DOCK_TICK}),
+                    (TICK_EVENT, {"first": False, "payload": FOCUS_APP_PREFIX+"fake"}),
                     (TICK_EVENT, {"first": False, "payload": OSK_TICK}),
                 ):
                     payload = json.dumps(body, ensure_ascii=False).encode()
@@ -113,8 +115,8 @@ class IpcTests(unittest.TestCase):
                     server.sendall(packet[:7])
                     server.sendall(packet[7:])
                 self.assertTrue(stopped.wait(2))
-                self.assertEqual(events, [back, SHELL_BACK, "дім", HOME_TICK, OSK_HIDE_TICK, CHROME_NEW_TICK,
-                                          SWITCHER_TICK, OSK_TICK])
+                self.assertEqual(events, [back, SHELL_BACK, "дім", HOME_TICK, OSK_HIDE_TICK, FOCUS_APP_PREFIX+"qterminal", CHROME_NEW_TICK,
+                                          SWITCHER_TICK, DOCK_TICK, OSK_TICK])
             finally:
                 stopped.set()
                 server.close()

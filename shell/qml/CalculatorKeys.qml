@@ -32,15 +32,22 @@ Item {
             wrapMode:Text.NoWrap
         }
     }
-    Grid {
+    Item {
         id: keys
-        x:0;y:164;width:calc.historyOpen?Math.floor(calc.width*.61):calc.width;columns:4;spacing:10
+        x:0;y:164;width:calc.historyOpen?Math.floor(calc.width*.61):calc.width
+        readonly property real spacing: 10
+        readonly property real cellWidth: (width-3*spacing)/4
+        readonly property real cellHeight: Math.max(44,Math.floor((calc.height-y-5*spacing)/6))
+        height: 6*cellHeight+5*spacing
         Repeater {
             model: ["AC","(",")","⌫", "7","8","9","÷", "4","5","6","×", "1","2","3","−", "±","0",".","+", "%","="]
             SettingButton {
                 required property string modelData
+                required property int index
                 objectName:"calculatorKey-"+modelData
-                width:(keys.width-3*keys.spacing)/4; height:Math.max(44,Math.floor((calc.height-keys.y-5*keys.spacing)/6)); radius:24;filled:true
+                x:(index%4)*(keys.cellWidth+keys.spacing); y:Math.floor(index/4)*(keys.cellHeight+keys.spacing)
+                width:modelData==="="?3*keys.cellWidth+2*keys.spacing:keys.cellWidth
+                height:keys.cellHeight; radius:24;filled:true
                 theme: calc.theme; typeface: calc.typeface; label: modelData
                 metric: ({size:calc.historyOpen?28:40,weight:400,tracking:0,line:calc.historyOpen?34:48})
                 role: ["AC","⌫","÷","×","−","+","=","%","±"].includes(modelData) ? "accent" : "primary"

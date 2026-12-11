@@ -46,20 +46,45 @@ class DockTests(unittest.TestCase):
         self.assertEqual([a["app_id"] for a in m["items"]][-3:],["app4","app2","app1"])
         self.assertEqual(len(m["items"]),5)
         c["dock"]["apps"]=[]
-        self.assertEqual(len(dock_entries(c,["app4","app2","app1","app3","app0","app5"])["items"]),5)
+        self.assertEqual(len(dock_entries(c,["app4","app2","app1","app3","app0","app5"])["items"]),3)
         self.assertFalse(dock_entries(c,[])["hasExtra"])
         c["dock"]["apps"]=c["apps"][:5]
-        self.assertFalse(dock_entries(c,["app5"])["hasExtra"])
+        self.assertTrue(dock_entries(c,["app5"])["hasExtra"])
+
+    def test_five_pins_plus_three_unique_running(self):
+        c=extended(8)
+        c["dock"]["apps"]=c["apps"][:5]
+        pins=[a["app_id"] for a in c["dock"]["apps"]]
+        extras=[a["app_id"] for a in c["apps"] if a["app_id"] not in pins]
+        ids=[extras[0],pins[0],extras[1],extras[0],extras[2],extras[3]]
+        m=dock_entries(c,ids)
+        self.assertEqual([a["app_id"] for a in m["items"]],pins+extras[:3])
+        self.assertEqual(m["pinnedCount"],5)
+        self.assertTrue(m["hasExtra"])
+        self.assertTrue(m["items"][0]["running"])
+
+    def test_focus_promotes_most_recent(self):
+        o=RunningOrder(["qterminal","pcmanfm-qt"])
+        t=tree((9,"pcmanfm-qt"),(8,"qterminal"))
+        self.assertEqual(o.update(t),["pcmanfm-qt","qterminal"])
+        t["nodes"][0]["floating_nodes"][1]["focused"]=True
+        self.assertEqual(o.update(t),["qterminal","pcmanfm-qt"])
+        t["nodes"][0]["floating_nodes"][1]["focused"]=False
+        self.assertEqual(o.update(t),["qterminal","pcmanfm-qt"])
+        o.note_focus("pcmanfm-qt")
+        o.note_focus("unknown")
+        self.assertEqual(o.update(t),["pcmanfm-qt","qterminal"])
+        self.assertEqual(o.update(t),["pcmanfm-qt","qterminal"])
 
     def test_window_snapshots_stable_order_and_removal(self):
         o=RunningOrder(["qterminal","pcmanfm-qt","other"])
         self.assertEqual(o.update(tree()),[])
-        self.assertEqual(o.update(tree((9,"other"),(8,"qterminal"),(7,"unknown"))),["qterminal","other"])
+        self.assertEqual(o.update(tree((9,"other"),(8,"qterminal"),(7,"unknown"))),["other","qterminal"])
         self.assertEqual(o.update(tree((11,"pcmanfm-qt"),(9,"other"),(8,"qterminal"))),
-                         ["qterminal","other","pcmanfm-qt"])
-        self.assertEqual(o.update(tree((11,"pcmanfm-qt"),(9,"other"))),["other","pcmanfm-qt"])
+                         ["pcmanfm-qt","other","qterminal"])
+        self.assertEqual(o.update(tree((11,"pcmanfm-qt"),(9,"other"))),["pcmanfm-qt","other"])
         self.assertEqual(o.update(tree((11,"pcmanfm-qt"),(9,"other"),(20,"qterminal"))),
-                         ["other","pcmanfm-qt","qterminal"])
+                         ["qterminal","pcmanfm-qt","other"])
 
 
 class ObservationTests(unittest.TestCase):

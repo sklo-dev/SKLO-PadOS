@@ -18,6 +18,8 @@ Item {
     signal forceRequested(string appId)
     signal pinRequested(string appId)
     property var appManager:null
+    property bool overlay: false
+    signal outsideOverlayTapped(real x, real y)
     signal manageRequested(string appId)
     function managementRows(item) {
         const rows=item && item.menu ? item.menu : []
@@ -51,15 +53,18 @@ Item {
     readonly property int appCount: model.items.length
     readonly property int pinnedCount: model.pinnedCount
     readonly property bool hasExtra: model.hasExtra
-    readonly property real iconSize: 73.6
+    // Keep the original geometry through five apps; fit nine tiles (including the catalog) at maximum occupancy.
+    readonly property real fitScale: Math.min(1, (width-32)/(105.6+89.6*appCount+(hasExtra?6.4:0)))
+    readonly property real iconSize: 73.6*fitScale
     readonly property real iconRadius: iconSize * theme.iconCornerFraction
-    readonly property real field: 16
+    readonly property real field: 16*fitScale
     readonly property real pitch: iconSize + field
     readonly property real panelHeight: iconSize + 2*field
     readonly property real panelY: height - theme.gestureInset - panelHeight
-    readonly property real dockWidth: panelHeight + pitch*appCount + (hasExtra ? 6.4 : 0)
+    readonly property real dividerGap: hasExtra ? 6.4*fitScale : 0
+    readonly property real dockWidth: panelHeight + pitch*appCount + dividerGap
     readonly property real dockX: (width-dockWidth)/2
-    function tileX(index) { return dockX + field + pitch*index + (hasExtra && index > pinnedCount ? 6.4 : 0) }
+    function tileX(index) { return dockX + field + pitch*index + (hasExtra && index > pinnedCount ? dividerGap : 0) }
 
     Rectangle {
         objectName: "compactDockPanel"
@@ -68,6 +73,8 @@ Item {
         color: panel.theme.dockFill
         border.color: panel.theme.dockLine
         border.width: 1.6
+        // The unused panel space must not dismiss the overlay or hit the window beneath it.
+        MouseArea { anchors.fill: parent; enabled: panel.overlay }
     }
     AppTile { objectName: "dockMenuTile"; x: panel.tileX(0); y: panel.panelY+panel.field; tileSize: panel.iconSize; corner: panel.iconRadius; tileKind: "dock"; tileData: panel.settings.dock.menu; renderScale: panel.renderScale }
     Repeater {
@@ -103,23 +110,23 @@ Item {
             }
             Loader {
                 objectName: "tileWait"
-                x: 43.2; y: 1.6; width: 28.8; height: 28.8
+                x: 43.2*panel.fitScale; y: 1.6*panel.fitScale; width: 28.8*panel.fitScale; height: width
                 active: waitState === "closing" || waitState === "forcing" ||
                     delayedOpen || (panel.requesting === modelData.app_id && panel.requestKind === "close")
                 sourceComponent: WaitIndicator { theme: panel.theme }
             }
             Rectangle {
                 objectName: "runningDot"
-                x: 33.6; y: 80; width: 6.4; height: 6.4; radius: 3.2
+                x: (parent.width-width)/2; y: panel.iconSize+6.4*panel.fitScale; width: 6.4*panel.fitScale; height: width; radius: width/2
                 color: panel.theme.colorFor("accent")
                 visible: modelData.running === true
             }
         }
     }
-    SvgArt { x: panel.tileX(panel.pinnedCount + 1) - 16; y: panel.panelY+panel.field+8; width: 8; height: 57.6; artwork: "dock-divider"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.hasExtra }
+    SvgArt { x: panel.tileX(panel.pinnedCount + 1) - 16*panel.fitScale; y: panel.panelY+panel.field+8*panel.fitScale; width: 8*panel.fitScale; height: 57.6*panel.fitScale; artwork: "dock-divider"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.hasExtra }
     Item {
         objectName: "dockToggle"
-        x: panel.tileX(0) - 4.8; y: panel.panelY+8; width: 83.2; height: 89.6
+        x: panel.tileX(0) - 4.8*panel.fitScale; y: panel.panelY+8*panel.fitScale; width: 83.2*panel.fitScale; height: 89.6*panel.fitScale
         activeFocusOnTab: true
         TapHandler { onTapped: panel.toggleRequested() }
         Keys.onPressed: function(event) {
@@ -141,6 +148,11 @@ Item {
         bottomLimit: panel.appMenuMode ? panel.appBottomLimit : panel.panelY - 10
         theme: panel.theme
         typeface: panel.settings.font
+        outsideAction: panel.overlay ? function(x,y) {
+            panel.dismissMenu()
+            if(x<panel.dockX || x>panel.dockX+panel.dockWidth || y<panel.panelY || y>panel.panelY+panel.panelHeight)
+                panel.outsideOverlayTapped(x,y)
+        } : null
         onDismissed: panel.dismissMenu()
         onChosen: function(action, conId) {
             const appId = panel.menuAppId

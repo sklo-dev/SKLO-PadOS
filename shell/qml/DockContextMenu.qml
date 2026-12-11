@@ -11,6 +11,7 @@ Item {
     required property string typeface
     property bool confirming: false
     property bool takeFocus: true
+    property var outsideAction: null
     signal dismissed()
     signal chosen(string action, string conId)
     readonly property var shownRows: confirming ? [
@@ -50,7 +51,13 @@ Item {
         }
     }
     // Consume outside press/release, so it cannot activate the tile below.
-    MouseArea { anchors.fill: parent; onClicked: popup.dismissed() }
+    MouseArea {
+        anchors.fill: parent
+        onClicked: function(m) {
+            if (popup.outsideAction) popup.outsideAction(m.x,m.y)
+            else popup.dismissed()
+        }
+    }
     Rectangle {
         id: surface
         objectName: "dockMenuSurface"

@@ -20,33 +20,53 @@ Item {
         {externalId: "pcmanfm-qt", builtinId: "sklo-files", enabled: settings.files_in_dock === true},
         {externalId: "qterminal", builtinId: "sklo-terminal", enabled: settings.terminal_in_dock === true}
     ]
-    // Replace pinned tiles only in the displayed model. Keep the original stored pins.
+    // Keep stored pins unchanged; count backup windows and the active local
+    // program within the independent three-extra limit.
     readonly property var displayDockModel: {
         const base = root.dockModel
-        if (!base || !root.programModel || !root.dockReplacements.some(row => row.enabled)) return base
+        if (!base) return {items:[],pinnedCount:0,hasExtra:false}
         const backups = []
-        const items = base.items.map((app, index) => {
-            if (index >= base.pinnedCount) return app
-            const replacement = root.dockReplacements.find(row => row.enabled && row.externalId === app.app_id)
-            if (!replacement || base.items.slice(0,base.pinnedCount).some(row => row.app_id === replacement.builtinId)) return app
+        const activeId = root.screenName === "program" ? root.programId : ""
+        const pins = base.items.slice(0,base.pinnedCount).map(app => {
+            const replacement = root.programModel && root.dockReplacements.find(row => row.enabled && row.externalId === app.app_id)
+            if (!replacement || base.items.slice(0,base.pinnedCount).some(row => row.app_id === replacement.builtinId))
+                return app.app_id === activeId ? Object.assign({},app,{running:true}) : app
             const tile = root.programTiles.find(t => t.app_id === replacement.builtinId)
             if (!tile) return app
             if (app.running === true || !!app.state) backups.push(Object.assign({}, app, {
                 menu: (app.menu || []).filter(row => row.action !== "pin" && row.action !== "open")
             }))
-            return Object.assign({}, tile, {running: false, state: "", pinTarget: app.app_id,
+            return Object.assign({}, tile, {running: tile.app_id === activeId, state: "", pinTarget: app.app_id,
                 menu: [{action: "open", label: "Відкрити", enabled: true, conId: ""},
                        {action: "pin", label: "Прибрати з Dock", enabled: true, conId: ""}]})
         })
-        items.splice(base.pinnedCount, 0, ...backups)
-        const limited = items.slice(0, 5)
-        return {items: limited, pinnedCount: base.pinnedCount, hasExtra: limited.length > base.pinnedCount}
+        const seen = new Set(pins.map(a=>a.app_id))
+        let extra = backups.concat(base.items.slice(base.pinnedCount)).filter(a=>{
+            if(seen.has(a.app_id)) return false
+            seen.add(a.app_id); return true
+        })
+        const recent = base.recentIds || base.items.map(a=>a.app_id)
+        function rank(a) {
+            const i=recent.indexOf(a.app_id)
+            return i<0?recent.length:i
+        }
+        extra.sort((a,b)=>rank(a)-rank(b))
+        const local = root.programTiles.find(a=>a.app_id===activeId)
+        if (local && !seen.has(activeId)) {
+            const item=Object.assign({},local,root.appMenus[activeId]||{}, {running:true,state:""})
+            if (!item.menu) item.menu=[{action:"open",label:"Відкрити",enabled:true,conId:""},
+                {action:"pin",label:pins.length<5?"Додати в Dock":"Dock заповнений (5)",enabled:pins.length<5,conId:""}]
+            if(root.homeWorkspace) extra.unshift(item)
+            else extra.push(item)
+        }
+        extra=extra.slice(0,3)
+        return {items:pins.concat(extra),pinnedCount:pins.length,hasExtra:extra.length>0}
     }
     property string screenName: "home"
     property string returnScreen: "home"
     property string presentedScreen: ""
     property bool animateDesktop: false
-    onScreenNameChanged: presentScreen()
+    onScreenNameChanged: { closeDockOverlay(); presentScreen() }
     Component.onCompleted: {
         presentScreen()
         statusBar.setClockCompact(desiredClockCompact, false)
@@ -79,7 +99,8 @@ Item {
     property var programModel: null
     property var screenshotModel: null
     property string pendingScreenshot: ""
-    readonly property bool screenshotThumbWanted: !!screenshotModel && screenshotModel.thumbnailVisible && !oskBlocked
+    readonly property bool screenshotThumbWanted: !!screenshotModel && screenshotModel.thumbnailVisible &&
+        !switcherOpen && !shadeOpen && !(settingsModel && settingsModel.menuOpen)
     readonly property bool screenshotFlashWanted: !!screenshotModel && screenshotModel.flash
     function screenshotFromShade() {
         if (!screenshotModel || screenshotModel.busy) return
@@ -87,6 +108,8 @@ Item {
         screenshotModel.request()
     }
     function openScreenshot(path) {
+        closeDockOverlay()
+        cancelDockSelection()
         if (!path || !programModel || oskBlocked || programCloseTarget !== "") return
         pendingScreenshot = path
         if (screenshotModel) screenshotModel.dismiss()
@@ -158,7 +181,93 @@ Item {
     signal programCloseFinished(bool success)
     property var switcherModel: null
     readonly property bool switcherOpen: !!switcherModel && switcherModel.opened
-    readonly property bool oskBlocked: switcherOpen || shadeOpen || (!!settingsModel && settingsModel.menuOpen)
+    property bool dockOverlayOpen: false
+    readonly property bool dockOverlayBlocked: switcherOpen || shadeOpen ||
+        (!!settingsModel && (settingsModel.menuOpen || !!settingsModel.dialog.source))
+    onDockOverlayBlockedChanged: if (dockOverlayBlocked) {
+        closeDockOverlay()
+        if (pendingDockAction) cancelDockSelection()
+    }
+    property var pendingDockAction: null
+    property int dockNavigationToken: 0
+    property bool dockWaitingHome: false
+    signal dockHomeRequested(int token)
+    readonly property bool oskBlocked: switcherOpen || shadeOpen || dockOverlayOpen || (!!settingsModel && settingsModel.menuOpen)
+    function showDockOverlay() {
+        if (dockOverlayOpen || dockOverlayBlocked || programCloseTarget !== "" || pendingDockAction || pendingScreenshot) return
+        // Both Home and the catalog already display the Dock. Without a
+        // layer surface a foreign workspace cannot display this overlay.
+        if (homeWorkspace && (screenName === "home" || screenName === "apps")) return
+        if (!homeWorkspace && !layered) return
+        dockOverlayOpen = true
+        if (!homeWorkspace) hideKeyboardRequested(true)
+    }
+    function closeDockOverlay() {
+        if (dockOverlayOpen) {
+            dockOverlayOpen = false
+            Qt.callLater(root.restoreFocus)
+        }
+    }
+    function cancelDockSelection() {
+        pendingDockAction = null
+        dockWaitingHome = false
+        dockNavigationDeadline.stop()
+        dockNavigationToken++
+    }
+    function selectDock(kind, appId, conId) {
+        if (!dockOverlayOpen || dockOverlayBlocked || pendingDockAction) return
+        closeDockOverlay()
+        if (kind==="close") { quitRequested(appId); return }
+        if (kind==="force") { forceRequested(appId); return }
+        pendingDockAction = {kind:kind, appId:appId, conId:conId||""}
+        // Let the exclusive layer unmap before asking sway to focus a window.
+        Qt.callLater(root.continueDockSelection)
+    }
+    function continueDockSelection() {
+        if (!pendingDockAction || dockWaitingHome || programCloseTarget !== "") return
+        const action = pendingDockAction
+        if (dockOverlayBlocked) { cancelDockSelection(); return }
+        const builtin = programTiles.some(row=>row.app_id===action.appId)
+        const local = builtin || action.kind==="apps" || action.kind==="manage" || action.appId==="sklo-settings"
+        if (local && !homeWorkspace) {
+            dockWaitingHome = true
+            dockNavigationDeadline.restart()
+            dockHomeRequested(++dockNavigationToken)
+            return
+        }
+        if (screenName==="program" && (local || homeWorkspace) && programId!==action.appId &&
+                (local || programId!=="sklo-terminal")) {
+            closeProgram("home")
+            return
+        }
+        pendingDockAction = null
+        if (local) {
+            if (builtin && screenName==="program" && programId===action.appId) return
+            if (action.kind==="manage") { manageApp(action.appId); return }
+            if (action.appId==="sklo-settings") { showSettings(); return }
+            const previous = screenName
+            screenName = "apps"
+            if (builtin) {
+                showProgram(action.appId)
+                if(programId===action.appId) returnScreen=previous==="home"?"home":"apps"
+            }
+        } else if (action.kind==="window") focusWindowRequested(action.appId,action.conId)
+        else if (action.kind==="focus") focusRequested(action.appId)
+        else launchRequested(action.appId)
+    }
+    function dockHomeReady(token, ok) {
+        if (token!==dockNavigationToken || !dockWaitingHome) return
+        dockWaitingHome = false
+        dockNavigationDeadline.stop()
+        if (!ok) { cancelDockSelection(); return }
+        homeWorkspace = true
+        continueDockSelection()
+    }
+    Timer {
+        id: dockNavigationDeadline
+        interval: 5000; repeat: false
+        onTriggered: root.cancelDockSelection()
+    }
     onOskBlockedChanged: {
         if(oskBlocked&&keyboard)keyboard.hide()
         if (oskBlocked && (screenName === "program" || screenName === "apps" || screenName === "settings")) {
@@ -173,6 +282,7 @@ Item {
     property bool layered: false
     property bool homeWorkspace: true
     onHomeWorkspaceChanged: {
+        closeDockOverlay()
         if(!homeWorkspace&&keyboard)keyboard.hide()
         if(homeWorkspace&&pendingScreenshot) Qt.callLater(root.continueScreenshot)
         if (clockReady && !homeWorkspace) {
@@ -203,10 +313,11 @@ Item {
     focus: true
     function restoreFocus() {
         if(keyboard&&keyboard.opened)return
-        if (layered && (shadeOpen || switcherOpen || (settingsModel && settingsModel.menuOpen))) return
+        if (layered && (dockOverlayOpen || shadeOpen || switcherOpen || (settingsModel && settingsModel.menuOpen))) return
         if (powerMenuLoader.item) powerMenuLoader.item.forceActiveFocus()
         else if (switcherLoader.item) switcherLoader.item.forceActiveFocus()
         else if (shadeLoader.item) shadeLoader.item.forceActiveFocus()
+        else if (dockOverlayLoader.item) dockOverlayLoader.item.forceActiveFocus()
         else if (settingsLoader.item) settingsLoader.item.restoreFocus()
         else if (programLoader.item) programLoader.item.restoreFocus()
         else root.forceActiveFocus()
@@ -215,6 +326,7 @@ Item {
         if (settingsModel && settingsModel.menuOpen) settingsModel.closeMenu()
         else if (switcherOpen) switcherModel.close()
         else if (shadeOpen) shadeOpen = false
+        else if (dockOverlayOpen) closeDockOverlay()
         else if (dock.menuAppId !== "") dock.dismissMenu()
         else if (screenName === "apps" && appsPanel.textMenuOpen) appsPanel.dismissTextMenu()
         else if (keyboard.opened) {keyboard.hide();root.restoreFocus()}
@@ -230,17 +342,22 @@ Item {
     }
     function longBack() {
         keyboard.hide()
-        if (!homeWorkspace && !oskBlocked) return
+        cancelDockSelection()
+        const hadDock = dockOverlayOpen
+        if (hadDock) closeDockOverlay()
+        if (!homeWorkspace && !oskBlocked && !hadDock) return
         // Queue the workspace move before overlay dismissal can restore its previous workspace.
-        if (oskBlocked) backHomeRequested()
+        if (oskBlocked || hadDock) backHomeRequested()
         if (settingsModel && settingsModel.menuOpen) settingsModel.closeMenuForHome()
         if (screenName !== "home" || shadeOpen || switcherOpen || dock.menuAppId !== "") goHome()
     }
     function goHome() {
+        cancelDockSelection()
         keyboard.hide()
         homeArrived(false)
     }
     function homeArrived(returning) {
+        closeDockOverlay()
         if (settingsModel && settingsModel.menuOpen) return
         if (switcherOpen) switcherModel.close()
         shadeOpen = false
@@ -294,6 +411,7 @@ Item {
         if (programModel.prepareClose()) finishProgramClose(true)
     }
     function cancelProgramClose() {
+        cancelDockSelection()
         pendingScreenshot = ""
         programCloseTarget = ""
         programModel.cancelClose()
@@ -304,6 +422,10 @@ Item {
         programCloseTarget = ""
         if (success) releaseProgram(target)
         programCloseFinished(success)
+        if (pendingDockAction) {
+            if (success) Qt.callLater(root.continueDockSelection)
+            else cancelDockSelection()
+        }
         if (pendingScreenshot) {
             if (success) Qt.callLater(root.continueScreenshot)
             else pendingScreenshot = ""
@@ -515,7 +637,7 @@ Item {
         Dock {
             id: dock
             objectName: "shellDock"
-            enabled: !appsPanel.textMenuOpen && !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
+            enabled: !appsPanel.textMenuOpen && !root.dockOverlayOpen && !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             settings: root.settings
             iconSources: root.iconSources
             model: root.displayDockModel
@@ -544,6 +666,13 @@ Item {
             onManageRequested: function(appId) {root.manageApp(appId)}
             onTileMenuOpening: appsPanel.finishSearch()
             onToggleRequested: root.screenName = root.screenName === "home" ? "apps" : "home"
+        }
+        Loader {
+            id: dockOverlayLoader
+            z: 11
+            active: !root.layered && root.homeWorkspace && root.dockOverlayOpen
+            onLoaded: item.forceActiveFocus()
+            sourceComponent: DockOverlay { host: root; theme: shellTheme; renderScale: root.rasterScale }
         }
         Loader {
             id: shadeLoader

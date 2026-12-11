@@ -337,7 +337,10 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         assert not named("settingsSecret")
         assert secret.property("text")==""
         before_wifi=len([c for c in calls if c[0]=="wifi"])
-        for ident in ("current","/fixture/ap1","/fixture/saved1"):
+        assert not named("settingRow-/fixture/ap1")
+        assert not named("settingRow-/fixture/saved1")
+        assert named("settingRow-/fixture/ap2")
+        for ident in ("current",):
             info=one("settingInfo-"+ident)
             assert info.width()>=44 and info.height()>=44
             tap("settingInfo-"+ident)
@@ -354,7 +357,7 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
             assert one("settingLabel-/fixture/saved1").property("text")=="Забути цю мережу"
             back();page("wifi")
         assert len([c for c in calls if c[0]=="wifi"])==before_wifi
-        tap("settingInfo-/fixture/saved1");page("wifiDetail")
+        tap("settingInfo-current");page("wifiDetail")
         scroller=one("settingsPageLoader").property("item")
         scroller.setProperty("contentY",max(0,scroller.property("contentHeight")-scroller.height()))
         QTest.qWait(20)
