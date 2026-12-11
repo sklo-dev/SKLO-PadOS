@@ -48,6 +48,12 @@ class NotificationBus:
             return False
         return receipt if acknowledge else True
 
+    def submit_reminder(self, title, body, callback):
+        receipt=Future()
+        if not self.submit(("reminder-notify",title,body,receipt,callback)):
+            return False
+        return receipt
+
     def stop(self):
         self.stopping.set()
         if self.cancel is not None:
@@ -150,6 +156,17 @@ class NotificationBus:
                         finally:
                             if receipt is not None:
                                 receipt.set_result(accepted)
+                    elif command[0] == "reminder-notify":
+                        _,title,body,receipt,callback=command
+                        if not receipt.set_running_or_notify_cancel():continue
+                        accepted=False
+                        try:
+                            store.notify(connection.get_unique_name(),0,"Нагадування",title,body,
+                                ["done","Виконано","later","Через 1 год"] if callback is not None else [],0,local_action=callback)
+                            accepted=True
+                        except ValueError:
+                            self.log("Нагадування: сервер відхилив сповіщення")
+                        finally:receipt.set_result(accepted)
                     elif command[0] == "back-notify":
                         try:
                             store.notify(connection.get_unique_name(), 0, "SKLO Pad OS",
@@ -191,7 +208,7 @@ class NotificationBus:
                 self.context = None
             while not self.commands.empty():
                 command = self.commands.get_nowait()
-                if command[0] == "builtin-notify" and command[3] is not None:
+                if command[0] in ("builtin-notify","reminder-notify") and command[3] is not None:
                     receipt=command[3]
                     if receipt.set_running_or_notify_cancel():receipt.set_result(False)
             try:

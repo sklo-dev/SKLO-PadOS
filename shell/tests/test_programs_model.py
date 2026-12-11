@@ -116,6 +116,7 @@ def load_model():
     with patch.dict(sys.modules, {"PySide6":pyside, "PySide6.QtCore":core, "PySide6.QtGui":gui}):
         sys.modules.pop("converter_model", None)
         sys.modules.pop("calendar_model", None)
+        sys.modules.pop("reminders_model", None)
         spec.loader.exec_module(module)
     return module.ProgramsModel
 

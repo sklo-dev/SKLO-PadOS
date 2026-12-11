@@ -716,7 +716,8 @@ Item {
             }
         }
         Loader {
-            x: 48; y: shellTheme.statusHeight + 8; width: 672; height: 144
+            x: 48; y: shellTheme.statusHeight + 8; width: 672
+            height: root.notificationModel && root.notificationModel.banner.localActions === true ? 204 : 144
             z: 2
             active: !root.layered && root.bannerWanted
             sourceComponent: Component {

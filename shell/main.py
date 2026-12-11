@@ -381,7 +381,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         from time_client import WakeAdapter
         program_model = ProgramsModel(view, notify=notify, files_provider=files_provider, wake=WakeAdapter(),
                                       vault_screen_on=sources.screen_on if app.platformName().startswith("wayland") else lambda: True,
-                                      vault_can_open=lambda: screenshot_model is None or not screenshot_model.busy)
+                                      vault_can_open=lambda: screenshot_model is None or not screenshot_model.busy,
+                                      reminder_notify=notifications.bus.submit_reminder if notifications is not None else None)
         app.aboutToQuit.connect(program_model.stop)
     manager = None
     if can_launch or settings_page=="programs":

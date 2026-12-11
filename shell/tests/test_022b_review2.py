@@ -304,6 +304,32 @@ class ProgramsReviewTests(unittest.TestCase):
         m._sync_wake()
         self.assertEqual(m._wake_worker.submit.call_count,2)
 
+    def test_three_source_saved_wake_plan(self):
+        from reminders_store import new_row, INBOX, empty
+        m=self.model
+        m._wake=SimpleNamespace(replace=Mock(),error="")
+        m._wake_worker=Mock()
+        future=Future()
+        m._wake_worker.submit.return_value=future
+        due=int(datetime(2026,12,10,11,0,tzinfo=UTC).timestamp())
+        m._alarm_saved=[dict(id="a"*32,hour=11,minute=0,days=[3],enabled=True,last="")]
+        event_row=event("Next","2026-12-10T11:00",reminder=0)
+        m.calendar._saved_rows=[event_row]
+        row=new_row(INBOX,"Next",when="2026-12-10",at="11:00")
+        m.reminders._saved=dict(empty(),rows=[row])
+        m.reminders._state=dict(empty(),rows=[new_row(INBOX,"Unsaved",when="2026-12-10",at="10:00")])
+        m._sync_wake(force=True)
+        entries=m._wake_worker.submit.call_args.args[1]
+        self.assertIn((occurrence_id("a","a"*32,due),due),entries)
+        self.assertIn((occurrence_id("c",event_row["id"],due),due),entries)
+        self.assertEqual([x for x in entries if x[0].startswith("r-")],[(occurrence_id("r",row["id"],due),due)])
+        future.set_result(True)
+        until(lambda:m._wake_job is None)
+        m.reminders._available=False
+        m._sync_wake(force=True)
+        self.assertEqual(m._wake_worker.submit.call_count,1)
+        self.assertFalse(m.wakeAvailable)
+
     def test_calendar_actual_callback_marks_failure(self):
         m=self.model
         m.calendar.notify=lambda body:False

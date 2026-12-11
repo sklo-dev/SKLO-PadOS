@@ -16,6 +16,8 @@ from builtin_programs import (Notes, Calculator, Stopwatch, Countdown, AlarmStor
                               BUILTIN_IDS, CLOCK_IDS, boottime, alarm_occurrences)
 from time_client import WAKE_HORIZON, WAKE_LEAD, occurrence_id
 from calendar_model import CalendarModel
+from reminders_model import RemindersModel
+from reminders_store import wake_entries as reminder_wake_entries
 from local_calendar import reminders
 from converter_model import ConverterModel
 
@@ -35,7 +37,7 @@ class ProgramsModel(QObject):
 
     def __init__(self, parent=None, *, home=None, notify=None, sound=True,
                  monotonic=None, countdown_clock=None, wall=None, zone=None, files_provider=None, rate_service=None, wake=None,
-                 vault_screen_on=lambda: True, vault_can_open=lambda: True):
+                 vault_screen_on=lambda: True, vault_can_open=lambda: True, reminder_notify=None):
         super().__init__(parent)
         home = Path.home() if home is None else Path(home)
         self._files_home = home
@@ -110,6 +112,11 @@ class ProgramsModel(QObject):
             on_reminder=lambda body,sent: self._present_alert("sklo-calendar", "Календар", body, sent),
             startup_grace=wake is not None)
         self._calendar.eventsSaved.connect(self._wake_changed)
+        self._reminders=RemindersModel(self,home=home,zone=self._calendar.zone,wall=wall or time.time,
+            notify=reminder_notify,startup_grace=wake is not None,
+            on_status=lambda body:reminder_notify("Нагадування",body,None) if reminder_notify else False,
+            on_notice=lambda body,sent:self._present_alert("sklo-reminders","Нагадування",body,sent))
+        self._reminders.scheduleSaved.connect(self._wake_changed)
         self._app = ""
         self._storage_locked = False
         self._notes, self._query, self._selected, self._text = [], "", "", ""
@@ -140,6 +147,9 @@ class ProgramsModel(QObject):
     @Property(QObject, constant=True)
     def calendar(self):return self._calendar
 
+    @Property(QObject,constant=True)
+    def reminders(self):return self._reminders
+
     @Slot()
     def _wake_changed(self):
         if self._wake is not None and not self.stopped:
@@ -149,7 +159,7 @@ class ProgramsModel(QObject):
     def _sync_wake(self,force=False):
         if self._wake is None or self.stopped or self._wake_job is not None:
             return
-        if self.scheduler is None or not self._calendar.available:
+        if self.scheduler is None or not self._calendar.available or not self._reminders.available:
             self._wake_available=False
             self._wake_error="Не можна замінити RTC: один зі списків недоступний"
             self.alarmsChanged.emit()
@@ -175,6 +185,7 @@ class ProgramsModel(QObject):
         entries=alarm_occurrences(self._alarm_saved,earliest-1,zone)
         entries += [(occurrence_id("c",row["id"],due),due) for row,due in
                     reminders(self._calendar.saved_rows,earliest-1,latest,zone)]
+        entries += reminder_wake_entries(self._reminders.saved_state,earliest-1,latest,zone)
         # The adapter applies the limit after filtering against current helper time.
         entries=tuple(entry for entry in entries if earliest <= entry[1] <= latest)
         self._wake_dirty = False
@@ -250,6 +261,7 @@ class ProgramsModel(QObject):
                 self._vault = VaultModel(self, home=self._vault_home, screen_on=self._vault_screen_on)
             self._vault.activate()
         self._app = app_id
+        if app_id=="sklo-reminders":self._reminders.set_active(True)
         self._error = ""
         if app_id == "sklo-notes":
             self._list_requested = True
@@ -303,6 +315,7 @@ class ProgramsModel(QObject):
 
     @Slot()
     def close(self):
+        if self._app=="sklo-reminders":self._reminders.set_active(False)
         if self._app == "sklo-vault" and self._vault is not None:
             self._vault.deactivate()
         if self._app == "sklo-files" and self._files is not None:
@@ -871,6 +884,7 @@ class ProgramsModel(QObject):
                 self._clock_alert("sklo-alarm", ", ".join(f"{r['hour']:02d}:{r['minute']:02d}" for r in due))
             self._retry_alarm_write()
         self._calendar.tick()
+        self._reminders.tick()
         self._sync_wake()
         available = self.alarmsAvailable
         if available != self._zone_available:
@@ -915,6 +929,7 @@ class ProgramsModel(QObject):
             except (OSError, ValueError):
                 print("Нотатки: не вдалося зберегти зміни перед завершенням", file=sys.stderr)
         self._calendar.stop()
+        self._reminders.stop()
         if self._wake_worker is not None:
             self._wake_worker.shutdown(wait=False,cancel_futures=True)
         self._alarm_worker.shutdown(wait=True)

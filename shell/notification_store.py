@@ -123,7 +123,7 @@ class Store:
             self.changed()
         self.advance(now)
 
-    def notify(self, sender, replaces, app, summary, body, actions, timeout):
+    def notify(self, sender, replaces, app, summary, body, actions, timeout, *, local_action=None):
         if (not isinstance(sender, str) or not sender.startswith(":") or len(sender) > 255
                 or type(replaces) is not int or not 0 <= replaces <= 0xffffffff
                 or type(timeout) is not int or not -1 <= timeout <= 0x7fffffff):
@@ -133,7 +133,7 @@ class Store:
                 "summary": clip(summary, 160), "body": clip(body, 2048, True),
                 "actions": action_rows(actions), "time": self.wall()}
         self.tick()
-        if replaces in self.entries:
+        if replaces in self.entries and self.entries[replaces].get("local_action") is None:
             ident = replaces
             self.entries.pop(ident)
         else:
@@ -142,8 +142,9 @@ class Store:
                 self.remove(next(iter(self.entries)), 4)
         self.serial += 1
         data.update(id=ident, revision=str(self.serial))
+        if local_action is not None:data["localActions"]=True
         self.entries[ident] = {"data": data, "sender": sender,
-                               "timeout": timeout, "expires": None}
+                               "timeout": timeout, "expires": None, "local_action":local_action}
         if self.current == ident:
             self.present(ident, self.clock())
         elif ident not in self.pending:
@@ -164,8 +165,10 @@ class Store:
         self.emit(entry["sender"], "NotificationClosed", ident, reason)
         return True
 
-    def close(self, ident):
+    def close(self, ident, sender=None):
         self.tick()
+        if sender is not None and self.entries.get(ident,{}).get("local_action") is not None:
+            return False
         result = self.remove(ident, 3)
         self.advance(self.clock())
         return result
@@ -178,7 +181,14 @@ class Store:
         if command == "activate":
             if key != "default" and key not in {row["key"] for row in entry["data"]["actions"]}:
                 return False
-            self.emit(entry["sender"], "ActionInvoked", ident, key)
+            callback=entry.get("local_action")
+            if callback is not None:
+                # Only this in-process entry can invoke the local handler.
+                # Arbitrary D-Bus action keys never dispatch reminder operations.
+                if key=="default":return False
+                try:callback(key)
+                except Exception:return False
+            else:self.emit(entry["sender"], "ActionInvoked", ident, key)
         elif command != "dismiss":
             return False
         self.remove(ident, 2)
