@@ -811,19 +811,28 @@ class ScreenshotChord:
     def __init__(self):
         self.reset()
 
+    VOLUME_KEYS = {KEY_VOLUP: 1, KEY_VOLDOWN: -1}
+
     def reset(self):
         self.power_at = None
         self.pending = None
+        self.pending_step = 0
+        self.step = 0
         self.consumed = set()
+
+    def take_pending(self):
+        """Forget the deferred volume key; return its +1/-1 step (0 if none)."""
+        step = self.pending_step if self.pending is not None else 0
+        self.pending, self.pending_step = None, 0
+        return step
 
     def flush(self, now):
         if self.pending is not None and now > self.pending + SCREENSHOT_WINDOW:
-            self.pending = None
-            return True
-        return False
+            return self.take_pending()
+        return 0
 
     def feed(self, code, value, now, enabled, can_capture=lambda: True):
-        if code not in (KEY_POWER, KEY_VOLUP):
+        if code != KEY_POWER and code not in self.VOLUME_KEYS:
             return 'normal'
         if self.consumed:
             if value == 0:
@@ -834,8 +843,8 @@ class ScreenshotChord:
         if value == 0:
             if code == KEY_POWER:
                 self.power_at = None
-            elif self.pending is not None:
-                self.pending = None
+            elif self.pending is not None and self.VOLUME_KEYS[code] == self.pending_step:
+                self.step = self.take_pending()
                 return 'volume'
             return 'normal'
         if value != 1 or not enabled:
@@ -844,18 +853,21 @@ class ScreenshotChord:
         if other is not None and other <= now <= other + SCREENSHOT_WINDOW:
             if not can_capture():
                 if code == KEY_POWER:
-                    self.pending = None
+                    self.step = self.take_pending()
                     self.power_at = now
                     return 'volume-power'
                 return 'normal'
-            self.pending = self.power_at = None
-            self.consumed = {KEY_POWER, KEY_VOLUP}
+            volume = code if code != KEY_POWER else next(
+                k for k, v in self.VOLUME_KEYS.items() if v == self.pending_step)
+            self.take_pending()
+            self.power_at = None
+            self.consumed = {KEY_POWER, volume}
             return 'screenshot'
         if code == KEY_POWER:
             self.power_at = now
         elif self.power_at is None:
             if self.pending is None:
-                self.pending = now
+                self.pending, self.pending_step = now, self.VOLUME_KEYS[code]
             return 'defer'
         return 'normal'
 
@@ -1016,14 +1028,15 @@ def run_loop(queue_volume_step, volume_busy):
             age = wall - stamp
             reliable = stamp == 0 or -0.1 <= age <= 10
             at = now - max(0.0, age) if stamp > 0 and reliable else now
-            if chord.flush(at):
-                queue_volume_step(1)
+            step = chord.flush(at)
+            if step:
+                queue_volume_step(step)
             if at - last.get((code, val), float('-inf')) < 0.08: continue
             last[(code, val)] = at
-            if code == KEY_VOLDOWN and val == 1 and chord.pending is not None:
-                # Preserve the order of ordinary + then - adjustments.
-                chord.pending = None
-                queue_volume_step(1)
+            if (code in ScreenshotChord.VOLUME_KEYS and val == 1 and chord.pending is not None
+                    and ScreenshotChord.VOLUME_KEYS[code] != chord.pending_step):
+                # The other volume key: apply the deferred step first, keep order.
+                queue_volume_step(chord.take_pending())
             if val == 2:
                 state.activity(now)
                 sync_screen(now)
@@ -1032,8 +1045,8 @@ def run_loop(queue_volume_step, volume_busy):
             state.activity(now)
             sync_screen(now)
             eligible = (val == 1 and was_on and not menu.active and
-                        code in (KEY_POWER, KEY_VOLUP) and
-                        (code != KEY_VOLUP or down_at is None or chord.power_at is not None) and
+                        code in (KEY_POWER, KEY_VOLUP, KEY_VOLDOWN) and
+                        (code == KEY_POWER or down_at is None or chord.power_at is not None) and
                         reliable and screenshot_session_available())
             result = chord.feed(code, val, at, eligible, graphical_session)
             if result == 'screenshot':
@@ -1041,7 +1054,9 @@ def run_loop(queue_volume_step, volume_busy):
                 publish_screenshot()
                 continue
             if result in ('volume', 'volume-power'):
-                queue_volume_step(1)
+                if chord.step:
+                    queue_volume_step(chord.step)
+                chord.step = 0
                 if result == 'volume':
                     continue
             if result in ('defer', 'swallow'):
@@ -1062,8 +1077,9 @@ def run_loop(queue_volume_step, volume_busy):
                 menu.move(-1 if code == KEY_VOLUP else 1)
             elif code in (KEY_VOLUP, KEY_VOLDOWN) and val == 1 and was_on and down_at is None:
                 queue_volume_step(1 if code == KEY_VOLUP else -1)
-        if chord.flush(now):
-            queue_volume_step(1)
+        step = chord.flush(now)
+        if step:
+            queue_volume_step(step)
         if wake_request.poll(now):
             state.wake(now)
             sync_screen(now)
