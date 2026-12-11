@@ -350,7 +350,7 @@ class DesignTests(unittest.TestCase):
         self.assertEqual(qml("Main").count("Background {"),1)
         self.assertNotIn('colorFor("overlay")',qml("Apps"))
         self.assertNotIn("overlayOpacity",qml("Theme"))
-        self.assertIn("width: 83.2; height: 89.6",qml("Dock"))
+        self.assertIn("width: 83.2*panel.fitScale; height: 89.6*panel.fitScale",qml("Dock"))  # 045: same size at fitScale 1
         self.assertIn('root.screenName === "home" ? "apps" : "home"',qml("Main"))
 
     def test_artwork_no_text_or_external_resources(self):
