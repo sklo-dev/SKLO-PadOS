@@ -20,8 +20,8 @@ Item {
         {externalId: "pcmanfm-qt", builtinId: "sklo-files", enabled: settings.files_in_dock === true},
         {externalId: "qterminal", builtinId: "sklo-terminal", enabled: settings.terminal_in_dock === true}
     ]
-    // Keep stored pins unchanged; count backup windows and the active local
-    // program within the independent three-extra limit.
+    // Stored pins remain unchanged. The right section comes from persistent
+    // MRU, independently of running dots. Standalone fixtures may omit history.
     readonly property var displayDockModel: {
         const base = root.dockModel
         if (!base) return {items:[],pinnedCount:0,hasExtra:false}
@@ -41,7 +41,7 @@ Item {
                        {action: "pin", label: "Прибрати з Dock", enabled: true, conId: ""}]})
         })
         const seen = new Set(pins.map(a=>a.app_id))
-        let extra = backups.concat(base.items.slice(base.pinnedCount)).filter(a=>{
+        let extra = (base.recentMode ? base.recentItems || [] : backups.concat(base.items.slice(base.pinnedCount))).filter(a=>{
             if(seen.has(a.app_id)) return false
             seen.add(a.app_id); return true
         })
@@ -52,15 +52,32 @@ Item {
         }
         extra.sort((a,b)=>rank(a)-rank(b))
         const local = root.programTiles.find(a=>a.app_id===activeId)
-        if (local && !seen.has(activeId)) {
+        if (!base.recentMode && local && !seen.has(activeId)) {
             const item=Object.assign({},local,root.appMenus[activeId]||{}, {running:true,state:""})
             if (!item.menu) item.menu=[{action:"open",label:"Відкрити",enabled:true,conId:""},
                 {action:"pin",label:pins.length<5?"Додати в Dock":"Dock заповнений (5)",enabled:pins.length<5,conId:""}]
             if(root.homeWorkspace) extra.unshift(item)
             else extra.push(item)
         }
+        if (base.recentMode) {
+            extra=extra.map(app=>{
+                let rows=(app.menu||[]).filter(row=>row.action!=="forgetRecent")
+                // A stored external pin represented by Files/Terminal may
+                // appear on the right, but cannot be pinned a second time.
+                if(pins.some(pin=>pin.pinTarget===app.app_id)) rows=rows.filter(row=>row.action!=="pin")
+                rows.push({action:"forgetRecent",label:"Прибрати з нещодавніх",enabled:true,conId:""})
+                return Object.assign({},app,{menu:rows})
+            })
+        }
+        function localState(app) {
+            if(!root.programTiles.some(tile=>tile.app_id===app.app_id))return app
+            const running=app.app_id===activeId
+            let rows=(app.menu||[]).filter(row=>row.action!=="close")
+            if(running)rows.push({action:"close",label:"Завершити",enabled:true,conId:""})
+            return Object.assign({},app,{running:running,menu:rows})
+        }
         extra=extra.slice(0,3)
-        return {items:pins.concat(extra),pinnedCount:pins.length,hasExtra:extra.length>0}
+        return {items:pins.concat(extra).map(localState),pinnedCount:pins.length,hasExtra:extra.length>0}
     }
     property string screenName: "home"
     property string returnScreen: "home"
@@ -217,7 +234,11 @@ Item {
     function selectDock(kind, appId, conId) {
         if (!dockOverlayOpen || dockOverlayBlocked || pendingDockAction) return
         closeDockOverlay()
-        if (kind==="close") { quitRequested(appId); return }
+        if (kind==="close") {
+            if (screenName==="program" && programId===appId) closeProgram("home")
+            else quitRequested(appId)
+            return
+        }
         if (kind==="force") { forceRequested(appId); return }
         pendingDockAction = {kind:kind, appId:appId, conId:conId||""}
         // Let the exclusive layer unmap before asking sway to focus a window.
@@ -302,6 +323,7 @@ Item {
     signal quitRequested(string appId)
     signal forceRequested(string appId)
     signal pinRequested(string appId)
+    signal forgetRecentRequested(string appId)
     signal hideKeyboardRequested(bool anyWorkspace)
     // Legacy signal retained for diagnostics only; never connected to Squeekboard.
     signal showKeyboardRequested()
@@ -662,6 +684,7 @@ Item {
             onQuitRequested: function(appId) { root.quitRequested(appId) }
             onForceRequested: function(appId) { root.forceRequested(appId) }
             onPinRequested: function(appId) { root.pinRequested(appId) }
+            onForgetRecentRequested: function(appId) { root.forgetRecentRequested(appId) }
             appManager: root.appManager
             onManageRequested: function(appId) {root.manageApp(appId)}
             onTileMenuOpening: appsPanel.finishSearch()

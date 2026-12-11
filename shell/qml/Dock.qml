@@ -17,6 +17,7 @@ Item {
     signal quitRequested(string appId)
     signal forceRequested(string appId)
     signal pinRequested(string appId)
+    signal forgetRecentRequested(string appId)
     property var appManager:null
     property bool overlay: false
     signal outsideOverlayTapped(real x, real y)
@@ -95,7 +96,8 @@ Item {
                 panel.menuAppId = modelData.app_id
             }
             onActivated: {
-                if (index < panel.pinnedCount) panel.launchRequested(modelData.app_id)
+                if (index < panel.pinnedCount || modelData.running !== true)
+                    panel.launchRequested(modelData.app_id)
                 else panel.focusRequested(modelData.app_id)
             }
             readonly property string waitState: modelData.state || ""
@@ -160,6 +162,7 @@ Item {
             panel.dismissMenu()
             if (action === "open") panel.launchRequested(appId)
             else if (action === "pin") panel.pinRequested(pinId)
+            else if (action === "forgetRecent") panel.forgetRecentRequested(appId)
             else if (action === "focus") panel.focusWindowRequested(appId, conId)
             else if (action === "close") panel.quitRequested(appId)
             else if (action === "force") panel.forceRequested(appId)
