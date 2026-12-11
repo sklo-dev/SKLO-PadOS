@@ -18,15 +18,16 @@ Window {
     readonly property int bannerTop: Math.round((surfaceTheme.statusHeight + 8) * unit)
     readonly property real unit: screen ? screen.width / 768 : 1
     readonly property int reservedHeight: statusSurface ? Math.round(surfaceTheme.statusHeight * unit) : -1
-    readonly property bool powerOpen: !!host.settingsModel && host.settingsModel.menuOpen
-    readonly property bool switcherOpen: host.switcherOpen && !powerOpen
-    readonly property bool shadeOpen: host.shadeOpen && !powerOpen && !switcherOpen
-    readonly property bool dockOpen: host.dockOverlayOpen && !powerOpen && !switcherOpen && !shadeOpen
+    readonly property bool alarmOpen: host.alarmWanted === true
+    readonly property bool powerOpen: !alarmOpen && !!host.settingsModel && host.settingsModel.menuOpen
+    readonly property bool switcherOpen: !alarmOpen && host.switcherOpen && !powerOpen
+    readonly property bool shadeOpen: !alarmOpen && host.shadeOpen && !powerOpen && !switcherOpen
+    readonly property bool dockOpen: !alarmOpen && host.dockOverlayOpen && !powerOpen && !switcherOpen && !shadeOpen
     readonly property bool wanted: statusSurface ? !host.homeWorkspace :
-                                    popupSurface ? !!host.settingsModel && host.settingsModel.popup && !powerOpen && !switcherOpen :
+                                    popupSurface ? !alarmOpen && !!host.settingsModel && host.settingsModel.popup && !powerOpen && !switcherOpen :
                                     bannerSurface ? host.bannerWanted :
                                     screenshotSurface ? host.screenshotThumbWanted :
-                                    flashSurface ? host.screenshotFlashWanted : powerOpen || shadeOpen || switcherOpen || dockOpen
+                                    flashSurface ? host.screenshotFlashWanted : alarmOpen || powerOpen || shadeOpen || switcherOpen || dockOpen
     width: screenshotSurface ? Math.round(184 * unit) : bannerSurface ? Math.round(672 * unit) : popupSurface ? Math.round(94 * unit) : screen.width
     height: screenshotSurface ? Math.round(248 * unit) : bannerSurface ? Math.round(144 * unit) : statusSurface ? reservedHeight : popupSurface ? Math.round((surfaceTheme.statusHeight + 236) * unit) : screen.height
     color: "transparent"
@@ -78,9 +79,14 @@ Window {
             }
         }
         Loader {
+            anchors.fill: parent
             active: surface.modalSurface && surface.armed && surface.wanted
-            sourceComponent: surface.powerOpen ? powerComponent : surface.switcherOpen ? switcherComponent : surface.shadeOpen ? shadeComponent : dockComponent
+            sourceComponent: surface.alarmOpen ? alarmComponent : surface.powerOpen ? powerComponent : surface.switcherOpen ? switcherComponent : surface.shadeOpen ? shadeComponent : dockComponent
             onLoaded: item.forceActiveFocus()
+        }
+        Component {
+            id: alarmComponent
+            AlarmRing {theme:surfaceTheme;typeface:surface.host.settings.font;controller:surface.host.programModel}
         }
         Component {
             id: dockComponent

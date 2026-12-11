@@ -20,6 +20,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from audio_backend import (AudioController, AudioError, RUNTIME, CONTROL, STATE, KEY_EVENTS,
                            decode_request, read_keys, unavailable, write_state)
+from alarm_ring import keys_captured
 
 SWAY = ('/usr/bin/sway', '-c', '/opt/sklo-shell/sway.conf')
 AUDIO = ('pipewire', 'wireplumber', 'pipewire-pulse')
@@ -377,7 +378,7 @@ class Session:
         """Apply the pending journal entries in one volume update."""
         now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         self.key_cursor, batch = read_keys(self.key_cursor, now, self.key_path)
-        if batch and self.audio_running():
+        if batch and self.audio_running() and not keys_captured(self.runtime):
             try:
                 self.controller.apply_keys(batch)
             except AudioError as error:

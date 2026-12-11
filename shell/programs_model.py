@@ -2,6 +2,7 @@
 """Qt bridge; QML pages are disposable, only bounded session data survives."""
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from datetime import datetime, timezone
 from pathlib import Path
 import math
 import os
@@ -18,6 +19,9 @@ from time_client import WAKE_HORIZON, WAKE_LEAD, occurrence_id
 from calendar_model import CalendarModel
 from local_calendar import reminders
 from converter_model import ConverterModel
+from alarm_ring import AlarmSound, RingQueue, DEFAULT_MELODY, melody_choices, key_fd
+from audio_backend import read_keys
+import fcntl
 
 
 class ProgramsModel(QObject):
@@ -31,12 +35,14 @@ class ProgramsModel(QObject):
     alarmsChanged = Signal()
     alarmSavingChanged = Signal()
     alarmFormSaved = Signal()
+    ringingChanged = Signal()
     _alarm_done = Signal(object)
     _wake_done = Signal(object)
 
     def __init__(self, parent=None, *, home=None, notify=None, sound=True,
                  monotonic=None, countdown_clock=None, wall=None, zone=None, files_provider=None, rate_service=None, wake=None,
-                 vault_screen_on=lambda: True, vault_can_open=lambda: True):
+                 vault_screen_on=lambda: True, vault_can_open=lambda: True, alarm_clock=boottime,
+                 capture_alarm_keys=False, alarm_player=None):
         super().__init__(parent)
         home = Path.home() if home is None else Path(home)
         self._files_home = home
@@ -91,6 +97,17 @@ class ProgramsModel(QObject):
         self._alarm_retry_at, self._alarm_delay = 0.0, 1
         self.notify = notify
         self.sound_enabled = sound
+        self._ring=RingQueue(alarm_clock)
+        self._alarm_player=alarm_player or AlarmSound(alarm_clock)
+        self._capture_alarm_keys=capture_alarm_keys
+        self._alarm_key_fd=None
+        self._alarm_key_cursor=0
+        self._snooze_pending=None
+        self._snooze_committed=False
+        self._ring_action_error=""
+        self._alarm_audio_timer=QTimer(self)
+        self._alarm_audio_timer.setInterval(200)
+        self._alarm_audio_timer.timeout.connect(self._alarm_audio_tick)
         self.sound = QProcess(self)
         self.sound.setStandardOutputFile(QProcess.nullDevice())
         self.sound.setStandardErrorFile(QProcess.nullDevice())
@@ -154,12 +171,14 @@ class ProgramsModel(QObject):
             self._wake_available=False
             self._wake_error="Не можна замінити RTC: один зі списків недоступний"
             self.alarmsChanged.emit()
+            if self._snooze_committed:self._complete_snooze(False)
             return
         zone=self.scheduler.zone()
         if zone is None:
             self._wake_available=False
             self._wake_error="Часовий пояс недоступний"
             self.alarmsChanged.emit()
+            if self._snooze_committed:self._complete_snooze(False)
             return
         now=self.scheduler.wall()
         boot=boottime()
@@ -197,6 +216,12 @@ class ProgramsModel(QObject):
             self._wake_error="Не вдалося перевірити RTC"
         self._wake_next=time.monotonic()+(60 if self._wake_available and not self._wake_error else 15)
         self.alarmsChanged.emit()
+        if self._snooze_committed:
+            ident,stamp=self._snooze_pending
+            status=getattr(self._wake,"status",None) or {}
+            expected=dict(id=occurrence_id("a",ident,stamp),utc=stamp)
+            verified=self._wake_available and not self._wake_error and expected in status.get("alarms",[])
+            self._complete_snooze(verified)
 
     def failure(self, error):
         self._error = str(error) if isinstance(error, ProgramError) else "Не вдалося виконати дію; перевірте дані й права"
@@ -747,9 +772,13 @@ class ProgramsModel(QObject):
             return
         _, rows, replace, reset_form = self._alarm_job
         self._alarm_job = None
+        pending=self._snooze_pending if not self._snooze_committed else None
         try:
             future.result()
         except (OSError, ValueError) as error:
+            if pending is not None:
+                self._snooze_pending=None
+                self._ring_action_error="Не вдалося зберегти відкладення; повторіть або вимкніть"
             if replace:
                 self._alarm_edit_error = (str(error) if isinstance(error, ProgramError)
                                           else "Не вдалося зберегти зміни будильника")
@@ -759,7 +788,7 @@ class ProgramsModel(QObject):
                 self._alarm_delay = min(60, self._alarm_delay * 2)
         else:
             self._alarm_saved = rows
-            self._wake_changed()
+            if pending is not None:self._snooze_committed=True
             self._alarm_retry_at, self._alarm_delay = 0.0, 1
             self.alarm_error = ""
             if replace:
@@ -771,6 +800,12 @@ class ProgramsModel(QObject):
                     old = current.get(row["id"])
                     if old and all(row[k] == old[k] for k in ("hour", "minute", "days")):
                         row = dict(row, last=old["last"])
+                        # Preserve a snooze consumed during a queued edit, but
+                        # never override a newly requested snooze or disable.
+                        if (pending is None or pending[0]!=row["id"]) and row["enabled"]:
+                            for key in ("snooze_until","snooze_count"):
+                                if key in old:row[key]=old[key]
+                                else:row.pop(key,None)
                     merged.append(row)
                 self.scheduler.replace(merged)
                 self.alarmsChanged.emit()
@@ -778,12 +813,16 @@ class ProgramsModel(QObject):
                     self.alarmFormSaved.emit()
             elif self.scheduler.rows == rows:
                 self.scheduler.sync_wake()
+            self._wake_changed()
+            if pending is not None and self._wake is None:self._complete_snooze(False)
         self.alarmSavingChanged.emit()
+        self.ringingChanged.emit()
         self.changed.emit()
         self._retry_alarm_write()
 
     @Slot(str, int, int, "QVariantList", result=bool)
-    def alarmSave(self, ident, hour, minute, days):
+    @Slot(str, int, int, "QVariantList", str, str, int, int, result=bool)
+    def alarmSave(self, ident, hour, minute, days, title=None, melody=None, snooze_minutes=None, alarm_volume=None):
         if not self.scheduler:
             return False
         rows = list(self.scheduler.rows)
@@ -799,17 +838,156 @@ class ProgramsModel(QObject):
                    days=sorted(int(d) for d in days), enabled=existing["enabled"] if existing else True, last="")
         if existing and all(row[k] == existing[k] for k in ("hour", "minute", "days")):
             row["last"] = existing["last"]
+        if title is not None:
+            row.update(title=title.strip(),melody=melody,snooze_minutes=snooze_minutes,alarm_volume=alarm_volume)
+        elif existing:
+            row.update({k:v for k,v in existing.items() if k in ("title","melody","snooze_minutes","alarm_volume")})
+        if existing and all(row[k]==existing[k] for k in ("hour","minute","days")):
+            row.update({k:v for k,v in existing.items() if k in ("snooze_until","snooze_count")})
         return self.save_alarms([r for r in rows if r["id"] != ident] + [row], reset_form=True)
 
     @Slot(str)
     def alarmToggle(self, ident):
         if self.scheduler and any(r["id"] == ident for r in self.scheduler.rows):
-            self.save_alarms([dict(r, enabled=not r["enabled"]) if r["id"] == ident else r for r in self.scheduler.rows])
+            self.save_alarms([dict(r, enabled=not r["enabled"], **({"snooze_until":0,"snooze_count":0} if r.get("snooze_until") or r.get("snooze_count") else {})) if r["id"] == ident else r for r in self.scheduler.rows])
 
     @Slot(str)
     def alarmDelete(self, ident):
         if self.scheduler:
             self.save_alarms([r for r in self.scheduler.rows if r["id"] != ident])
+
+    @Property(bool,notify=ringingChanged)
+    def ringing(self):return self._ring.current is not None
+
+    @Property("QVariantMap",notify=ringingChanged)
+    def ringingAlarm(self):return self._ring.current or {}
+
+    @Property(bool,notify=ringingChanged)
+    def ringMuted(self):return self._ring.muted
+
+    @Property(str,notify=ringingChanged)
+    def ringAudioError(self):return (self._ring_action_error or self._alarm_player.error) if self.ringing else ""
+
+    @Property(str,notify=ringingChanged)
+    def alarmPreviewError(self):return self._alarm_player.error if not self.ringing else ""
+
+    @Property(bool,notify=ringingChanged)
+    def snoozePending(self):return self._snooze_pending is not None
+
+    @Property("QVariantList",constant=True)
+    def alarmMelodies(self):return melody_choices()
+
+    @Slot(str,int)
+    def previewAlarm(self,melody,volume):
+        if self.ringing or not self.sound_enabled or not 20<=volume<=100:return
+        self._alarm_player.begin(melody,volume,preview=True)
+        self._alarm_audio_timer.start()
+        self.ringingChanged.emit()
+
+    @Slot()
+    def stopAlarmPreview(self):
+        if not self.ringing:
+            self._alarm_player.stop()
+            self._alarm_player.error=""
+            if self._alarm_player.child is None:self._alarm_audio_timer.stop()
+            self.ringingChanged.emit()
+
+    def _release_alarm_keys(self):
+        if self._alarm_key_fd is not None:
+            os.close(self._alarm_key_fd)
+            self._alarm_key_fd=None
+
+    def _start_ring(self):
+        self._alarm_player.stop()
+        self._ring_action_error=""
+        row=self._ring.current
+        if row is None:
+            self._release_alarm_keys()
+            if self._alarm_player.child is None:self._alarm_audio_timer.stop()
+        else:
+            self._sound_retry.stop()
+            self._stop_sound()
+            if self._capture_alarm_keys and self._alarm_key_fd is None:
+                try:
+                    fd=key_fd(create=True)
+                    try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    except OSError:os.close(fd);raise
+                    self._alarm_key_fd=fd
+                    self._alarm_key_cursor=time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+                except OSError:
+                    self._ring_action_error="Кнопки гучності недоступні для вимкнення сигналу"
+                    print("Будильник: не вдалося перехопити кнопки гучності",file=sys.stderr)
+            if self.sound_enabled:
+                self._alarm_player.begin(row.get("melody",DEFAULT_MELODY),row.get("alarm_volume",80),started=self._ring.started)
+            self._alarm_audio_timer.start()
+        self.ringingChanged.emit()
+
+    def _dismiss_ring(self):
+        self._ring.dismiss()
+        self._start_ring()
+
+    @Slot()
+    def dismissAlarm(self):
+        if self.ringing and not self.snoozePending:
+            self._dismiss_ring()
+
+    @Slot()
+    def silenceAlarm(self):
+        if self.ringing and not self._ring.muted:
+            self._ring.muted=True
+            self._alarm_player.silence()
+            self.ringingChanged.emit()
+
+    @Slot()
+    def snoozeAlarm(self):
+        current=self._ring.current
+        if not current or not self.scheduler or self.alarmSaving or self.snoozePending:return
+        row=next((r for r in self.scheduler.rows if r["id"]==current["id"] and r["enabled"]),None)
+        if row is None:
+            self._dismiss_ring()
+            return
+        until=math.ceil(self.scheduler.wall()+60*current.get("snooze_minutes",9))
+        count=min(999,current.get("snooze_count",0)+1)
+        rows=[dict(r,snooze_until=until,snooze_count=count) if r["id"]==row["id"] else r for r in self.scheduler.rows]
+        if self.save_alarms(rows):
+            self._snooze_pending=(row["id"],until)
+            self._snooze_committed=False
+            self._ring_action_error=""
+            self.silenceAlarm()
+            self.ringingChanged.emit()
+
+    def _complete_snooze(self,verified):
+        if not self._snooze_committed or self._snooze_pending is None:return
+        ident,stamp=self._snooze_pending
+        self._snooze_pending=None
+        self._snooze_committed=False
+        if self.ringing and self._ring.current["id"]==ident:self._dismiss_ring()
+        zone=self.scheduler.zone()
+        body="Відкладено до "+datetime.fromtimestamp(stamp,zone or timezone.utc).strftime("%H:%M")+(" UTC" if zone is None else "")
+        body+=" · RTC підтверджено" if verified else " · пробудження RTC не підтверджено"
+        self._clock_alerts["sklo-alarm"]=body
+        if self.notify:self.notify("Будильник",body)
+        self.changed.emit()
+        self.ringingChanged.emit()
+
+    def _alarm_audio_tick(self):
+        previous=self._ring.current
+        missed=self._ring.expire()
+        if missed:
+            for row in missed:
+                if self._snooze_pending and self._snooze_pending[0]==row["id"]:continue
+                body="Пропущено: "+row.get("title","Будильник")+" · "+row.get("ring_time","")
+                sent=bool(self.notify and self.notify("Будильник",body))
+                self._clock_alerts["sklo-alarm"]=body+("" if sent else " · сервер сповіщень недоступний")
+            self.changed.emit()
+            if previous is not self._ring.current:self._start_ring()
+        if self.ringing and self._alarm_key_fd is not None:
+            self._alarm_key_cursor,batch=read_keys(self._alarm_key_cursor,time.clock_gettime_ns(time.CLOCK_BOOTTIME))
+            if batch:self.silenceAlarm()
+        old_error=self._alarm_player.error
+        self._alarm_player.tick()
+        if old_error!=self._alarm_player.error:self.ringingChanged.emit()
+        if not self.ringing and not self._alarm_player.mode and self._alarm_player.child is None:self._alarm_audio_timer.stop()
 
     @Property(str, notify=changed)
     def timerAlert(self):
@@ -826,7 +1004,7 @@ class ProgramsModel(QObject):
 
     def _present_alert(self, app_id, summary, body, sent):
         self._clock_alerts[app_id] = summary + ": " + body + ("" if sent else " · сервер сповіщень недоступний")
-        if self.sound_enabled and self.sound.state() == QProcess.ProcessState.NotRunning:
+        if self.sound_enabled and not self.ringing and self.sound.state() == QProcess.ProcessState.NotRunning:
             self._sound_retry.stop()
             self._sound_command = None
             # Existing optional system utility/sound only. No shell, no installation.
@@ -871,6 +1049,10 @@ class ProgramsModel(QObject):
             if due:
                 self._wake_dirty = True
                 self.alarmsChanged.emit()
+                was_ringing=self.ringing
+                shown=datetime.fromtimestamp(self.scheduler.wall(),self.scheduler.zone()).strftime("%H:%M")
+                self._ring.add([dict(r,ring_time=shown) for r in due])
+                if not was_ringing:self._start_ring()
                 self._clock_alert("sklo-alarm", ", ".join(f"{r['hour']:02d}:{r['minute']:02d}" for r in due))
             self._retry_alarm_write()
         self._calendar.tick()
@@ -893,6 +1075,9 @@ class ProgramsModel(QObject):
         if self.stopped:
             return
         self.stopped = True
+        self._alarm_audio_timer.stop()
+        self._alarm_player.stop()
+        self._release_alarm_keys()
         if self._vault is not None:
             self._vault.stop()
         if self._files is not None:

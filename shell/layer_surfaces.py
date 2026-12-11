@@ -32,7 +32,7 @@ class LayerSurfaces:
             self.open_window("status")
             for signal in (self.host.shadeOpenChanged, self.controller.desktopChanged,
                            self.host.bannerWantedChanged, self.host.switcherOpenChanged,
-                           self.host.dockOverlayOpenChanged,
+                           self.host.dockOverlayOpenChanged, self.host.alarmWantedChanged,
                            self.host.screenshotFlashWantedChanged, self.host.screenshotThumbWantedChanged):
                 signal.connect(self.schedule)
                 self.signals.append(signal)
@@ -54,11 +54,12 @@ class LayerSurfaces:
         if self.closed:
             return
         try:
+            alarm_open = self.host.property("alarmWanted")
             power_open = self.controller.menuOpen
             switcher_open = self.host.property("switcherOpen")
             for kind, wanted in (
-                ("modal", power_open or switcher_open or self.host.property("shadeOpen") or self.host.property("dockOverlayOpen")),
-                ("volume", self.controller.popup and not power_open and not switcher_open),
+                ("modal", alarm_open or power_open or switcher_open or self.host.property("shadeOpen") or self.host.property("dockOverlayOpen")),
+                ("volume", self.controller.popup and not alarm_open and not power_open and not switcher_open),
                 ("banner", self.host.property("bannerWanted")),
                 ("flash", self.host.property("screenshotFlashWanted")),
                 ("screenshot", self.host.property("screenshotThumbWanted")),

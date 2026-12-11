@@ -16,6 +16,7 @@ import time
 import uuid
 from zoneinfo import ZoneInfo
 from time_client import WakeAdapter, occurrence_id
+from alarm_ring import DEFAULT_MELODY, MELODIES, SNOOZE_MINUTES
 
 TILES = (
     dict(name="Нотатки", color="#8A672C", icon="sklo-notes", app_id="sklo-notes"),
@@ -498,7 +499,9 @@ class Countdown:
 
 
 def valid_alarm(row):
-    if (type(row) is not dict or set(row) != {"id", "hour", "minute", "days", "enabled", "last"}
+    required = {"id", "hour", "minute", "days", "enabled", "last"}
+    optional = {"title", "melody", "snooze_minutes", "alarm_volume", "snooze_until", "snooze_count"}
+    if (type(row) is not dict or not required <= row.keys() or row.keys()-required-optional
             or type(row["id"]) is not str or not ID.fullmatch(row["id"])
             or type(row["hour"]) is not int or not 0 <= row["hour"] < 24
             or type(row["minute"]) is not int or not 0 <= row["minute"] < 60
@@ -511,10 +514,18 @@ def valid_alarm(row):
     if row["last"]:
         if date.fromisoformat(row["last"]).isoformat() != row["last"]:
             raise ProgramError("Некоректна дата спрацювання")
+    title=row.get("title","Будильник")
+    if (type(title) is not str or not title.strip() or len(title)>80 or not title.isprintable()
+            or type(row.get("melody",DEFAULT_MELODY)) is not str or row.get("melody",DEFAULT_MELODY) not in (*MELODIES,"beep")
+            or type(row.get("snooze_minutes",9)) is not int or row.get("snooze_minutes",9) not in SNOOZE_MINUTES
+            or type(row.get("alarm_volume",80)) is not int or not 20<=row.get("alarm_volume",80)<=100
+            or type(row.get("snooze_until",0)) is not int or not 0<=row.get("snooze_until",0)<=4102444799
+            or type(row.get("snooze_count",0)) is not int or not 0<=row.get("snooze_count",0)<=999):
+        raise ProgramError("Некоректні параметри будильника")
     return row
 
 
-def next_alarm(row, after, zone):
+def next_regular_alarm(row, after, zone):
     """Strictly after UTC epoch. Skip missing spring times; first fold only."""
     valid_alarm(row)
     if not row["enabled"]:
@@ -530,6 +541,14 @@ def next_alarm(row, after, zone):
         if datetime.fromtimestamp(stamp, zone).replace(tzinfo=None) == naive and stamp > after:
             return int(stamp)
     return None
+
+
+def next_alarm(row, after, zone):
+    regular=next_regular_alarm(row,after,zone)
+    snooze=row.get("snooze_until",0)
+    if row["enabled"] and snooze>after:
+        return min(snooze,regular) if regular is not None else snooze
+    return regular
 
 
 def unique_pairs(pairs):
@@ -640,7 +659,13 @@ class AlarmScheduler:
             for row in self.rows:
                 stamp = next_alarm(row, before, zone)
                 if stamp is not None and stamp <= now:
-                    row = dict(row, last=datetime.fromtimestamp(stamp, zone).date().isoformat())
+                    regular=next_regular_alarm(row,before,zone)
+                    if regular==stamp:
+                        row=dict(row,last=datetime.fromtimestamp(stamp,zone).date().isoformat())
+                        if "snooze_count" in row:
+                            row=dict(row,snooze_count=0,snooze_until=0)
+                    elif row.get("snooze_until")==stamp:
+                        row=dict(row,snooze_until=0)
                     due.append(row)
                 rows.append(row)
             if due:

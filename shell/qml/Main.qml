@@ -114,11 +114,24 @@ Item {
                                      settingsModel.data.timePrefs : ({format24: true, style: "large"})
     property var notificationModel: null
     property var programModel: null
+    readonly property bool alarmWanted: !!programModel && programModel.ringing === true
+    onAlarmWantedChanged: {
+        if (alarmWanted) {
+            cancelDockSelection()
+            closeDockOverlay()
+            if (switcherOpen) switcherModel.close()
+            shadeOpen=false
+            if (settingsModel && settingsModel.menuOpen) settingsModel.closeMenu()
+            if (dock.menuAppId !== "") dock.dismissMenu()
+            hideKeyboardRequested(true)
+            if (!layered && !homeWorkspace) backHomeRequested()
+        } else Qt.callLater(root.restoreFocus)
+    }
     property var screenshotModel: null
     property string pendingScreenshot: ""
     readonly property bool screenshotThumbWanted: !!screenshotModel && screenshotModel.thumbnailVisible &&
-        !switcherOpen && !shadeOpen && !(settingsModel && settingsModel.menuOpen)
-    readonly property bool screenshotFlashWanted: !!screenshotModel && screenshotModel.flash
+        !alarmWanted && !switcherOpen && !shadeOpen && !(settingsModel && settingsModel.menuOpen)
+    readonly property bool screenshotFlashWanted: !alarmWanted && !!screenshotModel && screenshotModel.flash
     function screenshotFromShade() {
         if (!screenshotModel || screenshotModel.busy) return
         shadeOpen = false
@@ -199,7 +212,7 @@ Item {
     property var switcherModel: null
     readonly property bool switcherOpen: !!switcherModel && switcherModel.opened
     property bool dockOverlayOpen: false
-    readonly property bool dockOverlayBlocked: switcherOpen || shadeOpen ||
+    readonly property bool dockOverlayBlocked: alarmWanted || switcherOpen || shadeOpen ||
         (!!settingsModel && (settingsModel.menuOpen || !!settingsModel.dialog.source))
     onDockOverlayBlockedChanged: if (dockOverlayBlocked) {
         closeDockOverlay()
@@ -209,7 +222,7 @@ Item {
     property int dockNavigationToken: 0
     property bool dockWaitingHome: false
     signal dockHomeRequested(int token)
-    readonly property bool oskBlocked: switcherOpen || shadeOpen || dockOverlayOpen || (!!settingsModel && settingsModel.menuOpen)
+    readonly property bool oskBlocked: alarmWanted || switcherOpen || shadeOpen || dockOverlayOpen || (!!settingsModel && settingsModel.menuOpen)
     function showDockOverlay() {
         if (dockOverlayOpen || dockOverlayBlocked || programCloseTarget !== "" || pendingDockAction || pendingScreenshot) return
         // Both Home and the catalog already display the Dock. Without a
@@ -299,8 +312,9 @@ Item {
         }
     }
     readonly property bool bannerWanted: !!notificationModel && !!notificationModel.banner.id &&
-                                          !shadeOpen && !switcherOpen && !(settingsModel && settingsModel.menuOpen)
+                                          !alarmWanted && !shadeOpen && !switcherOpen && !(settingsModel && settingsModel.menuOpen)
     property bool layered: false
+    onLayeredChanged: if (!layered && alarmWanted && !homeWorkspace) backHomeRequested()
     property bool homeWorkspace: true
     onHomeWorkspaceChanged: {
         closeDockOverlay()
@@ -335,6 +349,10 @@ Item {
     focus: true
     function restoreFocus() {
         if(keyboard&&keyboard.opened)return
+        if (alarmWanted) {
+            if (alarmLoader.item) alarmLoader.item.forceActiveFocus()
+            return
+        }
         if (layered && (dockOverlayOpen || shadeOpen || switcherOpen || (settingsModel && settingsModel.menuOpen))) return
         if (powerMenuLoader.item) powerMenuLoader.item.forceActiveFocus()
         else if (switcherLoader.item) switcherLoader.item.forceActiveFocus()
@@ -345,6 +363,7 @@ Item {
         else root.forceActiveFocus()
     }
     function back() {
+        if (alarmWanted) return
         if (settingsModel && settingsModel.menuOpen) settingsModel.closeMenu()
         else if (switcherOpen) switcherModel.close()
         else if (shadeOpen) shadeOpen = false
@@ -363,6 +382,7 @@ Item {
         else if (screenName === "apps") screenName = "home"
     }
     function longBack() {
+        if (alarmWanted) return
         keyboard.hide()
         cancelDockSelection()
         const hadDock = dockOverlayOpen
@@ -518,6 +538,12 @@ Item {
         id: scene
         width: 768
         height: 1024
+        Loader {
+            id:alarmLoader;anchors.fill:parent;z:30
+            active:!root.layered&&root.alarmWanted
+            onLoaded:item.forceActiveFocus()
+            sourceComponent:AlarmRing {theme:shellTheme;typeface:root.settings.font;controller:root.programModel}
+        }
         Loader {
             x: 16; y: scene.height-264; width: 184; height: 248; z: 20
             active: !root.layered && root.homeWorkspace && root.screenshotThumbWanted
@@ -757,7 +783,7 @@ Item {
             anchors.rightMargin: 12
             y: shellTheme.statusHeight + 8
             width: 82; height: 228
-            active: !root.layered && !root.switcherOpen && !!root.settingsModel && root.settingsModel.popup
+            active: !root.layered && !root.alarmWanted && !root.switcherOpen && !!root.settingsModel && root.settingsModel.popup
             visible: active
             onLoaded: item.level = Qt.binding(() => root.settingsModel ? root.settingsModel.volume : -1)
             sourceComponent: Component {

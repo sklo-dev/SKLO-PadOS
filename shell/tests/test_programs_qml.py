@@ -297,9 +297,21 @@ def exercise(view, model, launcher, worker, fake, alerts):
         closed("timerProgram", index * 2)
         open_program("sklo-alarm", "alarmProgram")
         assert named("alarmPage") and not model.wakeAvailable
+        click("+ Новий будильник")
+        until(lambda:named("alarmEditor"))
         click("Зберегти")
-        until(lambda: len(model.alarms) == index and len(named("alarmRow")) == index)
+        until(lambda: len(model.alarms) == index and len(named("alarmRow")) == index and not named("alarmEditor"))
         before = model.store.load()
+        tap(find("alarmToggle"))
+        until(lambda:not model.alarmSaving and not model.alarms[0]["enabled"])
+        assert not named("alarmEditor")
+        tap(find("alarmToggle"))
+        until(lambda:not model.alarmSaving and model.alarms[0]["enabled"])
+        click("+ Новий будильник")
+        until(lambda:named("alarmEditor"))
+        click("Скасувати")
+        until(lambda:not named("alarmEditor"))
+        assert model.store.load() == before
         if tone == "night":
             root.back()
             closed("alarmProgram", index)
@@ -388,6 +400,13 @@ def exercise(view, model, launcher, worker, fake, alerts):
     model.tick()
     model.tick()
     assert alerts == [("Таймер", "Час вичерпано"), ("Будильник", f"{due:%H:%M}")], alerts
+    until(lambda:named("alarmRing"))
+    QTest.keyClick(view, Qt.Key.Key_VolumeDown)
+    until(lambda:model.ringMuted)
+    assert model.ringing
+    assert root.property("oskBlocked")
+    tap(find("alarmDismiss"))
+    until(lambda:not named("alarmRing"))
     open_program("sklo-timer", "timerProgram")
     assert find("clockAlert").property("text") == "Таймер: Час вичерпано"
     root.back()
