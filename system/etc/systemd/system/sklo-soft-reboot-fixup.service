@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS: restore device-triggered units after soft reboot
+Documentation=man:org.freedesktop.systemd1(5) man:systemd.device(5)
+
+[Service]
+Type=oneshot
+# A bounded best-effort fixup, not a dependency on device or network readiness.
+ExecStart=-/usr/local/sbin/sklo-soft-reboot-fixup
+TimeoutStartSec=4s
+TimeoutStopSec=1s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

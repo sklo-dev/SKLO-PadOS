@@ -1,0 +1,83 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Requeue device-triggered units after a userspace-only reboot.
+set -u
+LC_ALL=C
+export LC_ALL
+root=${SKLO_SOFT_REBOOT_ROOT:-/}
+case "$root" in /*) ;; *) printf '%s\n' 'WARNING: invalid fixture root; skipped' >&2; exit 0;; esac
+while [ "${root%/}" != "$root" ]; do root=${root%/}; done
+if [ -z "$root" ]; then PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH; fi
+
+# The service's stdout/stderr go to the journal. Never wait for unit jobs.
+ctl() { timeout -k 0.2s 1s systemctl --system --no-ask-password --no-pager "$@"; }
+if ! count=$(ctl show --property=SoftRebootsCount --value); then
+    printf '%s\n' 'WARNING: cannot read SoftRebootsCount; skipped' >&2
+    exit 0
+fi
+case "$count" in
+    0) exit 0;;
+    ''|0*|*[!0-9]*) printf '%s\n' 'WARNING: invalid SoftRebootsCount; skipped' >&2; exit 0;;
+esac
+# The D-Bus property is uint32. Reject unexpected data without arithmetic overflow.
+if [ "${#count}" -gt 10 ] || [ "$count" -gt 4294967295 ]; then
+    printf '%s\n' 'WARNING: invalid SoftRebootsCount; skipped' >&2
+    exit 0
+fi
+
+# Match the hardware represented by 99-systemd.rules in systemd 257.
+# Only real sysfs directories qualify; unmatched glob/dangling links do not.
+set --
+for device in "$root"/sys/class/bluetooth/hci[0-9]*; do
+    [ -d "$device" ] || continue
+    suffix=${device##*/hci}
+    case "$suffix" in ''|*[!0-9]*) continue;; esac
+    set -- "$@" bluetooth.target
+    break
+done
+for device in "$root"/sys/class/sound/controlC[0-9]*; do
+    [ -d "$device" ] || continue
+    suffix=${device##*/controlC}
+    case "$suffix" in ''|*[!0-9]*) continue;; esac
+    set -- "$@" sound.target
+    break
+done
+# tpm2.target itself Wants=/After=dev-tpmrm0.device, not an arbitrary TPM.
+# Avoid waiting for a missing node. In fixtures, ordinary files model /dev.
+has_node() {
+    if [ -z "$root" ]; then [ -c "$1" ]; else [ -f "$1" ]; fi
+}
+if [ -d "$root/sys/class/tpmrm/tpmrm0" ] && has_node "$root/dev/tpmrm0"; then
+    set -- "$@" tpm2.target
+fi
+if [ -d "$root/sys/class/misc/rfkill" ] && has_node "$root/dev/rfkill"; then
+    set -- "$@" systemd-rfkill.socket
+fi
+for device in "$root"/sys/class/backlight/*; do
+    [ -d "$device" ] || continue
+    name=${device##*/}
+    # Use the same literal instance as udev ($name). Reject unsafe names
+    # rather than construct an arbitrary unit or guess escaping.
+    case "$name" in ''|.|..|*[!a-zA-Z0-9_.:-]*)
+        printf '%s\n' 'WARNING: unsupported backlight name; skipped' >&2; continue;;
+    esac
+    unit="systemd-backlight@backlight:$name.service"
+    if [ "${#unit}" -gt 255 ]; then
+        printf '%s\n' 'WARNING: backlight unit name too long; skipped' >&2; continue
+    fi
+    set -- "$@" "$unit"
+done
+
+if [ "$#" -eq 0 ]; then
+    printf '%s\n' 'soft-reboot: no matching devices; skipped'
+    exit 0
+fi
+# Asynchronous job submission: the fixup cannot wait for targets/services
+# ordered after it. Do not replace conflicting jobs already queued by PID 1.
+# A failed submission is logged; systemd logs later failures of accepted jobs.
+if ctl --no-block --job-mode=fail start "$@"; then
+    printf 'soft-reboot %s: requested %s\n' "$count" "$*"
+else
+    printf 'WARNING: soft-reboot %s: unit submission failed (possibly partial): %s\n' "$count" "$*" >&2
+fi
+exit 0
