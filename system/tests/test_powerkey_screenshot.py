@@ -21,6 +21,42 @@ class ScreenshotChordTests(unittest.TestCase):
                 self.assertEqual(chord.feed(P,1,4,True), "normal")
                 self.assertEqual(chord.feed(P,0,4.1,True), "normal")
 
+    def test_volume_down_chord_recorded_on_tablet(self):
+        # Exact order and spacing captured with evdev on SKLO-Pad (11.12, one finger):
+        # VOLDOWN 1 @702.190, POWER 1 @702.277, VOLDOWN 0 @702.446, POWER 0 @702.487.
+        c = pk.ScreenshotChord()
+        self.assertEqual(c.feed(D,1,702.190,True), "defer")
+        self.assertEqual(c.flush(702.277), 0)
+        self.assertEqual(c.feed(P,1,702.277,True), "screenshot")
+        self.assertEqual(c.feed(D,0,702.446,True), "swallow")
+        self.assertEqual(c.feed(P,0,702.487,True), "swallow")
+        self.assertEqual(c.feed(P,1,704,True), "normal")
+        self.assertEqual(c.feed(P,0,704.1,True), "normal")
+        c = pk.ScreenshotChord()
+        self.assertEqual(c.feed(P,1,1,True), "normal")
+        self.assertEqual(c.feed(D,1,1.1,True), "screenshot")
+        self.assertEqual(c.feed(D,0,1.2,True), "swallow")
+        self.assertEqual(c.feed(P,0,1.3,True), "swallow")
+
+    def test_deferred_steps_keep_direction(self):
+        c = pk.ScreenshotChord()
+        self.assertEqual(c.feed(D,1,1,True), "defer")
+        self.assertEqual(c.feed(D,0,1.1,True), "volume")
+        self.assertEqual(c.step, -1)
+        c.step = 0
+        self.assertEqual(c.feed(D,1,2,True), "defer")
+        self.assertEqual(c.flush(2.31), -1)
+        self.assertEqual(c.feed(V,1,3,True), "defer")
+        self.assertEqual(c.flush(3.31), 1)
+        self.assertEqual(c.feed(D,1,4,True), "defer")
+        self.assertEqual(c.feed(P,1,4.1,True,lambda:False), "volume-power")
+        self.assertEqual(c.step, -1)
+        # A release of the other volume key never replays the pending one.
+        c = pk.ScreenshotChord()
+        self.assertEqual(c.feed(V,1,5,True), "defer")
+        self.assertEqual(c.feed(D,0,5.1,True), "normal")
+        self.assertEqual(c.take_pending(), 1)
+
     def test_exact_deadline_and_repress_while_other_held(self):
         c = pk.ScreenshotChord()
         self.assertEqual(c.feed(V,1,1,True), "defer")
