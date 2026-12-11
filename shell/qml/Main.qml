@@ -684,7 +684,7 @@ Item {
                 QuickShade {
                     theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel
                     notifications: root.notificationModel
-                    screenshotAvailable: !!root.screenshotModel
+                    screenshotAvailable: !!root.screenshotModel && root.programId !== "sklo-vault"
                     screenshotBusy: !!root.screenshotModel && root.screenshotModel.busy
                     onScreenshotRequested: root.screenshotFromShade()
                     onCloseRequested: root.shadeOpen = false

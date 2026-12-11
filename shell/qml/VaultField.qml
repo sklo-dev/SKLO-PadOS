@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+import QtQuick
+
+Item {
+    id: vaultField
+    required property var theme
+    required property string typeface
+    required property Item host
+    required property string label
+    property alias value: input.text
+    property bool sensitive: true
+    property bool secret: false
+    property bool revealed: false
+    property string purpose: secret ? "password" : "text"
+    property int limit: 256
+    property string fieldName: ""
+    signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
+    signal activity()
+    signal accepted()
+    function paste() { input.paste(); activity() }
+    function clear() { input.clear(); revealed=false }
+    width: parent ? parent.width : 720
+    height: 96
+    SettingText {
+        width: parent.width; height: 34
+        theme: vaultField.theme; typeface: vaultField.typeface; text: vaultField.label; role: "muted"
+        metric: vaultField.theme.typeScale.callout
+    }
+    Rectangle {
+        y: 34; width: parent.width; height: 56; radius: 12
+        color: vaultField.theme.colorFor("card"); border.color: vaultField.theme.colorFor("line")
+        TextInput {
+            id: input
+            objectName: vaultField.fieldName
+            property string keyboardPurpose: vaultField.purpose
+            property string keyboardEnter: "Готово"
+            property var keyboardCompanion: eye
+            anchors.fill: parent; anchors.rightMargin: vaultField.secret ? 58 : 0
+            padding: 12; verticalAlignment: TextInput.AlignVCenter
+            color: vaultField.theme.colorFor("primary")
+            font.family: vaultField.typeface; font.pixelSize: 22
+            maximumLength: vaultField.limit; clip: true
+            echoMode: vaultField.secret && !vaultField.revealed ? TextInput.Password : TextInput.Normal
+            readonly property bool passwordRevealed: echoMode === TextInput.Normal
+            inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText | (vaultField.secret ? Qt.ImhHiddenText : 0)
+            selectByMouse: !vaultField.sensitive
+            Keys.priority: Keys.BeforeItem
+            Keys.onPressed: function(e) {
+                vaultField.activity()
+                const ctrl=!!(e.modifiers&Qt.ControlModifier), shift=!!(e.modifiers&Qt.ShiftModifier)
+                if (vaultField.sensitive && ((ctrl&&[Qt.Key_C,Qt.Key_X,Qt.Key_Insert].includes(e.key)) ||
+                    (shift&&e.key===Qt.Key_Delete))) e.accepted=true
+            }
+            onEchoModeChanged: if(typeof shellKeyboardBridge!=="undefined"&&shellKeyboardBridge)shellKeyboardBridge.disableIme(input)
+            onTextChanged: vaultField.activity()
+            onAccepted: vaultField.accepted()
+            TextHold {
+                field: input; host: vaultField.host; theme: vaultField.theme; typeface: vaultField.typeface
+                sensitive: vaultField.sensitive
+                onKeyboardRequested: function(f,p,e,t) { vaultField.keyboardRequested(f,p,e,t) }
+            }
+        }
+        Rectangle {
+            id: eye
+            objectName: vaultField.fieldName+"Eye"
+            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+            width: 56; height: 56; radius: 10; visible: vaultField.secret
+            color: eyeTap.pressed ? vaultField.theme.colorFor("accentSoft") : "transparent"
+            Canvas {
+                id: eyeCanvas
+                anchors.centerIn: parent; width: 30; height: 24
+                onPaint: {
+                    const ctx=getContext("2d"); ctx.clearRect(0,0,width,height)
+                    ctx.strokeStyle=vaultField.theme.colorFor("primary"); ctx.lineWidth=2
+                    ctx.beginPath(); ctx.moveTo(2,12);ctx.quadraticCurveTo(15,-3,28,12)
+                    ctx.quadraticCurveTo(15,27,2,12);ctx.stroke()
+                    ctx.beginPath();ctx.arc(15,12,4,0,Math.PI*2);ctx.stroke()
+                    if (!vaultField.revealed) {ctx.beginPath();ctx.moveTo(4,22);ctx.lineTo(26,2);ctx.stroke()}
+                }
+                Connections {target:field; function onRevealedChanged(){eyeCanvas.requestPaint()}}
+                Connections {target:vaultField.theme; function onBlendChanged(){eyeCanvas.requestPaint()}}
+            }
+            TapHandler {id:eyeTap; onTapped: {vaultField.revealed=!vaultField.revealed;vaultField.activity()}}
+            Accessible.role: Accessible.Button
+            Accessible.name: vaultField.revealed ? "Приховати" : "Показати"
+        }
+    }
+}

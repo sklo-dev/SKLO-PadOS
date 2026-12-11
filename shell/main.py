@@ -379,7 +379,9 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         files_provider = PreviewProvider()
         view.engine().addImageProvider("sklo-files", files_provider)
         from time_client import WakeAdapter
-        program_model = ProgramsModel(view, notify=notify, files_provider=files_provider, wake=WakeAdapter())
+        program_model = ProgramsModel(view, notify=notify, files_provider=files_provider, wake=WakeAdapter(),
+                                      vault_screen_on=sources.screen_on if app.platformName().startswith("wayland") else lambda: True,
+                                      vault_can_open=lambda: screenshot_model is None or not screenshot_model.busy)
         app.aboutToQuit.connect(program_model.stop)
     manager = None
     if can_launch or settings_page=="programs":
@@ -394,7 +396,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         screenshot_model = ScreenshotModel(
             view, notify=(lambda summary, body: notifications.bus.submit(
                 ("back-notify", summary, body))) if notifications is not None else None,
-            audible=lambda: not settings_model.muted and settings_model.volume > 0)
+            audible=lambda: not settings_model.muted and settings_model.volume > 0,
+            allowed=lambda: program_model is None or not program_model.vault_active())
         app.aboutToQuit.connect(screenshot_model.stop)
     keyboard_bridge = attach_keyboard(view, home=Path.home() if can_launch else None)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,

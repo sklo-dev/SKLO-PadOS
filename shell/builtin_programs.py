@@ -26,6 +26,7 @@ TILES = (
     dict(name="Календар", color="#F6F4EF", icon="sklo-calendar", app_id="sklo-calendar"),
     dict(name="Файли", color="#327AA7", icon="folder", app_id="sklo-files"),
     dict(name="Термінал", color="#313C48", icon="prompt", app_id="sklo-terminal"),
+    dict(name="Сховище", color="#385566", icon="sklo-vault", app_id="sklo-vault"),
 )
 BUILTIN_IDS = frozenset(t["app_id"] for t in TILES)
 CLOCK_IDS = frozenset({"sklo-stopwatch", "sklo-timer", "sklo-alarm"})

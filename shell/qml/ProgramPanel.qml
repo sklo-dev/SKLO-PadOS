@@ -19,7 +19,7 @@ FocusScope {
     readonly property bool terminalOpen: appId === "sklo-terminal"
     readonly property var titles: ({
         "sklo-notes": "Нотатки", "sklo-calculator": "Калькулятор", "sklo-stopwatch": "Секундомір",
-        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар"
+        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-vault": "Сховище"
     })
     function prepareScreenshot() {
         if (filesOpen && page.item) page.item.prepareScreenshot()
@@ -68,7 +68,8 @@ FocusScope {
                          panel.appId === "sklo-calculator" ? calcPage :
                          ["sklo-stopwatch", "sklo-timer", "sklo-alarm"].includes(panel.appId) ? clockPage :
                          panel.filesOpen ? filesPage :
-                         panel.terminalOpen ? terminalPage : panel.appId === "sklo-calendar" ? calendarPage : null
+                         panel.terminalOpen ? terminalPage : panel.appId === "sklo-calendar" ? calendarPage :
+                         panel.appId === "sklo-vault" && panel.controller && panel.controller.vault ? vaultPage : null
     }
     Component {
         id: notesPage
@@ -92,6 +93,14 @@ FocusScope {
             theme: panel.theme; typeface: panel.typeface; controller: panel.controller ? panel.controller.calendar : null
             onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.showKeyboard(field,purpose,enterLabel,terminalTarget) }
             onKeyboardHideRequested: panel.hideKeyboard()
+        }
+    }
+    Component {
+        id: vaultPage
+        VaultProgram {
+            theme:panel.theme;typeface:panel.typeface;controller:panel.controller.vault
+            onKeyboardRequested:function(field,purpose,enterLabel,terminalTarget){panel.showKeyboard(field,purpose,enterLabel,terminalTarget)}
+            onKeyboardHideRequested:panel.hideKeyboard()
         }
     }
     Component { id: clockPage; ClockProgram { kind: panel.appId; theme: panel.theme; typeface: panel.typeface; controller: panel.controller } }
