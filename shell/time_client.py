@@ -14,7 +14,7 @@ WAKE_HORIZON = 366 * 86400
 MIN_UTC = 1577836800
 MAX_UTC = 4102444799
 ID=re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z")
-OWN=re.compile(r"[ac]-[0-9a-f]{30}\Z")
+OWN=re.compile(r"[acr]-[0-9a-f]{30}\Z")
 ERRORS={
     "busy":"Помічник часу зайнятий; повторіть",
     "ntp":"Спочатку вимкніть автоматичний час",
@@ -142,7 +142,7 @@ def occurrence_id(kind,ident,utc):
     return kind+"-"+hashlib.sha256((ident+":"+str(utc)).encode("ascii")).hexdigest()[:30]
 
 class WakeAdapter:
-    """One replace-all owner for both calendar and alarms; no direct RTC writes."""
+    """One replace-all owner for calendar, alarms and reminders; no direct RTC writes."""
     available=False
     def __init__(self,client=None):
         self.client=client or TimeClient()

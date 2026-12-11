@@ -419,6 +419,17 @@ def exercise(view, model, launcher, worker, fake, alerts):
     assert find("clockAlert").property("text") == ""
     root.back()
     closed("stopwatchProgram", 3)
+    open_program("sklo-reminders","remindersProgram")
+    reminders=model.reminders
+    find("reminderQuickInput").setProperty("text","Перевірка")
+    tap(find("reminderQuickAdd"))
+    until(lambda:len(reminders.rows)==1 and not reminders.busy)
+    tap(find("reminderComplete"))
+    until(lambda:not reminders.rows and not reminders.busy)
+    reminders.select("completed")
+    until(lambda:len(named("reminderRow"))==1)
+    root.back()
+    closed("remindersProgram",1)
     switcher.stop()
 
 

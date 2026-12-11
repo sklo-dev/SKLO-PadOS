@@ -13,6 +13,7 @@ Window {
     readonly property bool popupSurface: kind === "volume"
     readonly property bool modalSurface: kind === "modal"
     readonly property bool bannerSurface: kind === "banner"
+    readonly property int bannerHeight: host.notificationModel && host.notificationModel.banner.localActions === true ? 204 : 144
     readonly property bool screenshotSurface: kind === "screenshot"
     readonly property bool flashSurface: kind === "flash"
     readonly property int bannerTop: Math.round((surfaceTheme.statusHeight + 8) * unit)
@@ -29,7 +30,7 @@ Window {
                                     screenshotSurface ? host.screenshotThumbWanted :
                                     flashSurface ? host.screenshotFlashWanted : alarmOpen || powerOpen || shadeOpen || switcherOpen || dockOpen
     width: screenshotSurface ? Math.round(184 * unit) : bannerSurface ? Math.round(672 * unit) : popupSurface ? Math.round(94 * unit) : screen.width
-    height: screenshotSurface ? Math.round(248 * unit) : bannerSurface ? Math.round(144 * unit) : statusSurface ? reservedHeight : popupSurface ? Math.round((surfaceTheme.statusHeight + 236) * unit) : screen.height
+    height: screenshotSurface ? Math.round(248 * unit) : bannerSurface ? Math.round(bannerHeight * unit) : statusSurface ? reservedHeight : popupSurface ? Math.round((surfaceTheme.statusHeight + 236) * unit) : screen.height
     color: "transparent"
     flags: Qt.FramelessWindowHint | (modalSurface ? 0 : Qt.WindowDoesNotAcceptFocus) |
            ((popupSurface || flashSurface) ? Qt.WindowTransparentForInput : 0)
@@ -46,7 +47,7 @@ Window {
     Item {
         id: scene
         width: surface.screenshotSurface ? 184 : surface.bannerSurface ? 672 : surface.popupSurface ? 94 : 768
-        height: surface.screenshotSurface ? 248 : surface.bannerSurface ? 144 : surface.statusSurface ? surfaceTheme.statusHeight : surface.popupSurface ? surfaceTheme.statusHeight + 236 : 1024
+        height: surface.screenshotSurface ? 248 : surface.bannerSurface ? surface.bannerHeight : surface.statusSurface ? surfaceTheme.statusHeight : surface.popupSurface ? surfaceTheme.statusHeight + 236 : 1024
         scale: surface.unit
         transformOrigin: Item.TopLeft
         Rectangle { anchors.fill: parent; color: "white"; enabled: false; visible: surface.flashSurface }
@@ -121,7 +122,7 @@ Window {
             }
         }
         Loader {
-            width: 672; height: 144
+            width: 672; height: surface.bannerHeight
             active: surface.bannerSurface && surface.armed && surface.wanted
             sourceComponent: Component {
                 NotificationCard {

@@ -38,7 +38,7 @@ def handle_method(store, variant, sender, name, params, invocation):
         elif name == "GetServerInformation":
             reply = variant("(ssss)", SERVER_INFO)
         elif name == "CloseNotification":
-            if not store.close(params.get_child_value(0).unpack()):
+            if not store.close(params.get_child_value(0).unpack(),sender=sender):
                 raise ValueError("unknown id")
             reply = variant("()", ())
         elif name == "Notify":

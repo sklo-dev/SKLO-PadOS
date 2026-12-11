@@ -16,7 +16,9 @@ Rectangle {
     }
     readonly property var actions: record && record.actions ? record.actions : []
     width: 672
-    height: banner || actions.length === 0 ? 144 : 196
+    readonly property bool localActions: !!record && record.localActions === true
+    readonly property bool actionVisible: actions.length > 0 && (!banner || localActions)
+    height: actionVisible ? (localActions ? 204 : 196) : 144
     radius: 20
     color: theme.colorFor("card")
     border.width: 1
@@ -110,13 +112,13 @@ Rectangle {
     }
     Row {
         x: 16; y: 142; width: parent.width-32; spacing: 8
-        visible: !card.banner && card.actions.length > 0
+        visible: card.actionVisible
         Repeater {
-            model: card.banner ? [] : card.actions
+            model: card.actionVisible ? card.actions : []
             Rectangle {
                 required property var modelData
                 width: (640-8*(card.actions.length-1))/Math.max(1, card.actions.length)
-                height: 44; radius: 12
+                height: card.localActions ? 52 : 44; radius: 12
                 color: actionHit.pressed ? card.theme.colorFor("accentSoft") : card.theme.colorFor("backdrop")
                 SettingText {
                     anchors.fill: parent; anchors.margins: 4
