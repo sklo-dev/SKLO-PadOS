@@ -4,7 +4,7 @@ import sys
 from threading import Thread
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
 from launcher import HomeNavigation
-from sway_ipc import HOME_TICK, OSK_TICK, SWITCHER_TICK, DOCK_TICK, FOCUS_APP_PREFIX, OSK_HIDE_TICK, CHROME_NEW_TICK
+from sway_ipc import HOME_TICK, OSK_TICK, SWITCHER_TICK, DOCK_TICK, FOCUS_APP_PREFIX, OPEN_APP_PREFIX, OSK_HIDE_TICK, CHROME_NEW_TICK
 from back_button import PREFIX, SHELL_BACK, close_focused, modal_blocked
 
 
@@ -134,6 +134,11 @@ class WindowObserver(QObject):
             if self.order is not None and app_id in self.order.app_ids:
                 self.executor.submit(self.order.note_focus, app_id)
                 self.refresh()
+        elif action.startswith(OPEN_APP_PREFIX):
+            app_id = action[len(OPEN_APP_PREFIX):]
+            if self.order is not None and app_id in self.order.app_ids:
+                self.executor.submit(self.order.note_open, app_id)
+                self.refresh()
         elif action == OSK_HIDE_TICK:
             if self.focus_hide_busy:
                 self.latest_focus_hide = received_at
@@ -251,3 +256,36 @@ class PinWriter(QObject):
                 self.failed.emit()
             else:
                 self.result.emit(config)
+
+
+class RecentWriter(QObject):
+    """Queue built-in use and explicit forgetting on the same worker as sway."""
+    result = Signal(object)
+    _completed = Signal(object)
+
+    def __init__(self, recent, executor, parent=None):
+        super().__init__(parent)
+        self.recent, self.executor = recent, executor
+        self._completed.connect(self.complete, Qt.ConnectionType.QueuedConnection)
+        recent.changed = self._completed.emit
+
+    @Slot(object)
+    def complete(self, ids):
+        # Only the GUI thread publishes the new immutable-in-practice list.
+        self.result.emit(ids)
+
+    @Slot(str)
+    def note(self, app_id):
+        self.executor.submit(self.recent.note, app_id)
+
+    @Slot(str)
+    def remove(self, app_id):
+        self.executor.submit(self.recent.remove, app_id)
+
+    def flush(self):
+        # Called after observer/launcher stop. The barrier drains already queued
+        # uses (including sway focus/open), then retries a failed write once.
+        try:
+            self.executor.submit(self.recent.flush).result()
+        except Exception:
+            print("Dock: не вдалося завершити запис історії", file=sys.stderr)

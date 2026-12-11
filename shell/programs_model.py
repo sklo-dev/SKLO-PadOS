@@ -22,6 +22,7 @@ from converter_model import ConverterModel
 
 class ProgramsModel(QObject):
     changed = Signal()
+    opened = Signal(str)
     noteChanged = Signal()
     closeReady = Signal(bool)
     fileNoteRequested = Signal(str)
@@ -227,6 +228,7 @@ class ProgramsModel(QObject):
         if self.stopped or self._storage_locked or app_id not in BUILTIN_IDS:
             return False
         if app_id == self._app:
+            self.opened.emit(app_id)
             return True
         if self._app:
             return False
@@ -256,6 +258,7 @@ class ProgramsModel(QObject):
             self._schedule_notes()
         self.update_display()
         self.changed.emit()
+        self.opened.emit(app_id)
         return True
 
     @Property(QObject, notify=changed)

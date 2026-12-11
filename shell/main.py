@@ -21,6 +21,7 @@ from sources import Sources, Tone, clock_data
 from launcher import Launcher, app_workspace, installed_settings
 from dock_model import RunningOrder, dock_entries, decorated_dock, app_menus
 from user_dock import UserDock
+from recent_apps import RecentApps
 from builtin_programs import BUILTIN_IDS, RETIRED_IDS, TILES
 
 HERE = Path(__file__).resolve().parent
@@ -321,8 +322,10 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     config = external_settings(config)
     can_launch = screenshot is None and fake_root is None
     user_dock = UserDock(installed_settings(config), builtin_tiles=TILES) if can_launch else None
+    recent = None
     if can_launch:
         config = user_dock.effective()
+        recent = RecentApps(user_dock.by_id, path=user_dock.path.with_name("recent.json"))
     if os.environ.get("QT_WAYLAND_SHELL_INTEGRATION") == "layer-shell":
         # KDE 6.3.4 uses per-window QML roles and rejects this global override.
         os.environ.pop("QT_WAYLAND_SHELL_INTEGRATION")
@@ -409,7 +412,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                                "notificationModel": notifications,
                                "settingsModel": settings_model, "settingsPage": settings_page,
                                "appMenus": app_menus(config, [], builtin_tiles=TILES),
-                               "dockModel": decorated_dock(config, [], builtin_tiles=TILES, include_open=True),
+                               "dockModel": decorated_dock(config, [], builtin_tiles=TILES, include_open=True,
+                                                           recent_ids=list(recent.ids) if recent is not None else []),
                                "asyncAssets": screenshot is None})
     warnings = []
 
@@ -504,8 +508,12 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             root.focusWindowRequested.connect(requests.focus_window_requested)
             root.quitRequested.connect(requests.quit_requested)
             root.forceRequested.connect(requests.force_requested)
-            order = RunningOrder(programs)
-            from window_observer import WindowObserver
+            order = RunningOrder(programs, recent=recent)
+            from window_observer import WindowObserver, RecentWriter
+            recent_writer = RecentWriter(recent, executor, view)
+            recent_ids = list(recent.ids)
+            # Persist pruning of IDs removed from the installed catalog.
+            executor.submit(recent.flush)
             from sway_ipc import watch_workspace_focus
             previous_ids = []
             previous_snapshot = {}
@@ -519,10 +527,19 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                     root.setProperty("appMenus", menus)
                     previous_menus = menus
                 model = decorated_dock(config, previous_ids, previous_snapshot,
-                                       builtin_tiles=TILES, include_open=True)
+                                       builtin_tiles=TILES, include_open=True, recent_ids=recent_ids)
                 if model != previous_model:
                     root.setProperty("dockModel", model)
                     previous_model = model
+
+            def recent_saved(ids):
+                nonlocal recent_ids
+                recent_ids = ids
+                refresh_dock()
+
+            recent_writer.result.connect(recent_saved)
+            program_model.opened.connect(recent_writer.note)
+            root.forgetRecentRequested.connect(recent_writer.remove)
 
             def received_windows(ids):
                 nonlocal previous_ids, previous_snapshot
@@ -648,6 +665,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                 switcher.stop()
                 observer.stop()
                 launcher.stop()
+                recent_writer.flush()
                 executor.shutdown(wait=True, cancel_futures=True)
 
     # QML Image loads synchronously. Still wait for exposure/rendering, and

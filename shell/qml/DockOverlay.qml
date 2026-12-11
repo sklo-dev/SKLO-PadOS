@@ -53,6 +53,7 @@ FocusScope {
         onFocusRequested: function(id) { overlay.host.selectDock("focus",id,"") }
         onFocusWindowRequested: function(id,con) { overlay.host.selectDock("window",id,con) }
         onPinRequested: function(id) { overlay.host.pinRequested(id) }
+        onForgetRecentRequested: function(id) { overlay.host.forgetRecentRequested(id) }
         onQuitRequested: function(id) { overlay.host.selectDock("close",id,"") }
         onForceRequested: function(id) { overlay.host.selectDock("force",id,"") }
         onManageRequested: function(id) { overlay.host.selectDock("manage",id,"") }
