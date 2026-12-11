@@ -40,10 +40,10 @@ def fixture_state():
     result["radio"].update(airplaneAvailable=True,wifi=True,wifiAvailable=True,
                            bluetooth=True,bluetoothAvailable=True)
     result["wifi"]=dict(available=True,message="",current="Домашня мережа (приклад)",ip="192.0.2.10",
-        networks=[dict(id="/fixture/ap1",label="Домашня мережа (приклад)",strength=86,secure=True,security="psk",connected=True,saved=True),
+        networks=[dict(id="/fixture/ap1",label="Домашня мережа (приклад)",strength=86,secure=True,security="psk",connected=True,saved=True,savedId="/fixture/saved1",frequency=5180,protection="WPA2",ip="192.0.2.10",gateway="192.0.2.1",dns="192.0.2.53",mac="02:00:00:00:00:01",autoconnect=True),
                   dict(id="/fixture/ap2",label="Гостьова мережа",strength=56,secure=True,security="psk",connected=False,saved=False),
                   dict(id="/fixture/ap3",label="Відкрита мережа",strength=28,secure=False,security="open",connected=False,saved=False)],
-        saved=[dict(id="/fixture/saved1",label="Домашня мережа (приклад)")])
+        saved=[dict(id="/fixture/saved1",label="Домашня мережа (приклад)",apId="/fixture/ap1",connected=True,strength=86,frequency=5180,protection="WPA2",ip="192.0.2.10",gateway="192.0.2.1",dns="192.0.2.53",mac="02:00:00:00:00:01",autoconnect=True)])
     result["bluetooth"]=dict(available=True,powered=True,discovering=False,devices=[
         dict(id="/fixture/device1",label="Навушники",paired=True,connected=True),
         dict(id="/fixture/device2",label="Клавіатура",paired=True,connected=False),
@@ -808,6 +808,14 @@ class SettingsModel(QObject):
         if row["secure"] and not saved:
             self._set_dialog(dict(source="wifi",kind="password",message="Пароль мережі «"+row["label"]+"»",id=ident))
         else:self._wifi_connect(ident,"")
+
+    @Slot(str)
+    def wifiConnectSaved(self,ident):
+        if self._page!="wifi" or self.busy or self._dialog:return
+        row=next((v for v in self._data["wifi"]["saved"] if v["id"]==ident),None)
+        if row and row.get("apId") and not row.get("connected"):
+            ap=row["apId"]
+            self._submit(lambda:({"wifi":self.nm.connect_saved(ident,ap)},""))
 
     def _wifi_connect(self,ident,password):
         self._submit(lambda:({"wifi":self.nm.connect(ident,password)},""))

@@ -20,7 +20,7 @@ from threading import Event
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
-from PySide6.QtCore import QCoreApplication, QEvent, QUrl, Qt
+from PySide6.QtCore import QPointF, QCoreApplication, QEvent, QUrl, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
@@ -149,6 +149,18 @@ def exercise(view, model, launcher, worker, fake, alerts):
     editor.select(0,2)
     virtual_key("ґ")
     assert model.noteText=="ґirst note"
+    write_note("abc\ndef\nghi")
+    editor.setProperty("cursorPosition",5)
+    space=next(i for i in named("shellKey") if i.property("label")=="" and i.property("actionKey")=="text")
+    point=space.mapToScene(space.boundingRect().center()).toPoint()
+    QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
+    until(lambda:find("shellKeyboard").property("trackpadActive"))
+    QTest.mouseMove(view,point+QPointF(0,-28).toPoint())
+    until(lambda:editor.property("cursorPosition")==1)
+    QTest.mouseMove(view,point+QPointF(18,-28).toPoint())
+    until(lambda:editor.property("cursorPosition")==2)
+    QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point+QPointF(18,-28).toPoint())
+    assert model.noteText=="abc\ndef\nghi" and not find("shellKeyboard").property("domainOpen")
     write_note("First note")
     until(lambda: model.noteRows and model.noteRows[0]["title"] == "First note")
     click("+ Нова нотатка")
@@ -164,10 +176,10 @@ def exercise(view, model, launcher, worker, fake, alerts):
     until(lambda: model.selectedNote == second)
     assert find("notesEditor").property("text") == "Second note"
 
-    click("До кошика")
+    tap(find("notesTrashButton"))
     QTest.keyClick(view, Qt.Key.Key_Escape)
     assert not find("notesProgram").property("confirmation") and model.selectedNote == second
-    click("До кошика")
+    tap(find("notesTrashButton"))
     click("Перемістити")
     until(lambda: not model.selectedNote and len(model.noteRows) == 1)
     until(lambda: row(first) is not None)
@@ -194,17 +206,62 @@ def exercise(view, model, launcher, worker, fake, alerts):
     tap(row(first))
     until(lambda: model.selectedNote == first)
     assert find("notesEditor").property("text") == "Unsaved note"
-    click("Очистити кошик")
-    click("Очистити")
-    until(lambda: not model.noteBusy)
+    click("Нещодавно видалені")
+    until(lambda: not model.noteBusy and len(model.trashRows)==1)
+    assert model.trashRows[0]["title"]=="Second note"
+    click("Відновити")
+    until(lambda:not model.noteBusy and not model.trashRows and any(r["id"]==second for r in model.noteRows))
+    assert model.notes.load(second)=="Second note"
+    click("‹ Усі нотатки")
+    until(lambda:row(second) is not None)
+    tap(row(second));until(lambda:model.selectedNote==second)
+    tap(find("notesTrashButton"));click("Перемістити")
+    until(lambda:not model.noteBusy and not model.selectedNote)
+    click("Нещодавно видалені")
+    until(lambda:not model.noteBusy and len(model.trashRows)==1)
+    click("Видалити назавжди");click("Скасувати")
+    assert len(model.trashRows)==1
+    click("Видалити назавжди");click("Видалити назавжди")
+    until(lambda:not model.noteBusy and not model.trashRows)
     assert not any((model.notes.home / "Документи/Нотатки/.Trash").iterdir())
+    click("‹ Усі нотатки")
+    click("+ Нова нотатка");until(lambda:model.selectedNote and not model.noteBusy)
+    tap(find("notesTrashButton"));click("Перемістити")
+    until(lambda:not model.noteBusy and not model.selectedNote)
+    click("Нещодавно видалені")
+    until(lambda:not model.noteBusy and len(model.trashRows)==1)
+    click("Очистити все");click("Скасувати")
+    assert len(model.trashRows)==1
+    click("Очистити все");click("Очистити")
+    until(lambda:not model.noteBusy and not model.trashRows)
+    assert not any((model.notes.home / "Документи/Нотатки/.Trash").iterdir())
+    QTest.keyClick(view,Qt.Key.Key_Back)
+    assert not find("notesProgram").property("trashOpen")
     QTest.keyClick(view, Qt.Key.Key_Back)
     closed("notesProgram", 2)
 
     open_program("sklo-calculator", "calculatorProgram")
+    assert not find("calculatorKeys").property("historyOpen") and not named("calculatorHistory")
+    wide=find("calculatorKey-7").width()
+    assert wide>=160 and find("calculatorKey-7").height()>=80
+    tap(find("calculatorHistoryButton"))
+    until(lambda:named("calculatorHistory"))
+    assert find("calculatorKey-7").width()<wide
+    QTest.keyClick(view,Qt.Key.Key_Back)
+    assert not find("calculatorKeys").property("historyOpen") and not named("calculatorHistory")
+    assert find("calculatorKey-7").width()==wide
     for key in ("2", "+", "3", "="):
         click(key)
     assert model.result == "5"
+    result=find("calculatorResult")
+    assert result.property("contentWidth")<=result.width()+1 and result.property("contentHeight")>=40
+    click("AC")
+    for key in "1234567890"*16:model.calcKey(key)
+    QTest.qWait(20)
+    expression=find("calculatorExpression")
+    assert expression.property("text")=="1234567890"*16
+    assert expression.property("contentWidth")<=expression.width()+1
+    click("AC")
     click("‹ Назад")
     closed("calculatorProgram", 1)
     open_program("sklo-calculator", "calculatorProgram")
@@ -290,7 +347,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
     tap(row(first))
     until(lambda: model.selectedNote == first)
     write_note("Saved by long Back")
-    click("До кошика")
+    tap(find("notesTrashButton"))
     assert find("notesProgram").property("confirmation")
     root.longBack()
     closed("notesProgram", 3, "home")
@@ -403,6 +460,6 @@ class ProgramsQmlTests(unittest.TestCase):
         result = subprocess.run([sys.executable,"-B","-X","faulthandler","-c",SCRIPT],cwd=SHELL,
           env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software",
                "QT_SCALE_FACTOR":"1","QML_DISABLE_DISK_CACHE":"1"},
-          capture_output=True,text=True,timeout=35)
+          capture_output=True,text=True,timeout=90)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertNotIn(".qml:",result.stderr)

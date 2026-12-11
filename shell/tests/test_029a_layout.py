@@ -65,9 +65,12 @@ class LayoutTests(unittest.TestCase):
     def test_punctuation_and_space(self):
         for purpose in ("text","multiline","search"):
             bottom=rows(self.data,purpose,"uk","letters")[-1]
-            self.assertEqual([k["action"] for k in bottom],["layer","language","text","enter","hide"])
+            self.assertEqual([k["action"] for k in bottom],["layer","language","text","text","text","enter","hide"])
+            self.assertEqual([k["value"] for k in bottom if k["action"]=="text"],[","," ","."])
             space=next(k for k in bottom if k["value"]==" ")
-            self.assertEqual(space["alternatives"],[",","."])
+            self.assertEqual(space["alternatives"],[])
+            self.assertGreaterEqual(space["weight"],4)
+            self.assertTrue(set(",.")<=self.text(purpose))
             self.assertTrue(set(",.")<=self.text(purpose,layer="123"))
     def test_language_cycle_and_lock(self):
         enabled=["uk","de","ru"]

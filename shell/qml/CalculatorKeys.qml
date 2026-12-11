@@ -7,45 +7,56 @@ Item {
     required property var theme
     required property string typeface
     required property var controller
+    property bool historyOpen:false
+    function back(){if(historyOpen){historyOpen=false;return true}return false}
     Rectangle {
-        x: 0; y: 0; width: calc.width; height: 132; radius: theme.cardRadius
+        x: 0; y: 0; width: calc.width; height: 154; radius: theme.cardRadius
         color: theme.colorFor("card")
-        SettingText {
-            x: 20; y: 10; width: parent.width - 40; height: 48
-            theme: calc.theme; typeface: calc.typeface; metric: theme.typeScale.title2; role: "muted"
-            text: calc.controller.expression || "0"; horizontalAlignment: Text.AlignRight
-            wrapMode: Text.NoWrap; elide: Text.ElideLeft
+        Text {
+            objectName:"calculatorExpression"
+            x:20;y:8;width:parent.width-40;height:calc.controller.result?50:138
+            font.family:calc.typeface;font.pixelSize:calc.controller.result?36:78
+            minimumPixelSize:5;fontSizeMode:Text.Fit
+            color:calc.theme.colorFor(calc.controller.result?"muted":"primary")
+            text:calc.controller.expression||"0";horizontalAlignment:Text.AlignRight
+            verticalAlignment:Text.AlignVCenter;textFormat:Text.PlainText
+            wrapMode:Text.NoWrap
         }
-        SettingText {
-            x: 20; y: 60; width: parent.width - 40; height: 60
-            theme: calc.theme; typeface: calc.typeface; metric: theme.typeScale.largeTitle
-            text: calc.controller.result || ""; horizontalAlignment: Text.AlignRight
-            wrapMode: Text.NoWrap; elide: Text.ElideLeft
+        Text {
+            objectName:"calculatorResult"
+            x:20;y:58;width:parent.width-40;height:88
+            font.family:calc.typeface;font.pixelSize:78;minimumPixelSize:5;fontSizeMode:Text.Fit
+            color:calc.theme.colorFor("primary")
+            text:calc.controller.result||"";horizontalAlignment:Text.AlignRight
+            verticalAlignment:Text.AlignVCenter;textFormat:Text.PlainText
+            wrapMode:Text.NoWrap
         }
     }
     Grid {
         id: keys
-        x: 0; y: 150; width: 440; columns: 4; spacing: 10
+        x:0;y:164;width:calc.historyOpen?Math.floor(calc.width*.61):calc.width;columns:4;spacing:10
         Repeater {
             model: ["AC","(",")","⌫", "7","8","9","÷", "4","5","6","×", "1","2","3","−", "±","0",".","+", "%","="]
             SettingButton {
                 required property string modelData
-                width: 102; height: 86; radius: 24; filled: true
+                objectName:"calculatorKey-"+modelData
+                width:(keys.width-3*keys.spacing)/4; height:Math.max(44,Math.floor((calc.height-keys.y-5*keys.spacing)/6)); radius:24;filled:true
                 theme: calc.theme; typeface: calc.typeface; label: modelData
-                metric: theme.typeScale.title1
+                metric: ({size:calc.historyOpen?28:40,weight:400,tracking:0,line:calc.historyOpen?34:48})
                 role: ["AC","⌫","÷","×","−","+","=","%","±"].includes(modelData) ? "accent" : "primary"
                 onClicked: calc.controller.calcKey(modelData)
             }
         }
     }
     SettingText {
-        x: 466; y: 150; width: 254; height: 44
+        x:keys.width+16;y:164;width:Math.max(0,calc.width-x);height:44;visible:calc.historyOpen
         theme: calc.theme; typeface: calc.typeface; metric: theme.typeScale.title2; text: "Історія"
     }
     ListView {
         id: history
-        x: 466; y: 204; width: 254; height: calc.height - y
-        model: calc.controller.history; clip: true; spacing: 8
+        objectName:"calculatorHistory"
+        x:keys.width+16;y:214;width:Math.max(0,calc.width-x);height:Math.max(0,calc.height-y);visible:calc.historyOpen
+        model: calc.historyOpen ? calc.controller.history : []; clip: true; spacing: 8
         delegate: Rectangle {
             id: historyRow
             required property var modelData

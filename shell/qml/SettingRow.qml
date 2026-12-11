@@ -47,7 +47,7 @@ Item {
     }
     Item {
         id: mainArea
-        width: row.width-(row.hasToggle ? 92 : 0)-(extra.visible ? extra.width+12 : 0)
+        width: row.width-(row.hasToggle ? 92 : 0)-(extra.visible ? extra.width+12 : 0)-(info.visible ? info.width+12 : 0)
         height: parent.height
         activeFocusOnTab: row.actionable && row.usable
         TapHandler { id: mainHit; enabled: row.actionable && row.usable; onTapped: row.activated(row.spec) }
@@ -99,6 +99,19 @@ Item {
         Accessible.role: Accessible.CheckBox
         Accessible.name: row.spec.label
         Accessible.checked: !!row.spec.toggle
+    }
+    SettingButton {
+        id: info
+        objectName:"settingInfo-"+row.spec.id
+        anchors.right:parent.right;anchors.rightMargin:8
+        anchors.verticalCenter:parent.verticalCenter
+        width:48;height:48;radius:24
+        theme:row.theme;typeface:row.typeface
+        label:"ⓘ";metric:theme.typeScale.title1
+        visible:row.spec.info===true
+        enabled:!row.busy
+        Accessible.name:"Інформація про "+row.spec.label
+        onClicked:row.extraActivated(row.spec)
     }
     SettingButton {
         id: extra

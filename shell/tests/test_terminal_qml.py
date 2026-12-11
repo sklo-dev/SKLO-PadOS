@@ -264,6 +264,19 @@ with tempfile.TemporaryDirectory() as home:
         until(keyboard_open)
         QTest.qWait(150)
         assert not keyboard
+        space=special_key('')
+        point=space.mapToScene(space.boundingRect().center()).toPoint()
+        before=len(session.sent)
+        QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
+        keyboard_panel=find('shellKeyboard')
+        until(lambda:keyboard_panel.property('trackpadActive'))
+        QTest.mouseMove(view,point+QPointF(36,0).toPoint())
+        until(lambda:len(session.sent)==before+2)
+        QTest.mouseMove(view,point+QPointF(18,0).toPoint())
+        until(lambda:len(session.sent)==before+3)
+        QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point+QPointF(18,0).toPoint())
+        assert session.sent[before:]==[b'\x1b[C',b'\x1b[C',b'\x1b[D']
+        assert not keyboard_panel.property('trackpadActive') and not keyboard_panel.property('domainOpen')
         tap(special_key('Fn'))
         tap(special_key('|'))
         assert session.sent[-1]==b'|'

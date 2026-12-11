@@ -22,11 +22,19 @@ Item {
             SettingButton {
                 required property int index
                 required property string modelData
-                width: (calc.width - 12) / 2; height: 52
+                width: (calc.width - (calc.tab===0?82:12)) / 2; height: 52
                 theme: calc.theme; typeface: calc.typeface; label: modelData
                 filled: calc.tab === index; role: filled ? "accent" : "primary"
                 onClicked: { calc.keyboardHideRequested(); calc.tab = index }
             }
+        }
+        SettingButton {
+            objectName:"calculatorHistoryButton"
+            width:58;height:52;visible:calc.tab===0
+            theme:calc.theme;typeface:calc.typeface;label:"◷";metric:theme.typeScale.title1
+            filled:!!page.item&&calc.tab===0&&page.item.historyOpen===true
+            Accessible.name:"Історія"
+            onClicked:if(page.item&&calc.tab===0&&typeof page.item.historyOpen==='boolean')page.item.historyOpen=!page.item.historyOpen
         }
     }
     Loader {

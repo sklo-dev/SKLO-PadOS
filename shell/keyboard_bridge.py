@@ -75,6 +75,10 @@ class KeyboardBridge(QObject):
             code=Qt.Key.Key_unknown
         elif action=="backspace":code,text=Qt.Key.Key_Backspace,""
         elif action=="enter":code,text=Qt.Key.Key_Return,"\r"
+        elif action=="cursor":
+            code={"←":Qt.Key.Key_Left,"→":Qt.Key.Key_Right,"↑":Qt.Key.Key_Up,"↓":Qt.Key.Key_Down}.get(text)
+            if code is None:return False
+            text=""
         else:return False
         # Native editing path preserves selection, Unicode deletion, validators,
         # maxLength, textEdited/accepted and undo. No clipboard or global keys.

@@ -189,14 +189,23 @@ try:
     key("🌐")
     assert keyboard.property("language")=="en"
     search.setProperty("text","")
+    key(",");key(".")
+    assert search.property("text")==",."
+    search.setProperty("text","abcdef")
+    search.setProperty("cursorPosition",3)
     space=next(i for i in named("shellKey") if i.property("label")=="" and i.property("actionKey")=="text")
     point=space.mapToScene(space.boundingRect().center()).toPoint()
     QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
-    until(lambda:keyboard.property("domainOpen"))
-    QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
-    assert len(named("shellDomain"))==2
-    tap(named("shellDomain")[1])
-    assert search.property("text")=="."
+    until(lambda:keyboard.property("trackpadActive"))
+    QTest.mouseMove(view,point+QPointF(36,0).toPoint())
+    until(lambda:search.property("cursorPosition")==5)
+    QTest.mouseMove(view,point+QPointF(18,0).toPoint())
+    until(lambda:search.property("cursorPosition")==4)
+    QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point+QPointF(18,0).toPoint())
+    assert search.property("text")=="abcdef" and search.property("cursorPosition")==4
+    assert not keyboard.property("trackpadActive") and not keyboard.property("domainOpen") and not named("shellDomain")
+    tap(space)
+    assert search.property("text")=="abcd ef"
     root.back();until(lambda:not opened())
     touch_field()
     root.setProperty("shadeOpen",True)

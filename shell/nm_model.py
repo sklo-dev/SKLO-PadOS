@@ -120,6 +120,12 @@ class NmModel:
                     kind="psk" if wpa&PSK else "sae" if wpa&SAE else "unsupported" if (flags&1 or wpa) else "open"
                     row=dict(id=path,label=ssid_label(raw),strength=max(0,min(100,int(ap.get("Strength",0)))),
                              secure=kind!="open",security=kind,connected=path==active)
+                    freq=ap.get("Frequency")
+                    if type(freq) is int and 2000<=freq<=7125:row["frequency"]=freq
+                    row["protection"]=("WPA2/WPA3" if wpa&PSK and wpa&SAE else "WPA3" if wpa&SAE else
+                        "WPA2" if int(ap.get("RsnFlags",0))&PSK else "WPA" if wpa&PSK else
+                        "Відкрита" if kind=="open" else "Захищена (тип невідомий)")
+                    if isinstance(ap.get("HwAddress"),str):row["bssid"]=ap["HwAddress"][:32]
                     self.aps[path]=(raw,row)
                     if not raw:
                         row["connectable"]=False
@@ -144,7 +150,12 @@ class NmModel:
                         continue
                     label=ssid_label(raw)
                     self.saved[path]=raw
-                    saved.append(dict(id=path,label=label))
+                    row=dict(id=path,label=label)
+                    auto=cfg.get("connection",{}).get("autoconnect",True)
+                    if type(auto) is bool:row["autoconnect"]=auto
+                    sec=cfg.get("802-11-wireless-security",{}).get("key-mgmt")
+                    row["protection"]={"sae":"WPA3","wpa-psk":"WPA/WPA2","wpa-eap":"WPA Enterprise","none":"WEP"}.get(sec,"Невідомо" if sec else "Відкрита")
+                    saved.append(row)
                 except (BusError,TypeError,ValueError):
                     continue
             active_raw,active_row=self.aps.get(active,(b"",None))
@@ -155,13 +166,57 @@ class NmModel:
             rows.sort(key=lambda r:(not r["connected"],-r["strength"],r["label"],r["id"]))
             saved.sort(key=lambda row:(row["label"],row["id"]))
             ip=""
+            ip_data={}
             ip_path=props.get("Ip4Config","/")
             if ip_path!="/":
                 try:
-                    addresses=self.bus.properties(NAME,ip_path,IP4).get("AddressData",[])
+                    ip_data=self.bus.properties(NAME,ip_path,IP4)
+                    addresses=ip_data.get("AddressData",[])
                     ip=", ".join(str(a.get("address","")) for a in addresses[:4])
                 except BusError:
                     pass
+            # Match saved profiles by raw SSID, never by display label.
+            active_profile="/"
+            if props.get("ActiveConnection","/")!="/":
+                try:
+                    active_profile=self.bus.properties(NAME,props["ActiveConnection"],NAME+".Connection.Active").get("Connection","/")
+                except BusError:pass
+            dns=[n.get("address") for n in ip_data.get("NameserverData",[])[:8]
+                 if isinstance(n,dict) and isinstance(n.get("address"),str)]
+            if not dns:
+                for n in ip_data.get("Nameservers",[])[:8]:
+                    if type(n) is int and 0<=n<=0xffffffff:dns.append(socket.inet_ntoa(struct.pack("=I",n)))
+            link=dict(ip=ip,gateway=str(ip_data.get("Gateway") or ""),dns=", ".join(dns),
+                      mac=str(wireless.get("HwAddress") or props.get("HwAddress") or ""))
+            for profile in saved:
+                raw=self.saved[profile["id"]]
+                best=strongest.get(raw)
+                connected=(profile["id"]==active_profile or
+                           active_profile=="/" and active_row is not None and raw==active_raw and
+                           sum(v==raw for v in self.saved.values())==1)
+                profile["connected"]=connected
+                if best is not None:
+                    source=active_row if connected and active_row is not None else best
+                    profile["apId"]=best["id"]
+                    for key in ("strength","frequency","protection","bssid"):
+                        if key in source:profile[key]=source[key]
+                if connected:profile.update(link)
+            for raw,row in self.aps.values():
+                matches=[p for p in saved if self.saved[p["id"]]==raw]
+                chosen=next((p for p in matches if p["connected"]),None)
+                if chosen is None and len(matches)==1:chosen=matches[0]
+                if chosen is not None:
+                    row["savedId"]=chosen["id"]
+                    if "autoconnect" in chosen:row["autoconnect"]=chosen["autoconnect"]
+                if row["connected"]:
+                    row.update(link)
+                    if active_row is not None and raw==active_raw:
+                        # Keep strongest AP as the list's connection target;
+                        # detail fields describe the actual active AP.
+                        row["activeStrength"]=active_row["strength"]
+                        for key in ("frequency","protection","bssid"):
+                            if key in active_row:row[key]=active_row[key]
+                            else:row.pop(key,None)
             current=active_row["label"] if active_row is not None else "Не під’єднано"
             return dict(available=True,message="",networks=rows,saved=saved,current=current,ip=ip)
         except BusError as exc:
@@ -216,6 +271,16 @@ class NmModel:
                 cfg["802-11-wireless-security"]={"key-mgmt":v("s","wpa-psk" if kind=="psk" else "sae"),
                                                 "psk":v("s",password)}
             self._control(ROOT,NAME,"AddAndActivateConnection","a{sa{sv}}oo",(cfg,self.device,path),timeout=20000)
+        return self.refresh()
+
+    def connect_saved(self,path,ap_path):
+        if self.device is None or path not in self.saved or ap_path not in self.aps:
+            raise BusError("Збережена мережа більше не доступна")
+        raw,_=self.aps[ap_path]
+        if not raw or self.saved[path]!=raw:
+            raise BusError("Профіль не відповідає точці доступу")
+        self.bus.begin(25)
+        self._control(ROOT,NAME,"ActivateConnection","ooo",(path,self.device,ap_path),timeout=20000)
         return self.refresh()
 
     def forget(self,path):
