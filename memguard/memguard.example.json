@@ -1,6 +1,6 @@
 {
   "interval_s": 3,
-  "cooldown_s": 60,
+  "cooldown_s": 15,
   "grace_s": 10,
   "available_mib": 200,
   "recover_margin_mib": 100,
@@ -8,13 +8,9 @@
   "swap_recover_percent": 20,
   "psi_some": 20,
   "psi_some_recover": 10,
-  "psi_full": 25,
-  "psi_full_recover": 10,
-  "whitelist": [
-    "python3",
-    "squeekboard",
-    "qterminal"
-  ],
+  "psi_full": 10,
+  "psi_full_recover": 5,
+  "whitelist": ["python3", "squeekboard"],
   "sigterm_app_ids": [],
   "notify": true
 }
