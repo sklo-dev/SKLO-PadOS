@@ -184,6 +184,11 @@ class FileStore:
             except (OSError, ValueError):
                 continue
             if p != self.home: rows.append(dict(name=title, path=str(p)))
+        screenshots = self.home / 'Pictures' / 'Знімки екрана'
+        try:
+            with self.directory(screenshots): pass
+        except (OSError, ValueError): pass
+        else: rows.append(dict(name='Знімки екрана', path=str(screenshots)))
         try:
             with self.directory(self.media) as d, os.scandir(d) as entries:
                 for i, e in enumerate(entries):

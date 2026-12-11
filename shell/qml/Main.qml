@@ -77,6 +77,57 @@ Item {
                                      settingsModel.data.timePrefs : ({format24: true, style: "large"})
     property var notificationModel: null
     property var programModel: null
+    property var screenshotModel: null
+    property string pendingScreenshot: ""
+    readonly property bool screenshotThumbWanted: !!screenshotModel && screenshotModel.thumbnailVisible && !oskBlocked
+    readonly property bool screenshotFlashWanted: !!screenshotModel && screenshotModel.flash
+    function screenshotFromShade() {
+        if (!screenshotModel || screenshotModel.busy) return
+        shadeOpen = false
+        screenshotModel.request()
+    }
+    function openScreenshot(path) {
+        if (!path || !programModel || oskBlocked || programCloseTarget !== "") return
+        pendingScreenshot = path
+        if (screenshotModel) screenshotModel.dismiss()
+        if (!homeWorkspace) {
+            screenshotNavigationDeadline.restart()
+            backHomeRequested()
+            return
+        }
+        continueScreenshot()
+    }
+    function continueScreenshot() {
+        if (!pendingScreenshot || !homeWorkspace || oskBlocked || programCloseTarget !== "") return
+        screenshotNavigationDeadline.stop()
+        if (screenName === "program" && programId !== "sklo-files") {
+            closeProgram("apps")
+            return
+        }
+        if (screenName !== "program") {
+            const previous = screenName === "settings" ? returnScreen : screenName
+            keyboard.hide()
+            screenName = "apps"
+            showProgram("sklo-files")
+            if (programId === "sklo-files") returnScreen = previous === "home" ? "home" : "apps"
+        }
+        if (programId === "sklo-files" && programLoader.item)
+            programLoader.item.prepareScreenshot()
+        const path = pendingScreenshot
+        pendingScreenshot = ""
+        if (programId !== "sklo-files" || !programModel.files ||
+                !programModel.files.openScreenshot(path)) {
+            if (screenshotModel) screenshotModel.openFailed()
+        }
+    }
+    Timer {
+        id: screenshotNavigationDeadline
+        interval: 5000; repeat: false
+        onTriggered: {
+            root.pendingScreenshot = ""
+            if (root.screenshotModel) root.screenshotModel.openFailed()
+        }
+    }
     property var appManager: null
     property string managedAppId: ""
     readonly property var visibleAppsSettings: Object.assign({},settings,{apps:settings.apps.filter(a=>!appManager || !appManager.hidden.includes(a.app_id))})
@@ -123,6 +174,7 @@ Item {
     property bool homeWorkspace: true
     onHomeWorkspaceChanged: {
         if(!homeWorkspace&&keyboard)keyboard.hide()
+        if(homeWorkspace&&pendingScreenshot) Qt.callLater(root.continueScreenshot)
         if (clockReady && !homeWorkspace) {
             clockUpdate.stop()
             statusBar.setClockCompact(true, false)
@@ -242,6 +294,7 @@ Item {
         if (programModel.prepareClose()) finishProgramClose(true)
     }
     function cancelProgramClose() {
+        pendingScreenshot = ""
         programCloseTarget = ""
         programModel.cancelClose()
     }
@@ -251,6 +304,10 @@ Item {
         programCloseTarget = ""
         if (success) releaseProgram(target)
         programCloseFinished(success)
+        if (pendingScreenshot) {
+            if (success) Qt.callLater(root.continueScreenshot)
+            else pendingScreenshot = ""
+        }
     }
     function releaseProgram(target) {
         // Detach local input before either Loader loses its item.
@@ -317,6 +374,20 @@ Item {
         id: scene
         width: 768
         height: 1024
+        Loader {
+            x: 16; y: scene.height-264; width: 184; height: 248; z: 20
+            active: !root.layered && root.homeWorkspace && root.screenshotThumbWanted
+            sourceComponent: ScreenshotThumbnail {
+                theme: shellTheme; typeface: root.settings.font
+                controller: root.screenshotModel
+                onOpenRequested: function(path) { root.openScreenshot(path) }
+            }
+        }
+        Rectangle {
+            objectName: "screenshotFlash"
+            anchors.fill: parent; z: 21; color: "white"; enabled: false
+            visible: !root.layered && root.homeWorkspace && root.screenshotFlashWanted
+        }
         scale: root.designScale
         transformOrigin: Item.TopLeft
         Background { settings: root.settings; renderScale: root.rasterScale; theme: shellTheme }
@@ -484,6 +555,9 @@ Item {
                 QuickShade {
                     theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel
                     notifications: root.notificationModel
+                    screenshotAvailable: !!root.screenshotModel
+                    screenshotBusy: !!root.screenshotModel && root.screenshotModel.busy
+                    onScreenshotRequested: root.screenshotFromShade()
                     onCloseRequested: root.shadeOpen = false
                 }
             }

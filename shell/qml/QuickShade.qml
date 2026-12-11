@@ -10,6 +10,10 @@ FocusScope {
     property var controller: null
     property var notifications: null
     signal closeRequested()
+    signal screenshotRequested()
+    property bool screenshotAvailable: false
+    property bool screenshotBusy: false
+    readonly property int screenshotOffset: screenshotAvailable ? 60 : 0
     readonly property bool audioControls: !!controller && controller.audioEnabled
     readonly property int audioOffset: audioControls ? 96 : 0
     readonly property var radio: controller ? controller.data.radio : ({})
@@ -83,13 +87,21 @@ FocusScope {
             theme: shade.theme; typeface: shade.typeface; role: "muted"
             text: shade.controller ? [shade.controller.radioError, shade.controller.error, shade.audioControls ? shade.controller.audioError : ""].filter(Boolean).join("\n") : ""
         }
+        SettingButton {
+            objectName: "shadeScreenshot"
+            x: 24; y: 228 + shade.audioOffset; width: 672; height: 52
+            theme: shade.theme; typeface: shade.typeface; label: "Знімок екрана"
+            visible: shade.screenshotAvailable
+            enabled: shade.screenshotAvailable && !shade.screenshotBusy
+            onClicked: shade.screenshotRequested()
+        }
         SettingText {
-            x: 24; y: 228 + shade.audioOffset; width: 420; height: 44
+            x: 24; y: 228 + shade.audioOffset + shade.screenshotOffset; width: 420; height: 44
             theme: shade.theme; typeface: shade.typeface
             metric: theme.typeScale.title2; text: "Сповіщення"
         }
         SettingButton {
-            x: 520; y: 228 + shade.audioOffset; width: 176
+            x: 520; y: 228 + shade.audioOffset + shade.screenshotOffset; width: 176
             objectName: "notificationClear"
             theme: shade.theme; typeface: shade.typeface; label: "Очистити все"
             visible: !!shade.notifications && shade.notifications.items.length > 0
@@ -98,7 +110,7 @@ FocusScope {
         ListView {
             id: notificationList
             objectName: "notificationList"
-            x: 24; y: 280 + shade.audioOffset; width: 672; height: 392 - shade.audioOffset
+            x: 24; y: 280 + shade.audioOffset + shade.screenshotOffset; width: 672; height: 392 - shade.audioOffset - shade.screenshotOffset
             clip: true; spacing: 10
             visible: count > 0
             model: shade.notifications ? shade.notifications.items : []
@@ -111,7 +123,7 @@ FocusScope {
             reuseItems: true
         }
         SettingText {
-            x: 24; y: 288 + shade.audioOffset; width: 672; height: 88
+            x: 24; y: 288 + shade.audioOffset + shade.screenshotOffset; width: 672; height: 88
             objectName: "shadeNotifications"
             theme: shade.theme; typeface: shade.typeface; role: "muted"
             visible: notificationList.count === 0

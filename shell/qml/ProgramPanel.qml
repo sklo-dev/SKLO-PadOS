@@ -21,6 +21,9 @@ FocusScope {
         "sklo-notes": "Нотатки", "sklo-calculator": "Калькулятор", "sklo-stopwatch": "Секундомір",
         "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар"
     })
+    function prepareScreenshot() {
+        if (filesOpen && page.item) page.item.prepareScreenshot()
+    }
     function restoreFocus() {
         panel.forceActiveFocus()
     }
