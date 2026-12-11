@@ -108,6 +108,7 @@ class ProgramsModel(QObject):
         self._app = ""
         self._storage_locked = False
         self._notes, self._query, self._selected, self._text = [], "", "", ""
+        self._trash_rows=[]
         self._saved_text = self._notes_warning = ""
         self._notes_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="notes")
         self._note_done.connect(self._complete_note, Qt.ConnectionType.QueuedConnection)
@@ -289,6 +290,7 @@ class ProgramsModel(QObject):
         self._autosave.stop()
         self._app = ""
         self._selected, self._text, self._query, self._notes = "", "", "", []
+        self._trash_rows=[]
         self._saved_text = self._error = self._notes_warning = ""
         self._list_requested = self._save_requested = self._closing = False
         self.update_display()
@@ -372,6 +374,23 @@ class ProgramsModel(QObject):
         elif any(row["id"] == ident for row in self._notes):
             self._request_note("copy", ident)
 
+    @Property("QVariantList",notify=changed)
+    def trashRows(self):return self._trash_rows
+
+    @Slot()
+    def listTrash(self):
+        if self._app!="sklo-notes" or self.noteBusy or self.stopped:return
+        self._trash_rows=[]
+        self._request_note("trash-list")
+
+    @Slot(str)
+    def restoreTrash(self,ident):
+        if any(r["id"]==ident for r in self._trash_rows):self._request_note("restore",ident)
+
+    @Slot(str)
+    def deleteTrash(self,ident):
+        if any(r["id"]==ident for r in self._trash_rows):self._request_note("delete-trash",ident)
+
     @Slot()
     def clearTrash(self):
         self._request_note("clear")
@@ -400,17 +419,23 @@ class ProgramsModel(QObject):
         action, args = self._note_request or ("", ())
         # A foreground request freezes the editor. Autosave can run while
         # the user keeps typing, so it only commits the captured snapshot.
-        save_before_action = (action in ("select", "new") or
+        save_before_action = (action in ("select", "new","trash-list","restore","delete-trash","clear") or
                               (action == "trash" and args[0] != self._selected) or
                               (self._closing and not action))
         if self._dirty and (save_before_action or (self._save_requested and not action)):
             self._autosave.stop()
             self._save_requested = False
             self._submit_note("save", self.notes.save, self._selected, self._text)
-        elif action in ("trash", "clear"):
-            job = self.notes.trash if action == "trash" else self.notes.clear_trash
-            operation = "перемістити нотатку до кошика" if action == "trash" else "очистити кошик"
-            self._submit_note(action, partial(self._change_trash, job, operation), *args)
+        elif action in ("trash", "clear","restore","delete-trash","trash-list"):
+            if action=="trash-list":
+                self._submit_note(action,self.notes.trash_listing)
+            else:
+                job,operation={
+                    "trash":(self.notes.trash,"перемістити нотатку до кошика"),
+                    "clear":(self.notes.clear_trash,"очистити кошик"),
+                    "restore":(self.notes.restore_trash,"відновити нотатку"),
+                    "delete-trash":(self.notes.delete_trash,"видалити нотатку назавжди")}[action]
+                self._submit_note(action,partial(self._change_trash,job,operation),*args)
         elif action:
             job = self.notes.load if action in ("select", "copy") else self.notes.create
             self._submit_note(action, job, *args)
@@ -455,19 +480,24 @@ class ProgramsModel(QObject):
             else:
                 if action == "save" and args[1] == self._text:
                     self._save_requested = False
-                    if self._note_request and self._note_request[0] in ("select", "new", "trash"):
+                    if self._note_request and self._note_request[0] in ("select", "new", "trash","trash-list","restore","delete-trash","clear"):
                         self._note_request = None
                     if self._closing and self._note_request is None:
                         self._closing = False
                         self.closeReady.emit(False)
+                if action=="trash-list":self._trash_rows=[]
                 self.failure(error)
         else:
             if action == "list":
                 self._notes, self._notes_warning = result
-            else:
-                self._error = result if action == "trash" else ""
+            elif action!="trash-list":
+                self._error = (result or "") if action in ("trash","restore","delete-trash") else ""
             if action == "save":
                 self._saved_text = args[1]
+            elif action=="trash-list":self._trash_rows=result
+            elif action in ("restore","delete-trash","clear"):
+                self._trash_rows=[]
+                if not self._closing:self._note_request=("trash-list",())
             elif action == "copy":
                 if self._app == "sklo-notes":
                     QGuiApplication.clipboard().setText(result)
@@ -480,7 +510,7 @@ class ProgramsModel(QObject):
                 self._save_requested = False
                 self._selected, self._text, self._saved_text = ident, text, text
                 self.noteChanged.emit()
-            if action in ("save", "new", "trash") and not self._closing:
+            if action in ("save", "new", "trash","restore") and not self._closing:
                 self._list_requested = True
             self.changed.emit()
         self._schedule_notes()

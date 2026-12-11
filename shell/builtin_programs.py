@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, date, time as wall_time, timedelta, timezone
 from decimal import Decimal, DecimalException, Subnormal, localcontext
 import errno
+import ctypes
 import grp
 import json
 import os
@@ -251,6 +252,83 @@ class Notes:
                 os.fsync(fd)
             except OSError:
                 return "Нотатку переміщено, але не вдалося завершити запис кошика"
+        return ""
+
+    @staticmethod
+    def trash_name(name):
+        if not isinstance(name,str) or not TRASH_NOTE.fullmatch(name):
+            raise ProgramError("Невідома видалена нотатка")
+        return name
+
+    def trash_listing(self):
+        try:
+            with directory(self.home,self.parts+(".Trash",)) as fd:
+                entries=self._trash_entries(fd)
+                if len(entries)>MAX_TRASH:
+                    raise ProgramError("Забагато видалених нотаток")
+                rows=[]
+                for deleted,name in reversed(entries):
+                    try:
+                        data,info=read_file(fd,name,MAX_TEXT)
+                        row=self._summary(name,info,data.decode("utf-8"),"")[1]
+                    except FileNotFoundError:continue
+                    except UnsafeLink:raise
+                    except (OSError,ValueError):
+                        row=dict(title="Недоступна нотатка",preview="Не вдалося прочитати вміст")
+                    row.update(id=name,deletedAt=deleted//1000000)
+                    rows.append(row)
+                return rows
+        except FileNotFoundError:
+            return []
+
+    @staticmethod
+    def _rename_noreplace(source_fd,source,dest_fd,dest):
+        # Linux/glibc: one same-filesystem, no-clobber rename. Do not fall
+        # back to overwriting rename or a partly written destination.
+        try:
+            rename=ctypes.CDLL(None,use_errno=True).renameat2
+        except AttributeError:
+            raise ProgramError("Безпечне відновлення не підтримується") from None
+        rename.argtypes=(ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint)
+        rename.restype=ctypes.c_int
+        if rename(source_fd,os.fsencode(source),dest_fd,os.fsencode(dest),1)!=0:
+            code=ctypes.get_errno()
+            raise OSError(code,os.strerror(code))
+
+    def restore_trash(self,name):
+        name=self.trash_name(name)
+        with directory(self.home,self.parts) as fd, directory(self.home,self.parts+(".Trash",)) as trash:
+            data,info=read_file(trash,name,MAX_TEXT)
+            data.decode("utf-8")
+            if sum(bool(NOTE.fullmatch(n)) for n in os.listdir(fd))>=MAX_NOTES:
+                raise ProgramError("Забагато нотаток (межа 256)")
+            ident=name[:32]
+            for _ in range(8):
+                dest=self.name(ident)
+                current=os.stat(name,dir_fd=trash,follow_symlinks=False)
+                check_file(current)
+                if self._file_key(current)!=self._file_key(info):
+                    raise ProgramError("Видалена нотатка змінилася")
+                try:
+                    self._rename_noreplace(trash,name,fd,dest)
+                    break
+                except FileExistsError:ident=uuid.uuid4().hex
+            else:raise ProgramError("Не вдалося вибрати назву нотатки")
+            self._summaries.pop(dest,None)
+            try:
+                os.fsync(fd)
+                os.fsync(trash)
+            except OSError:
+                return "Нотатку відновлено, але не вдалося завершити запис кошика"
+            return ""
+
+    def delete_trash(self,name):
+        name=self.trash_name(name)
+        with directory(self.home,self.parts+(".Trash",)) as fd:
+            check_file(os.stat(name,dir_fd=fd,follow_symlinks=False))
+            os.unlink(name,dir_fd=fd)
+            try:os.fsync(fd)
+            except OSError:return "Нотатку видалено, але не вдалося завершити запис кошика"
         return ""
 
     def clear_trash(self):

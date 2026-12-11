@@ -117,14 +117,17 @@ def rows(data,purpose,language,layer,enabled=None):
         result.append(second)
         weight=1.5 if language=="en" and layer=="letters" else 1
         result.append(([key("shift",weight=weight)] if layer=="letters" else [])+chars(letter_rows[2])+[key("backspace",weight=weight)])
-    extras=[key("domain",".ua") if v=="$domain" else key("text",v) for v in spec["extra"]]
+    punctuation=purpose in ("text","multiline","search")
+    extras=[key("domain",".ua") if v=="$domain" else key("text",v) for v in spec["extra"] if not (punctuation and v in (",","."))]
     if extras:result.append(extras)
     bottom=[] if terminal else [key("layer","123" if layer=="letters" else "#+=" if layer=="123" else "letters",1.3)]
     if purpose=="pin-alpha":bottom.insert(0,key("pinDigits","PIN",1.3))
     if purpose not in LOCKED and len(enabled)>1:bottom.append(key("language",weight=1.3))
     if terminal and layer=="fn":bottom.append(key("backspace"))
-    bottom.extend([key("text"," ",4,alternatives=(",",".") if purpose in ("text","multiline","search") else ()),
-                   key("enter",weight=2),key("hide")])
+    if punctuation and layer=="letters":bottom.append(key("text",","))
+    bottom.append(key("text"," ",4))
+    if punctuation and layer=="letters":bottom.append(key("text","."))
+    bottom.extend([key("enter",weight=2),key("hide")])
     result.append(bottom)
     return result
 

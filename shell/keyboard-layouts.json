@@ -36,11 +36,17 @@
   },
   "purposes": {
     "text": {
-      "extra": [],
+      "extra": [
+        ",",
+        "."
+      ],
       "enter": "Готово"
     },
     "multiline": {
-      "extra": [],
+      "extra": [
+        ",",
+        "."
+      ],
       "enter": "↵"
     },
     "password": {
@@ -73,7 +79,10 @@
       "enter": "Готово"
     },
     "search": {
-      "extra": [],
+      "extra": [
+        ",",
+        "."
+      ],
       "enter": "Шукати"
     },
     "path": {

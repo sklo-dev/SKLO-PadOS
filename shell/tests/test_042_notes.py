@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""042: real private filesystem, no Qt or user files."""
+from pathlib import Path
+import errno
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+from builtin_programs import Notes,ProgramError
+
+class TrashTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home=Path(self.temp.name)
+        self.notes=Notes(self.home)
+        self.path=self.home/"Документи"/"Нотатки"
+        self.trash=self.path/".Trash"
+    def put(self,text):
+        ident=self.notes.create()
+        self.notes.save(ident,text)
+        self.notes.trash(ident)
+        return ident,next(r["id"] for r in self.notes.trash_listing() if r["id"].startswith(ident+"-"))
+    def test_empty_and_roundtrip(self):
+        self.assertEqual(self.notes.trash_listing(),[])
+        ident,name=self.put("Назва\nТекст")
+        row,=self.notes.trash_listing()
+        self.assertEqual((row["id"],row["title"],row["preview"]),(name,"Назва","Назва\nТекст"))
+        self.assertGreater(row["deletedAt"],0)
+        self.assertEqual(self.notes.restore_trash(name),"")
+        self.assertEqual(self.notes.load(ident),"Назва\nТекст")
+        self.assertEqual(self.notes.trash_listing(),[])
+        self.assertEqual((self.path/(ident+".txt")).stat().st_mode&0o777,0o600)
+    def test_restore_collision_does_not_overwrite(self):
+        ident,name=self.put("old")
+        existing=self.path/(ident+".txt")
+        existing.write_text("new");existing.chmod(0o600)
+        self.notes.restore_trash(name)
+        self.assertEqual(existing.read_text(),"new")
+        self.assertEqual({self.notes.load(r["id"]) for r in self.notes.list()},{"old","new"})
+        self.assertEqual(self.notes.trash_listing(),[])
+    def test_restore_limit_and_failure_preserve_source(self):
+        ident,name=self.put("safe")
+        other=self.notes.create()
+        with patch("builtin_programs.MAX_NOTES",1):
+            with self.assertRaises(ProgramError):self.notes.restore_trash(name)
+        with patch.object(self.notes,"_rename_noreplace",side_effect=OSError(errno.EOPNOTSUPP,"injected")):
+            with self.assertRaises(OSError):self.notes.restore_trash(name)
+        self.assertEqual((self.trash/name).read_text(),"safe")
+        self.assertFalse((self.path/(ident+".txt")).exists())
+        self.assertEqual(self.notes.load(other),"")
+    def test_restore_fsync_warning_and_no_double_delete(self):
+        ident,name=self.put("safe")
+        with patch("builtin_programs.os.fsync",side_effect=OSError("injected")):
+            self.assertIn("відновлено",self.notes.restore_trash(name))
+        self.assertEqual(self.notes.load(ident),"safe")
+        self.assertFalse((self.trash/name).exists())
+        with self.assertRaises(FileNotFoundError):self.notes.restore_trash(name)
+    def test_delete_selected_and_clear(self):
+        _,a=self.put("a");_,b=self.put("b");_,c=self.put("c")
+        self.notes.delete_trash(b)
+        self.assertEqual({r["id"] for r in self.notes.trash_listing()},{a,c})
+        self.assertFalse((self.trash/b).exists())
+        with self.assertRaises(FileNotFoundError):self.notes.delete_trash(b)
+        unrelated=self.trash/"keep.txt";unrelated.write_text("untouched")
+        self.notes.clear_trash()
+        self.assertEqual(self.notes.trash_listing(),[])
+        self.assertEqual(unrelated.read_text(),"untouched")
+    def test_bad_ids_and_unsafe_links(self):
+        ident,name=self.put("safe")
+        outside=self.home/"outside";outside.write_text("keep");outside.chmod(0o600)
+        for value in ("../outside",ident+".txt","",None):
+            for fn in (self.notes.restore_trash,self.notes.delete_trash):
+                with self.assertRaises(ProgramError):fn(value)
+        (self.trash/name).unlink()
+        for create in (lambda:(self.trash/name).symlink_to(outside),lambda:os.link(outside,self.trash/name)):
+            create()
+            for fn in (self.notes.restore_trash,self.notes.delete_trash):
+                with self.assertRaises((OSError,ProgramError)):fn(name)
+            with self.assertRaises(ProgramError):self.notes.trash_listing()
+            (self.trash/name).unlink()
+        self.assertEqual(outside.read_text(),"keep")
+    def test_corrupt_content_cannot_restore_but_can_remove(self):
+        ident,name=self.put("safe")
+        (self.trash/name).write_bytes(b"\xff")
+        self.assertEqual(self.notes.trash_listing()[0]["title"],"Недоступна нотатка")
+        with self.assertRaises(ValueError):self.notes.restore_trash(name)
+        self.assertFalse((self.path/(ident+".txt")).exists())
+        self.notes.delete_trash(name)
+        self.assertEqual(self.notes.trash_listing(),[])
+    def test_legacy_trash_filename(self):
+        ident,name=self.put("legacy")
+        old=ident+"-"+"f"*32+".txt"
+        (self.trash/name).rename(self.trash/old)
+        self.assertEqual(self.notes.trash_listing()[0]["id"],old)
+        self.notes.restore_trash(old)
+        self.assertEqual(self.notes.load(ident),"legacy")
+
+if __name__=="__main__":unittest.main()

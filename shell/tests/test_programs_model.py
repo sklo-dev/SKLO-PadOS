@@ -241,6 +241,31 @@ class ModelTests(unittest.TestCase):
         trashed, = (m.notes.home / "Документи/Нотатки/.Trash").glob(ident + "-*.txt")
         self.assertEqual(trashed.read_text(), "Збережене")
 
+    def test_recently_deleted_workflow_042(self):
+        m=self.model
+        ident=self.create_note()
+        m.editNote("Збережений текст");m.flush()
+        self.until(lambda:not m._dirty and m._note_job is None)
+        m.trashNote()
+        self.until(lambda:not m.selectedNote and m._note_job is None)
+        m.listTrash()
+        self.until(lambda:not m.noteBusy and m._note_job is None)
+        self.assertEqual([r["title"] for r in m.trashRows],["Збережений текст"])
+        trash_id=m.trashRows[0]["id"]
+        m.restoreTrash(trash_id)
+        self.until(lambda:not m.noteBusy and m._note_job is None)
+        self.assertEqual(m.notes.load(ident),"Збережений текст")
+        self.assertEqual(m.trashRows,[])
+        m.selectNote(ident);self.until(lambda:m.selectedNote==ident and not m.noteBusy)
+        m.trashNote();self.until(lambda:not m.selectedNote and m._note_job is None)
+        m.listTrash();self.until(lambda:not m.noteBusy and m._note_job is None)
+        m.deleteTrash("unknown")
+        self.assertEqual(len(m.trashRows),1)
+        m.deleteTrash(m.trashRows[0]["id"])
+        self.until(lambda:not m.noteBusy and m._note_job is None)
+        self.assertEqual(m.trashRows,[])
+        self.assertEqual(m.notes.trash_listing(),[])
+
     def test_trash_failure_is_logged_when_panel_closes(self):
         m = self.model
         ident = self.create_note()

@@ -14,6 +14,8 @@ FocusScope {
     property var controller: null
     property string initialPage: "root"
     property string page: initialPage
+    property string wifiDetailId:""
+    readonly property var wifiDetail: snapshot.wifi.saved.concat(snapshot.wifi.networks).find(n=>n.id===wifiDetailId)||null
     property var manager: null
     property string initialApp: ""
     property var iconSources: ({})
@@ -35,14 +37,15 @@ FocusScope {
     readonly property bool modal: !!dialog.source
     readonly property var calibration: controller ? controller.calibration : null
     readonly property bool chargeLocked: !!calibration && calibration.locked
-    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",calibration:"Калібрування батареї",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести",programs:"Програми",datetime:"Дата й час",keyboard:"Клавіатура"})
+    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",calibration:"Калібрування батареї",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести",programs:"Програми",datetime:"Дата й час",keyboard:"Клавіатура",wifiDetail:"Відомості про мережу"})
     function navigate(target) {
         if (!titles[target] || modal) return
         if (page==="datetime") { keyboardHideRequested() }
         // Explicit deactivation destroys the old page, including delegates.
         pageLoader.active=false
         page=target
-        if (controller) controller.openPage(target)
+        if (controller) controller.openPage(target==="wifiDetail"?"wifi":target)
+        if(target!=="wifiDetail")wifiDetailId=""
         if (manager) manager.visible(target==="programs")
         pageLoader.active=true
         panel.forceActiveFocus()
@@ -61,7 +64,7 @@ FocusScope {
         if (secretHold.opened) { secretHold.dismiss(); return }
         if (modal) { answer(false); return }
         if (page==="root") closeRequested()
-        else navigate(page==="calibration" ? "battery" : page==="advanced" ? "shutdown" : page==="battery" || page==="shutdown" ? "power" : "root")
+        else navigate(page==="wifiDetail" ? "wifi" : page==="calibration" ? "battery" : page==="advanced" ? "shutdown" : page==="battery" || page==="shutdown" ? "power" : "root")
     }
     function restoreFocus() {
         if (!panel.enabled) return
@@ -84,6 +87,7 @@ FocusScope {
         case "power": controller.preparePower(entry.id,""); break
         case "kernel": controller.preparePower("kernel",entry.id); break
         case "wifiConnect": controller.wifiConnect(entry.id); break
+        case "wifiConnectSaved": controller.wifiConnectSaved(entry.id); break
         case "wifiForget": controller.wifiForget(entry.id); break
         case "wifiScan": controller.wifiScan(); break
         case "btScan": controller.bluetoothScan(!snapshot.bluetooth.discovering); break
@@ -100,6 +104,7 @@ FocusScope {
         else controller.radioToggle(entry.id,value)
     }
     function extra(entry) {
+        if(entry.info){wifiDetailId=entry.detailId||entry.id;navigate("wifiDetail");return}
         if (controller && entry.extra==="Забути") controller.bluetoothAction("forget",entry.id)
     }
     function group(rows,title) { return {title:title || "",rows:rows} }
@@ -129,18 +134,40 @@ FocusScope {
                 "Мови клавіатури · щонайменше одна")]
         }
         if (page==="wifi") {
+            const active=w.networks.find(n=>n.connected)
             let groups=[group([radioRow("wifi","Wi-Fi",snapshot.radio.wifiHard?"Апаратно заблоковано":""),
-                       {id:"current",label:"Поточна мережа",detail:w.current+(w.ip?" · IP "+w.ip:"")}])]
+                       {id:"current",label:"Поточна мережа",detail:w.current+(w.ip?" · IP "+w.ip:""),info:!!active,detailId:active?(active.savedId||active.id):""}])]
             if (!w.available) return groups.concat([group([{id:"unavailable",label:w.message}])])
             groups.push(group([{id:"scan",label:"Оновити список",action:"wifiScan",enabled:snapshot.radio.wifi}]))
             groups.push(group(w.networks.length ? w.networks.map(n=>({id:n.id,label:n.label,
                 detail:(n.connected?"Під’єднано · ":"")+n.strength+" % · "+(n.secure?"Захищена":"Відкрита"),
-                action:"wifiConnect",chevron:!n.connected,enabled:!n.connected && n.connectable!==false && snapshot.radio.wifi})) :
+                info:!!n.saved||!!n.connected,detailId:n.savedId||n.id,action:"wifiConnect",chevron:!n.connected,enabled:!n.connected && n.connectable!==false && snapshot.radio.wifi})) :
                 [{id:"none",label:"Мереж не знайдено"}],"Доступні мережі"))
             groups.push(group(w.saved.length?w.saved.map(n=>({id:n.id,label:n.label,
-                detail:"Натисніть, щоб забути мережу",action:"wifiForget",danger:true})):
+                detail:n.connected?"Під’єднано · Збережено":"Збережено",info:true,apId:n.apId||"",action:n.apId?"wifiConnectSaved":"",enabled:!!n.apId&&!n.connected&&snapshot.radio.wifi})):
                 [{id:"noneSaved",label:"Немає збережених мереж"}],"Збережені мережі"))
             return groups
+        }
+        if(page==="wifiDetail"){
+            const n=wifiDetail
+            if(!n)return [group([{id:"missingNetwork",label:"Мережа більше не доступна"}])]
+            const saved=w.saved.find(p=>p.id===n.id||p.id===n.savedId)
+            const f=n.frequency
+            const band=f>=2400&&f<=2500?"2,4 ГГц":f>=4900&&f<5925?"5 ГГц":f>=5925&&f<=7125?"6 ГГц":""
+            const frequency=f?String(f)+" МГц"+(band?" · "+band:""):"Невідомо"
+            const known=v=>v===undefined||v===null||v===""?"Невідомо":String(v)
+            const strength=n.activeStrength===undefined?n.strength:n.activeStrength
+            return [group([{id:"networkName",label:n.label,detail:n.connected?"Під’єднано":saved||n.saved?"Збережено":"Не під’єднано"},
+                {id:"networkSignal",label:"Рівень сигналу",detail:strength===undefined?"Невідомо":strength+" %"},
+                {id:"networkFrequency",label:"Частота",detail:frequency},
+                {id:"networkSecurity",label:"Безпека",detail:known(n.protection)},
+                {id:"networkIP",label:"IP-адреса (IPv4)",detail:known(n.ip)},
+                {id:"networkGateway",label:"Шлюз",detail:known(n.gateway)},
+                {id:"networkDNS",label:"DNS",detail:known(n.dns)},
+                {id:"networkMAC",label:"MAC пристрою",detail:known(n.mac)},
+                {id:"networkBSSID",label:"MAC точки доступу",detail:known(n.bssid)},
+                {id:"networkAuto",label:"Підключатися автоматично",detail:n.autoconnect===undefined?"Невідомо":n.autoconnect?"Так · лише перегляд":"Ні · лише перегляд"}]),
+                ...(saved?[group([{id:saved.id,label:"Забути цю мережу",action:"wifiForget",danger:true}])]:[])]
         }
         if (page==="bluetooth") {
             let groups=[group([radioRow("bluetooth","Bluetooth",snapshot.radio.bluetoothHard?"Апаратно заблоковано":"")])]
@@ -251,7 +278,7 @@ FocusScope {
             if (panel.page==="gestures") return panel.controller.gestureError
             if (panel.page==="volume" && panel.controller.audioEnabled) return panel.controller.audioError
             if (panel.page==="volume" || panel.page==="status") return panel.controller.desktopError
-            const radioError = ["root","wifi","bluetooth"].includes(panel.page) ? panel.controller.radioError : ""
+            const radioError = ["root","wifi","wifiDetail","bluetooth"].includes(panel.page) ? panel.controller.radioError : ""
             return [radioError,panel.controller.error].filter(Boolean).join("\n")
         }
     }

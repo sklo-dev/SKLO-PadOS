@@ -30,6 +30,32 @@ Item {
     property bool ctrl:false
     property bool alt:false
     property bool domainOpen:false
+    property bool trackpadActive:false
+    property real trackX:0
+    property real trackY:0
+    property int trackRevision:-1
+    function startTrackpad(x,y){
+        if(!opened||!field||!field.activeFocus)return
+        trackX=x;trackY=y;trackRevision=serial;trackpadActive=true
+        ctrl=false;alt=false;shift=false;shiftWindow.stop();domainOpen=false;alternateValues=[]
+    }
+    function moveTrackpad(x,y){
+        if(!trackpadActive||trackRevision!==serial||!opened||!field||!field.activeFocus)return
+        // Fixed logical step; cap work per pointer event. No modifiers on gestures.
+        const horizontal=18,vertical=28
+        let dx=Math.max(-32,Math.min(32,Math.trunc((x-trackX)/horizontal)))
+        let dy=purpose==="multiline"&&!terminalTarget?Math.max(-16,Math.min(16,Math.trunc((y-trackY)/vertical))):0
+        trackX+=dx*horizontal;trackY+=dy*vertical
+        if(!dy&&purpose!=="multiline")trackY=y
+        function arrow(name){
+            if(!panel.trackpadActive||panel.trackRevision!==panel.serial||!panel.field)return
+            if(panel.terminalTarget)panel.terminalTarget.key(name,false,false)
+            else if(panel.bridge)panel.bridge.send(panel.field,"cursor",name)
+        }
+        for(let i=0;i<Math.abs(dx);i++)arrow(dx<0?"←":"→")
+        for(let i=0;i<Math.abs(dy);i++)arrow(dy<0?"↑":"↓")
+        queueEnsureVisible()
+    }
     property bool pinAlpha:false
     property bool blocked:false
     property int serial:0
@@ -50,7 +76,7 @@ Item {
     Behavior on opacity {NumberAnimation{duration:120}}
     transform:Translate{y:panel.opened?0:24;Behavior on y{NumberAnimation{duration:120;easing.type:Easing.OutQuad}}}
     signal ensureVisible(var item)
-    function resetModifiers(){shift=false;caps=false;ctrl=false;alt=false;if(shiftWindow)shiftWindow.stop();domainOpen=false;alternateValues=[];if(repeatTimer)repeatTimer.stop()}
+    function resetModifiers(){trackpadActive=false;trackRevision=-1;shift=false;caps=false;ctrl=false;alt=false;if(shiftWindow)shiftWindow.stop();domainOpen=false;alternateValues=[];if(repeatTimer)repeatTimer.stop()}
     function request(item,kind,label,target) {
         if(blocked||!bridge||!item||!item.visible||!item.enabled||item.readOnly)return
         serial++
@@ -200,9 +226,10 @@ Item {
                         property string label:panel.label(modelData)
                         property string actionKey:modelData.action
                         property bool filled:panel.lit(modelData)
+                        readonly property bool trackKey:!panel.numeric&&modelData.action==="text"&&modelData.value===" "
                         width:row.unitWidth*modelData.weight
                         height:panel.keyHeight;radius:9
-                        color:hit.pressed||filled?panel.theme.colorFor("accentSoft"):panel.dark?"#353D49":panel.theme.colorFor("card")
+                        color:hit.pressed||spaceHit.pressed||filled?panel.theme.colorFor("accentSoft"):panel.dark?"#353D49":panel.theme.colorFor("card")
                         Text{
                             anchors.centerIn:parent;text:k.label;visible:k.actionKey!=="language"
                             color:k.filled||hit.pressed?panel.theme.colorFor("primary"):panel.dark?"#F4F6FA":panel.theme.colorFor("primary")
@@ -225,13 +252,34 @@ Item {
                             objectName:"shellSpaceLanguage"
                             visible:!panel.numeric&&k.modelData.action==="text"&&k.modelData.value===" "
                             anchors.right:parent.right;anchors.bottom:parent.bottom;anchors.margins:6
-                            text:panel.languageLabel;font.pixelSize:13;font.family:panel.typeface
+                            text:panel.trackpadActive?"↔":panel.languageLabel;font.pixelSize:13;font.family:panel.typeface
                             color:panel.dark?"#F4F6FA":panel.theme.colorFor("muted")
                         }
                         Accessible.role:Accessible.Button
                         Accessible.name:k.actionKey==="language"?"Наступна мова":k.modelData.value===" "&&!panel.numeric?"Пробіл · "+panel.languageLabel:label
+                        MouseArea {
+                            id:spaceHit;anchors.fill:parent;enabled:k.trackKey
+                            preventStealing:true
+                            property bool held:false
+                            property bool moved:false
+                            property point origin:Qt.point(0,0)
+                            onPressed:function(mouse){held=false;moved=false;origin=mapToItem(panel,mouse.x,mouse.y)}
+                            onPressAndHold:function(mouse){
+                                const pos=mapToItem(panel,mouse.x,mouse.y)
+                                if(!moved){held=true;panel.startTrackpad(pos.x,pos.y)}
+                            }
+                            pressAndHoldInterval:450
+                            onPositionChanged:function(mouse){
+                                if(!pressed)return
+                                const pos=mapToItem(panel,mouse.x,mouse.y)
+                                if(held)panel.moveTrackpad(pos.x,pos.y)
+                                else if(Math.abs(pos.x-origin.x)>12||Math.abs(pos.y-origin.y)>12)moved=true
+                            }
+                            onReleased:{panel.trackpadActive=false;if(!held&&!moved)panel.activate(k.modelData)}
+                            onCanceled:{panel.trackpadActive=false;held=false;moved=true}
+                        }
                         TapHandler{
-                            id:hit;gesturePolicy:TapHandler.DragThreshold;longPressThreshold:.45
+                            id:hit;enabled:!k.trackKey;gesturePolicy:TapHandler.DragThreshold;longPressThreshold:.45
                             property bool held:false
                             onPressedChanged:{
                                 if(pressed){held=false;if(k.actionKey==="backspace"){panel.repeatCount=0;repeatTimer.interval=420;repeatTimer.start()}}

@@ -336,6 +336,28 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         assert not controller.dialog
         assert not named("settingsSecret")
         assert secret.property("text")==""
+        before_wifi=len([c for c in calls if c[0]=="wifi"])
+        for ident in ("current","/fixture/ap1","/fixture/saved1"):
+            info=one("settingInfo-"+ident)
+            assert info.width()>=44 and info.height()>=44
+            tap("settingInfo-"+ident)
+            page("wifiDetail")
+            assert not controller.dialog
+            for key,expected in (("networkFrequency","5 ГГц"),("networkIP","IP-адреса (IPv4)"),
+                                 ("networkGateway","Шлюз"),("networkDNS","DNS"),("networkAuto","Підключатися автоматично")):
+                row=one("settingRow-"+key)
+                values=row.property("spec").toVariant()
+                assert expected in values["label"]+" "+values["detail"],values
+            assert one("settingRow-networkGateway").property("spec").toVariant()["detail"]=="192.0.2.1"
+            assert one("settingRow-networkDNS").property("spec").toVariant()["detail"]=="192.0.2.53"
+            assert not named("settingToggle-networkAuto")
+            assert one("settingLabel-/fixture/saved1").property("text")=="Забути цю мережу"
+            back();page("wifi")
+        assert len([c for c in calls if c[0]=="wifi"])==before_wifi
+        tap("settingInfo-/fixture/saved1");page("wifiDetail")
+        scroller=one("settingsPageLoader").property("item")
+        scroller.setProperty("contentY",max(0,scroller.property("contentHeight")-scroller.height()))
+        QTest.qWait(20)
         tap("settingRow-/fixture/saved1")
         assert controller.dialog["source"]=="wifi-forget" and not keyboard_open()
         assert "пароль" in controller.dialog["message"]
@@ -346,7 +368,9 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         tap("settingsConfirm")
         ready()
         assert ("forget","/fixture/saved1") in calls
-        wait(lambda:not named("settingRow-/fixture/saved1"))
+        wait(lambda:named("settingRow-missingNetwork"))
+        back();page("wifi")
+        assert not named("settingRow-/fixture/saved1")
         tap("settingRow-/fixture/ap1",90)
         assert controller.dialog["kind"]=="password" and not keyboard_open()
         tap("settingsSecret")

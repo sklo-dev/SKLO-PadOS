@@ -20,10 +20,10 @@ WATCHED_PROPERTIES = {
     },
     NM: {
         NM: {"WirelessEnabled", "WirelessHardwareEnabled", "State", "Devices"},
-        NM + ".Device": {"Ip4Config", "State"},
-        NM + ".Device.Wireless": {"ActiveAccessPoint", "LastScan"},
-        NM_AP: {"Ssid", "Strength", "Flags", "WpaFlags", "RsnFlags"},
-        NM + ".IP4Config": {"AddressData"},
+        NM + ".Device": {"Ip4Config", "State","ActiveConnection","HwAddress"},
+        NM + ".Device.Wireless": {"ActiveAccessPoint", "LastScan","HwAddress"},
+        NM_AP: {"Ssid", "Strength", "Flags", "WpaFlags", "RsnFlags","Frequency","HwAddress"},
+        NM + ".IP4Config": {"AddressData","Gateway","NameserverData","Nameservers"},
     },
 }
 
