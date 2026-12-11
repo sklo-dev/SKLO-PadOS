@@ -77,7 +77,7 @@ Item {
                     ctx.beginPath();ctx.arc(15,12,4,0,Math.PI*2);ctx.stroke()
                     if (!vaultField.revealed) {ctx.beginPath();ctx.moveTo(4,22);ctx.lineTo(26,2);ctx.stroke()}
                 }
-                Connections {target:field; function onRevealedChanged(){eyeCanvas.requestPaint()}}
+                Connections {target:vaultField; function onRevealedChanged(){eyeCanvas.requestPaint()}}
                 Connections {target:vaultField.theme; function onBlendChanged(){eyeCanvas.requestPaint()}}
             }
             TapHandler {id:eyeTap; onTapped: {vaultField.revealed=!vaultField.revealed;vaultField.activity()}}
