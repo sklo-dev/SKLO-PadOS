@@ -51,7 +51,7 @@ class BuiltinSettingsTests(unittest.TestCase):
                 with patch.dict(sys.modules, modules), patch.dict(os.environ, env):
                     with self.assertRaises(KeyboardInterrupt):
                         run_qt(config, "settings", screenshot, fake_root=SHELL)
-                attach_keyboard.assert_called_once_with(view)
+                attach_keyboard.assert_called_once_with(view, home=None)
                 self.assertIs(view.setInitialProperties.call_args.args[0]["keyboardBridge"],attach_keyboard.return_value)
                 app.exec.assert_called_once_with()
                 settings.stop.assert_called_once_with()

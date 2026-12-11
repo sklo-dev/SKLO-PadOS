@@ -1,19 +1,58 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Direct, synchronous GUI-thread input to a registered local QQuickItem."""
-from PySide6.QtCore import QObject, QCoreApplication, QEvent, Qt, Slot, Property
+from PySide6.QtCore import QObject, QCoreApplication, QEvent, Qt, Slot, Property, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtQuick import QQuickItem
 from shiboken6 import isValid
-from keyboard_layout import load_layouts,rows,repeat_interval,PURPOSES
+from keyboard_layout import load_layouts,rows,repeat_interval,PURPOSES,normalize_languages,active_language,next_language
+from keyboard_preferences import KeyboardPrefs
 
 class KeyboardBridge(QObject):
-    def __init__(self,parent=None):
+    languagesChanged=Signal()
+    errorChanged=Signal()
+    def __init__(self,parent=None,*,home=None):
         super().__init__(parent)
         self._data=load_layouts()
+        self._languages=self._data["defaultLanguages"][:]
+        self._error=""
+        self._prefs=KeyboardPrefs(home,self._languages) if home is not None else None
+        if self._prefs is not None:
+            try:self._languages=self._prefs.load()
+            except (OSError,ValueError,TypeError,RecursionError):self._error="Не вдалося прочитати мови клавіатури"
+    @Property("QVariantList",notify=languagesChanged)
+    def enabledLanguages(self):return self._languages[:]
+    @Property(str,notify=errorChanged)
+    def error(self):return self._error
+    def _set_error(self,value):
+        if value!=self._error:
+            self._error=value
+            self.errorChanged.emit()
+    @Slot(str,bool,result=bool)
+    def setLanguage(self,language,enabled):
+        if language not in self._data["languages"]:return False
+        proposed=[v for v in self._languages if v!=language]
+        if enabled:proposed.append(language)
+        try:
+            proposed=normalize_languages(proposed)
+            if proposed!=self._languages:
+                if self._prefs is not None:self._prefs.save(proposed)
+                self._languages=proposed
+                self.languagesChanged.emit()
+        except (OSError,ValueError,TypeError):
+            self._set_error("Не вдалося зберегти мови; має лишитися хоча б одна")
+            return False
+        self._set_error("")
+        return True
+    @Slot(str,str,result=str)
+    def activeLanguage(self,purpose,language):
+        return active_language(self._data,purpose,language,self._languages)
+    @Slot(str,str,result=str)
+    def nextLanguage(self,purpose,language):
+        return next_language(self._data,purpose,language,self._languages)
     @Property("QVariantMap",constant=True)
     def layouts(self):return self._data
     @Slot(str,str,str,result="QVariantList")
-    def keys(self,purpose,language,layer):return rows(self._data,purpose,language,layer)
+    def keys(self,purpose,language,layer):return rows(self._data,purpose,language,layer,self._languages)
     @Slot(int,result=int)
     def repeatInterval(self,count):return repeat_interval(count)
     @Slot(QObject)
@@ -47,9 +86,9 @@ class KeyboardBridge(QObject):
         return event.isAccepted()
 
 
-def attach_keyboard(view):
+def attach_keyboard(view,*,home=None):
     """Used by direct-QML smoke tests and standalone views."""
-    bridge=KeyboardBridge(view)
+    bridge=KeyboardBridge(view,home=home)
     view.rootContext().setContextProperty("shellKeyboardBridge",bridge)
     view._sklo_keyboard_bridge=bridge
     return bridge

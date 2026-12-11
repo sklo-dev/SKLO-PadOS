@@ -183,7 +183,7 @@ def parser():
     cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3г")
     cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
     cli.add_argument("--screen", choices=("home", "apps", "settings"), default="home")
-    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown","advanced","volume","status","gestures","programs","datetime"), default="root",
+    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown","advanced","volume","status","gestures","programs","datetime","keyboard"), default="root",
                      help="початкова сторінка лише для офлайн-знімка Налаштувань")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
     cli.add_argument("--fake-root", type=Path, help="корінь підроблених sys/proc/run для проб")
@@ -388,7 +388,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                              tiles=TILES, programs=program_model, fixture=not can_launch)
         manager.syncDock(config)
         app.aboutToQuit.connect(manager.stop)
-    keyboard_bridge = attach_keyboard(view)
+    keyboard_bridge = attach_keyboard(view, home=Path.home() if can_launch else None)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
                                "keyboardBridge": keyboard_bridge,
                                "appManager": manager,
