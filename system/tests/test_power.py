@@ -723,7 +723,7 @@ class VolumeWorkerTests(unittest.TestCase):
 class MainLoopTests(unittest.TestCase):
     def run_loop(self, frames, real_inputs=False, discovery=None, open_failure=None, grab_failure=None,
                  config_override=None, wake_at=None, snapshot_failure=None, graphical_menu=False,
-                 background_volume=False, volume_events=None):
+                 background_volume=False, volume_events=None, screenshot=False):
         """Frames: (time, events, charger, slept[, snapshot contact]).
 
         Events are (key, value) or (fd, type, code, value). Real Inputs and
@@ -851,6 +851,8 @@ class MainLoopTests(unittest.TestCase):
                 ('wr', lambda path, value: self.sysfs_writes.append((path, value))),
                 ('clear_shell_charge_requests', lambda: self.cleared_requests.append(clock.now)),
                 ('clear_power_menu', lambda: None),
+                ('screenshot_session_available', lambda: screenshot),
+                ('publish_screenshot', lambda: history.append(('screenshot', clock.now))),
             ):
                 stack.enter_context(patch.object(powerkey, name, value))
             stack.enter_context(patch.dict(os.environ, SKLO_AUDIO_PIPEWIRE='1' if volume_events else '0'))
@@ -1171,6 +1173,74 @@ class MainLoopTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b'15')
         self.assertEqual(commands, [sklo_volume.mixer_command(12),
                                     sklo_volume.mixer_command(15), sklo_volume.STORE_COMMAND])
+
+    def test_screenshot_both_orders_without_volume_power_or_long_menu(self):
+        for first, second in ((116,115),(115,116)):
+            with self.subTest(first=first):
+                history, calls = self.run_loop([
+                    (1, [(first,1)], '0', 0),
+                    (1.2, [(second,1)], '0', 0),
+                    (2.8, [(first,2),(second,2)], '0', 0),
+                    (3, [(first,0),(second,0)], '0', 0),
+                    (3.4, [], '0', 0),
+                ], graphical_menu=True, screenshot=True)
+                self.assertEqual(history, [('screenshot',1.2)])
+                self.assertFalse(calls)
+
+    def test_screenshot_simultaneous_and_separate_buttons(self):
+        history, calls = self.run_loop([
+            (1, [(115,1),(116,1)], '0', 0),
+            (1.1, [(115,0),(116,0)], '0', 0),
+            (2, [(115,1)], '0', 0),
+            (2.31, [], '0', 0),
+            (2.4, [(115,0)], '0', 0),
+            (2.5, [(114,1)], '0', 0),
+            (3, [(116,1)], '0', 0),
+            (3.1, [(116,0)], '0', 0),
+        ], graphical_menu=True, screenshot=True)
+        self.assertEqual(history, [('screenshot',1),('volume',12),('volume',10),('off',3.1)])
+        self.assertFalse(calls)
+
+    def test_screenshot_keeps_volume_step_order(self):
+        history, calls = self.run_loop([
+            (1, [(115,1)], '0', 0),
+            (1.1, [(114,1)], '0', 0),
+            (1.2, [(115,0),(114,0)], '0', 0),
+            (1.4, [], '0', 0),
+        ], graphical_menu=True, screenshot=True)
+        self.assertEqual(history, [('volume',12),('volume',10)])
+        self.assertFalse(calls)
+
+    def test_screenshot_outside_window_and_long_power_menu(self):
+        history, calls = self.run_loop([
+            (1, [(115,1)], '0', 0),
+            (1.4, [(116,1)], '0', 0),
+            (1.5, [(115,0)], '0', 0),
+            (2.9, [], '0', 0),
+            (3, [(116,0)], '0', 0),
+            (3.2, [(115,1)], '0', 0),
+            (3.3, [(115,0)], '0', 0),
+            (3.5, [(114,1)], '0', 0),
+            (4, [(116,1)], '0', 0),
+            (4.1, [(116,0)], '0', 0),
+        ], graphical_menu=True, screenshot=True)
+        self.assertEqual(history, [('volume',12),('power-menu','open'),('power-menu','up'),
+                                   ('power-menu','down'),('power-menu','confirm')])
+        self.assertFalse(calls)
+
+    def test_screenshot_does_not_capture_dark_screen_or_released_first_key(self):
+        history, calls = self.run_loop([
+            (120, [], '0', 0),
+            (121, [(116,1)], '0', 0),
+            (121.1, [(115,1)], '0', 0),
+            (121.2, [(116,0),(115,0)], '0', 0),
+            (122, [(115,1)], '0', 0),
+            (122.1, [(115,0)], '0', 0),
+            (122.2, [(116,1)], '0', 0),
+            (122.3, [(116,0)], '0', 0),
+        ], graphical_menu=True, screenshot=True)
+        self.assertEqual(history, [('off',120),('wake',121),('volume',12),('off',122.3)])
+        self.assertFalse(calls)
 
     def test_graphical_menu_routes_actual_keys_without_volume_or_power_commands(self):
         history, calls = self.run_loop([

@@ -31,7 +31,8 @@ class LayerSurfaces:
         try:
             self.open_window("status")
             for signal in (self.host.shadeOpenChanged, self.controller.desktopChanged,
-                           self.host.bannerWantedChanged, self.host.switcherOpenChanged):
+                           self.host.bannerWantedChanged, self.host.switcherOpenChanged,
+                           self.host.screenshotFlashWantedChanged, self.host.screenshotThumbWantedChanged):
                 signal.connect(self.schedule)
                 self.signals.append(signal)
             self.host.setProperty("layered", True)
@@ -58,6 +59,8 @@ class LayerSurfaces:
                 ("modal", power_open or switcher_open or self.host.property("shadeOpen")),
                 ("volume", self.controller.popup and not power_open and not switcher_open),
                 ("banner", self.host.property("bannerWanted")),
+                ("flash", self.host.property("screenshotFlashWanted")),
+                ("screenshot", self.host.property("screenshotThumbWanted")),
             ):
                 if wanted and kind not in self.windows:
                     self.open_window(kind)

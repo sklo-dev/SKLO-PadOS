@@ -388,9 +388,18 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                              tiles=TILES, programs=program_model, fixture=not can_launch)
         manager.syncDock(config)
         app.aboutToQuit.connect(manager.stop)
+    screenshot_model = None
+    if can_launch and app.platformName().startswith("wayland"):
+        from screenshot_model import ScreenshotModel
+        screenshot_model = ScreenshotModel(
+            view, notify=(lambda summary, body: notifications.bus.submit(
+                ("back-notify", summary, body))) if notifications is not None else None,
+            audible=lambda: not settings_model.muted and settings_model.volume > 0)
+        app.aboutToQuit.connect(screenshot_model.stop)
     keyboard_bridge = attach_keyboard(view, home=Path.home() if can_launch else None)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
                                "keyboardBridge": keyboard_bridge,
+                               "screenshotModel": screenshot_model,
                                "appManager": manager,
                                "programModel": program_model, "programTiles": list(TILES),
                                "iconSources": icon_sources(user_dock.config if user_dock is not None else config),
@@ -414,6 +423,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         view.resize(view.screen().size())
     view.setSource(QUrl.fromLocalFile(str(HERE / "qml" / "Main.qml")))
     if view.status() != QQuickView.Status.Ready or view.rootObject() is None:
+        if screenshot_model is not None: screenshot_model.stop()
         if manager is not None: manager.stop()
         if program_model is not None:
             program_model.stop()
@@ -615,6 +625,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             if layers is not None:
                 root.layeredChanged.disconnect(layer_mode_changed)
                 layers.close()
+            if screenshot_model is not None: screenshot_model.stop()
             if manager is not None: manager.stop()
             if program_model is not None:
                 program_model.stop()

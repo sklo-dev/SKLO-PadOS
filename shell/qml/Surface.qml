@@ -13,6 +13,8 @@ Window {
     readonly property bool popupSurface: kind === "volume"
     readonly property bool modalSurface: kind === "modal"
     readonly property bool bannerSurface: kind === "banner"
+    readonly property bool screenshotSurface: kind === "screenshot"
+    readonly property bool flashSurface: kind === "flash"
     readonly property int bannerTop: Math.round((surfaceTheme.statusHeight + 8) * unit)
     readonly property real unit: screen ? screen.width / 768 : 1
     readonly property int reservedHeight: statusSurface ? Math.round(surfaceTheme.statusHeight * unit) : -1
@@ -21,12 +23,14 @@ Window {
     readonly property bool shadeOpen: host.shadeOpen && !powerOpen && !switcherOpen
     readonly property bool wanted: statusSurface ? !host.homeWorkspace :
                                     popupSurface ? !!host.settingsModel && host.settingsModel.popup && !powerOpen && !switcherOpen :
-                                    bannerSurface ? host.bannerWanted : powerOpen || shadeOpen || switcherOpen
-    width: bannerSurface ? Math.round(672 * unit) : popupSurface ? Math.round(94 * unit) : screen.width
-    height: bannerSurface ? Math.round(144 * unit) : statusSurface ? reservedHeight : popupSurface ? Math.round((surfaceTheme.statusHeight + 236) * unit) : screen.height
+                                    bannerSurface ? host.bannerWanted :
+                                    screenshotSurface ? host.screenshotThumbWanted :
+                                    flashSurface ? host.screenshotFlashWanted : powerOpen || shadeOpen || switcherOpen
+    width: screenshotSurface ? Math.round(184 * unit) : bannerSurface ? Math.round(672 * unit) : popupSurface ? Math.round(94 * unit) : screen.width
+    height: screenshotSurface ? Math.round(248 * unit) : bannerSurface ? Math.round(144 * unit) : statusSurface ? reservedHeight : popupSurface ? Math.round((surfaceTheme.statusHeight + 236) * unit) : screen.height
     color: "transparent"
     flags: Qt.FramelessWindowHint | (modalSurface ? 0 : Qt.WindowDoesNotAcceptFocus) |
-           (popupSurface ? Qt.WindowTransparentForInput : 0)
+           ((popupSurface || flashSurface) ? Qt.WindowTransparentForInput : 0)
     visible: armed && wanted
     title: "SKLO " + kind
 
@@ -39,10 +43,19 @@ Window {
 
     Item {
         id: scene
-        width: surface.bannerSurface ? 672 : surface.popupSurface ? 94 : 768
-        height: surface.bannerSurface ? 144 : surface.statusSurface ? surfaceTheme.statusHeight : surface.popupSurface ? surfaceTheme.statusHeight + 236 : 1024
+        width: surface.screenshotSurface ? 184 : surface.bannerSurface ? 672 : surface.popupSurface ? 94 : 768
+        height: surface.screenshotSurface ? 248 : surface.bannerSurface ? 144 : surface.statusSurface ? surfaceTheme.statusHeight : surface.popupSurface ? surfaceTheme.statusHeight + 236 : 1024
         scale: surface.unit
         transformOrigin: Item.TopLeft
+        Rectangle { anchors.fill: parent; color: "white"; enabled: false; visible: surface.flashSurface }
+        Loader {
+            active: surface.screenshotSurface && surface.armed && surface.wanted
+            sourceComponent: ScreenshotThumbnail {
+                theme: surfaceTheme; typeface: surface.host.settings.font
+                controller: surface.host.screenshotModel
+                onOpenRequested: function(path) { surface.host.openScreenshot(path) }
+            }
+        }
         Loader {
             active: surface.statusSurface && surface.armed && surface.wanted
             sourceComponent: Component {
@@ -90,6 +103,9 @@ Window {
                 theme: surfaceTheme; typeface: surface.host.settings.font
                 controller: surface.host.settingsModel
                 notifications: surface.host.notificationModel
+                screenshotAvailable: !!surface.host.screenshotModel
+                screenshotBusy: !!surface.host.screenshotModel && surface.host.screenshotModel.busy
+                onScreenshotRequested: surface.host.screenshotFromShade()
                 onCloseRequested: surface.host.shadeOpen = false
             }
         }

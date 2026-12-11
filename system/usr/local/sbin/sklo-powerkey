@@ -14,6 +14,8 @@ from sklo_volume import STORE_COMMAND, Volume, VolumeError, VOL_FILE, VOL_MAX, V
 
 KEY_POWER, KEY_VOLDOWN, KEY_VOLUP = 116, 114, 115
 LONG = 1.5
+SCREENSHOT_WINDOW = 0.3
+SCREENSHOT_SOCKET = '/run/sklo-shell/wayland-1'
 DEBOUNCE_S = 3  # same threshold as sklo-charge
 EV = struct.Struct('llHHi')
 BL = '/sys/class/backlight/lcd-backlight'
@@ -485,9 +487,18 @@ def power_menu_directory():
 
 def publish_power_menu(event):
     """Single latest-event file; only the root service writes it."""
-    global _power_menu_seq
     if event not in POWER_MENU_EVENTS:
         raise ValueError('invalid power-menu event')
+    return _publish_key_event(event, 'power-menu')
+
+
+def publish_screenshot():
+    # The root service only publishes an input event; the session owns the PNG.
+    return _publish_key_event('screenshot', 'screenshot')
+
+
+def _publish_key_event(event, filename):
+    global _power_menu_seq
     directory = None
     temporary = None
     try:
@@ -496,7 +507,7 @@ def publish_power_menu(event):
         # exact even in the shell's JavaScript Number for realistic uptimes.
         seq = max(_power_menu_seq + 1, time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000)
         data = (json.dumps(dict(seq=seq, event=event), separators=(',', ':')) + '\n').encode('ascii')
-        name = '.power-menu-' + secrets.token_hex(16)
+        name = '.' + filename + '-' + secrets.token_hex(16)
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600, dir_fd=directory)
         temporary = name
@@ -505,12 +516,12 @@ def publish_power_menu(event):
             stream.flush()
             os.fchmod(stream.fileno(), 0o644)
             os.fsync(stream.fileno())
-        os.replace(temporary, 'power-menu', src_dir_fd=directory, dst_dir_fd=directory)
+        os.replace(temporary, filename, src_dir_fd=directory, dst_dir_fd=directory)
         temporary = None
         _power_menu_seq = seq
         return True
     except OSError as error:
-        log(f'power-menu publication {event}: {error}')
+        log(f'{filename} publication {event}: {error}')
         return False
     finally:
         if directory is not None:
@@ -782,6 +793,73 @@ def main():
         clear_power_menu()
 
 
+def screenshot_session_available():
+    # A cheap hint only. Check the real graphical VT when a chord is matched,
+    # never run fgconsole/systemctl for every ordinary hardware button press.
+    try:
+        return stat.S_ISSOCK(os.stat(SCREENSHOT_SOCKET, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+class ScreenshotChord:
+    """Defer only volume-up, until release or the 300 ms chord deadline.
+
+    Power press is forwarded normally; a recognized chord cancels its release
+    and long-press action. Both releases/repeats are consumed independently.
+    """
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.power_at = None
+        self.pending = None
+        self.consumed = set()
+
+    def flush(self, now):
+        if self.pending is not None and now > self.pending + SCREENSHOT_WINDOW:
+            self.pending = None
+            return True
+        return False
+
+    def feed(self, code, value, now, enabled, can_capture=lambda: True):
+        if code not in (KEY_POWER, KEY_VOLUP):
+            return 'normal'
+        if self.consumed:
+            if value == 0:
+                self.consumed.discard(code)
+            elif value == 1:
+                self.consumed.add(code)
+            return 'swallow'
+        if value == 0:
+            if code == KEY_POWER:
+                self.power_at = None
+            elif self.pending is not None:
+                self.pending = None
+                return 'volume'
+            return 'normal'
+        if value != 1 or not enabled:
+            return 'normal'
+        other = self.pending if code == KEY_POWER else self.power_at
+        if other is not None and other <= now <= other + SCREENSHOT_WINDOW:
+            if not can_capture():
+                if code == KEY_POWER:
+                    self.pending = None
+                    self.power_at = now
+                    return 'volume-power'
+                return 'normal'
+            self.pending = self.power_at = None
+            self.consumed = {KEY_POWER, KEY_VOLUP}
+            return 'screenshot'
+        if code == KEY_POWER:
+            self.power_at = now
+        elif self.power_at is None:
+            if self.pending is None:
+                self.pending = now
+            return 'defer'
+        return 'normal'
+
+
 def run_loop(queue_volume_step, volume_busy):
     now = time.monotonic()
     config = PowerConfig(log=log)
@@ -819,6 +897,7 @@ def run_loop(queue_volume_step, volume_busy):
     inputs.refresh(now, state.on)
     scr, menu = Screen(inputs), Menu()
     down_at, long_fired, woke_on_press, last = None, False, False, {}
+    chord = ScreenshotChord()
 
     def sync_screen(now):
         if state.on and not scr.on: scr.wake()
@@ -839,6 +918,7 @@ def run_loop(queue_volume_step, volume_busy):
             charger.reset_pending()
             next_charger_check = float('-inf')
             down_at, long_fired = None, False
+            chord.reset()
             if menu.active: menu.close()
             state.wake(now)
             sync_screen(now)
@@ -859,11 +939,18 @@ def run_loop(queue_volume_step, volume_busy):
         check_resume(now)
         config.reload(now)
         lid_wake.apply(config.values['LID_WAKE'])
+        old_keys = {d['path'] for d in inputs.devices.values() if not d['touch']}
         if inputs.refresh(now, state.on):
             state.wake(now)
             sync_screen(now)
+        if old_keys - {d['path'] for d in inputs.devices.values() if not d['touch']}:
+            chord.reset()
+            down_at, long_fired = None, False
         scr.update_led()
-        r, _, _ = select.select(list(inputs.devices), [], [], 0.2)
+        timeout = 0.2
+        if chord.pending is not None:
+            timeout = min(timeout, max(0.001, chord.pending + SCREENSHOT_WINDOW - now))
+        r, _, _ = select.select(list(inputs.devices), [], [], timeout)
         now = time.monotonic()
         check_resume(now)
         if state.charger(charging(), now):
@@ -873,6 +960,8 @@ def run_loop(queue_volume_step, volume_busy):
             sync_screen(now)
         # Consume activity before evaluating deadlines, including a contact at
         # the timeout boundary. evdev reads always contain whole input_event's.
+        key_events = []
+        lost_keys = False
         for fd in r:
             # Resume resync may have removed a device returned by select().
             if fd not in inputs.devices: continue
@@ -880,14 +969,16 @@ def run_loop(queue_volume_step, volume_busy):
             try:
                 data = os.read(fd, EV.size * 64)
                 if not data:
+                    if not device['touch']: lost_keys = True
                     inputs.remove(fd)
                     continue
             except BlockingIOError: continue
             except OSError:
+                if not device['touch']: lost_keys = True
                 inputs.remove(fd)
                 continue
             for i in range(0, len(data) - EV.size + 1, EV.size):
-                _, _, typ, code, val = EV.unpack_from(data, i)
+                sec, usec, typ, code, val = EV.unpack_from(data, i)
                 tracker = device['touch']
                 if tracker:
                     try:
@@ -903,33 +994,76 @@ def run_loop(queue_volume_step, volume_busy):
                         inputs.remove(fd)
                         break
                     continue
-                if typ != 1 or code not in (KEY_POWER, KEY_VOLUP, KEY_VOLDOWN): continue
-                if now < ignore_until: continue
-                if now - last.get((code, val), float('-inf')) < 0.08: continue
-                last[(code, val)] = now
-                if val == 2:
-                    state.activity(now)
-                    sync_screen(now)
+                if typ == 0 and code == 3:  # lost key transitions
+                    device['key_dropped'] = True
+                    lost_keys = True
+                if device.get('key_dropped'):
+                    if typ == 0 and code == 0:
+                        device['key_dropped'] = False
                     continue
-                was_on = state.on
+                if typ == 1 and code in (KEY_POWER, KEY_VOLUP, KEY_VOLDOWN):
+                    key_events.append((sec + usec / 1000000, code, val))
+        if lost_keys:
+            chord.reset()
+            down_at, long_fired = None, False
+            key_events.clear()
+        # evdev's default clock is realtime. Order separate key devices by
+        # their actual events, not by select/read order; map to monotonic for
+        # the short chord window. Synthetic zero timestamps use the loop time.
+        wall = time.time()
+        for stamp, code, val in sorted(key_events, key=lambda e: e[0]):
+            if now < ignore_until: continue
+            age = wall - stamp
+            reliable = stamp == 0 or -0.1 <= age <= 10
+            at = now - max(0.0, age) if stamp > 0 and reliable else now
+            if chord.flush(at):
+                queue_volume_step(1)
+            if at - last.get((code, val), float('-inf')) < 0.08: continue
+            last[(code, val)] = at
+            if code == KEY_VOLDOWN and val == 1 and chord.pending is not None:
+                # Preserve the order of ordinary + then - adjustments.
+                chord.pending = None
+                queue_volume_step(1)
+            if val == 2:
                 state.activity(now)
                 sync_screen(now)
-                if code == KEY_POWER:
-                    if val == 1:
-                        down_at, long_fired, woke_on_press = now, False, not was_on
-                    elif val == 0 and down_at is not None:
-                        if not long_fired and now - down_at >= LONG:
-                            long_fired = True
-                            if not menu.active: menu.open()
-                        down_at = None
-                        if long_fired: continue
-                        if menu.active: menu.confirm()
-                        elif not woke_on_press: state.off(now)
-                        sync_screen(now)
-                elif code in (KEY_VOLUP, KEY_VOLDOWN) and val == 1 and was_on and menu.active:
-                    menu.move(-1 if code == KEY_VOLUP else 1)
-                elif code in (KEY_VOLUP, KEY_VOLDOWN) and val == 1 and was_on and down_at is None:
-                    queue_volume_step(1 if code == KEY_VOLUP else -1)
+                continue
+            was_on = state.on
+            state.activity(now)
+            sync_screen(now)
+            eligible = (val == 1 and was_on and not menu.active and
+                        code in (KEY_POWER, KEY_VOLUP) and
+                        (code != KEY_VOLUP or down_at is None or chord.power_at is not None) and
+                        reliable and screenshot_session_available())
+            result = chord.feed(code, val, at, eligible, graphical_session)
+            if result == 'screenshot':
+                down_at, long_fired = None, False
+                publish_screenshot()
+                continue
+            if result in ('volume', 'volume-power'):
+                queue_volume_step(1)
+                if result == 'volume':
+                    continue
+            if result in ('defer', 'swallow'):
+                continue
+            if code == KEY_POWER:
+                if val == 1:
+                    down_at, long_fired, woke_on_press = now, False, not was_on
+                elif val == 0 and down_at is not None:
+                    if not long_fired and now - down_at >= LONG:
+                        long_fired = True
+                        if not menu.active: menu.open()
+                    down_at = None
+                    if long_fired: continue
+                    if menu.active: menu.confirm()
+                    elif not woke_on_press: state.off(now)
+                    sync_screen(now)
+            elif code in (KEY_VOLUP, KEY_VOLDOWN) and val == 1 and was_on and menu.active:
+                menu.move(-1 if code == KEY_VOLUP else 1)
+            elif code in (KEY_VOLUP, KEY_VOLDOWN) and val == 1 and was_on and down_at is None:
+                queue_volume_step(1 if code == KEY_VOLUP else -1)
+        if chord.flush(now):
+            queue_volume_step(1)
         if wake_request.poll(now):
             state.wake(now)
             sync_screen(now)
@@ -954,7 +1088,7 @@ def run_loop(queue_volume_step, volume_busy):
                        for d in inputs.devices.values())
         # A pending plug, unknown charger status or active volume work blocks
         # suspend without waking a dark screen or resetting off_since.
-        busy = menu.active or down_at is not None or (state.on and contacts)
+        busy = menu.active or down_at is not None or chord.pending is not None or (state.on and contacts)
         action = None
         if state.on or busy or (charger_raw is False and not volume_busy()):
             action = state.tick(now, config.values, busy=busy)

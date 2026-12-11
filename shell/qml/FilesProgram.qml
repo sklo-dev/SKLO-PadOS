@@ -24,6 +24,11 @@ Item {
     readonly property bool viewingDocument: !!controller && controller.preview !== ""
     onCountChanged: if (count !== 1) menuName = ""
     onReadyChanged: if (!ready) menuName = ""
+    function prepareScreenshot() {
+        if (dialog !== "") closeDialog()
+        menuName = ""
+        endSelection()
+    }
     function closeDialog() {
         nameHold.dismiss()
         keyboardHideRequested()
@@ -284,7 +289,8 @@ Item {
             visible: previewPanel.isImage
             SettingButton { width: 160; height: 48; theme: page.theme; typeface: page.typeface; label: "‹ Попереднє"; enabled: page.ready; onClicked: page.controller.stepImage(-1) }
             SettingButton { width: 160; height: 48; theme: page.theme; typeface: page.typeface; label: "Наступне ›"; enabled: page.ready; onClicked: page.controller.stepImage(1) }
-            SettingText { width: 360; height: 48; theme: page.theme; typeface: page.typeface; role: "muted"; text: page.controller ? page.controller.error || (page.controller.busy ? "Завантаження…" : "Масштаб — двома пальцями") : ""; maximumLineCount: 2 }
+            SettingButton { width: 200; height: 48; theme: page.theme; typeface: page.typeface; label: "Копіювати шлях"; enabled: page.ready; onClicked: page.controller.share() }
+            SettingText { width: 160; height: 48; theme: page.theme; typeface: page.typeface; role: "muted"; text: page.controller ? page.controller.error || page.controller.status || (page.controller.busy ? "Завантаження…" : "Масштаб — двома пальцями") : ""; maximumLineCount: 2 }
         }
     }
     Component {

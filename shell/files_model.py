@@ -142,6 +142,7 @@ class FilesModel(QObject):
         self._error = self._status = self._preview = self._text = self._source = ''
         self._preview_name = self._preview_size = ''
         self._bytes = 0
+        self._pending_screenshot = None
 
     @Property(str, notify=crumbsChanged)
     def path(self): return self._path
@@ -241,6 +242,7 @@ class FilesModel(QObject):
 
     @Slot()
     def cancel(self):
+        self._pending_screenshot = None
         if self.job: self.job[2].set()
 
     @Slot(object)
@@ -250,7 +252,8 @@ class FilesModel(QObject):
         self.job = None
         if self.stopped: return
         if not self.active or generation!=self.generation:
-            if self.active: self._scan(self._path)
+            if self.active:
+                if not self._start_pending_screenshot(): self._scan(self._path)
             else:
                 self.stateChanged.emit()
                 self.progressChanged.emit()
@@ -276,6 +279,23 @@ class FilesModel(QObject):
                     self.placesChanged.emit()
                 self.clearSelection()
                 self.rowsChanged.emit()
+            elif kind == 'screenshot':
+                path, rows, places, name, size, image = result
+                if path != self._path:
+                    self.history.append(self._path)
+                self._path, self._rows, self._places = path, rows, places
+                self.provider.set_rows(self.store, path, rows)
+                self.clearSelection()
+                self.crumbsChanged.emit()
+                self.rowsChanged.emit()
+                self.placesChanged.emit()
+                self._preview = 'image'
+                self._preview_name, self._preview_size = name, size
+                self._text = ''
+                key = str(time.monotonic_ns())
+                self.provider.set(key, image)
+                self._source = 'image://sklo-files/' + key
+                self.previewChanged.emit()
             elif kind in ('text', 'image'):
                 self._preview = kind
                 self._preview_name, self._preview_size = extra
@@ -291,10 +311,41 @@ class FilesModel(QObject):
             elif kind=='open': self._status='Передано програмі перегляду'
             elif kind=='mutation': self._status=result
         self.statusChanged.emit()
+        if self._start_pending_screenshot():
+            return
         if kind=='mutation' and self._scan(self._path, clear_status=False):
             return
         self.stateChanged.emit()
         self.progressChanged.emit()
+
+    @Slot(str, result=bool)
+    def openScreenshot(self, value):
+        from screenshot_backend import FOLDER
+        path = Path(value)
+        if (not self.active or self.stopped or
+                path.parent != self.store.home / 'Pictures' / FOLDER or
+                not re.fullmatch(r'Знімок екрана \d{4}-\d{2}-\d{2} о \d{2}\.\d{2}\.\d{2}( \(\d+\))?\.png', path.name)):
+            return False
+        self._pending_screenshot = path
+        if self.job is None:
+            return self._start_pending_screenshot()
+        return True
+
+    def _start_pending_screenshot(self):
+        if self._pending_screenshot is None or self.job is not None or not self.active or self.stopped:
+            return False
+        target, self._pending_screenshot = self._pending_screenshot, None
+        path, name = str(target.parent), target.name
+        hidden, sort, store = self._hidden, self._sort, self.store
+        def work(cancel, progress):
+            rows = store.listing(path, hidden, sort, cancel)
+            row = next((r for r in rows if r['name'] == name and r['kind'] == 'image'), None)
+            if row is None:
+                raise FilesError('Знімок недоступний')
+            checkpoint(cancel)
+            image = decode_image(store.image_data(path, row))
+            return path, rows, store.places(), name, row['size'], image
+        return self._submit('screenshot', work)
 
     def _scan(self, path, mode='same', *, clear_status=True):
         hidden,sort=self._hidden,self._sort
@@ -417,5 +468,6 @@ class FilesModel(QObject):
     @Slot()
     def share(self):
         if self.busy: return
-        paths=[str(Path(self._path)/r['name']) for r in self._selection()]
+        paths=([str(Path(self._path)/self._preview_name)] if self._preview and self._row(self._preview_name)
+               else [str(Path(self._path)/r['name']) for r in self._selection()])
         if paths: QGuiApplication.clipboard().setText('\n'.join(paths)); self._status='Шлях скопійовано'; self.statusChanged.emit()
