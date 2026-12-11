@@ -337,11 +337,15 @@ with tempfile.TemporaryDirectory() as temp:
         choose("edit")
         alarm_page = find("alarmPage")
         assert alarm_page.property("editing") == ident, (alarm_page.property("editing"), ident, model.alarms)
-        alarm_page.setProperty("days", [2, 4])
+        # 022в: the editor is a full page (list hidden while editing); cancel returns to the list.
+        assert not named("alarmRow")
+        click("Скасувати")
+        until(lambda: not alarm_page.property("editor") and len(named("alarmRow")) == 2)
+        assert not alarm_page.property("editing")
+        second_alarm = next(i for i in named("alarmRow") if variant(i.property("modelData"))["id"] != ident)
         hold(second_alarm, "alarmContextMenu", 40, 35)
         choose("trash")
         until(lambda: len(model.alarms) == 1 and not model.alarmSaving)
-        assert alarm_page.property("editing") == ident and variant(alarm_page.property("days")) == [2, 4]
         hold(find("alarmRow"), "alarmContextMenu", 40, 35)
         choose("trash")
         until(lambda: not model.alarms and not model.alarmSaving)
