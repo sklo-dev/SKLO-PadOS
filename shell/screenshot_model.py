@@ -22,7 +22,7 @@ class ScreenshotModel(QObject):
         self.notify = notify
         self.audible = audible
         self.take = take
-        self.event = event
+        self._read_request = event  # not `self.event`: that would override QObject.event()
         self.gate = CaptureGate()
         self.seen = boot_us()
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="screenshot")
@@ -91,7 +91,7 @@ class ScreenshotModel(QObject):
         self.changed.emit()
 
     def _poll(self):
-        seq = self.event()
+        seq = self._read_request()
         if seq is None or seq <= self.seen:
             return
         now = boot_us()
