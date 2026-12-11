@@ -476,7 +476,9 @@ Item {
                     const keys={ [Qt.Key_Escape]:"Esc",[Qt.Key_Tab]:"Tab",[Qt.Key_Return]:"Enter",[Qt.Key_Enter]:"Enter",
                         [Qt.Key_Backspace]:"Backspace",[Qt.Key_Delete]:"Delete",[Qt.Key_Up]:"↑",[Qt.Key_Down]:"↓",
                         [Qt.Key_Left]:"←",[Qt.Key_Right]:"→",[Qt.Key_Home]:"Home",[Qt.Key_End]:"End",
-                        [Qt.Key_PageUp]:"PageUp",[Qt.Key_PageDown]:"PageDown" }
+                        [Qt.Key_PageUp]:"PageUp",[Qt.Key_PageDown]:"PageDown",[Qt.Key_Insert]:"Insert",
+                         [Qt.Key_F1]:"F1",[Qt.Key_F2]:"F2",[Qt.Key_F3]:"F3",[Qt.Key_F4]:"F4",[Qt.Key_F5]:"F5",[Qt.Key_F6]:"F6",
+                         [Qt.Key_F7]:"F7",[Qt.Key_F8]:"F8",[Qt.Key_F9]:"F9",[Qt.Key_F10]:"F10",[Qt.Key_F11]:"F11",[Qt.Key_F12]:"F12" }
                     let name=keys[event.key]
                     if (!name && (ctrl || alt) && event.key>=32 && event.key<=126) {
                         name = String.fromCharCode(event.key)

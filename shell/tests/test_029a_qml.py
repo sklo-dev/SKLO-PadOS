@@ -10,6 +10,8 @@ import unittest
 SHELL=Path(__file__).resolve().parents[1]
 SCRIPT=r'''
 import time
+import tempfile
+from pathlib import Path
 from PySide6.QtCore import QPointF,QUrl,Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickView,QQuickItem
@@ -21,7 +23,8 @@ from settings_model import SettingsModel
 
 app=QGuiApplication([])
 view=QQuickView()
-bridge=attach_keyboard(view)
+prefs_home=tempfile.TemporaryDirectory()
+bridge=attach_keyboard(view,home=Path(prefs_home.name))
 settings=SettingsModel(view,fixture=True)
 live={"clock":"12:34","date":"Четвер","tone":"day","battery":{"state":"battery","percent":84,"severity":"normal"},"wifi":{"state":"up","arcs":3},"bluetooth":"on","volume":10}
 view.resize(768,1024)
@@ -82,8 +85,10 @@ try:
     assert search.property("text")=="аґв"
     key("⌫")
     assert search.property("text")=="ав"
-    key("УКР")
+    assert [i.property("text") for i in named("shellSpaceLanguage")]==["УК"]
+    key("🌐")
     assert keyboard.property("language")=="en"
+    assert [i.property("text") for i in named("shellSpaceLanguage")]==["EN"]
     search.setProperty("text","")
     key("⇧");key("A")
     assert search.property("text")=="A" and not keyboard.property("shift")
@@ -95,7 +100,7 @@ try:
     assert search.property("text")=="ABCd"
     key("123");key("1");key("#+=");key("~")
     assert search.property("text")=="ABCd1~"
-    key("АБВ")
+    key("ABC")
     search.setProperty("text","abcdefghijkl")
     search.setProperty("cursorPosition",12)
     backspace=next(i for i in named("shellKey") if i.property("actionKey")=="backspace")
@@ -142,6 +147,57 @@ try:
     assert search.property("text")=="example.de"
     root.back();until(lambda:not opened())
     assert root.property("screenName")=="apps"
+    root.showSettings()
+    until(lambda:named("settingsPanel"))
+    tap(find("settingRow-keyboard"))
+    until(lambda:find("settingsPanel").property("page")=="keyboard")
+    assert bridge.enabledLanguages==["uk","en"]
+    tap(find("settingToggle-de"));tap(find("settingToggle-ru"))
+    assert bridge.enabledLanguages==["uk","en","de","ru"]
+    from keyboard_preferences import KeyboardPrefs
+    assert KeyboardPrefs(Path(prefs_home.name),["uk","en"]).load()==["uk","en","de","ru"]
+    tap(find("settingToggle-uk"));tap(find("settingToggle-ru"))
+    assert bridge.enabledLanguages==["en","de"]
+    tap(find("settingToggle-en"))
+    assert bridge.enabledLanguages==["de"] and not find("settingToggle-de").isEnabled()
+    tap(find("settingToggle-uk"));tap(find("settingToggle-en"));tap(find("settingToggle-ru"))
+    assert bridge.enabledLanguages==["uk","en","de","ru"]
+    root.back();root.back()
+    until(lambda:root.property("screenName")=="apps")
+    search=find("appsSearch")
+    touch_field()
+    assert keyboard.property("language")=="en"
+    for language,label in (("de","DE"),("ru","РУ"),("uk","УК"),("en","EN")):
+        key("🌐")
+        assert keyboard.property("language")==language
+        assert [i.property("text") for i in named("shellSpaceLanguage")]==[label]
+    key("🌐")
+    assert keyboard.property("language")=="de"
+    keyboard.request(search,"password","Готово",None)
+    assert keyboard.property("language")=="en"
+    assert not any(i.property("actionKey")=="language" for i in named("shellKey"))
+    search.setProperty("text","")
+    key("a");key("123");key("1");key("#+=");key("~")
+    assert search.property("text")=="a1~"
+    keyboard.request(search,"search","Шукати",None)
+    assert keyboard.property("language")=="de"
+    for code in ("uk","en","ru"):assert bridge.setLanguage(code,False)
+    assert not any(i.property("actionKey")=="language" for i in named("shellKey"))
+    assert keyboard.property("language")=="de"
+    assert not bridge.setLanguage("de",False)
+    assert bridge.setLanguage("en",True)
+    key("🌐")
+    assert keyboard.property("language")=="en"
+    search.setProperty("text","")
+    space=next(i for i in named("shellKey") if i.property("label")=="" and i.property("actionKey")=="text")
+    point=space.mapToScene(space.boundingRect().center()).toPoint()
+    QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
+    until(lambda:keyboard.property("domainOpen"))
+    QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
+    assert len(named("shellDomain"))==2
+    tap(named("shellDomain")[1])
+    assert search.property("text")=="."
+    root.back();until(lambda:not opened())
     touch_field()
     root.setProperty("shadeOpen",True)
     until(lambda:not opened())
@@ -159,6 +215,7 @@ try:
 finally:
     settings.stop()
     view.close();view.setSource(QUrl());app.processEvents();delete(view)
+    prefs_home.cleanup()
 assert not warnings,warnings
 '''
 
@@ -168,6 +225,6 @@ class KeyboardQmlTests(unittest.TestCase):
         result=subprocess.run([sys.executable,"-B","-X","faulthandler","-c",SCRIPT],cwd=SHELL,
           env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software",
                "QT_SCALE_FACTOR":"1","QML_DISABLE_DISK_CACHE":"1"},
-          capture_output=True,text=True,timeout=60)
+          capture_output=True,text=True,timeout=90)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertNotIn(".qml:",result.stderr)

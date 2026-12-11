@@ -249,7 +249,8 @@ with tempfile.TemporaryDirectory() as home:
         until(keyboard_open)
         QTest.qWait(150)
         assert find('terminalKeyboardBar') is None
-        assert {i.property('label') for i in visible_items('shellKey')} >= {'Esc','Tab','Ctrl','Alt','←','↑','↓','→','|','~','/','-'}
+        assert {i.property('label') for i in visible_items('shellKey')} >= {'Esc','Tab','Ctrl','Alt','Fn',*'1234567890',*'qwertyuiop'}
+        assert [i.property('text') for i in visible_items('shellSpaceLanguage')]==['EN']
         before=len(session.sent)
         hold()
         QTest.keyClick(view,Qt.Key.Key_Escape)
@@ -263,21 +264,30 @@ with tempfile.TemporaryDirectory() as home:
         until(keyboard_open)
         QTest.qWait(150)
         assert not keyboard
+        tap(special_key('Fn'))
         tap(special_key('|'))
         assert session.sent[-1]==b'|'
         tap(special_key('Esc'))
         assert session.sent[-1]==b'\x1b'
-        tap(special_key('УКР'))
+        tap(special_key('Fn'))
+        tap(special_key('🌐'))
+        assert special_key('ї')
+        tap(special_key('🌐'))
+        assert special_key('c')
         tap(special_key('Ctrl'))
         tap(special_key('c'))
         assert session.sent[-1]==b'\x03'
         tap(special_key('Alt'))
         tap(special_key('f'))
         assert session.sent[-1]==b'\x1bf'
-        tap(special_key('↑'))
-        assert session.sent[-1]==b'\x1b[A'
-        tap(special_key('↓'))
-        assert session.sent[-1]==b'\x1b[B'
+        tap(special_key('Fn'))
+        for label,expected in [('↑',b'\x1b[A'),('↓',b'\x1b[B'),('←',b'\x1b[D'),('→',b'\x1b[C'),('PgUp',b'\x1b[5~'),('PgDn',b'\x1b[6~'),('Home',b'\x1b[H'),('End',b'\x1b[F'),('Ins',b'\x1b[2~'),('Del',b'\x1b[3~')]:
+            tap(special_key(label));assert session.sent[-1]==expected,(label,session.sent[-1])
+        for n,expected in enumerate([b'\x1bOP',b'\x1bOQ',b'\x1bOR',b'\x1bOS',b'\x1b[15~',b'\x1b[17~',b'\x1b[18~',b'\x1b[19~',b'\x1b[20~',b'\x1b[21~',b'\x1b[23~',b'\x1b[24~'],1):
+            tap(special_key('F'+str(n)));assert session.sent[-1]==expected,(n,session.sent[-1])
+        tap(special_key('Ctrl'));tap(special_key('F1'))
+        assert session.sent[-1]==b'\x1b[1;5P'
+        tap(special_key('Fn'))
         QTest.keyClick(view,Qt.Key.Key_C,Qt.KeyboardModifier.ControlModifier)
         assert session.sent[-1]==b'\x03',session.sent
         QTest.keyClick(view,Qt.Key.Key_Escape)

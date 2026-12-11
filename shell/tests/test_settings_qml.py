@@ -355,7 +355,8 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         assert secret.mapToScene(QPointF(0,secret.height())).y()<one("shellKeyboard").mapToScene(QPointF()).y()
         tap("settingsSecretEye")
         assert secret.property("passwordRevealed") and keyboard_open()
-        if one("shellKeyboard").property("language")=="uk":press_key("УКР")
+        assert one("shellKeyboard").property("language")=="en"
+        assert not any(v.property("actionKey")=="language" for v in named("shellKey"))
         for char in "synthetic-secret":press_key(char)
         assert secret.property("text")=="synthetic-secret"
         tap("settingsSecretEye")

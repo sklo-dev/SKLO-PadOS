@@ -11,7 +11,19 @@ Item {
     property Item terminalTarget:null
     property string purpose:"text"
     property string enterLabel:"Готово"
-    property string language:"uk"
+    property string textLanguage:"uk"
+    property string terminalLanguage:"en"
+    readonly property string effectivePurpose:purpose==="pin"&&pinAlpha?"pin-alpha":purpose
+    readonly property bool numeric:bridge?!!(bridge.layouts.purposes[effectivePurpose]||{}).numeric:false
+    readonly property var enabledLanguages:bridge?bridge.enabledLanguages:[]
+    readonly property string language: {
+        // Depend on the enabled list as well as purpose; preserve the saved
+        // text/terminal preference across password and numeric fields.
+        const count=enabledLanguages.length
+        return bridge&&count?bridge.activeLanguage(effectivePurpose,purpose==="terminal"?terminalLanguage:textLanguage):"en"
+    }
+    readonly property string languageLabel:bridge?(bridge.layouts.languageLabels[language]||"EN"):"EN"
+    property var alternateValues:[]
     property string layoutPage:"letters"
     property bool shift:false
     property bool caps:false
@@ -23,7 +35,10 @@ Item {
     property int serial:0
     readonly property bool opened:!!field&&!blocked
     readonly property bool dark:purpose==="terminal"
-    readonly property var keyRows:bridge?bridge.keys(purpose==="pin"&&pinAlpha?"pin-alpha":purpose,language,layoutPage):[]
+    readonly property var keyRows: {
+        const count=enabledLanguages.length
+        return bridge&&count?bridge.keys(effectivePurpose,language,layoutPage):[]
+    }
     readonly property real keyHeight:52
     readonly property real panelHeight:18+keyRows.length*(keyHeight+5)
     readonly property real reservedHeight:opened?panelHeight:0
@@ -35,7 +50,7 @@ Item {
     Behavior on opacity {NumberAnimation{duration:120}}
     transform:Translate{y:panel.opened?0:24;Behavior on y{NumberAnimation{duration:120;easing.type:Easing.OutQuad}}}
     signal ensureVisible(var item)
-    function resetModifiers(){shift=false;caps=false;ctrl=false;alt=false;if(shiftWindow)shiftWindow.stop();domainOpen=false;if(repeatTimer)repeatTimer.stop()}
+    function resetModifiers(){shift=false;caps=false;ctrl=false;alt=false;if(shiftWindow)shiftWindow.stop();domainOpen=false;alternateValues=[];if(repeatTimer)repeatTimer.stop()}
     function request(item,kind,label,target) {
         if(blocked||!bridge||!item||!item.visible||!item.enabled||item.readOnly)return
         serial++
@@ -91,13 +106,14 @@ Item {
         case "backspace":return "⌫"
         case "hide":return "⌄"
         case "enter":return enterLabel
-        case "language":return language==="uk"?"УКР":"ENG"
-        case "layer":return key.value==="letters"?"АБВ":key.value
-        case "text":return key.value===" "?"Пробіл":layoutPage==="letters"&&(shift||caps)?key.value.toUpperCase():key.value
+        case "language":return "🌐"
+        case "layer":return purpose==="terminal"?"Fn":key.value==="letters"?(language==="uk"||language==="ru"?"АБВ":"ABC"):key.value
+        case "special":return ({PageUp:"PgUp",PageDown:"PgDn",Insert:"Ins",Delete:"Del"})[key.value]||key.value
+        case "text":return key.value===" "?(numeric?"Пробіл":""):layoutPage==="letters"&&(shift||caps)?key.value.toUpperCase():key.value
         default:return key.value
         }
     }
-    function lit(key){return key.action==="shift"&&(shift||caps)||key.action==="modifier"&&(key.value==="Ctrl"?ctrl:alt)}
+    function lit(key){return (purpose==="terminal"&&key.action==="layer"&&layoutPage==="fn")||key.action==="shift"&&(shift||caps)||key.action==="modifier"&&(key.value==="Ctrl"?ctrl:alt)}
     function send(action,value){
         if(!opened||!field||!field.activeFocus)return
         if(action==="enter"&&field.keyboardNext&&field.keyboardNext.visible&&field.keyboardNext.enabled){
@@ -120,11 +136,21 @@ Item {
     }
     function activate(key){
         if(!opened)return
-        if(key.action!=="domain")domainOpen=false
+        if(key.action!=="domain"){domainOpen=false;alternateValues=[]}
         if(key.action==="hide"){hide();return}
         if(key.action==="pinAlpha"||key.action==="pinDigits"){pinAlpha=key.action==="pinAlpha";layoutPage="letters";resetModifiers();return}
-        if(key.action==="language"){language=language==="uk"?"en":"uk";layoutPage="letters";resetModifiers();return}
-        if(key.action==="layer"){layoutPage=key.value;resetModifiers();return}
+        if(key.action==="language"){
+            if(effectivePurpose==="password"||effectivePurpose==="pin-alpha"||enabledLanguages.length<2)return
+            const next=bridge.nextLanguage(effectivePurpose,language)
+            if(purpose==="terminal")terminalLanguage=next;else textLanguage=next
+            layoutPage="letters";resetModifiers();return
+        }
+        if(key.action==="layer"){
+            layoutPage=key.value
+            if(purpose==="terminal"){shift=false;caps=false;shiftWindow.stop();repeatTimer.stop()}
+            else resetModifiers()
+            return
+        }
         if(key.action==="shift"){
             if(caps){caps=false;shift=false;shiftWindow.stop()}
             else if(shiftWindow.running){caps=true;shift=false;shiftWindow.stop()}
@@ -160,8 +186,9 @@ Item {
                 width:keyArea.width;height:panel.keyHeight
                 readonly property real spacing:5
                 readonly property real units:{let n=0;for(let i=0;i<modelData.length;i++)n+=modelData[i].weight;return Math.max(1,n)}
-                readonly property real unitWidth:(width-(modelData.length-1)*spacing)/units
-                function keyX(index){let x=index*spacing;for(let i=0;i<index;i++)x+=modelData[i].weight*unitWidth;return x}
+                readonly property real inset:modelData.length?modelData[0].inset:0
+                readonly property real unitWidth:(width-(modelData.length-1+(inset>0?1:0))*spacing)/(units+2*inset)
+                function keyX(index){let x=index*spacing+inset*unitWidth+(inset>0?spacing/2:0);for(let i=0;i<index;i++)x+=modelData[i].weight*unitWidth;return x}
                 Repeater{
                     model:row.modelData
                     delegate:Rectangle{
@@ -177,12 +204,32 @@ Item {
                         height:panel.keyHeight;radius:9
                         color:hit.pressed||filled?panel.theme.colorFor("accentSoft"):panel.dark?"#353D49":panel.theme.colorFor("card")
                         Text{
-                            anchors.centerIn:parent;text:k.label
+                            anchors.centerIn:parent;text:k.label;visible:k.actionKey!=="language"
                             color:k.filled||hit.pressed?panel.theme.colorFor("primary"):panel.dark?"#F4F6FA":panel.theme.colorFor("primary")
                             font.family:panel.typeface;font.pixelSize:k.label.length>3?17:24
                         }
+                        // Vector globe: no emoji font dependency on the tablet.
+                        Loader {
+                            anchors.centerIn:parent;width:28;height:28
+                            active:k.actionKey==="language"
+                            sourceComponent:Item {
+                                readonly property color ink:panel.dark?"#F4F6FA":panel.theme.colorFor("primary")
+                                Rectangle{anchors.fill:parent;radius:14;color:"transparent";border.width:2;border.color:parent.ink}
+                                Rectangle{anchors.centerIn:parent;width:12;height:28;radius:6;color:"transparent";border.width:1.5;border.color:parent.ink}
+                                Rectangle{anchors.centerIn:parent;width:26;height:2;color:parent.ink}
+                                Rectangle{anchors.horizontalCenter:parent.horizontalCenter;y:7;width:21;height:1.5;color:parent.ink}
+                                Rectangle{anchors.horizontalCenter:parent.horizontalCenter;y:19.5;width:21;height:1.5;color:parent.ink}
+                            }
+                        }
+                        Text {
+                            objectName:"shellSpaceLanguage"
+                            visible:!panel.numeric&&k.modelData.action==="text"&&k.modelData.value===" "
+                            anchors.right:parent.right;anchors.bottom:parent.bottom;anchors.margins:6
+                            text:panel.languageLabel;font.pixelSize:13;font.family:panel.typeface
+                            color:panel.dark?"#F4F6FA":panel.theme.colorFor("muted")
+                        }
                         Accessible.role:Accessible.Button
-                        Accessible.name:label
+                        Accessible.name:k.actionKey==="language"?"Наступна мова":k.modelData.value===" "&&!panel.numeric?"Пробіл · "+panel.languageLabel:label
                         TapHandler{
                             id:hit;gesturePolicy:TapHandler.DragThreshold;longPressThreshold:.45
                             property bool held:false
@@ -190,7 +237,19 @@ Item {
                                 if(pressed){held=false;if(k.actionKey==="backspace"){panel.repeatCount=0;repeatTimer.interval=420;repeatTimer.start()}}
                                 else if(k.actionKey==="backspace"){held=held||panel.repeatCount>0;repeatTimer.stop()}
                             }
-                            onLongPressed:if(k.actionKey==="domain"){held=true;panel.domainOpen=true}
+                            onLongPressed:{
+                                const alternatives=k.actionKey==="domain"?panel.bridge.layouts.domains:k.modelData.alternatives
+                                if(alternatives&&alternatives.length){
+                                    held=true
+                                    const choices=[]
+                                    for(let i=0;i<alternatives.length;i++){
+                                        const v=alternatives[i]
+                                        choices.push((panel.shift||panel.caps)&&panel.layoutPage==="letters"?(v==="ß"?"ẞ":v.toUpperCase()):v)
+                                    }
+                                    panel.alternateValues=choices
+                                    panel.domainOpen=true
+                                }
+                            }
                             onTapped:if(!held)panel.activate(k.modelData)
                         }
                     }
@@ -207,15 +266,15 @@ Item {
             id:domainArea
             anchors.fill:parent;anchors.margins:4
             Repeater{
-                model:panel.bridge?panel.bridge.layouts.domains:[]
+                model:panel.alternateValues
                 Rectangle{
                     required property string modelData
                     required property int index
                     objectName:"shellDomain"
-                    x:index*(width+5);y:0;width:(domainArea.width-15)/4;height:56;radius:8;color:panel.theme.colorFor("accentSoft")
+                    x:index*(width+5);y:0;width:(domainArea.width-5*Math.max(0,panel.alternateValues.length-1))/Math.max(1,panel.alternateValues.length);height:56;radius:8;color:panel.theme.colorFor("accentSoft")
                     Text{anchors.centerIn:parent;text:parent.modelData;color:panel.theme.colorFor("primary");font.pixelSize:20}
                     // MouseArea accepts the press, so the key under the popup never sees it.
-                    MouseArea{anchors.fill:parent;onClicked:{panel.domainOpen=false;panel.send("text",parent.modelData)}}
+                    MouseArea{anchors.fill:parent;onClicked:{const value=parent.modelData;panel.domainOpen=false;panel.send("text",value);panel.alternateValues=[]}}
                 }
             }
         }

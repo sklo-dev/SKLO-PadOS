@@ -39,6 +39,25 @@ class Keys(unittest.TestCase):
         for value in ("\n", "\r", "\r\n"):
             self.assertEqual(key_bytes(value), b"\r")
 
+    def test_full_size_keys_029v(self):
+        keys={"Home":b"\x1b[H","End":b"\x1b[F","Insert":b"\x1b[2~","Delete":b"\x1b[3~",
+              "PageUp":b"\x1b[5~","PageDown":b"\x1b[6~",
+              "←":b"\x1b[D","↑":b"\x1b[A","↓":b"\x1b[B","→":b"\x1b[C"}
+        keys.update(dict(zip((f"F{i}" for i in range(1,13)),
+            (b"\x1bOP",b"\x1bOQ",b"\x1bOR",b"\x1bOS",b"\x1b[15~",b"\x1b[17~",
+             b"\x1b[18~",b"\x1b[19~",b"\x1b[20~",b"\x1b[21~",b"\x1b[23~",b"\x1b[24~"))))
+        for name,expected in keys.items():
+            with self.subTest(key=name):
+                self.assertEqual(key_bytes(name),expected)
+                app= b"\x1bO"+expected[-1:] if name in ("Home","End","←","↑","↓","→") else expected
+                self.assertEqual(key_bytes(name,application=True),app)
+                for ctrl,alt,modifier in ((True,False,b"5"),(False,True,b"3"),(True,True,b"7")):
+                    modified=expected[:-1]+b";"+modifier+b"~" if expected.endswith(b"~") else b"\x1b[1;"+modifier+expected[-1:]
+                    self.assertEqual(key_bytes(name,ctrl,alt),modified)
+                    self.assertEqual(key_bytes(name,ctrl,alt,application=True),modified)
+        for symbol in "|~/-_\\[]{}<>#%^*+=$&@!?'\"\x60":
+            self.assertEqual(key_bytes(symbol),symbol.encode())
+
     def test_paste(self):
         self.assertEqual(paste_bytes("a\r\nb", True), b"\x1b[200~a\nb\x1b[201~")
         for value in ("\x1b[201~", "a\x00", "\x9b", "x"*65537, "ї"*40000):

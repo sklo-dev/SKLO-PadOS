@@ -26,7 +26,11 @@ SHUTDOWN_INTERVAL = .250
 SUPERVISOR_TIMEOUT = 1.5
 KEYS = {"Esc": b"\x1b", "Tab": b"\t", "Enter": b"\r", "Backspace": b"\x7f",
         "Delete": b"\x1b[3~", "Home": b"\x1b[H", "End": b"\x1b[F",
-        "PageUp": b"\x1b[5~", "PageDown": b"\x1b[6~"}
+        "PageUp": b"\x1b[5~", "PageDown": b"\x1b[6~", "Insert": b"\x1b[2~"}
+# xterm-256color: SS3 F1–F4, CSI tilde F5–F12.
+FUNCTION_KEYS = {f"F{i}": b"\x1bO" + bytes([ord("P")+i-1]) for i in range(1,5)}
+FUNCTION_KEYS.update({f"F{i}": b"\x1b[" + str(n).encode() + b"~"
+                      for i,n in enumerate((15,17,18,19,20,21,23,24),5)})
 ARROWS = {"↑": b"A", "↓": b"B", "→": b"C", "←": b"D"}
 
 
@@ -38,6 +42,16 @@ def key_bytes(key, ctrl=False, alt=False, application=False):
         if ctrl or alt:
             return b"\x1b[1;" + str(1 + 4*bool(ctrl) + 2*bool(alt)).encode() + code
         return (b"\x1bO" if application else b"\x1b[") + code
+    if key in ("Home","End") or key in FUNCTION_KEYS or key in ("Insert","Delete","PageUp","PageDown"):
+        data = FUNCTION_KEYS[key] if key in FUNCTION_KEYS else KEYS[key]
+        if ctrl or alt:
+            modifier=str(1 + 4*bool(ctrl) + 2*bool(alt)).encode()
+            if data.endswith(b"~"):
+                return data[:-1] + b";" + modifier + b"~"
+            return b"\x1b[1;" + modifier + data[-1:]
+        if application and key in ("Home","End"):
+            return b"\x1bO" + data[-1:]
+        return data
     if key in KEYS:
         data = KEYS[key]
     elif isinstance(key, str) and 0 < len(key) <= 64 and key.isprintable():

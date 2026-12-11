@@ -7,6 +7,7 @@ FocusScope {
     width: 768; height: availableHeight
     property real availableHeight:1024
     property var keyboardController:null
+    readonly property var keyboardBridge:keyboardController?keyboardController.bridge:null
     property bool secretVisible:false
     required property var settings
     required property var theme
@@ -34,7 +35,7 @@ FocusScope {
     readonly property bool modal: !!dialog.source
     readonly property var calibration: controller ? controller.calibration : null
     readonly property bool chargeLocked: !!calibration && calibration.locked
-    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",calibration:"Калібрування батареї",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести",programs:"Програми",datetime:"Дата й час"})
+    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",calibration:"Калібрування батареї",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести",programs:"Програми",datetime:"Дата й час",keyboard:"Клавіатура"})
     function navigate(target) {
         if (!titles[target] || modal) return
         if (page==="datetime") { keyboardHideRequested() }
@@ -90,6 +91,7 @@ FocusScope {
         }
     }
     function toggle(entry,value) {
+        if (panel.page==="keyboard") {if(keyboardBridge)keyboardBridge.setLanguage(entry.id,value);return}
         if (!controller) return
         if (panel.page==="status") controller.setIcon(entry.id,value)
         else if (panel.page==="gestures") controller.setGesture(entry.id,value)
@@ -115,10 +117,17 @@ FocusScope {
                    radioRow("bluetooth","Bluetooth",snapshot.radio.bluetoothHard?"Апаратно заблоковано":"","bluetooth")]),
             group([{id:"power",label:"Живлення",action:"page",target:"power",chevron:true},
                    {id:"programs",label:"Програми",action:"page",target:"programs",chevron:true},
-                   {id:"datetime",label:"Дата й час",action:"page",target:"datetime",chevron:true}]),
+                   {id:"datetime",label:"Дата й час",action:"page",target:"datetime",chevron:true},
+                    {id:"keyboard",label:"Клавіатура",action:"page",target:"keyboard",chevron:true}]),
             group([{id:"volume",label:controller && controller.audioEnabled ? "Звук" : "Гучність",action:"page",target:"volume",chevron:true},
                    {id:"status",label:"Смуга стану",action:"page",target:"status",chevron:true},
                    {id:"gestures",label:"Жести",action:"page",target:"gestures",chevron:true}])]
+        if (page==="keyboard") {
+            const enabled=keyboardBridge?keyboardBridge.enabledLanguages:[]
+            return [group([{id:"uk",label:"Українська"},{id:"en",label:"English"},{id:"de",label:"Deutsch"},{id:"ru",label:"Русский"}].map(
+                n=>({id:n.id,label:n.label,toggle:enabled.includes(n.id),toggleEnabled:!!keyboardBridge&&(!enabled.includes(n.id)||enabled.length>1)})),
+                "Мови клавіатури · щонайменше одна")]
+        }
         if (page==="wifi") {
             let groups=[group([radioRow("wifi","Wi-Fi",snapshot.radio.wifiHard?"Апаратно заблоковано":""),
                        {id:"current",label:"Поточна мережа",detail:w.current+(w.ip?" · IP "+w.ip:"")}])]
@@ -234,6 +243,7 @@ FocusScope {
         theme: panel.theme; typeface: panel.typeface
         metric: theme.typeScale.footnote; role: "muted"
         text: {
+            if(panel.page==="keyboard")return panel.keyboardBridge?panel.keyboardBridge.error:""
             if (!panel.controller) return ""
             if (panel.page==="calibration") return ""
             if ((panel.page==="battery" || panel.page==="power") && panel.calibration)
