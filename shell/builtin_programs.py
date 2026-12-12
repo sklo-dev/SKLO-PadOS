@@ -36,6 +36,9 @@ RETIRED_IDS = frozenset({"sklo-clock"})
 MAX_TEXT = 64 * 1024
 MAX_NOTES = 256
 MAX_TRASH = 64
+TRASH_DAY_NS = 86400 * 1000000000
+TRASH_RETENTION_NS = 30 * TRASH_DAY_NS
+TRASH_PURGE_MARKER = ".auto-purge"
 MAX_ALARMS = 32
 ID = re.compile(r"[0-9a-f]{32}\Z")
 NOTE = re.compile(r"[0-9a-f]{32}\.txt\Z")
@@ -139,6 +142,7 @@ class Notes:
         self.warning = ""
         self._summaries = {}
         self._query = ""
+        self._purge_checked = None
 
     @staticmethod
     def name(ident):
@@ -187,8 +191,9 @@ class Notes:
         return self._file_key(info), row, matches
 
     def listing(self, query):
+        warning=self.purge_expired()
         rows = self.list(query)
-        return rows, self.warning
+        return rows, " · ".join(filter(None,(self.warning,warning)))
 
     def load(self, ident):
         with directory(self.home, self.parts) as fd:
@@ -263,7 +268,39 @@ class Notes:
             raise ProgramError("Невідома видалена нотатка")
         return name
 
+    def purge_expired(self):
+        """One opportunistic purge per 24h, persisted across shell restarts."""
+        now=time.time_ns()
+        if now<=0:return ""
+        if self._purge_checked is not None and now-self._purge_checked<TRASH_DAY_NS:return ""
+        self._purge_checked=now
+        try:
+            with directory(self.home,self.parts+(".Trash",)) as fd:
+                try:
+                    raw,_=read_file(fd,TRASH_PURGE_MARKER,32)
+                    previous=int(raw)
+                    if previous<=0 or raw!=str(previous).encode()+b"\n":raise ProgramError("Некоректна мітка очищення")
+                    if now-previous<TRASH_DAY_NS:
+                        self._purge_checked=previous
+                        return ""
+                except FileNotFoundError:pass
+                entries=self._trash_entries(fd)
+                # Record the attempt before deletion: never retry a failed purge in a tight loop.
+                atomic_write(fd,TRASH_PURGE_MARKER,str(now).encode()+b"\n")
+                expired=[(stamp,name) for stamp,name in entries if TRASH_NOTE.fullmatch(name)[1]
+                         and 0<stamp<now-TRASH_RETENTION_NS]
+                if expired:self._remove_trash(fd,expired)
+        except FileNotFoundError:return ""
+        except (OSError,ValueError):
+            return "Не вдалося автоматично очистити кошик нотаток"
+        return ""
+
     def trash_listing(self):
+        warning=self.purge_expired()
+        if warning:
+            import sys
+            print("Нотатки: "+warning,file=sys.stderr)
+        now=time.time_ns()
         try:
             with directory(self.home,self.parts+(".Trash",)) as fd:
                 entries=self._trash_entries(fd)
@@ -278,7 +315,9 @@ class Notes:
                     except UnsafeLink:raise
                     except (OSError,ValueError):
                         row=dict(title="Недоступна нотатка",preview="Не вдалося прочитати вміст")
-                    row.update(id=name,deletedAt=deleted//1000000)
+                    reliable=TRASH_NOTE.fullmatch(name)[1] is not None and 0<deleted<=now
+                    remaining=max(0,(deleted+TRASH_RETENTION_NS-now+TRASH_DAY_NS-1)//TRASH_DAY_NS) if reliable else None
+                    row.update(id=name,deletedAt=deleted//1000000,daysLeft=remaining if remaining is not None else -1)
                     rows.append(row)
                 return rows
         except FileNotFoundError:

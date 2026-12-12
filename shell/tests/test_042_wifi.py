@@ -58,6 +58,34 @@ class WifiDetailTests(unittest.TestCase):
         self.assertNotIn("frequency",saved["/offline"])
         self.assertNotIn("fixture-secret",json.dumps(result))
         self.assertNotIn("GetSecrets",[c[1] for c in self.bus.calls])
+    def test_054_profiles_grouped_by_raw_ssid_and_actual_frequency(self):
+        self.bus.profiles["/saved"]["connection"].update(id="Network 5 GHz",autoconnect=True,**{"autoconnect-priority":20})
+        self.bus.profiles["/saved"]["802-11-wireless"]["band"]="a"
+        self.bus.profiles["/other"]["connection"].update(id="Network",**{"autoconnect-priority":0})
+        result=self.model.refresh()
+        g=next(g for g in result["savedGroups"] if g["label"]=="same")
+        self.assertEqual(g["profileIds"],["/saved","/other"])
+        self.assertEqual(g["detail"],"2 профілі: 5 ГГц (основний), будь-який діапазон (запасний)")
+        self.assertEqual(result["currentFrequency"],"5 ГГц · 5180 МГц")
+        profiles={p["id"]:p for p in result["saved"]}
+        self.assertEqual(profiles["/saved"]["apId"],"/ap")
+        self.assertEqual(profiles["/other"]["apId"],"/better")
+        self.assertTrue(g["connected"])
+        self.assertEqual(result["networks"][0]["profileGroupId"],g["id"])
+        self.assertNotIn("fixture-secret",json.dumps(result))
+        self.assertFalse(any(c[1] in ("GetSecrets","Update2","Update","Save") for c in self.bus.calls))
+
+    def test_054_distinct_raw_ssids_and_no_invented_primary(self):
+        from nm_model import group_profiles, frequency_label
+        profiles=[dict(id="/a",label="same",band="a",priority=0,autoconnect=True,connected=False),
+                  dict(id="/b",label="same",band="",priority=0,autoconnect=True,connected=False),
+                  dict(id="/c",label="same",band="bg",priority=0,autoconnect=True,connected=False)]
+        groups=group_profiles(profiles,{"/a":b"a","/b":b"a","/c":b"b"})
+        self.assertEqual(len(groups),2)
+        self.assertNotIn("основний",groups[0]["detail"])
+        self.assertEqual(frequency_label(2447),"2,4 ГГц · 2447 МГц")
+        self.assertEqual(frequency_label(None),"")
+
     def test_exact_saved_profile_connect(self):
         self.model.refresh()
         self.model.connect_saved("/other","/better")

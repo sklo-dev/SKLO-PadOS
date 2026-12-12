@@ -67,6 +67,48 @@ def fallback_network(root=Path("/"), live=False):
     return dict(current="Не під’єднано або стан невідомий",ip="")
 
 
+def band_label(frequency):
+    if type(frequency) is not int:return ""
+    if 2400<=frequency<=2500:return "2,4 ГГц"
+    if 4900<=frequency<5925:return "5 ГГц"
+    if 5925<=frequency<=7125:return "6 ГГц"
+    return ""
+
+
+def frequency_label(frequency):
+    if type(frequency) is not int or not 2000<=frequency<=7125:return ""
+    band=band_label(frequency)
+    return (band+" · " if band else "")+str(frequency)+" МГц"
+
+
+def group_profiles(saved,raw_ids):
+    """Keep distinct connection object paths, even when their SSID is identical."""
+    groups={}
+    for row in saved:
+        raw=raw_ids[row["id"]]
+        groups.setdefault(raw,[]).append(row)
+    result=[]
+    for profiles in groups.values():
+        profiles.sort(key=lambda p:(-p.get("priority",0),p["id"]))
+        eligible=[p for p in profiles if p.get("autoconnect") is True]
+        primary=(eligible[0] if eligible and
+                 (len(eligible)==1 or eligible[0].get("priority",0)>eligible[1].get("priority",0)) else None)
+        parts=[]
+        for profile in profiles:
+            label={"a":"5 ГГц","bg":"2,4 ГГц","6ghz":"6 ГГц",
+                   "":"будь-який діапазон"}.get(profile.get("band",""),"невідомий діапазон")
+            if profile.get("autoconnect") is False:label+=" (автопідключення вимкнено)"
+            elif primary is profile and len(profiles)>1:label+=" (основний)"
+            elif primary is not None and profile.get("autoconnect") is True:label+=" (запасний)"
+            profile["bandLabel"]=label
+            parts.append(label)
+        result.append(dict(id=profiles[0]["id"],label=profiles[0]["label"],
+                           profileIds=[p["id"] for p in profiles],
+                           connected=any(p["connected"] for p in profiles),
+                           detail=(str(len(profiles))+" профілі: "+", ".join(parts) if len(profiles)>1 else parts[0])))
+    return sorted(result,key=lambda g:(g["label"],g["id"]))
+
+
 class NmModel:
     def __init__(self,bus,fallback=fallback_network):
         self.bus,self.fallback=bus,fallback
@@ -153,6 +195,13 @@ class NmModel:
                     row=dict(id=path,label=label)
                     auto=cfg.get("connection",{}).get("autoconnect",True)
                     if type(auto) is bool:row["autoconnect"]=auto
+                    connection=cfg.get("connection",{})
+                    band=cfg.get("802-11-wireless",{}).get("band","")
+                    row["band"]=band if isinstance(band,str) else "unknown"
+                    priority=connection.get("autoconnect-priority",0)
+                    row["priority"]=priority if type(priority) is int else 0
+                    name=connection.get("id")
+                    row["profileName"]=name[:160] if isinstance(name,str) and name else label
                     sec=cfg.get("802-11-wireless-security",{}).get("key-mgmt")
                     row["protection"]={"sae":"WPA3","wpa-psk":"WPA/WPA2","wpa-eap":"WPA Enterprise","none":"WEP"}.get(sec,"Невідомо" if sec else "Відкрита")
                     saved.append(row)
@@ -190,19 +239,26 @@ class NmModel:
                       mac=str(wireless.get("HwAddress") or props.get("HwAddress") or ""))
             for profile in saved:
                 raw=self.saved[profile["id"]]
-                best=strongest.get(raw)
+                # A band's strongest AP may differ from the SSID's strongest AP.
+                candidates=[ap for ssid,ap in self.aps.values() if ssid==raw and
+                    (profile["band"]=="" or
+                     {"a":"5 ГГц","bg":"2,4 ГГц","6ghz":"6 ГГц"}.get(profile["band"])==band_label(ap.get("frequency")))]
+                best=min(candidates,key=lambda ap:(-ap["strength"],ap["id"])) if candidates else None
                 connected=(profile["id"]==active_profile or
                            active_profile=="/" and active_row is not None and raw==active_raw and
                            sum(v==raw for v in self.saved.values())==1)
                 profile["connected"]=connected
-                if best is not None:
+                if best is not None or (connected and active_row is not None):
                     source=active_row if connected and active_row is not None else best
-                    profile["apId"]=best["id"]
+                    if best is not None:profile["apId"]=best["id"]
                     for key in ("strength","frequency","protection","bssid"):
                         if key in source:profile[key]=source[key]
                 if connected:profile.update(link)
+            grouped=group_profiles(saved,self.saved)
+            group_by_raw={self.saved[g["id"]]:g for g in grouped}
             for raw,row in self.aps.values():
                 matches=[p for p in saved if self.saved[p["id"]]==raw]
+                if len(matches)>1:row["profileGroupId"]=group_by_raw[raw]["id"]
                 chosen=next((p for p in matches if p["connected"]),None)
                 if chosen is None and len(matches)==1:chosen=matches[0]
                 if chosen is not None:
@@ -218,7 +274,9 @@ class NmModel:
                             if key in active_row:row[key]=active_row[key]
                             else:row.pop(key,None)
             current=active_row["label"] if active_row is not None else "Не під’єднано"
-            return dict(available=True,message="",networks=rows,saved=saved,current=current,ip=ip)
+            return dict(available=True,message="",networks=rows,saved=saved,current=current,ip=ip,
+                        savedGroups=grouped,
+                        currentFrequency=frequency_label(active_row.get("frequency")) if active_row is not None else "")
         except BusError as exc:
             return self.unavailable(self._message(exc))
 

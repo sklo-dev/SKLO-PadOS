@@ -89,10 +89,45 @@ with tempfile.TemporaryDirectory() as tmp:
         until(lambda:root.property("screenName")=="apps")
         root.showProgram("sklo-calendar")
         until(lambda:named("calendarProgram"))
+        # A settings change propagates immediately to every visible time label.
+        fixed=datetime(2026,12,10,13,4,tzinfo=timezone.utc)
+        def update_clock():
+            root.setProperty("live",{**live,**clock_data(fixed,format24=settings.data["timePrefs"]["format24"])})
+        settings.dataChanged.connect(update_clock)
+        def format_time(label, expected12, expected24):
+            settings.openPage("datetime")
+            settings.setTimeDisplay(False,"compact")
+            update_clock()
+            until(lambda:named(label) and expected12 in named(label).property("text"))
+            assert named("statusClock").property("text")=="1:04 PM"
+            settings.setTimeDisplay(True,"compact")
+            until(lambda:named(label) and expected24 in named(label).property("text"))
+            assert named("statusClock").property("text")=="13:04"
+        format_time("calendarDisplayTime","9:00 AM","09:00")
+        ident=model.calendar.events[0]["id"]
+        root.openCalendarNotice(ident,"2026-12-10")
+        until(lambda:named("calendarProgram").property("editor"))
+        assert named("calendarProgram").property("editing")==ident
+        root.back()
         model.calendar._alert="Проба · сервер сповіщень недоступний"
         model.calendar.changed.emit()
         until(lambda:named("calendarAlert"))
         assert "недоступний" in named("calendarAlert").property("text")
+        root.back()
+        until(lambda:root.property("screenName")=="apps")
+        assert model.alarmSave("",13,4,[3])
+        until(lambda:not model.alarmSaving)
+        root.showProgram("sklo-alarm")
+        until(lambda:named("alarmDisplayTime"))
+        format_time("alarmDisplayTime","1:04 PM","13:04")
+        root.back()
+        until(lambda:root.property("screenName")=="apps")
+        from reminders_store import INBOX
+        assert model.reminders.saveReminder("",INBOX,"Task","","2026-12-10","13:04","none",0)
+        until(lambda:not model.reminders.busy)
+        root.showProgram("sklo-reminders")
+        until(lambda:named("reminderDisplayTime"))
+        format_time("reminderDisplayTime","1:04 PM","13:04")
         assert not warnings,warnings
     finally:
         model.stop();settings.stop()

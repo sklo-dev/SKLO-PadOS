@@ -44,7 +44,7 @@ class ProgramsModel(QObject):
     def __init__(self, parent=None, *, home=None, notify=None, sound=True,
                  monotonic=None, countdown_clock=None, wall=None, zone=None, files_provider=None, rate_service=None, wake=None,
                  vault_screen_on=lambda: True, vault_can_open=lambda: True, alarm_clock=boottime,
-                 capture_alarm_keys=False, alarm_player=None, reminder_notify=None):
+                 capture_alarm_keys=False, alarm_player=None, reminder_notify=None, calendar_notify=None):
         super().__init__(parent)
         home = Path.home() if home is None else Path(home)
         self._files_home = home
@@ -128,7 +128,8 @@ class ProgramsModel(QObject):
             self, home=home, zone=self.scheduler.zone if self.scheduler else LocalZone(),
             wall=wall or time.time, notify=(lambda body: notify("Календар", body)) if notify else None,
             on_reminder=lambda body,sent: self._present_alert("sklo-calendar", "Календар", body, sent),
-            startup_grace=wake is not None)
+            startup_grace=wake is not None,notify_event=calendar_notify,
+            on_write_warning=lambda body:notify("Календар",body) if notify else False)
         self._calendar.eventsSaved.connect(self._wake_changed)
         self._reminders=RemindersModel(self,home=home,zone=self._calendar.zone,wall=wall or time.time,
             notify=reminder_notify,startup_grace=wake is not None,

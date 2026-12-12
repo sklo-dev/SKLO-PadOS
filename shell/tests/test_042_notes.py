@@ -6,7 +6,7 @@ import os
 import tempfile
 import unittest
 from unittest.mock import patch
-from builtin_programs import Notes,ProgramError
+from builtin_programs import Notes,ProgramError,TRASH_DAY_NS,TRASH_RETENTION_NS,TRASH_PURGE_MARKER
 
 class TrashTests(unittest.TestCase):
     def setUp(self):
@@ -88,6 +88,49 @@ class TrashTests(unittest.TestCase):
         self.assertFalse((self.path/(ident+".txt")).exists())
         self.notes.delete_trash(name)
         self.assertEqual(self.notes.trash_listing(),[])
+    def test_054_expiry_and_persisted_daily_limit(self):
+        now=1800000000000000000
+        self.trash.mkdir(parents=True,mode=0o700)
+        def note(stamp,ident):
+            name=ident*32+"-"+str(stamp)+"-"+"a"*32+".txt"
+            path=self.trash/name
+            path.write_text("fixture");path.chmod(0o600)
+            return name
+        old=note(now-TRASH_RETENTION_NS-1,"a")
+        boundary=note(now-TRASH_RETENTION_NS,"b")
+        recent=note(now-29*TRASH_DAY_NS,"c")
+        future=note(now+1,"d")
+        legacy="e"*32+"-"+"f"*32+".txt"
+        (self.trash/legacy).write_text("legacy");(self.trash/legacy).chmod(0o600)
+        # Match the private directory requirements under either umask.
+        self.path.chmod(0o700)
+        with patch("builtin_programs.time.time_ns",return_value=now):
+            self.notes.listing("")
+            self.assertFalse((self.trash/old).exists())
+            rows={r["id"]:r["daysLeft"] for r in self.notes.trash_listing()}
+            self.assertEqual(rows,{boundary:0,recent:1,future:-1,legacy:-1})
+            self.assertEqual((self.trash/TRASH_PURGE_MARKER).stat().st_mode&0o777,0o600)
+        with patch("builtin_programs.time.time_ns",return_value=now+1):
+            restarted=Notes(self.home)
+            restarted.trash_listing()
+            self.assertTrue((self.trash/boundary).exists())
+        with patch("builtin_programs.time.time_ns",return_value=now+TRASH_DAY_NS):
+            restarted.trash_listing()
+            self.assertFalse((self.trash/boundary).exists())
+            self.assertTrue((self.trash/recent).exists())
+            self.assertTrue((self.trash/legacy).exists())
+
+    def test_054_invalid_marker_is_fail_closed(self):
+        ident,name=self.put("safe")
+        old=ident+"-1-"+"b"*32+".txt"
+        (self.trash/name).rename(self.trash/old)
+        marker=self.trash/TRASH_PURGE_MARKER
+        marker.write_text("broken");marker.chmod(0o600)
+        notes=Notes(self.home)
+        self.assertIn("Не вдалося",notes.purge_expired())
+        self.assertTrue((self.trash/old).exists())
+        self.assertEqual(marker.read_text(),"broken")
+
     def test_legacy_trash_filename(self):
         ident,name=self.put("legacy")
         old=ident+"-"+"f"*32+".txt"

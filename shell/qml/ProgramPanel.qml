@@ -9,6 +9,7 @@ FocusScope {
     required property var settings
     required property var controller
     required property string appId
+    property bool format24:true
     property real availableHeight: 1024
     property var keyboardController:null
     signal closeRequested()
@@ -21,6 +22,9 @@ FocusScope {
         "sklo-notes": "Нотатки", "sklo-calculator": "Калькулятор", "sklo-stopwatch": "Секундомір",
         "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-vault": "Сховище", "sklo-reminders": "Нагадування"
     })
+    function openCalendarEvent(ident,day) {
+        if(panel.appId==="sklo-calendar" && page.item)page.item.openEvent(ident,day)
+    }
     function prepareScreenshot() {
         if (filesOpen && page.item) page.item.prepareScreenshot()
     }
@@ -92,6 +96,7 @@ FocusScope {
         id: calendarPage
         CalendarProgram {
             theme: panel.theme; typeface: panel.typeface; controller: panel.controller ? panel.controller.calendar : null
+            format24:panel.format24
             onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.showKeyboard(field,purpose,enterLabel,terminalTarget) }
             onKeyboardHideRequested: panel.hideKeyboard()
         }
@@ -99,7 +104,7 @@ FocusScope {
     Component {
         id:remindersPage
         RemindersProgram {
-            theme:panel.theme;typeface:panel.typeface;controller:panel.controller.reminders
+            theme:panel.theme;typeface:panel.typeface;controller:panel.controller.reminders;format24:panel.format24
             wakeAvailable:panel.controller.wakeAvailable;wakeError:panel.controller.wakeError
             onKeyboardRequested:function(f,p,e,t){panel.showKeyboard(f,p,e,t)}
             onKeyboardHideRequested:panel.hideKeyboard()
@@ -116,7 +121,7 @@ FocusScope {
     Component {
         id: clockPage
         ClockProgram {
-            kind:panel.appId;theme:panel.theme;typeface:panel.typeface;controller:panel.controller
+            kind:panel.appId;theme:panel.theme;typeface:panel.typeface;controller:panel.controller;format24:panel.format24
             onKeyboardRequested:function(f,p,e,t){panel.showKeyboard(f,p,e,t)}
             onKeyboardHideRequested:panel.hideKeyboard()
         }

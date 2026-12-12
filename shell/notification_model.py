@@ -54,6 +54,10 @@ class NotificationModel(QObject):
     def activate(self, ident, revision, key):
         self.bus.submit(("activate", ident, revision, key))
 
+    @Slot(int,str)
+    def hideBanner(self,ident,revision):
+        self.bus.submit(("hide-banner",ident,revision))
+
     @Slot(int, str)
     def dismiss(self, ident, revision):
         self.bus.submit(("dismiss", ident, revision))

@@ -386,7 +386,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                                       vault_screen_on=sources.screen_on if app.platformName().startswith("wayland") else lambda: True,
                                       vault_can_open=lambda: screenshot_model is None or not screenshot_model.busy,
                                       capture_alarm_keys=settings_model.audioEnabled,
-                                      reminder_notify=notifications.bus.submit_reminder if notifications is not None else None)
+                                      reminder_notify=notifications.bus.submit_reminder if notifications is not None else None,
+                                      calendar_notify=notifications.bus.submit_calendar if notifications is not None else None)
         app.aboutToQuit.connect(program_model.stop)
     manager = None
     if can_launch or settings_page=="programs":

@@ -10,6 +10,7 @@ Item {
     required property var theme
     required property string typeface
     required property var controller
+    property bool format24:true
     signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
     readonly property var dayNames: ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
@@ -127,7 +128,7 @@ Item {
     Component {
         id:alarmPage
         AlarmProgramPage {
-            theme:clock.theme;typeface:clock.typeface;controller:clock.controller
+            theme:clock.theme;typeface:clock.typeface;controller:clock.controller;format24:clock.format24
             onKeyboardRequested:function(f,p,e,t){clock.keyboardRequested(f,p,e,t)}
             onKeyboardHideRequested:clock.keyboardHideRequested()
         }
