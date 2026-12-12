@@ -17,6 +17,7 @@ from builtin_programs import (Notes, Calculator, Stopwatch, Countdown, AlarmStor
                               BUILTIN_IDS, CLOCK_IDS, boottime, alarm_occurrences)
 from time_client import WAKE_HORIZON, WAKE_LEAD, occurrence_id
 from calendar_model import CalendarModel
+from vault_auth import UnlockThrottle
 from reminders_model import RemindersModel
 from reminders_store import wake_entries as reminder_wake_entries
 from local_calendar import reminders
@@ -58,6 +59,7 @@ class ProgramsModel(QObject):
         self._vault_screen_on = vault_screen_on
         self._vault_can_open = vault_can_open
         self._vault = None
+        self._vault_auth=UnlockThrottle()
         self._vault_section_active = False
         self.notes = Notes(home)
         self.calc = Calculator()
@@ -131,7 +133,7 @@ class ProgramsModel(QObject):
             self, home=home, zone=self.scheduler.zone if self.scheduler else LocalZone(),
             wall=wall or time.time, notify=(lambda body: notify("Календар", body)) if notify else None,
             on_reminder=lambda body,sent: self._present_alert("sklo-calendar", "Календар", body, sent),
-            startup_grace=wake is not None,notify_event=calendar_notify,
+            startup_grace=wake is not None,notify_event=calendar_notify,screen_on=vault_screen_on,vault_auth=self._vault_auth,
             on_write_warning=lambda body:notify("Календар",body) if notify else False)
         self._calendar.eventsSaved.connect(self._wake_changed)
         self._reminders=RemindersModel(self,home=home,zone=self._calendar.zone,wall=wall or time.time,
@@ -329,7 +331,7 @@ class ProgramsModel(QObject):
             return True
         if self._vault is None:
             from vault_model import VaultModel
-            self._vault = VaultModel(self, home=self._vault_home, screen_on=self._vault_screen_on)
+            self._vault = VaultModel(self, home=self._vault_home, screen_on=self._vault_screen_on, auth=self._vault_auth)
         self._vault_section_active = True
         self._vault.activate()
         self.changed.emit()
@@ -379,6 +381,8 @@ class ProgramsModel(QObject):
             self._games.close()
             self._games.deleteLater()
             self._games = None
+        if self._app=="sklo-calendar" and self._calendar._caldav is not None:
+            self._calendar._caldav.setActive(False)
         if self._app=="sklo-reminders":self._reminders.set_active(False)
         if self._app == "sklo-files" and self._files is not None:
             self._files.deactivate()
