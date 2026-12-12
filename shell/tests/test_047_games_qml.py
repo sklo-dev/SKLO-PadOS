@@ -70,7 +70,7 @@ with TemporaryDirectory() as h:
           "today":{"day":"12","month":"Грудень","weekday":"Субота"},
           "battery":{"state":"battery","percent":84,"severity":"normal"},
           "wifi":{"state":"up","arcs":3},"bluetooth":"on","volume":11}
-    view.setInitialProperties(dict(settings=load_config(HERE/"config/shell.example.json"),
+    view.setInitialProperties(dict(settings=load_config(HERE/"tests/legacy-shell.json"),
         live=live,screenName="apps",programTiles=list(TILES),asyncAssets=False,programModel=model))
     view.setSource(QUrl.fromLocalFile(str(HERE/"qml/Main.qml")))
     assert view.status()==QQuickView.Status.Ready,view.errors()
