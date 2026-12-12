@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS: restore visible tty1 after shell startup failure
+# Do not pull in or conflict with the shell; only run after terminal failure.
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'state=$$(/usr/bin/timeout -k 1s 2s /usr/bin/systemctl show -p ActiveState --value sklo-shell.service) || exit 1; [ "$$state" = failed ] || exit 0; /usr/bin/timeout -k 1s 3s /usr/bin/plymouth quit || :; state=$$(/usr/bin/timeout -k 1s 2s /usr/bin/systemctl show -p ActiveState --value sklo-shell.service) || exit 1; [ "$$state" = failed ] || exit 0; /usr/bin/timeout -k 1s 5s /usr/bin/systemctl --job-mode=fail start getty@tty1.service || exit 1; /usr/bin/timeout -k 1s 2s /usr/bin/chvt 1 || exit 1; dir=/run/sklo-powerkey; if [ -d "$$dir" ] && [ ! -L "$$dir" ] && [ "$$(/usr/bin/stat -c %%u:%%a "$$dir")" = "$$(/usr/bin/id -u):755" ]; then tmp=$$(/usr/bin/mktemp "$$dir/.wake.XXXXXX") && { /usr/bin/mv -fT -- "$$tmp" "$$dir/wake" || /usr/bin/rm -f -- "$$tmp"; }; fi'
+TimeoutStartSec=20s

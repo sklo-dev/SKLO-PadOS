@@ -178,12 +178,25 @@ class StartupIPCTests(unittest.TestCase):
         self.finish(process)
 
     def test_mouse_attached_at_boot_and_on_reload(self):
-        for _ in range(2):
-            process = self.start("--cursor")
-            self.subscribe()
-            self.query(startup.GET_INPUTS, "", [MOUSE])
-            self.query(0, startup.NORMAL_CURSOR, [{"success": True}])
-            self.finish(process)
+        process = self.start("--cursor")
+        self.subscribe()
+        self.query(startup.GET_INPUTS, "", [MOUSE])
+        self.query(0, startup.NORMAL_CURSOR, [{"success": True}])
+        self.finish(process)
+        # Mouse removed: reload still restores visible theme, without GET_INPUTS.
+        process = self.start("--cursor")
+        self.query(0, startup.NORMAL_CURSOR, [{"success": True}])
+        self.finish(process)
+
+    def test_restore_retries_and_persists_intent(self):
+        process = self.start("--cursor")
+        self.subscribe()
+        self.query(startup.GET_INPUTS, "", [MOUSE])
+        self.query(0, startup.NORMAL_CURSOR, [{"success": False}])
+        self.query(0, startup.NORMAL_CURSOR, [{"success": False}])
+        self.query(0, startup.NORMAL_CURSOR, [{"success": True}])
+        self.finish(process)
+        self.assertTrue(list(self.root.glob("startup-cursor-visible.*")))
 
     def test_touch_only_exits_at_shutdown_without_changing_theme(self):
         process = self.start("--cursor")
