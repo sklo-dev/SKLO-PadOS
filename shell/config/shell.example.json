@@ -1,5 +1,6 @@
 {
   "renderer": "software",
+  "external_keyboard": "squeekboard",
   "chrome_popups": true,
   "files_in_dock": false,
   "terminal_in_dock": false,

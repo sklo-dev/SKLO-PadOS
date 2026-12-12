@@ -24,6 +24,7 @@ FOCUS_APP_PREFIX = "sklo-focus-app:"  # internal window-event notification, not 
 OPEN_APP_PREFIX = "sklo-open-app:"
 OSK_TICK = "sklo-osk-toggle"
 OSK_HIDE_TICK = "sklo-osk-focus"
+OSK_EXTERNAL_FOCUS = "sklo-external-focus"  # internal only, not a received tick
 CHROME_NEW_TICK = "sklo-chrome-new"
 _HEADER = struct.Struct("<6sII")
 _MAX_REPLY = 32 * 1024 * 1024
@@ -86,7 +87,7 @@ def subscribe(sock, events):
         raise ValueError("sway IPC subscription rejected")
 
 
-def watch_workspace_focus(stopped, changed, requested=None):
+def watch_workspace_focus(stopped, changed, requested=None, *, external_focus=False):
     """Deliver workspace changes and known shortcut ticks, reconnecting on failure."""
     events = '["workspace"]' if requested is None else '["workspace","tick","window"]'
     event_types = ((WORKSPACE_EVENT,) if requested is None else
@@ -103,6 +104,8 @@ def watch_workspace_focus(stopped, changed, requested=None):
                         continue
                     if kind == WINDOW_EVENT:
                         node = event.get("container")
+                        if external_focus and event.get("change") in ("focus", "close"):
+                            requested(OSK_EXTERNAL_FOCUS)
                         if (event.get("change") == "focus" and isinstance(node, dict)
                                 and node.get("app_id") not in (None, "python3", "sklo-shell")):
                             requested(OSK_HIDE_TICK)
@@ -131,4 +134,6 @@ def watch_workspace_focus(stopped, changed, requested=None):
                     if isinstance(name, str) and not stopped.is_set():
                         changed(name)
         except (OSError, ValueError, RecursionError):
+            if external_focus and requested is not None and not stopped.is_set():
+                requested(OSK_EXTERNAL_FOCUS)
             stopped.wait(2)

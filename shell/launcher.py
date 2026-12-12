@@ -79,7 +79,7 @@ class Launcher:
     def __init__(self, run=subprocess.run, spawn=subprocess.Popen,
                  which=shutil.which, clock=time.monotonic, sleep=None,
                  log=lambda message: print(message, file=sys.stderr), ipc_request=request, layered=False,
-                 suppress_osk=False, chrome_popups=False):
+                 suppress_osk=False, chrome_popups=False, system_osk=False):
         self.run, self.spawn, self.which = run, spawn, which
         self.ipc_request = ipc_request
         self.last_ipc_error = False
@@ -94,6 +94,7 @@ class Launcher:
         self.foreground_until = {}
         self.layered = layered
         self.suppress_osk = suppress_osk
+        self.system_osk = system_osk
         self._last_osk_hide = float('-inf')
         self._last_osk_manual = float('-inf')
         self.chrome_popups = None
@@ -147,6 +148,8 @@ class Launcher:
         return True, next(windows(tree, app_id), None)
 
     def keyboard(self, visible=True):
+        if self.system_osk:
+            return  # the GUI owns the SKLO panel; never call a second IM owner
         try:
             self._osk_call("sm.puri.OSK0.SetVisible", "boolean:true" if visible else "boolean:false",
                            quick=self.suppress_osk and not visible)
@@ -163,7 +166,7 @@ class Launcher:
         return result.stdout
 
     def toggle_keyboard(self):
-        if self.stopping.is_set() or self.power_menu_active:
+        if self.system_osk or self.stopping.is_set() or self.power_menu_active:
             return
         workspace = focused_workspace(self.checked_tree())
         if workspace is None or workspace.get("name") in ("дім", "__i3_scratch") or not workspace_has_windows(workspace):

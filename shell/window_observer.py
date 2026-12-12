@@ -1,11 +1,26 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """GUI-owned polling gate; snapshots share the serialized launch executor."""
 import sys
+import os
 from threading import Thread
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
-from launcher import HomeNavigation
-from sway_ipc import HOME_TICK, OSK_TICK, SWITCHER_TICK, DOCK_TICK, FOCUS_APP_PREFIX, OPEN_APP_PREFIX, OSK_HIDE_TICK, CHROME_NEW_TICK
+from launcher import HomeNavigation, focused_workspace
+from window_tree import nodes, notification_window
+from sway_ipc import HOME_TICK, OSK_TICK, SWITCHER_TICK, DOCK_TICK, FOCUS_APP_PREFIX, OPEN_APP_PREFIX, OSK_HIDE_TICK, CHROME_NEW_TICK, OSK_EXTERNAL_FOCUS
 from back_button import PREFIX, SHELL_BACK, close_focused, modal_blocked
+
+
+def external_focus_target(tree):
+    """Return external app_id (or empty for XWayland), never a shell or blank workspace."""
+    workspace = focused_workspace(tree)
+    if workspace is None or not workspace.get("name") or workspace["name"] in ("дім", "__i3_scratch"):
+        return None
+    focused = [n for n in nodes(workspace) if n.get("focused") is True
+               and n.get("pid") != os.getpid() and not notification_window(n)
+               and (isinstance(n.get("app_id"), str) or type(n.get("window")) is int)]
+    if len(focused) != 1:
+        return None
+    return focused[0].get("app_id") or ""
 
 
 class WindowObserver(QObject):
@@ -24,13 +39,17 @@ class WindowObserver(QObject):
     dock_home_ready = Signal(int, bool)
     _switcher_ready = Signal(int)
     workspace_visible = Signal(str)
+    _external_toggle_ready = Signal(int, float, object)
 
     def __init__(self, launcher, executor, requests, order, parent=None, *, workspace_watch=None,
-                 back_notice=None):
+                 back_notice=None, external_keyboard=None):
         super().__init__(parent)
         self.launcher, self.executor = launcher, executor
         self.requests, self.order = requests, order
         self.back_notice = back_notice
+        self.external_keyboard = external_keyboard
+        self.external_epoch = 0
+        self.external_pending = None
         self.busy = False
         self.stopped = False
         self.refresh_pending = False
@@ -55,6 +74,7 @@ class WindowObserver(QObject):
         self._switcher_ready.connect(self.switcher_ready, Qt.ConnectionType.QueuedConnection)
         self._focus_hide_completed.connect(self.focus_hide_completed, Qt.ConnectionType.QueuedConnection)
         self._back_close_started.connect(self.refresh, Qt.ConnectionType.QueuedConnection)
+        self._external_toggle_ready.connect(self.external_toggle_ready, Qt.ConnectionType.QueuedConnection)
 
     def start(self):
         if not self.stopped:
@@ -84,9 +104,45 @@ class WindowObserver(QObject):
                 self.dock_home_ready.emit(token, ok)
             self.executor.submit(go_home)
 
+    def invalidate_external(self):
+        if self.external_keyboard is not None:
+            self.external_epoch += 1
+            self.external_pending = None
+            self.external_keyboard.hide()
+
+    def request_external_toggle(self, received_at):
+        keyboard = self.external_keyboard
+        if keyboard.visible or self.external_pending is not None:
+            self.invalidate_external()
+            return
+        self.external_epoch += 1
+        token = self.external_epoch
+        self.external_pending = token
+        began = self.launcher.clock() if received_at is None else received_at
+        def confirm_focus():
+            try:
+                app_id = external_focus_target(self.launcher.checked_tree())
+            except Exception:
+                app_id = None
+            self._external_toggle_ready.emit(token, began, app_id)
+        self.executor.submit(confirm_focus)
+
+    @Slot(int, float, object)
+    def external_toggle_ready(self, token, began, app_id):
+        if token != self.external_pending:
+            return
+        self.external_pending = None
+        if (not self.stopped and not self.osk_blocked and app_id is not None
+                and 0 <= self.launcher.clock() - began <= 1.5):
+            self.external_keyboard.set_fallback(app_id)
+            self.external_keyboard.toggle()
+
     @Slot(bool)
     def hide_keyboard(self, any_workspace=False):
         if not self.stopped:
+            if self.external_keyboard is not None:
+                self.invalidate_external()
+                return
             if any_workspace:
                 self.executor.submit(self.launcher.keyboard, False)
             else:
@@ -96,6 +152,9 @@ class WindowObserver(QObject):
     def workspace_changed(self, name, received_at=None):
         if not self.stopped:
             self.workspace_epoch += 1
+            if self.external_keyboard is not None:
+                self.invalidate_external()
+                self.external_keyboard.set_fallback("")
             self.workspace_visible.emit(name)
             def focus_changed():
                 if self.launcher.workspace_focus_changed(name, received_at):
@@ -108,6 +167,8 @@ class WindowObserver(QObject):
             return
         if action == HOME_TICK:
             self.shortcut_epoch += 1
+            if self.external_keyboard is not None:
+                self.invalidate_external()
             self.home_shortcut.emit()
             def go_home():
                 navigation = self.launcher.go_home(received_at)
@@ -116,7 +177,10 @@ class WindowObserver(QObject):
             self.executor.submit(go_home)
         elif action == OSK_TICK:
             if not self.osk_blocked:
-                self.executor.submit(self.launcher.toggle_keyboard)
+                if self.external_keyboard is not None:
+                    self.request_external_toggle(received_at)
+                else:
+                    self.executor.submit(self.launcher.toggle_keyboard)
         elif action == SWITCHER_TICK:
             self.shortcut_epoch += 1
             epoch = self.shortcut_epoch
@@ -139,7 +203,14 @@ class WindowObserver(QObject):
             if self.order is not None and app_id in self.order.app_ids:
                 self.executor.submit(self.order.note_open, app_id)
                 self.refresh()
+        elif action == OSK_EXTERNAL_FOCUS:
+            if self.external_keyboard is not None:
+                self.invalidate_external()
+                self.external_keyboard.set_fallback("")
         elif action == OSK_HIDE_TICK:
+            if self.external_keyboard is not None:
+                self.invalidate_external()
+                return
             if self.focus_hide_busy:
                 self.latest_focus_hide = received_at
             else:

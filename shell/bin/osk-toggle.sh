@@ -21,6 +21,14 @@ osk_call() {
 }
 
 osk_allowed || exit 0
+# A private socket is created only for the SKLO session backend.
+case ${XDG_RUNTIME_DIR:-} in
+    /*)
+        if [ -S "$XDG_RUNTIME_DIR/sklo-keyboard.sock" ] && [ ! -L "$XDG_RUNTIME_DIR/sklo-keyboard.sock" ]; then
+            exec swaymsg -q -t send_tick sklo-osk-toggle
+        fi
+        ;;
+esac
 reply=$(osk_call org.freedesktop.DBus.Properties.Get string:sm.puri.OSK0 string:Visible) || exit 1
 case $(printf '%s\n' "$reply" | awk '$1 == "variant" && $2 == "boolean" {print $3}') in
     true) visible=false ;;

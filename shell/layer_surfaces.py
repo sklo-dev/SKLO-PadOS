@@ -36,6 +36,10 @@ class LayerSurfaces:
                            self.host.screenshotFlashWantedChanged, self.host.screenshotThumbWantedChanged):
                 signal.connect(self.schedule)
                 self.signals.append(signal)
+            keyboard = self.host.property("externalKeyboard")
+            if keyboard is not None:
+                keyboard.changed.connect(self.schedule)
+                self.signals.append(keyboard.changed)
             self.host.setProperty("layered", True)
             self.sync()
         except Exception:
@@ -57,12 +61,14 @@ class LayerSurfaces:
             alarm_open = self.host.property("alarmWanted")
             power_open = self.controller.menuOpen
             switcher_open = self.host.property("switcherOpen")
+            keyboard = self.host.property("externalKeyboard")
             for kind, wanted in (
                 ("modal", alarm_open or power_open or switcher_open or self.host.property("shadeOpen") or self.host.property("dockOverlayOpen")),
                 ("volume", self.controller.popup and not alarm_open and not power_open and not switcher_open),
                 ("banner", self.host.property("bannerWanted")),
                 ("flash", self.host.property("screenshotFlashWanted")),
                 ("screenshot", self.host.property("screenshotThumbWanted")),
+                ("keyboard", keyboard is not None and keyboard.visible and not self.host.property("oskBlocked") and not self.host.property("homeWorkspace")),
             ):
                 if wanted and kind not in self.windows:
                     self.open_window(kind)

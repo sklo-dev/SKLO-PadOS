@@ -7,12 +7,13 @@ Item {
     required property var theme
     required property string typeface
     property var bridge:null
+    property var externalController:null
     property Item field:null
     property Item terminalTarget:null
     property string purpose:"text"
     property string enterLabel:"Готово"
-    property string textLanguage:"uk"
-    property string terminalLanguage:"en"
+    property string textLanguage:externalController?externalController.textLanguage:"uk"
+    property string terminalLanguage:externalController?externalController.terminalLanguage:"en"
     readonly property string effectivePurpose:purpose==="pin"&&pinAlpha?"pin-alpha":purpose
     readonly property bool numeric:bridge?!!(bridge.layouts.purposes[effectivePurpose]||{}).numeric:false
     readonly property var enabledLanguages:bridge?bridge.enabledLanguages:[]
@@ -59,7 +60,7 @@ Item {
     property bool pinAlpha:false
     property bool blocked:false
     property int serial:0
-    readonly property bool opened:!!field&&!blocked
+    readonly property bool opened:externalController?externalController.visible&&!blocked:!!field&&!blocked
     readonly property bool dark:purpose==="terminal"
     readonly property var keyRows: {
         const count=enabledLanguages.length
@@ -95,6 +96,7 @@ Item {
         Qt.callLater(function(){if(panel.serial===revision&&panel.opened&&panel.field)panel.ensureVisible(panel.field)})
     }
     function hide(keepFocus=false){
+        if(externalController){externalController.hide();resetModifiers();return}
         serial++
         const old=terminalTarget,oldField=field
         field=null;terminalTarget=null
@@ -116,6 +118,10 @@ Item {
     }
     onBlockedChanged:if(blocked&&repeatTimer)hide()
     onOpenedChanged:if(!opened&&repeatTimer)repeatTimer.stop()
+    Connections {
+        target:panel.externalController
+        function onContextChanged(){panel.serial++;panel.layoutPage="letters";panel.pinAlpha=false;panel.resetModifiers()}
+    }
     onFieldChanged:if(!field){serial++;terminalTarget=null;resetModifiers()}
     Connections {
         target:panel.field
@@ -141,6 +147,14 @@ Item {
     }
     function lit(key){return (purpose==="terminal"&&key.action==="layer"&&layoutPage==="fn")||key.action==="shift"&&(shift||caps)||key.action==="modifier"&&(key.value==="Ctrl"?ctrl:alt)}
     function send(action,value){
+        if(externalController){
+            if(!opened)return
+            externalController.send(action,value,ctrl,alt)
+            ctrl=false;alt=false
+            if(shift)shift=false
+            shiftWindow.stop()
+            return
+        }
         if(!opened||!field||!field.activeFocus)return
         if(action==="enter"&&field.keyboardNext&&field.keyboardNext.visible&&field.keyboardNext.enabled){
             const next=field.keyboardNext
@@ -168,7 +182,8 @@ Item {
         if(key.action==="language"){
             if(effectivePurpose==="password"||effectivePurpose==="pin-alpha"||enabledLanguages.length<2)return
             const next=bridge.nextLanguage(effectivePurpose,language)
-            if(purpose==="terminal")terminalLanguage=next;else textLanguage=next
+            if(externalController)externalController.setLanguage(next,purpose==="terminal")
+            else if(purpose==="terminal")terminalLanguage=next;else textLanguage=next
             layoutPage="letters";resetModifiers();return
         }
         if(key.action==="layer"){
@@ -226,7 +241,7 @@ Item {
                         property string label:panel.label(modelData)
                         property string actionKey:modelData.action
                         property bool filled:panel.lit(modelData)
-                        readonly property bool trackKey:!panel.numeric&&modelData.action==="text"&&modelData.value===" "
+                        readonly property bool trackKey:!panel.externalController&&!panel.numeric&&modelData.action==="text"&&modelData.value===" "
                         width:row.unitWidth*modelData.weight
                         height:panel.keyHeight;radius:9
                         color:hit.pressed||spaceHit.pressed||filled?panel.theme.colorFor("accentSoft"):panel.dark?"#353D49":panel.theme.colorFor("card")

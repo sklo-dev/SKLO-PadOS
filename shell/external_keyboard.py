@@ -1,0 +1,417 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""029b: bounded, private IPC and explicit external-keyboard policy."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import struct
+import time
+
+from PySide6.QtCore import QObject, Property, QProcess, QProcessEnvironment, QTimer, Signal, Slot
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+
+MAX_LINE = 4096
+MAX_U32 = 2**32 - 1
+SOCKET_NAME = "sklo-keyboard.sock"
+HELPER = "/opt/sklo-shell/keyboard-helper/sklo-keyboard-helper"
+PURPOSE = {0: "text", 1: "text", 2: "integer", 3: "number", 4: "number",
+           5: "url", 6: "email", 7: "text", 8: "password", 9: "pin",
+           10: "date", 11: "time", 12: "datetime", 13: "terminal"}
+SPECIAL = frozenset(("Enter", "Backspace", "Esc", "Tab", "←", "→", "↑", "↓",
+                     "Home", "End", "PageUp", "PageDown", "Insert", "Delete",
+                     *(f"F{i}" for i in range(1, 13))))
+
+
+def uint32(value):
+    return type(value) is int and 0 <= value <= MAX_U32
+
+
+def unique_pairs(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def decode_message(raw):
+    if not raw or len(raw) + 1 > MAX_LINE or any(b < 32 or b > 126 for b in raw):
+        raise ValueError("invalid frame")
+    obj = json.loads(raw, object_pairs_hook=unique_pairs)
+    if type(obj) is not dict or type(obj.get("v")) is not int or obj["v"] != 1:
+        raise ValueError("invalid version")
+    kind = obj.get("type")
+    if kind in ("ready", "rejected") and set(obj) == {"v", "type"}:
+        return obj
+    if kind != "state" or set(obj) != {
+            "v", "type", "serial", "epoch", "active", "purpose", "hint",
+            "surrounding", "length", "cursor", "anchor"}:
+        raise ValueError("invalid message")
+    if (not all(uint32(obj[k]) for k in ("serial", "epoch", "purpose", "hint",
+                                        "length", "cursor", "anchor"))
+            or type(obj["active"]) is not bool or type(obj["surrounding"]) is not bool
+            or not 0 <= obj["cursor"] <= obj["length"] <= 4000
+            or not 0 <= obj["anchor"] <= obj["length"]):
+        raise ValueError("invalid state")
+    sensitive = obj["purpose"] in (8, 9) or bool(obj["hint"] & 0xc0)
+    if (sensitive or not obj["active"] or not obj["surrounding"]) and (
+            obj["surrounding"] or any(obj[k] for k in ("length", "cursor", "anchor"))):
+        raise ValueError("unexpected surrounding metadata")
+    return obj
+
+
+def layout_purpose(purpose, hint):
+    if hint & 0xc0 and purpose != 9:
+        return "password"
+    return PURPOSE.get(purpose, "text")
+
+
+def encode_command(epoch, action, value, ctrl=False, alt=False):
+    if not uint32(epoch) or type(value) is not str:
+        raise ValueError("invalid command")
+    mods = int(bool(ctrl)) | (int(bool(alt)) << 1)
+    if action == "text":
+        if not 1 <= len(value) <= 16 or not all(c.isprintable() for c in value):
+            raise ValueError("invalid text")
+        op = "text"
+    else:
+        if action in ("enter", "backspace"):
+            value = {"enter": "Enter", "backspace": "Backspace"}[action]
+        elif action not in ("special", "cursor"):
+            raise ValueError("invalid action")
+        if value not in SPECIAL:
+            raise ValueError("invalid key")
+        op = "key"
+    # Exact canonical JSON subset expected by the C parser.
+    line = json.dumps(dict(v=1, epoch=epoch, op=op, hex=value.encode("utf-8").hex(),
+                           mods=mods), separators=(",", ":")).encode("ascii") + b"\n"
+    if len(line) > MAX_LINE:
+        raise ValueError("oversized command")
+    return line
+
+
+class ExternalKeyboard(QObject):
+    changed = Signal()
+    contextChanged = Signal()
+
+    def __init__(self, parent=None, *, runtime="/run/sklo-shell", argv=(HELPER,),
+                 log=lambda _msg: None, retry_ms=2000):
+        super().__init__(parent)
+        self.runtime = Path(runtime)
+        self.path = self.runtime / SOCKET_NAME
+        self.argv = tuple(argv)
+        self.log = log
+        self.retry_ms = retry_ms
+        self._lock = None
+        self._running = False
+        self._conflict = False
+        self._allowed = False
+        self._visible = False
+        self._ready_seen = False
+        self._state = None
+        self._fallback = "text"
+        self._text_language, self._terminal_language = "uk", "en"
+        self._buf = bytearray()
+        self._socket = None
+        self._started_at = 0.0
+        self._failures = 0
+        self._server = QLocalServer(self)
+        self._server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+        self._server.setMaxPendingConnections(2)
+        self._server.newConnection.connect(self._accept)
+        self._process = QProcess(self)
+        self._process.setProgram(self.argv[0])
+        self._process.setArguments([*self.argv[1:], str(self.path)])
+        env = QProcessEnvironment.systemEnvironment()
+        env.remove("WAYLAND_DEBUG")
+        self._process.setProcessEnvironment(env)
+        self._process.setStandardOutputFile(QProcess.nullDevice())
+        self._process.setStandardErrorFile(QProcess.nullDevice())
+        self._process.finished.connect(self._finished)
+        self._process.errorOccurred.connect(self._process_error)
+        self._retry = QTimer(self)
+        self._retry.setSingleShot(True)
+        self._retry.timeout.connect(self._spawn)
+        self._watchdog = QTimer(self)
+        self._watchdog.setSingleShot(True)
+        self._watchdog.timeout.connect(self._startup_timeout)
+
+    @Property(bool, notify=changed)
+    def visible(self):
+        return self._visible
+
+    @Property(bool, notify=changed)
+    def ready(self):
+        return self._ready_seen and self._state is not None
+
+    @Property(str, notify=changed)
+    def purpose(self):
+        if self._state and self._state["active"]:
+            return layout_purpose(self._state["purpose"], self._state["hint"])
+        return self._fallback
+
+    @Property(str, notify=changed)
+    def textLanguage(self):
+        return self._text_language
+
+    @Property(str, notify=changed)
+    def terminalLanguage(self):
+        return self._terminal_language
+
+    @Slot(str, bool)
+    def setLanguage(self, language, terminal):
+        if language not in ("uk", "en", "de", "ru"):
+            return
+        if terminal:
+            self._terminal_language = language
+        else:
+            self._text_language = language
+        self.changed.emit()
+
+    def start(self):
+        if self._running:
+            return True
+        try:
+            st = self.runtime.lstat()
+            if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()
+                    or stat.S_IMODE(st.st_mode) != 0o700):
+                raise OSError("unsafe runtime directory")
+            self._lock = os.open(self.runtime / "sklo-keyboard.lock",
+                                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            st = os.fstat(self._lock)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                    or stat.S_IMODE(st.st_mode) != 0o600):
+                raise OSError("unsafe lock")
+            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                st = self.path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid():
+                    raise OSError("unsafe socket")
+                # The previous owner of our lock is gone. Never remove an
+                # arbitrary file or a socket belonging to another user.
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    probe.settimeout(.05)
+                    probe.connect(str(self.path))
+                except ConnectionRefusedError:
+                    self.path.unlink()
+                else:
+                    raise OSError("live socket")
+                finally:
+                    probe.close()
+            if not self._server.listen(str(self.path)):
+                raise OSError("listen failed")
+            os.chmod(self.path, 0o600)
+        except OSError:
+            self._server.close()
+            if self._lock is not None:
+                os.close(self._lock)
+                self._lock = None
+            self.log("Системна клавіатура: безпечний IPC недоступний")
+            return False
+        self._running = True
+        self._conflict = False
+        self._failures = 0
+        self._spawn()
+        return True
+
+    def _spawn(self):
+        if not self._running or self._conflict or self._process.state() != QProcess.ProcessState.NotRunning:
+            return
+        self._started_at = time.monotonic()
+        self._watchdog.start(5000)
+        self._process.start()
+
+    def _startup_timeout(self):
+        if not self.ready and self._running:
+            self.log("Системна клавіатура: час запуску вичерпано")
+            self._abort_connection()
+            if self._process.state() != QProcess.ProcessState.NotRunning:
+                self._process.kill()
+            else:
+                self._schedule()
+
+    def _schedule(self):
+        self._watchdog.stop()
+        if not self._running or self._conflict or self._retry.isActive():
+            return
+        if time.monotonic() - self._started_at >= 30:
+            self._failures = 0
+        self._failures += 1
+        self._retry.start(min(30000, self.retry_ms * 2**min(self._failures - 1, 4)))
+
+    def _process_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self.log("Системна клавіатура: помічник не запустився")
+            self._abort_connection()
+            self._schedule()
+
+    def _finished(self, code, _status):
+        self._watchdog.stop()
+        self._abort_connection()
+        if not self._running:
+            return
+        if code == 42:
+            self._conflict = True
+            self.log("Системна клавіатура: input-method зайнятий або seat зник; повтори зупинено")
+        else:
+            self.log("Системна клавіатура: помічник завершився")
+            self._schedule()
+
+    def _accept(self):
+        while self._server.hasPendingConnections():
+            conn = self._server.nextPendingConnection()
+            accepted = False
+            if self._running and self._socket is None:
+                try:
+                    with socket.socket(fileno=os.dup(int(conn.socketDescriptor()))) as peer:
+                        pid, uid, _gid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET,
+                                                                             socket.SO_PEERCRED, 12))
+                        accepted = uid == os.getuid() and pid == self._process.processId() and pid > 0
+                except (OSError, ValueError, OverflowError):
+                    pass
+            if not accepted:
+                conn.abort()
+                conn.deleteLater()
+                continue
+            self._socket = conn
+            conn.setReadBufferSize(MAX_LINE)
+            conn.readyRead.connect(self._read)
+            conn.disconnected.connect(self._disconnected)
+            self._read()
+
+    def _abort_connection(self):
+        conn, self._socket = self._socket, None
+        if conn is not None:
+            conn.readyRead.disconnect(self._read)
+            conn.disconnected.disconnect(self._disconnected)
+            conn.abort()
+            conn.deleteLater()
+        self._buf.clear()
+        self._ready_seen = False
+        self._state = None
+        self._visible = False
+        self.contextChanged.emit()
+        self.changed.emit()
+
+    def _disconnected(self):
+        self._abort_connection()
+        # A normal helper exit (including 42) may close its fd before Qt
+        # delivers finished. Let that event determine the exit reason.
+        if self._running and self._process.state() != QProcess.ProcessState.NotRunning:
+            self._watchdog.start(5000)
+
+    def _fault(self):
+        self.log("Системна клавіатура: порушення IPC")
+        self._abort_connection()
+        if self._process.state() != QProcess.ProcessState.NotRunning:
+            self._process.kill()
+
+    def _read(self):
+        if self._socket is None:
+            return
+        data = bytes(self._socket.readAll())
+        self._buf.extend(data)
+        while b"\n" in self._buf:
+            raw, _, rest = self._buf.partition(b"\n")
+            self._buf = bytearray(rest)
+            try:
+                self._apply(decode_message(raw))
+            except (ValueError, TypeError, UnicodeError, RecursionError):
+                self._fault()
+                return
+        if len(self._buf) >= MAX_LINE:
+            self._fault()
+
+    def _apply(self, obj):
+        kind = obj["type"]
+        if kind == "ready":
+            if self._ready_seen:
+                raise ValueError("duplicate ready")
+            self._ready_seen = True
+            return
+        if not self._ready_seen:
+            raise ValueError("state before ready")
+        if kind == "rejected":
+            self.hide()
+            return
+        old = self._state
+        if old is not None and obj["serial"] != ((old["serial"] + 1) & MAX_U32):
+            raise ValueError("serial gap")
+        if old is not None and obj["epoch"] not in (old["epoch"], (old["epoch"] + 1) & MAX_U32):
+            raise ValueError("epoch gap")
+        self._state = obj
+        self._watchdog.stop()
+        if old is None or old["epoch"] != obj["epoch"]:
+            # No external touch intent in sway 1.10. Never open on activate;
+            # never carry a visible keyboard into a different context.
+            self._visible = False
+            self.contextChanged.emit()
+        if old is not None and old["active"] and not obj["active"]:
+            self._visible = False
+        if old is not None and layout_purpose(old["purpose"], old["hint"]) != layout_purpose(obj["purpose"], obj["hint"]):
+            self.contextChanged.emit()
+        self.changed.emit()
+
+    def set_allowed(self, allowed):
+        self._allowed = bool(allowed)
+        if not self._allowed:
+            self.hide()
+
+    def set_fallback(self, app_id):
+        value = "terminal" if app_id == "qterminal" else "text"
+        if value != self._fallback:
+            self._fallback = value
+            self.contextChanged.emit()
+            self.changed.emit()
+
+    @Slot()
+    def toggle(self):
+        if self._visible:
+            self.hide()
+        elif self._allowed and self.ready:
+            self._visible = True
+            self.changed.emit()
+
+    @Slot()
+    def hide(self):
+        if self._visible:
+            self._visible = False
+            self.contextChanged.emit()
+            self.changed.emit()
+
+    @Slot(str, str, bool, bool, result=bool)
+    def send(self, action, value, ctrl=False, alt=False):
+        if not self._visible or not self._allowed or not self.ready or self._socket is None:
+            return False
+        if (ctrl or alt) and self.purpose != "terminal":
+            return False
+        try:
+            line = encode_command(self._state["epoch"], action, value, ctrl, alt)
+        except (ValueError, UnicodeError):
+            return False
+        if (self._socket.bytesToWrite() + len(line) > MAX_LINE
+                or self._socket.write(line) != len(line)):
+            self._fault()
+            return False
+        return True
+
+    @Slot()
+    def stop(self):
+        self._running = False
+        self._retry.stop()
+        self._watchdog.stop()
+        self._abort_connection()
+        if self._process.state() != QProcess.ProcessState.NotRunning:
+            self._process.kill()
+            self._process.waitForFinished(500)
+        self._server.close()
+        if self._lock is not None:
+            os.close(self._lock)
+            self._lock = None
