@@ -179,7 +179,7 @@ Item {
             delegate:Rectangle{
                 id:deletedRow;objectName:"deletedNoteRow"
                 required property var modelData
-                width:trashList.width;height:108;radius:12;color:notes.theme.colorFor("card")
+                width:trashList.width;height:132;radius:12;color:notes.theme.colorFor("card")
                 SettingText{
                     x:12;y:8;width:parent.width-24;height:28
                     theme:notes.theme;typeface:notes.typeface;metric:theme.typeScale.headline
@@ -189,6 +189,12 @@ Item {
                     x:12;y:36;width:parent.width-360;height:60
                     theme:notes.theme;typeface:notes.typeface;role:"muted";metric:theme.typeScale.footnote
                     text:deletedRow.modelData.preview;maximumLineCount:2;elide:Text.ElideRight
+                }
+                SettingText{
+                    objectName:"deletedNoteDays"
+                    x:12;y:96;width:parent.width-24;height:28
+                    theme:notes.theme;typeface:notes.typeface;role:"muted";metric:theme.typeScale.footnote
+                    text:deletedRow.modelData.daysLeft>=0?"Залишилось "+deletedRow.modelData.daysLeft+" днів":"Строк видалення невідомий"
                 }
                 SettingButton{
                     x:parent.width-342;y:48;width:132;height:48

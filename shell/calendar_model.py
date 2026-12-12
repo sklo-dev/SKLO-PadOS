@@ -18,14 +18,17 @@ class CalendarModel(QObject):
     viewChanged=Signal()
     saved=Signal()
     eventsSaved=Signal()
+    openRequested=Signal(str,str)
     _done=Signal(object)
-    def __init__(self,parent=None,*,home,zone,wall=time.time,notify=None,on_reminder=None,startup_grace=False):
+    def __init__(self,parent=None,*,home,zone,wall=time.time,notify=None,on_reminder=None,startup_grace=False,notify_event=None,on_write_warning=None):
         super().__init__(parent)
         self.home=Path(home)
         self._home_root=Path(os.path.realpath(self.home))
         self.store=CalendarStore(self._home_root)
         self.zone,self.wall,self.notify=zone,wall,notify
         self.on_reminder=on_reminder
+        self.notify_event=notify_event
+        self.on_write_warning=on_write_warning
         self._rows=[]
         self._available=False
         self._error=""
@@ -49,6 +52,10 @@ class CalendarModel(QObject):
         self._receipt=None
         self._receipt_deadline=0
         self._retry_write=0
+        self._write_failures=0
+        self._write_incident=False
+        self._write_warning=""
+        self._alert_until=0
         self._day=datetime.fromtimestamp(self.wall(),self.zone()).date().isoformat()
         self._mode="month"
         self._view=[]
@@ -70,6 +77,9 @@ class CalendarModel(QObject):
 
     @Property(str,notify=changed)
     def alert(self):return self._alert
+
+    @Property(str,notify=changed)
+    def reminderWriteWarning(self):return self._write_warning
 
     @Property(str,notify=viewChanged)
     def day(self):return self._day
@@ -132,6 +142,12 @@ class CalendarModel(QObject):
         self._page_index=0
         self.refresh()
 
+    @Slot(str,str,result="QVariantMap")
+    def openOccurrence(self,ident,day):
+        if self.busy or not any(row["id"]==ident for row in self._rows):return {}
+        self.show("day",day)
+        return next((row for row in self._view if row["id"]==ident and row["date"]==day),{})
+
     @Slot(int)
     def move(self,direction):
         if direction not in (-1,1):return
@@ -150,6 +166,7 @@ class CalendarModel(QObject):
     def _submit(self,fn,kind):
         if self._closed or self.busy or not self._available:return False
         self._error=""
+        self._resume_last_write()
         self._job=(self._worker.submit(fn),kind)
         self._job[0].add_done_callback(self._done.emit)
         self.changed.emit()
@@ -245,6 +262,35 @@ class CalendarModel(QObject):
             return self._write(rows)
         self._submit(run,"import")
 
+    def _resume_last_write(self):
+        self._write_failures=0
+        self._retry_write=0
+
+    def _last_write_failed(self,emit):
+        if not self._write_incident:
+            print("Календар: не вдалося записати стан нагадувань",file=sys.stderr)
+            self._write_incident=True
+        self._write_failures+=1
+        self._retry_write=boottime()+5
+        if self._write_failures>=12:
+            self._retry_write=float("inf")
+            first_warning=not self._write_warning
+            self._write_warning="Календар: не вдається зберегти стан нагадувань"
+            if emit:
+                self.changed.emit()
+                if first_warning and self.on_write_warning is not None:
+                    try:self.on_write_warning(self._write_warning)
+                    except Exception:pass
+
+    def _last_write_recovered(self,emit=True):
+        if self._write_incident:
+            print("Календар: запис стану нагадувань відновлено",file=sys.stderr)
+        warning=bool(self._write_warning)
+        self._write_incident=False
+        self._write_warning=""
+        self._resume_last_write()
+        if warning and emit:self.changed.emit()
+
     def _finish_reminder_write(self,future,*,emit=True):
         if future is not self._reminder_job:return
         self._reminder_job=None
@@ -253,11 +299,11 @@ class CalendarModel(QObject):
         except (OSError,ValueError,TypeError,KeyError,RecursionError):
             # A background last-write failure must not clear an editor error,
             # switch on busy, or redeliver the notification.
-            self._retry_write=boottime()+5
+            self._last_write_failed(emit)
             return
         changed=rows!=self._saved_rows
         self._saved_rows=rows
-        self._retry_write=0
+        self._last_write_recovered(emit)
         if changed and emit:self.eventsSaved.emit()
 
     @Slot(object)
@@ -279,15 +325,20 @@ class CalendarModel(QObject):
         changed=rows!=self._saved_rows
         if rows!=self._rows:self._next_check=None
         self._rows=self._saved_rows=rows
-        self._retry_write=0
+        self._last_write_recovered()
         self.refresh()
         self.changed.emit()
         self.saved.emit()
         if changed:self.eventsSaved.emit()
 
     def tick(self):
-        if self._closed or not self._available or self.busy:return
+        if self._closed or not self._available:return
         now,boot=self.wall(),boottime()
+        if self._alert_until and boot>=self._alert_until:
+            self._alert_until=0
+            self._alert=""
+            self.changed.emit()
+        if self.busy:return
         zone=self.zone()
         if zone is not self._previous_zone:
             self._previous_zone=zone
@@ -309,8 +360,15 @@ class CalendarModel(QObject):
         body=", ".join(row["title"] for row,_ in due)
         sent=False
         if self._receipt is None:
-            try: result=self.notify(body) if self.notify is not None else False
-            except Exception: result=False
+            try:
+                if self.notify_event is not None:
+                    # A batch opens its first chronological occurrence, not a title lookup.
+                    row,stamp=due[0]
+                    day=datetime.fromtimestamp(stamp+row["reminder"]*60,self.zone()).date().isoformat()
+                    ident=row["id"]
+                    result=self.notify_event(body,lambda: self.openRequested.emit(ident,day))
+                else:result=self.notify(body) if self.notify is not None else False
+            except Exception:result=False
             if isinstance(result,Future):
                 self._receipt=result
                 self._receipt_deadline=boottime()+30
@@ -335,6 +393,7 @@ class CalendarModel(QObject):
         # replay, rather than silently consume, an undelivered reminder.
         if present:
             self._alert=body+("" if sent else " · сервер сповіщень недоступний")
+            self._alert_until=boottime()+8
             if self.on_reminder is not None:self.on_reminder(body,sent)
         self._pending_reminder=None
         self._receipt=None
@@ -348,6 +407,7 @@ class CalendarModel(QObject):
                 row=dict(row,last=max(row["last"],stamp))
             rows.append(row)
         self._rows=rows
+        self._resume_last_write()
         self._next_check=None
         if present:self.changed.emit()
 
@@ -384,10 +444,11 @@ class CalendarModel(QObject):
             try:accepted=receipt.done() and not receipt.cancelled() and bool(receipt.result())
             except Exception:accepted=False
             if accepted:self._complete_reminders("",True,present=False)
-        if self._rows!=self._saved_rows:
+        if self._rows!=self._saved_rows and self._write_failures<12:
             try:
                 self._worker.submit(self.store.save,self._rows).result()
                 self._saved_rows=self._rows
+                self._last_write_recovered(emit=False)
             except (OSError,ValueError,TypeError,KeyError,RecursionError):
-                print("Календар: не вдалося зберегти стан нагадувань перед завершенням",file=sys.stderr)
+                self._last_write_failed(emit=False)
         self._worker.shutdown(wait=True,cancel_futures=False)

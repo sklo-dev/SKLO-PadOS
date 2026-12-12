@@ -76,8 +76,10 @@ Rectangle {
         }
         onReleased: function(m) {
             if (!pressedId || !card.controller) return
-            if (card.banner && m.y - startY < -30)
-                card.controller.dismiss(pressedId, revision)
+            if (card.banner && m.y - startY < -30) {
+                if (card.record.calendarNotice===true) card.controller.hideBanner(pressedId, revision)
+                else card.controller.dismiss(pressedId, revision)
+            }
             else if (m.x >= 0 && m.x < width && m.y >= 0 && m.y < height &&
                      Math.abs(m.x-startX)<20 && Math.abs(m.y-startY)<20)
                 card.activate(pressedId, revision, "default")

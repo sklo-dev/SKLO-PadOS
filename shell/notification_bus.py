@@ -48,6 +48,12 @@ class NotificationBus:
             return False
         return receipt if acknowledge else True
 
+    def submit_calendar(self,body,callback):
+        receipt=Future()
+        if not self.submit(("calendar-notify","Календар",body,receipt,callback)):
+            return False
+        return receipt
+
     def submit_reminder(self, title, body, callback):
         receipt=Future()
         if not self.submit(("reminder-notify",title,body,receipt,callback)):
@@ -70,6 +76,18 @@ class NotificationBus:
         callback = self.on_snapshot
         if callback is not None:
             callback()
+
+    def publish_clock(self,store,sender,summary,body,receipt,callback=None):
+        """One publication and one receipt; cancellation before start consumes neither."""
+        if receipt is not None and not receipt.set_running_or_notify_cancel():return
+        accepted=False
+        try:
+            store.notify(sender,0,"Календар" if callback is not None else "Годинник",summary,body,[],0,local_open=callback)
+            accepted=True
+        except ValueError:
+            self.log("Годинник: сервер відхилив сповіщення")
+        finally:
+            if receipt is not None:receipt.set_result(accepted)
 
     def run(self):
         context = connection = registration = timer = None
@@ -140,22 +158,10 @@ class NotificationBus:
                     if command[0] == "clear":
                         for ident, revision in command[1]:
                             store.ui("dismiss", ident, revision)
-                    elif command[0] == "builtin-notify":
-                        # Trusted in-process clock event: use the same bounded
-                        # Store and owner thread, never a blocking self D-Bus call.
-                        _, summary, body, receipt = command
-                        if receipt is not None and not receipt.set_running_or_notify_cancel():
-                            continue
-                        accepted = False
-                        try:
-                            store.notify(connection.get_unique_name(), 0, "Годинник",
-                                         summary, body, [], 0)
-                            accepted = True
-                        except ValueError:
-                            self.log("Годинник: сервер відхилив сповіщення")
-                        finally:
-                            if receipt is not None:
-                                receipt.set_result(accepted)
+                    elif command[0] in ("builtin-notify","calendar-notify"):
+                        _,summary,body,receipt,*callbacks=command
+                        self.publish_clock(store,connection.get_unique_name(),summary,body,receipt,
+                                           callbacks[0] if callbacks else None)
                     elif command[0] == "reminder-notify":
                         _,title,body,receipt,callback=command
                         if not receipt.set_running_or_notify_cancel():continue
@@ -208,7 +214,7 @@ class NotificationBus:
                 self.context = None
             while not self.commands.empty():
                 command = self.commands.get_nowait()
-                if command[0] in ("builtin-notify","reminder-notify") and command[3] is not None:
+                if command[0] in ("builtin-notify","reminder-notify","calendar-notify") and command[3] is not None:
                     receipt=command[3]
                     if receipt.set_running_or_notify_cancel():receipt.set_result(False)
             try:

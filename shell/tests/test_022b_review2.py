@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Review 2 regressions. Real Python models, fake Qt dispatch; no system services."""
 from concurrent.futures import Future
+from contextlib import redirect_stderr
+from io import StringIO
 from datetime import datetime, timezone
 import importlib.util
 from pathlib import Path
@@ -190,6 +192,58 @@ class CalendarReviewTests(unittest.TestCase):
         self.assertEqual(m.store.load()[0]["last"],START+10)
         self.assertEqual(self.presented,[("First",False)])
         self.notify.assert_called_once()
+
+    def test_054_last_write_pause_and_recovery(self):
+        m=self.model
+        stream=StringIO()
+        warnings=[]
+        m.on_write_warning=warnings.append
+        original=m.store.save
+        with redirect_stderr(stream):
+            with patch.object(m.store,"save",side_effect=OSError("private fixture")) as save:
+                self.advance(11)
+                self.settle()
+                for _ in range(11):
+                    self.advance(5)
+                    self.settle()
+                self.assertEqual(save.call_count,12)
+                self.assertEqual(m._write_failures,12)
+                self.assertEqual(m._retry_write,float("inf"))
+                self.assertEqual(warnings,["Календар: не вдається зберегти стан нагадувань"])
+                self.assertEqual(m.reminderWriteWarning,warnings[0])
+                # The second reminder is at START+70. It resumes the writer.
+                self.advance(1)
+                self.settle()
+                self.assertEqual(save.call_count,12)
+            self.advance(3)
+            self.settle()
+            self.assertEqual(len(self.presented),2)
+            self.assertEqual(m._write_failures,0)
+            self.assertEqual(m.reminderWriteWarning,"")
+            self.assertEqual(m.store.load()[0]["last"],START+10)
+        lines=stream.getvalue().splitlines()
+        self.assertEqual(lines,["Календар: не вдалося записати стан нагадувань",
+                                "Календар: запис стану нагадувань відновлено"])
+
+    def test_054_calendar_alert_expires_and_exact_open(self):
+        m=self.model
+        requested=[]
+        callbacks=[]
+        m.openRequested.connect(lambda *args:requested.append(args))
+        m.notify_event=lambda body,callback:(callbacks.append(callback) or True)
+        self.advance(11)
+        self.settle()
+        self.assertEqual(m.alert,"First")
+        callbacks[0]()
+        self.assertEqual(requested,[(self.rows[0]["id"],"2026-12-10")])
+        self.assertEqual(m.openOccurrence(*requested[0])["id"],self.rows[0]["id"])
+        self.assertEqual(m.openOccurrence("missing","2026-12-10"),{})
+        self.advance(7)
+        self.assertEqual(m.alert,"First")
+        self.advance(1)
+        self.assertEqual(m.alert,"")
+        self.assertEqual(self.presented,[("First",True)])
+        self.assertEqual(m.store.load()[0]["last"],START+10)
 
     def test_edit_queued_behind_reminder_write_preserves_last(self):
         m=self.model

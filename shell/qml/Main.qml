@@ -276,14 +276,20 @@ Item {
         }
         pendingDockAction = null
         if (local) {
-            if (builtin && screenName==="program" && programId===action.appId) return
+            if (builtin && screenName==="program" && programId===action.appId) {
+                if(action.eventId && programLoader.item)programLoader.item.openCalendarEvent(action.eventId,action.eventDay)
+                return
+            }
             if (action.kind==="manage") { manageApp(action.appId); return }
             if (action.appId==="sklo-settings") { showSettings(); return }
             const previous = screenName
             screenName = "apps"
             if (builtin) {
                 showProgram(action.appId)
-                if(programId===action.appId) returnScreen=previous==="home"?"home":"apps"
+                if(programId===action.appId) {
+                    returnScreen=previous==="home"?"home":"apps"
+                    if(action.eventId && programLoader.item)programLoader.item.openCalendarEvent(action.eventId,action.eventDay)
+                }
             }
         } else if (action.kind==="window") focusWindowRequested(action.appId,action.conId)
         else if (action.kind==="focus") focusRequested(action.appId)
@@ -490,6 +496,19 @@ Item {
         function onCloseReady(success) { root.finishProgramClose(success) }
         function onFileNoteRequested(ident) { Qt.callLater(root.openNoteFromFiles, ident) }
     }
+    Connections {
+        target:root.programModel?root.programModel.calendar:null
+        function onOpenRequested(ident,day){Qt.callLater(root.openCalendarNotice,ident,day)}
+    }
+    function openCalendarNotice(ident,day) {
+        if(!programModel || alarmWanted || pendingScreenshot || pendingDockAction || programCloseTarget!=="" ||
+            (settingsModel && (settingsModel.menuOpen || !!settingsModel.dialog.source)))return
+        if(switcherOpen)switcherModel.close()
+        shadeOpen=false
+        closeDockOverlay()
+        pendingDockAction={kind:"launch",appId:"sklo-calendar",conId:"",eventId:ident,eventDay:day}
+        Qt.callLater(root.continueDockSelection)
+    }
     function openNoteFromFiles(ident) {
         if (root.programId !== "sklo-files" || root.programCloseTarget !== "" || root.oskBlocked) return
         const previous = root.returnScreen
@@ -542,7 +561,7 @@ Item {
             id:alarmLoader;anchors.fill:parent;z:30
             active:!root.layered&&root.alarmWanted
             onLoaded:item.forceActiveFocus()
-            sourceComponent:AlarmRing {theme:shellTheme;typeface:root.settings.font;controller:root.programModel}
+            sourceComponent:AlarmRing {theme:shellTheme;typeface:root.settings.font;controller:root.programModel;format24:root.timePrefs.format24}
         }
         Loader {
             x: 16; y: scene.height-264; width: 184; height: 248; z: 20
@@ -658,6 +677,7 @@ Item {
                 ProgramPanel {
                     settings: root.settings; theme: shellTheme
                     controller: root.programModel; appId: root.programId
+                    format24:root.timePrefs.format24
                     availableHeight:root.keyboardAvailableHeight
                     keyboardController:keyboard
                     onCloseRequested: Qt.callLater(root.closeProgram, root.returnScreen)

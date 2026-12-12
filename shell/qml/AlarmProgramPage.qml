@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import QtQuick
+import "TimeDisplay.js" as TimeDisplay
 
 Item {
     id: page
     objectName:"alarmPage"
     required property var theme
     required property string typeface
+    property bool format24:true
     required property var controller
     signal keyboardRequested(var field,string purpose,string enterLabel,var terminalTarget)
     signal keyboardHideRequested()
@@ -72,7 +74,7 @@ Item {
                 width:parent.width-128;height:parent.height
                 SettingText {
                     x:12;y:8;width:parent.width-24;height:44;theme:page.theme;typeface:page.typeface
-                    metric:theme.typeScale.title1;text:page.pad(row.modelData.hour)+":"+page.pad(row.modelData.minute)
+                    objectName:"alarmDisplayTime";metric:theme.typeScale.title1;text:TimeDisplay.format(page.pad(row.modelData.hour)+":"+page.pad(row.modelData.minute),page.format24)
                 }
                 SettingText {
                     x:12;y:54;width:parent.width-24;height:42;theme:page.theme;typeface:page.typeface;role:"muted"
@@ -100,7 +102,7 @@ Item {
         anchors.fill:parent;z:2;active:!!page.menuRow&&!page.controller.alarmSaving&&!page.editor
         sourceComponent:DockContextMenu {
             objectName:"alarmContextMenu";theme:page.theme;typeface:page.typeface
-            title:page.menuRow?page.pad(page.menuRow.hour)+":"+page.pad(page.menuRow.minute):""
+            title:page.menuRow?TimeDisplay.format(page.pad(page.menuRow.hour)+":"+page.pad(page.menuRow.minute),page.format24):""
             anchorX:page.menuPoint.x;bottomLimit:Math.min(height-8,Math.max(210,page.menuPoint.y+180))
             rows:[{action:"edit",label:"Редагувати",enabled:true,conId:""},{action:"trash",label:"Видалити",enabled:true,conId:""}]
             onDismissed:page.menuRow=null

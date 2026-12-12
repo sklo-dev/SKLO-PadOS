@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import QtQuick
+import "TimeDisplay.js" as TimeDisplay
 
 Item {
     id: page
     objectName: "calendarProgram"
     required property var theme
     required property string typeface
+    property bool format24:true
     property var controller: null
     signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
@@ -22,6 +24,13 @@ Item {
             editor=false;guide=false;importOpen=false;deleting=false;keyboardHideRequested();return true
         }
         return false
+    }
+    function openEvent(ident,day) {
+        // Do not discard an existing draft/import or race a pending save.
+        if(!controller || controller.busy || editor || importOpen)return
+        guide=false
+        const row=controller.openOccurrence(ident,day)
+        if(row && row.id)edit(row)
     }
     function edit(row) {
         editing=row ? row.id : ""
@@ -47,6 +56,11 @@ Item {
                 objectName:"calendarAlert";width:parent.width;theme:page.theme;typeface:page.typeface
                 role:"accent";visible:!!page.controller&&!!page.controller.alert
                 text:page.controller?page.controller.alert:""
+            }
+            SettingText {
+                objectName:"calendarWriteWarning";width:parent.width;theme:page.theme;typeface:page.typeface
+                role:"criticalFill";visible:!!page.controller&&!!page.controller.reminderWriteWarning
+                text:page.controller?page.controller.reminderWriteWarning:""
             }
             Row {
                 width:parent.width;spacing:8;visible:!page.editor&&!page.guide&&!page.importOpen
@@ -101,7 +115,7 @@ Item {
                         required property var modelData
                         width:body.width;height:70;radius:12;color:page.theme.colorFor("card")
                         SettingText {x:12;width:parent.width-24;height:35;theme:page.theme;typeface:page.typeface;text:modelData.title;elide:Text.ElideRight;wrapMode:Text.NoWrap}
-                        SettingText {x:12;y:35;width:parent.width-24;height:30;theme:page.theme;typeface:page.typeface;role:"muted";text:modelData.date+" · "+modelData.time+" · "+modelData.minutes+" хв"+(modelData.reminder>=0?" · нагадування":"")}
+                        SettingText {x:12;y:35;width:parent.width-24;height:30;theme:page.theme;typeface:page.typeface;role:"muted";objectName:"calendarDisplayTime";text:modelData.date+" · "+TimeDisplay.format(modelData.time,page.format24)+" · "+modelData.minutes+" хв"+(modelData.reminder>=0?" · нагадування":"")}
                         TapHandler {enabled:!!page.controller&&!page.controller.busy;onTapped:page.edit(modelData)}
                     }
                 }

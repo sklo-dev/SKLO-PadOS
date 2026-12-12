@@ -87,7 +87,7 @@ Window {
         }
         Component {
             id: alarmComponent
-            AlarmRing {theme:surfaceTheme;typeface:surface.host.settings.font;controller:surface.host.programModel}
+            AlarmRing {theme:surfaceTheme;typeface:surface.host.settings.font;controller:surface.host.programModel;format24:surface.host.timePrefs.format24}
         }
         Component {
             id: dockComponent

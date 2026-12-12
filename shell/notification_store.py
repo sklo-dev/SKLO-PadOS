@@ -97,7 +97,8 @@ class Store:
         timeout = entry["timeout"]
         entry["expires"] = now + timeout / 1000 if timeout > 0 else None
         self.current = ident
-        banner_ms = min(timeout, BANNER_MS) if timeout > 0 else BANNER_MS
+        limit=8000 if entry.get("local_open") is not None else BANNER_MS
+        banner_ms = min(timeout, limit) if timeout > 0 else limit
         self.banner_until = now + banner_ms / 1000
         self.changed()
 
@@ -123,7 +124,7 @@ class Store:
             self.changed()
         self.advance(now)
 
-    def notify(self, sender, replaces, app, summary, body, actions, timeout, *, local_action=None):
+    def notify(self, sender, replaces, app, summary, body, actions, timeout, *, local_action=None, local_open=None):
         if (not isinstance(sender, str) or not sender.startswith(":") or len(sender) > 255
                 or type(replaces) is not int or not 0 <= replaces <= 0xffffffff
                 or type(timeout) is not int or not -1 <= timeout <= 0x7fffffff):
@@ -133,7 +134,8 @@ class Store:
                 "summary": clip(summary, 160), "body": clip(body, 2048, True),
                 "actions": action_rows(actions), "time": self.wall()}
         self.tick()
-        if replaces in self.entries and self.entries[replaces].get("local_action") is None:
+        if (replaces in self.entries and self.entries[replaces].get("local_action") is None
+                and self.entries[replaces].get("local_open") is None):
             ident = replaces
             self.entries.pop(ident)
         else:
@@ -143,8 +145,9 @@ class Store:
         self.serial += 1
         data.update(id=ident, revision=str(self.serial))
         if local_action is not None:data["localActions"]=True
+        if local_open is not None:data["calendarNotice"]=True
         self.entries[ident] = {"data": data, "sender": sender,
-                               "timeout": timeout, "expires": None, "local_action":local_action}
+                               "timeout": timeout, "expires": None, "local_action":local_action, "local_open":local_open}
         if self.current == ident:
             self.present(ident, self.clock())
         elif ident not in self.pending:
@@ -167,7 +170,7 @@ class Store:
 
     def close(self, ident, sender=None):
         self.tick()
-        if sender is not None and self.entries.get(ident,{}).get("local_action") is not None:
+        if sender is not None and any(self.entries.get(ident,{}).get(k) is not None for k in ("local_action","local_open")):
             return False
         result = self.remove(ident, 3)
         self.advance(self.clock())
@@ -178,11 +181,21 @@ class Store:
         entry = self.entries.get(ident)
         if entry is None or entry["data"]["revision"] != revision:
             return False
+        if command=="hide-banner" and entry.get("local_open") is not None:
+            if self.current!=ident:return False
+            self.current=self.banner_until=None
+            self.changed()
+            self.advance(self.clock())
+            return True
         if command == "activate":
             if key != "default" and key not in {row["key"] for row in entry["data"]["actions"]}:
                 return False
             callback=entry.get("local_action")
-            if callback is not None:
+            if entry.get("local_open") is not None:
+                if key!="default":return False
+                try:entry["local_open"]()
+                except Exception:return False
+            elif callback is not None:
                 # Only this in-process entry can invoke the local handler.
                 # Arbitrary D-Bus action keys never dispatch reminder operations.
                 if key=="default":return False

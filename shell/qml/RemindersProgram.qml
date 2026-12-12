@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import QtQuick
+import "TimeDisplay.js" as TimeDisplay
 
 Item {
     id:page
     objectName:"remindersProgram"
     required property var theme
     required property string typeface
+    property bool format24:true
     required property var controller
     property bool wakeAvailable:false
     property string wakeError:""
@@ -185,9 +187,9 @@ Item {
                         SettingText {
                             x:0;y:56;width:parent.width-10;height:48
                             theme:page.theme;typeface:page.typeface;metric:theme.typeScale.footnote
-                            role:row.modelData.overdue?"criticalFill":"muted"
+                            objectName:"reminderDisplayTime";role:row.modelData.overdue?"criticalFill":"muted"
                             text:(row.modelData.display_date||"Без дати")+
-                                 (row.modelData.display_time?" "+row.modelData.display_time:"")+
+                                 (row.modelData.display_time?" "+TimeDisplay.format(row.modelData.display_time,page.format24):"")+
                                  (row.modelData.repeat!=="none"?" · "+page.repeatLabels[page.repeats.indexOf(row.modelData.repeat)]:"")+
                                  (row.modelData.note?" · "+row.modelData.note:"")
                             maximumLineCount:2;elide:Text.ElideRight

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import QtQuick
+import "TimeDisplay.js" as TimeDisplay
 
 FocusScope {
     id: card
     objectName: "alarmRing"
     required property var theme
     required property string typeface
+    property bool format24:true
     required property var controller
     readonly property var record: controller ? controller.ringingAlarm : ({})
     anchors.fill: parent
@@ -39,7 +41,7 @@ FocusScope {
             width:parent.width;height:112
             theme:card.theme;typeface:card.typeface;horizontalAlignment:Text.AlignHCenter
             metric:({size:88,line:104,tracking:0,weight:400})
-            text:card.record.ring_time || (card.record.hour===undefined?"":String(card.record.hour).padStart(2,"0")+":"+String(card.record.minute).padStart(2,"0"))
+            objectName:"alarmRingTime";text:TimeDisplay.format(card.record.ring_time || (card.record.hour===undefined?"":String(card.record.hour).padStart(2,"0")+":"+String(card.record.minute).padStart(2,"0")),card.format24)
         }
         SettingText {
             width:parent.width;height:88;theme:card.theme;typeface:card.typeface
