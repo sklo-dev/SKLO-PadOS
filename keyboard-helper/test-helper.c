@@ -1,10 +1,40 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Exercise the actual helper's deferred IPC path without a live Wayland
  * session. No vk/im objects: executing a stale key is a test failure/crash. */
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <sys/socket.h>
+#include <wayland-client.h>
+#include "virtual-keyboard-unstable-v1-client.h"
+
+/* Intercept only the Wayland boundary, not the helper's real state
+ * machine, IPC, ticket checks, execution or acknowledgement. */
+static int test_peer, flush_error, flush_calls, key_calls;
+static void test_key(struct zwp_virtual_keyboard_v1 *vk, uint32_t time,
+                     uint32_t key, uint32_t state) {
+    (void)vk; (void)time;
+    assert(key > 0);
+    assert(state == (key_calls == 0 ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED));
+    assert(flush_calls == 0);
+    key_calls++;
+}
+static int test_flush(struct wl_display *display) {
+    (void)display;
+    char c;
+    assert(key_calls == 2);
+    assert(recv(test_peer, &c, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+    flush_calls++;
+    if (flush_error) { errno = flush_error; return -1; }
+    return 0;
+}
+#define zwp_virtual_keyboard_v1_key test_key
+#define wl_display_flush test_flush
 #define main sklo_helper_main
 #include "sklo-keyboard-helper.c"
 #undef main
-#include <assert.h>
+#undef wl_display_flush
+#undef zwp_virtual_keyboard_v1_key
 
 static void expect_ticket(int fd, const char *type, uint32_t ticket) {
     char expected[96], actual[96] = {0};
@@ -81,6 +111,34 @@ int main(void) {
     assert(handle_command(&h, &allow));
     assert(finish_pending(&h));
     expect_ticket(peer, "rejected", 5);
+    /* Successful virtual key: the actual execute() sends press/release;
+     * flush must run before any accepted frame reaches the shell. */
+    test_peer = peer;
+    h.state.current.active = false;
+    h.state.inactive_blocked = false;
+    h.state.changed = false;
+    for (unsigned i = 0; i < 3; i++) {
+        key_calls = flush_calls = 0;
+        flush_error = i == 0 ? 0 : i == 1 ? EAGAIN : EPIPE;
+        h.status = 0;
+        key = (struct command){.op=OP_TEXT, .ticket=6+i, .epoch=h.state.epoch,
+                               .serial=h.state.serial, .focus=grant.focus, .text="x"};
+        assert(handle_command(&h, &key));
+        expect_ticket(peer, "check", key.ticket);
+        allow = key; allow.op=OP_ALLOW; allow.checked_ns=boot_ns();
+        assert(handle_command(&h, &allow));
+        assert(finish_pending(&h) == (i == 0));
+        assert(key_calls == 2 && flush_calls == 1 && !h.waiting);
+        if (i == 0) {
+            assert(!h.status);
+            expect_ticket(peer, "accepted", key.ticket);
+        } else {
+            assert(h.status == 4);
+            expect_empty(peer);
+        }
+        assert(finish_pending(&h)); /* no replay of uncertain delivery */
+        assert(key_calls == 2 && flush_calls == 1);
+    }
     close(peer); close(h.ipc);
     puts("deferred helper IPC tests passed");
     return 0;

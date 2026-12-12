@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 from settings_model import SettingsModel, EMPTY
-from external_keyboard import ExternalKeyboard, TouchIntent, touch_allows_show, read_touch, decode_message
+from external_keyboard import ExternalKeyboard, TouchIntent, touch_allows_show, read_touch, decode_message, MAX_QUEUED
 from shell_config_mode import load_external_keyboard, save_external_keyboard, startup_mode
 from window_observer import WindowObserver, external_focus_details
 
@@ -27,7 +27,7 @@ def state(serial, epoch, activation=0, *, active=True, purpose=0):
 
 
 class TouchPolicyTests(unittest.TestCase):
-    def test_bounds_identity_coordinates_and_exclusion(self):
+    def test_timestamp_only_bounds_and_identity(self):
         target = external_focus_details(tree())
         ident = target[0]
         now = 2_000_000_000
@@ -40,9 +40,20 @@ class TouchPolicyTests(unittest.TestCase):
         self.assertFalse(accepts(TouchIntent(now), floor=now))
         self.assertFalse(accepts(TouchIntent(now), external_focus_details(tree(10))))
         self.assertFalse(accepts(TouchIntent(now), None))
-        self.assertTrue(accepts(TouchIntent(now,(100,100))))
-        self.assertFalse(accepts(TouchIntent(now,(768,100))))
-        self.assertFalse(accepts(TouchIntent(now,(10,10)), exclusions=((0,0,768,48),)))
+        # Production touch contains no coordinates. Even an exclusion
+        # covering the entire window cannot establish the touch target.
+        self.assertTrue(accepts(TouchIntent(now), exclusions=((0,0,768,1024),)))
+        self.assertIsNone(TouchIntent(now).point)
+
+    def test_reserved_coordinate_policy_only_synthetic(self):
+        target=external_focus_details(tree())
+        now=2_000_000_000
+        def accepts(point,exclusions=()):
+            return touch_allows_show(TouchIntent(now,point),target[0],target,now,now,0,exclusions)
+        # Not a capability of the root timestamp publisher.
+        self.assertTrue(accepts((100,100)))
+        self.assertFalse(accepts((768,100)))
+        self.assertFalse(accepts((10,10),((0,0,768,48),)))
 
     def test_strict_touch_file(self):
         with tempfile.TemporaryDirectory() as d:
@@ -246,6 +257,121 @@ class FocusTests(unittest.TestCase):
         finally:
             observer.stopped=True
             helper.stop()
+
+    def _fifo(self):
+        class Executor:
+            def __init__(self):self.queue=[]
+            def submit(self,fn,*args):self.queue.append(lambda:fn(*args))
+            def run(self):self.queue.pop(0)()
+        now=[1_000_000_000]
+        writes=[]
+        helper=ExternalKeyboard(clock=lambda:now[0])
+        helper._write_frame=lambda line:writes.append(json.loads(line)) or True
+        executor=Executor()
+        current=[9]
+        observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=lambda:tree(current[0])),
+                                executor,SimpleNamespace(),None,external_keyboard=helper)
+        helper._apply(dict(v=2,type="ready"))
+        helper._apply(state(1,1))
+        helper.set_allowed(True)
+        def focus(n):
+            current[0]=n
+            observer.external_focus_observed(("focus",external_focus_details(tree(n))[0]))
+        def show():
+            observer.request_external_toggle(None)
+            executor.run();self.app.processEvents()
+            self.assertTrue(helper.visible)
+        focus(9);show()
+        self.addCleanup(helper.stop)
+        self.addCleanup(setattr,observer,"stopped",True)
+        def accept():
+            pending=helper._pending
+            helper._apply(dict(v=2,type="check",ticket=pending[0]))
+            executor.run();self.app.processEvents()
+            self.assertEqual(writes[-1]["op"],"allow")
+            self.assertEqual(writes[-1]["ticket"],pending[0])
+            self.assertEqual(writes[-1]["serial"],pending[2])
+            helper._apply(dict(v=2,type="accepted",ticket=pending[0]))
+        return helper,writes,focus,show,accept,executor
+
+    def test_029d2_ten_rapid_keys_with_serial_feedback(self):
+        helper,writes,focus,show,accept,executor=self._fifo()
+        letters="абвгдеєжзи"
+        for c in letters:self.assertTrue(helper.send("text",c))
+        self.assertEqual(len(helper._queue),9)
+        self.assertEqual(len([x for x in writes if x["op"]=="text"]),1)
+        for i in range(10):
+            self.assertEqual(helper._pending[2],i+1)
+            accept()
+            # Same epoch; normal surrounding_text/done feedback after ACK.
+            helper._apply(state(i+2,1))
+            if i<9:
+                for _ in range(30):
+                    if helper._pending is not None:break
+                    QTest.qWait(5)
+                self.assertIsNotNone(helper._pending)
+        commands=[x for x in writes if x["op"]=="text"]
+        self.assertEqual("".join(bytes.fromhex(c["hex"]).decode() for c in commands),letters)
+        self.assertEqual([x["ticket"] for x in commands],list(range(1,11)))
+        self.assertEqual(len([x for x in writes if x["op"]=="allow"]),10)
+        self.assertFalse(helper._queue)
+        self.assertIsNone(helper._pending)
+
+    def test_029d2_focus_change_mid_queue_drops_successors(self):
+        helper,writes,focus,show,accept,executor=self._fifo()
+        for c in "abcd":self.assertTrue(helper.send("text",c))
+        accept()
+        focus(10) # before the drain timer can run
+        self.assertFalse(helper.visible)
+        self.assertFalse(helper._queue)
+        self.assertIsNone(helper._pending)
+        show()
+        self.assertTrue(helper.send("text","z"))
+        accept();QTest.qWait(30)
+        commands=[x for x in writes if x["op"]=="text"]
+        self.assertEqual([(x["con"],bytes.fromhex(x["hex"]).decode()) for x in commands],[(9,"a"),(10,"z")])
+
+    def test_029d2_overflow_and_sensitive_single_command(self):
+        helper,writes,focus,show,accept,executor=self._fifo()
+        for _ in range(MAX_QUEUED+1):self.assertTrue(helper.send("text","x"))
+        self.assertEqual(len(helper._queue),MAX_QUEUED)
+        self.assertFalse(helper.send("text","y"))
+        self.assertTrue(helper.inputBusy)
+        self.assertFalse(helper.send("text","z"))
+        self.assertEqual(len(helper._queue),MAX_QUEUED)
+        helper.hide()
+        self.assertFalse(helper.inputBusy)
+        self.assertFalse(helper._queue)
+        for serial,purpose in ((2,8),(3,9),(4,13)):
+            helper._apply(state(serial,serial,purpose=purpose))
+            show()
+            self.assertTrue(helper.send("text","x"))
+            self.assertFalse(helper.send("text","y"))
+            self.assertTrue(helper.inputBusy)
+            self.assertFalse(helper._queue)
+            helper.hide()
+
+    def test_029d2_all_invalidations_drop_backlog(self):
+        for reason in ("hide","not_allowed","epoch","serial","purpose","hint","ipc","fallback","rejected"):
+            with self.subTest(reason=reason):
+                helper,writes,focus,show,accept,executor=self._fifo()
+                self.assertTrue(helper.send("text","x"))
+                self.assertTrue(helper.send("text","y"))
+                ticket=helper._pending[0]
+                if reason=="hide":helper.hide()
+                elif reason=="not_allowed":helper.set_allowed(False)
+                elif reason=="epoch":helper._apply(state(2,2))
+                elif reason=="serial":helper._apply(state(2,1))
+                elif reason=="purpose":helper._apply(state(2,1,purpose=8))
+                elif reason=="hint":helper._apply(dict(state(2,1),hint=128))
+                elif reason=="ipc":helper._abort_connection()
+                elif reason=="fallback":helper.set_fallback("qterminal")
+                else:helper._apply(dict(v=2,type="rejected",ticket=ticket))
+                self.assertFalse(helper._queue)
+                self.assertIsNone(helper._pending)
+                if helper._ready_seen:helper._apply(dict(v=2,type="accepted",ticket=ticket))
+                QTest.qWait(25)
+                self.assertEqual(len([x for x in writes if x["op"]=="text"]),1)
 
     def test_settings_real_save_and_failure(self):
         with tempfile.TemporaryDirectory() as d:

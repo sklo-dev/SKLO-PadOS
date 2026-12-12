@@ -310,6 +310,13 @@ static bool finish_pending(struct helper *h) {
         && now - h->checked_ns <= UINT64_C(100000000);
     bool ok = !expired && fresh && execute(h, &h->pending);
     clear_pending(h);
+    /* Flush the edit to Wayland before acknowledging it over IPC.
+     * EAGAIN may mean a partial write: fail closed, do not claim delivery
+     * or retry an uncertain edit. Disconnect drops the shell FIFO. */
+    if (ok && wl_display_flush(h->display) < 0) {
+        h->status = 4;
+        return false;
+    }
     return ticket_line(h, ok ? "accepted" : "rejected", ticket);
 }
 static int connect_ipc(const char *path) {
@@ -353,7 +360,7 @@ static int run(struct helper *h) {
         if (result == 0) {
             wl_display_cancel_read(h->display);
             if (!fds[1].events) return 4;
-            if (!finish_pending(h)) return 3;
+            if (!finish_pending(h)) return h->status ? h->status : 3;
             continue;
         }
         if (result < 0) {
@@ -369,7 +376,7 @@ static int run(struct helper *h) {
         if (h->status) break;
         if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) return 3;
         if ((fds[1].revents & POLLIN) && !receive_commands(h)) return 3;
-        if (fds[1].events && !finish_pending(h)) return 3;
+        if (fds[1].events && !finish_pending(h)) return h->status ? h->status : 3;
     }
     return h->status;
 }

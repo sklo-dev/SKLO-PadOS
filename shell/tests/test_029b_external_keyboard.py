@@ -44,21 +44,31 @@ with s.makefile("rb") as stream:
             allow=json.loads(stream.readline())
             assert allow["op"]=="allow"
             assert all(allow[k]==msg[k] for k in ("ticket","epoch","serial","active","generation","con","pid","app"))
+            if msg["epoch"]==2:time.sleep(.12)
             send(dict(v=2,type="accepted",ticket=msg["ticket"]))
             return msg
+    # Burst through actual Unix IPC, each edit advances the IM serial.
+    serial=1
+    for char in "абвгдеєжзийклмноп":
+        cmd=receive()
+        assert cmd["epoch"]==1 and cmd["serial"]==serial
+        assert cmd["op"]=="text" and bytes.fromhex(cmd["hex"]).decode()==char
+        serial+=1
+        time.sleep(.025) # asynchronous ordinary IM feedback
+        state(serial,1,5)
     count=0
     while True:
         first=receive()
-        assert first["epoch"]==1 and first["serial"]==1 and first["active"]==1
+        assert first["epoch"]==1 and first["serial"]==serial and first["active"]==1
         if first["op"]=="key" and first["hex"]==b"Backspace".hex():
             count+=1
             continue
         assert first["op"]=="text" and first["hex"]=="ї".encode().hex() and first["mods"]==0
         assert count>=2
         break
-    state(2,2,8)
+    state(serial+1,2,8)
     second=receive()
-    assert second["epoch"]==2 and second["serial"]==2 and second["active"]==1
+    assert second["epoch"]==2 and second["serial"]==serial+1 and second["active"]==1
     assert second["op"]=="text" and second["hex"]=="fixture-secret".encode().hex() and second["mods"]==0
     sys.exit(17)
 '''
@@ -137,6 +147,15 @@ with tempfile.TemporaryDirectory() as tmp:
         assert window.flags() & Qt.WindowType.WindowDoesNotAcceptFocus
         wait(lambda:any(i.objectName()=="shellKey" and i.property("label")=="ї" for i in items(window.contentItem())))
         key=next(i for i in items(window.contentItem()) if i.objectName()=="shellKey" and i.property("label")=="ї")
+        # All 17 commands fit (one in flight + 16 waiting). The next
+        # press is refused visibly, with no text in logs.
+        for char in "абвгдеєжзийклмноп":
+            assert helper.send("text",char)
+        assert not helper.send("text","x")
+        assert helper.inputBusy and len(helper._queue)==16
+        wait(lambda:any(i.objectName()=="externalInputBusy" and i.isVisible() for i in items(window.contentItem())))
+        wait(lambda:helper._pending is None and not helper._queue and helper._state["serial"]==18)
+        assert helper.visible
         QTest.qWait(180)
         back=next(i for i in items(window.contentItem()) if i.objectName()=="shellKey" and i.property("actionKey")=="backspace")
         back_point=back.mapToScene(QPointF(back.width()/2,back.height()/2))
@@ -144,9 +163,8 @@ with tempfile.TemporaryDirectory() as tmp:
         QTest.mousePress(window,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,pos)
         QTest.qWait(720)
         QTest.mouseRelease(window,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,pos)
-        # v2 deliberately allows only one outstanding command; finish the
-        # last repeat before starting a new key in this protocol test.
-        wait(lambda:helper._pending is None)
+        # Wait for the last repeat including the bounded FIFO.
+        wait(lambda:helper._pending is None and not helper._queue)
         assert helper.visible
         point=key.mapToScene(QPointF(key.width()/2,key.height()/2))
         QTest.mouseClick(window,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(round(point.x()),round(point.y())))
@@ -159,6 +177,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert panel.property("language")=="en"
         assert not helper.send("text","fixture-secret",True,False)
         assert helper.send("text","fixture-secret",False,False)
+        assert not helper.send("text","x",False,False)
+        wait(lambda:any(i.objectName()=="externalInputBusy" and i.isVisible() for i in items(window.contentItem())))
         wait(lambda:helper.ready and helper.purpose=="url")
         assert not helper.visible
         assert any("завершився" in line for line in logs)

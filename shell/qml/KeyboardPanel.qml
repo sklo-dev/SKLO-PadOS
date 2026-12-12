@@ -149,7 +149,7 @@ Item {
     function send(action,value){
         if(externalController){
             if(!opened)return
-            externalController.send(action,value,ctrl,alt)
+            if(!externalController.send(action,value,ctrl,alt))return
             ctrl=false;alt=false
             if(shift)shift=false
             shiftWindow.stop()
@@ -214,6 +214,20 @@ Item {
         }
     }
     Rectangle{anchors.fill:parent;color:panel.dark?"#161B24":panel.theme.colorFor("backdrop");border.color:panel.theme.colorFor("line");radius:14}
+    Rectangle {
+        objectName:"externalInputBusy"
+        visible:panel.opened&&!!panel.externalController&&panel.externalController.inputBusy
+        z:5;enabled:false
+        anchors.horizontalCenter:parent.horizontalCenter;y:6
+        width:180;height:48;radius:9
+        color:panel.dark?"#353D49":panel.theme.colorFor("card")
+        border.color:panel.theme.colorFor("line")
+        Text {
+            anchors.centerIn:parent;text:"Зайнято"
+            font.family:panel.typeface;font.pixelSize:20
+            color:panel.dark?"#F4F6FA":panel.theme.colorFor("primary")
+        }
+    }
     Item{
         id:keyArea
         x:10;y:6;width:parent.width-20;height:panel.keyRows.length*(panel.keyHeight+5)

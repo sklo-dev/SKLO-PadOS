@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """029b: bounded, private IPC and explicit external-keyboard policy."""
+from collections import deque
 from dataclasses import dataclass
 import fcntl
 import json
@@ -15,6 +16,8 @@ from PySide6.QtCore import QObject, Property, QProcess, QProcessEnvironment, QTi
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 MAX_LINE = 4096
+MAX_QUEUED = 16  # waiting commands, plus at most one in flight
+QUEUE_SETTLE_MS = 50
 MAX_U32 = 2**32 - 1
 SOCKET_NAME = "sklo-keyboard.sock"
 HELPER = "/opt/sklo-shell/keyboard-helper/sklo-keyboard-helper"
@@ -193,6 +196,7 @@ def encode_command(epoch, action, value, ctrl=False, alt=False, *,
 
 class ExternalKeyboard(QObject):
     changed = Signal()
+    inputBusyChanged = Signal()
     contextChanged = Signal()
     activationRequested = Signal(object)
     authorizationRequested = Signal(object)
@@ -218,6 +222,8 @@ class ExternalKeyboard(QObject):
         self._generation = 0
         self._ticket = 0
         self._pending = None
+        self._queue = deque()
+        self._input_busy = False
         self._inactive_blocked = False
         self._fallback = "text"
         self._text_language, self._terminal_language = "uk", "en"
@@ -248,10 +254,32 @@ class ExternalKeyboard(QObject):
         self._input_deadline = QTimer(self)
         self._input_deadline.setSingleShot(True)
         self._input_deadline.timeout.connect(self.hide)
+        self._drain_timer = QTimer(self)
+        self._drain_timer.setSingleShot(True)
+        self._drain_timer.timeout.connect(self._drain_queue)
+        self._busy_timer = QTimer(self)
+        self._busy_timer.setSingleShot(True)
+        self._busy_timer.timeout.connect(self._clear_busy)
 
     @Property(bool, notify=changed)
     def visible(self):
         return self._visible
+
+    @Property(bool, notify=inputBusyChanged)
+    def inputBusy(self):
+        return self._input_busy
+
+    def _show_busy(self):
+        self._busy_timer.start(600)
+        if not self._input_busy:
+            self._input_busy = True
+            self.inputBusyChanged.emit()
+
+    def _clear_busy(self):
+        self._busy_timer.stop()
+        if self._input_busy:
+            self._input_busy = False
+            self.inputBusyChanged.emit()
 
     @Property(bool, notify=changed)
     def ready(self):
@@ -462,7 +490,18 @@ class ExternalKeyboard(QObject):
                 else:
                     self.hide()
             elif kind == "accepted":
-                self._clear_pending()
+                if not self._pending_valid(pending):
+                    self.hide()
+                    return
+                self._finish_pending()
+                # Give already arriving IM done/state feedback a chance to
+                # update serial before encoding the next command. This is
+                # pacing, not a delivery guarantee or a retry.
+                if self._queue_allowed():
+                    # Active IM feedback may arrive asynchronously. Wait for
+                    # the next state or, for clients that send none, 50 ms.
+                    # Inactive fallback has no such feedback to await.
+                    self._drain_timer.start(QUEUE_SETTLE_MS if self._state["active"] else 0)
             else:
                 self.suppress_touch()
                 self.hide()
@@ -473,11 +512,22 @@ class ExternalKeyboard(QObject):
         if old is not None and obj["epoch"] not in (old["epoch"], (old["epoch"] + 1) & MAX_U32):
             raise ValueError("epoch gap")
         new_context = old is None or old["epoch"] != obj["epoch"] or old["active"] != obj["active"]
+        policy_changed = old is not None and (old["purpose"], old["hint"]) != (obj["purpose"], obj["hint"])
         if new_context:
             self.hide()
-        elif old["serial"] != obj["serial"]:
+        elif policy_changed:
+            self.hide()
+        elif self._pending is not None:
+            # A serial advance while a ticket is unconfirmed invalidates
+            # that ticket. Its execution is uncertain: never replay it or
+            # carry its successors across the invalidation.
             self._clear_pending()
+            self._show_busy()
         self._state = obj
+        if self._drain_timer.isActive() and self._pending is None:
+            # Fresh serial in the same context; drain after the read batch,
+            # never in the middle of processing incoming IPC frames.
+            self._drain_timer.start(0)
         if obj["active"]:
             self._inactive_blocked = self.purpose in ("password", "pin", "terminal")
         self._watchdog.stop()
@@ -487,8 +537,7 @@ class ExternalKeyboard(QObject):
             activated = obj.get("activation_ns", 0)
             self._visible = False
             self.contextChanged.emit()
-        if old is not None and layout_purpose(old["purpose"], old["hint"]) != layout_purpose(obj["purpose"], obj["hint"]):
-            self.hide()
+        if policy_changed and not new_context:
             self.contextChanged.emit()
         self.changed.emit()
         if new_context and obj["active"] and activated and self._allowed:
@@ -518,6 +567,7 @@ class ExternalKeyboard(QObject):
     def set_fallback(self, app_id):
         value = "terminal" if app_id == "qterminal" else "text"
         if value != self._fallback:
+            self.hide()
             self._fallback = value
             self.contextChanged.emit()
             self.changed.emit()
@@ -530,9 +580,40 @@ class ExternalKeyboard(QObject):
             return False
         return True
 
-    def _clear_pending(self):
+    def _finish_pending(self):
         self._pending = None
         self._input_deadline.stop()
+
+    def _clear_pending(self):
+        self._finish_pending()
+        self._drain_timer.stop()
+        self._queue.clear()
+        self._clear_busy()
+
+    def _queue_context(self):
+        return (self._state["epoch"], self._state["active"],
+                self._state["purpose"], self._state["hint"],
+                self._generation, self._target)
+
+    def _queue_allowed(self):
+        return self.purpose not in ("password", "pin", "terminal")
+
+    def _drain_queue(self):
+        if self._pending is not None or not self._queue:
+            return
+        if (not self._visible or not self._allowed or not self.ready
+                or self._target is None or self._restricted_inactive()
+                or not self._queue_allowed()):
+            self._clear_pending()
+            return
+        context, action, value, ctrl, alt = self._queue.popleft()
+        if context != self._queue_context():
+            self._clear_pending()
+            return
+        if not self._dispatch(action, value, ctrl, alt):
+            self._clear_pending()
+            if self._visible:
+                self._show_busy()
 
     def _change_target(self, identity):
         self._clear_pending()
@@ -597,6 +678,24 @@ class ExternalKeyboard(QObject):
         return self._write_frame(frame(dict(command_header("allow", ticket, epoch, serial, active,
                                                            generation, identity), checked_ns=checked_ns)))
 
+    def _command(self, ticket, action, value, ctrl, alt):
+        pending = (ticket, self._state["epoch"], self._state["serial"],
+                   self._state["active"], self._generation, self._target)
+        line = encode_command(pending[1], action, value, ctrl, alt, ticket=pending[0],
+                              serial=pending[2], active=pending[3],
+                              generation=pending[4], identity=pending[5])
+        return pending, line
+
+    def _dispatch(self, action, value, ctrl, alt):
+        try:
+            pending, line = self._command(self._ticket + 1, action, value, ctrl, alt)
+        except (ValueError, UnicodeError):
+            return False
+        self._ticket = pending[0]
+        self._pending = pending
+        self._input_deadline.start(500)
+        return self._write_frame(line)
+
     @Slot(str, str, bool, bool, result=bool)
     def send(self, action, value, ctrl=False, alt=False):
         if not self._visible or not self._allowed or not self.ready or self._target is None:
@@ -604,20 +703,21 @@ class ExternalKeyboard(QObject):
         if self._restricted_inactive():
             self.hide()
             return False
-        if self._pending is not None or ((ctrl or alt) and self.purpose != "terminal"):
+        if (ctrl or alt) and self.purpose != "terminal":
             return False
-        self._ticket += 1
-        pending = (self._ticket, self._state["epoch"], self._state["serial"],
-                   self._state["active"], self._generation, self._target)
+        # Validate before retaining any payload; each actual dispatch gets
+        # a new ticket and current serial, not a stale encoded frame.
         try:
-            line = encode_command(pending[1], action, value, ctrl, alt, ticket=pending[0],
-                                  serial=pending[2], active=pending[3],
-                                  generation=pending[4], identity=pending[5])
+            self._command(self._ticket + 1, action, value, ctrl, alt)
         except (ValueError, UnicodeError):
             return False
-        self._pending = pending
-        self._input_deadline.start(500)
-        return self._write_frame(line)
+        if self._pending is not None or self._queue or self._drain_timer.isActive():
+            if not self._queue_allowed() or len(self._queue) >= MAX_QUEUED:
+                self._show_busy()
+                return False
+            self._queue.append((self._queue_context(), action, value, ctrl, alt))
+            return True
+        return self._dispatch(action, value, ctrl, alt)
 
     @Slot()
     def stop(self):
