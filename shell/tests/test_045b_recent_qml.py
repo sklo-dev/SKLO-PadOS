@@ -36,7 +36,7 @@ def until(predicate):
 
 with tempfile.TemporaryDirectory() as tmp:
     home=Path(tmp)
-    config=external_settings(load_config(HERE/"config/shell.example.json"))
+    config=external_settings(load_config(HERE/"tests/legacy-shell.json"))
     config.update(files_in_dock=False,terminal_in_dock=False)
     extra=dict(config["apps"][0],name="Додаткова",app_id="test-recent")
     config["apps"].append(extra)

@@ -16,7 +16,7 @@ from main import ConfigError, load_config, validate_config, main, parser
 
 class ConfigTests(unittest.TestCase):
     def setUp(self):
-        self.example = json.loads((SHELL / "config/shell.example.json").read_text())
+        self.example = json.loads((SHELL / "tests/legacy-shell.json").read_text())
 
     def invalid(self, change, message):
         value = copy.deepcopy(self.example)
@@ -202,7 +202,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_cli_before_qt(self):
         command = [sys.executable, str(SHELL / "main.py"), "--config"]
-        good = subprocess.run(command + [str(SHELL / "config/shell.example.json"),
+        good = subprocess.run(command + [str(SHELL / "tests/legacy-shell.json"),
                                          "--validate-only"], capture_output=True, text=True)
         self.assertEqual(good.returncode, 0, good.stderr)
         with tempfile.TemporaryDirectory() as tmp:
@@ -216,7 +216,7 @@ class ConfigTests(unittest.TestCase):
             self.assertIn("Помилка налаштувань:", result.stderr)
 
     def test_cli_tone_and_fake_root_forwarded(self):
-        config = SHELL / "config/shell.example.json"
+        config = SHELL / "tests/legacy-shell.json"
         with tempfile.TemporaryDirectory() as tmp:
             for tone in ("day", "night"):
                 with self.subTest(tone=tone), patch("main.run_qt", return_value=0) as run:
@@ -236,7 +236,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(result.exception.code, 2)
 
     def test_cli_settings_page_forwarded_only_for_screenshot(self):
-        config = SHELL / "config/shell.example.json"
+        config = SHELL / "tests/legacy-shell.json"
         with tempfile.TemporaryDirectory() as tmp:
             png = Path(tmp) / "settings.png"
             for page in ("root", "wifi", "bluetooth", "power", "battery", "shutdown", "advanced", "volume", "status", "gestures"):
@@ -257,7 +257,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(result.exception.code, 2)
 
     def test_pipewire_preview_is_opt_in_for_offline_modes(self):
-        config = SHELL / "config/shell.example.json"
+        config = SHELL / "tests/legacy-shell.json"
         with tempfile.TemporaryDirectory() as tmp, patch("main.run_qt", return_value=0) as run:
             args = ["--config", str(config), "--preview-pipewire"]
             with patch("sys.stderr"):

@@ -108,7 +108,7 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
           "wifi":{"state":"up","arcs":3},"bluetooth":"on"}
     from keyboard_bridge import attach_keyboard
     keyboard_bridge=attach_keyboard(view)
-    view.setInitialProperties({"settings":load_config(HERE/"config/shell.example.json"),"live":live,
+    view.setInitialProperties({"settings":load_config(HERE/"tests/legacy-shell.json"),"live":live,
         "screenName":"settings","returnScreen":"apps","settingsModel":controller,"asyncAssets":False})
     warnings=[]
     view.engine().warnings.connect(lambda errors:warnings.extend(e.toString() for e in errors))

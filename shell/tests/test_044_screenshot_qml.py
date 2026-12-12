@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as tmp:
     image.fill(0xff224466)
     assert image.save(str(path))
     path.chmod(0o600)
-    config=external_settings(load_config(HERE/"config/shell.example.json"))
+    config=external_settings(load_config(HERE/"tests/legacy-shell.json"))
     view=QQuickView()
     provider=PreviewProvider()
     view.engine().addImageProvider("sklo-files",provider)

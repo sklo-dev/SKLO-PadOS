@@ -18,7 +18,7 @@ SHELL=Path(__file__).resolve().parents[1]
 
 class BuiltinSettingsTests(unittest.TestCase):
     def test_run_qt_stops_settings_when_exec_raises_in_both_modes(self):
-        config = load_config(SHELL / "config/shell.example.json")
+        config = load_config(SHELL / "tests/legacy-shell.json")
         for screenshot in (None, Path("unused.png")):
             with self.subTest(screenshot=screenshot):
                 app = MagicMock()
@@ -71,7 +71,7 @@ class BuiltinSettingsTests(unittest.TestCase):
         self.assertEqual(result["dock"]["apps"],[])
 
     def test_normalized_name_removed_from_external_apps_and_dock(self):
-        config=load_config(SHELL/"config/shell.example.json")
+        config=load_config(SHELL/"tests/legacy-shell.json")
         legacy=dict(config["apps"][0], name=" нАлАшТуВаНнЯ ", app_id="legacy-settings")
         config["apps"].insert(1,legacy)
         config["dock"]["apps"].append(legacy)
@@ -80,7 +80,7 @@ class BuiltinSettingsTests(unittest.TestCase):
         self.assertEqual(result["dock"]["apps"],config["dock"]["apps"][:-1])
 
     def test_user_dock_discards_saved_settings_pins(self):
-        config=load_config(SHELL/"config/shell.example.json")
+        config=load_config(SHELL/"tests/legacy-shell.json")
         app=config["apps"][0]
         reserved=["sklo-settings","design-Налаштування"]
         config["apps"].extend(dict(app,app_id=app_id) for app_id in reserved)
@@ -94,7 +94,7 @@ class BuiltinSettingsTests(unittest.TestCase):
             self.assertEqual(dock.effective()["dock"]["apps"],[config["dock"]["apps"][0]])
 
     def test_retired_clock_filtered_from_saved_apps_dock_and_pins(self):
-        config = load_config(SHELL / "config/shell.example.json")
+        config = load_config(SHELL / "tests/legacy-shell.json")
         first, second = config["apps"]
         retired = dict(first, name="Годинник", app_id="sklo-clock", command=["old-clock"])
         config["apps"].append(retired)
@@ -118,6 +118,6 @@ class BuiltinSettingsTests(unittest.TestCase):
             self.assertEqual(path.read_text(encoding="utf-8"), saved_pins)
 
     def test_normal_apps_and_gear_art_remain(self):
-        config=load_config(SHELL/"config/shell.example.json")
+        config=load_config(SHELL/"tests/legacy-shell.json")
         config["apps"][0]["icon"]="gear"
         self.assertEqual(external_settings(config),config)

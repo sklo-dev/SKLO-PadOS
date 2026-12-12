@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 from user_dock import unique_pairs
+from builtin_programs import migrate_app_ids
 
 LIMIT = 64
 MAX_BYTES = 32768
@@ -46,7 +47,7 @@ class RecentApps:
                     or len(obj["recent"]) > LIMIT or any(type(i) is not str for i in obj["recent"])
                     or len(set(obj["recent"])) != len(obj["recent"])):
                 raise ValueError("bad history")
-            ids = [i for i in obj["recent"] if i in self.allowed]
+            ids = migrate_app_ids(obj["recent"],self.allowed)
             # 055: a retired vault tile disappears in memory without a migration write.
             # Ordinary removed applications keep the existing pruning behaviour.
             self.dirty = ids != [i for i in obj["recent"] if i != "sklo-vault" or i in self.allowed]

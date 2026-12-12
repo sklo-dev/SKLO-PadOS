@@ -33,7 +33,7 @@ def until(predicate):
         QTest.qWait(10)
 
 with tempfile.TemporaryDirectory() as tmp:
-    config=external_settings(load_config(HERE/"config/shell.example.json"))
+    config=external_settings(load_config(HERE/"tests/legacy-shell.json"))
     external=config["dock"]["apps"][0]["app_id"]
     # Built-in pin alongside a real external pin; one unpinned external window.
     calculator=next(t for t in TILES if t["app_id"]=="sklo-calculator")

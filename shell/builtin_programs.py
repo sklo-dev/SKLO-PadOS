@@ -30,6 +30,15 @@ TILES = (
     dict(name="Термінал", color="#313C48", icon="prompt", app_id="sklo-terminal"),
 )
 BUILTIN_IDS = frozenset(t["app_id"] for t in TILES)
+# 058: retired external applications are only migration inputs.
+LEGACY_FILE_APPS = {"pcmanfm-qt":"sklo-files", "qterminal":"sklo-terminal"}
+
+
+def migrate_app_ids(ids, allowed):
+    """Keep actual pin/history order, never add an unpinned application."""
+    return list(dict.fromkeys(target for old in ids
+        if (target := (old if old in allowed else LEGACY_FILE_APPS.get(old,old))) in allowed))
+
 CLOCK_IDS = frozenset({"sklo-stopwatch", "sklo-timer", "sklo-alarm"})
 RETIRED_IDS = frozenset({"sklo-clock", "sklo-vault"})
 MAX_TEXT = 64 * 1024

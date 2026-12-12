@@ -37,7 +37,7 @@ def until(predicate,seconds=4):
 
 with tempfile.TemporaryDirectory() as tmp:
     home=Path(tmp)
-    config=external_settings(load_config(HERE/"config/shell.example.json"))
+    config=external_settings(load_config(HERE/"tests/legacy-shell.json"))
     view=QQuickView()
     provider=PreviewProvider()
     view.engine().addImageProvider("sklo-files",provider)

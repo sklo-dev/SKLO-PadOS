@@ -16,34 +16,16 @@ Item {
     // Test/standalone QML callers may omit dockModel; production supplies
     // the Python model, not an independently computed running order.
     property var dockModel: ({items: settings.dock.apps, pinnedCount: settings.dock.apps.length, hasExtra: false})
-    readonly property var dockReplacements: [
-        {externalId: "pcmanfm-qt", builtinId: "sklo-files", enabled: settings.files_in_dock === true},
-        {externalId: "qterminal", builtinId: "sklo-terminal", enabled: settings.terminal_in_dock === true}
-    ]
-    // Stored pins remain unchanged. The right section comes from persistent
-    // MRU, independently of running dots. Standalone fixtures may omit history.
+    // Actual migrated pins, with a separate MRU section.
     readonly property var displayDockModel: {
-        const base = root.dockModel
-        if (!base) return {items:[],pinnedCount:0,hasExtra:false}
-        const backups = []
-        const activeId = root.screenName === "program" ? root.programId : ""
-        const pins = base.items.slice(0,base.pinnedCount).map(app => {
-            const replacement = root.programModel && root.dockReplacements.find(row => row.enabled && row.externalId === app.app_id)
-            if (!replacement || base.items.slice(0,base.pinnedCount).some(row => row.app_id === replacement.builtinId))
-                return app.app_id === activeId ? Object.assign({},app,{running:true}) : app
-            const tile = root.programTiles.find(t => t.app_id === replacement.builtinId)
-            if (!tile) return app
-            if (app.running === true || !!app.state) backups.push(Object.assign({}, app, {
-                menu: (app.menu || []).filter(row => row.action !== "pin" && row.action !== "open")
-            }))
-            return Object.assign({}, tile, {running: tile.app_id === activeId, state: "", pinTarget: app.app_id,
-                menu: [{action: "open", label: "Відкрити", enabled: true, conId: ""},
-                       {action: "pin", label: "Прибрати з Dock", enabled: true, conId: ""}]})
-        })
-        const seen = new Set(pins.map(a=>a.app_id))
-        let extra = (base.recentMode ? base.recentItems || [] : backups.concat(base.items.slice(base.pinnedCount))).filter(a=>{
-            if(seen.has(a.app_id)) return false
-            seen.add(a.app_id); return true
+        const base=root.dockModel
+        if(!base)return {items:[],pinnedCount:0,hasExtra:false}
+        const activeId=root.screenName==="program"?root.programId:""
+        const pins=base.items.slice(0,base.pinnedCount)
+        const seen=new Set(pins.map(a=>a.app_id))
+        let extra=(base.recentMode?base.recentItems||[]:base.items.slice(base.pinnedCount)).filter(a=>{
+            if(seen.has(a.app_id))return false
+            seen.add(a.app_id);return true
         })
         const recent = base.recentIds || base.items.map(a=>a.app_id)
         function rank(a) {
@@ -62,9 +44,6 @@ Item {
         if (base.recentMode) {
             extra=extra.map(app=>{
                 let rows=(app.menu||[]).filter(row=>row.action!=="forgetRecent")
-                // A stored external pin represented by Files/Terminal may
-                // appear on the right, but cannot be pinned a second time.
-                if(pins.some(pin=>pin.pinTarget===app.app_id)) rows=rows.filter(row=>row.action!=="pin")
                 rows.push({action:"forgetRecent",label:"Прибрати з нещодавніх",enabled:true,conId:""})
                 return Object.assign({},app,{menu:rows})
             })
@@ -202,8 +181,6 @@ Item {
                 ]})
             }
         }
-        for (const item of root.displayDockModel.items.slice(0, root.displayDockModel.pinnedCount))
-            if (item.pinTarget) result[item.app_id] = item
         result["sklo-settings"] = {name:"Налаштування", app_id:"sklo-settings", menu:[
             {action:"open",label:"Відкрити",enabled:true,conId:""},
             {action:"pin",label:"Додати в Dock — недоступно",enabled:false,conId:""}
@@ -243,6 +220,7 @@ Item {
         }
     }
     function cancelDockSelection() {
+        if (pendingDockAction && pendingDockAction.folderPath) filesOpenFailed()
         pendingDockAction = null
         dockWaitingHome = false
         dockNavigationDeadline.stop()
@@ -260,6 +238,22 @@ Item {
         pendingDockAction = {kind:kind, appId:appId, conId:conId||""}
         // Let the exclusive layer unmap before asking sway to focus a window.
         Qt.callLater(root.continueDockSelection)
+    }
+    signal filesOpenFailed()
+    function openExternalFolder(path) {
+        if (!path || !programModel || oskBlocked || vaultSectionOpen || dockOverlayBlocked ||
+                pendingDockAction || pendingScreenshot || programCloseTarget!=="" ||
+                (appManager && appManager.destructiveBusy) ||
+                (programId==="sklo-files" && programModel.files && programModel.files.busy)) return false
+        pendingDockAction={kind:"launch",appId:"sklo-files",conId:"",folderPath:path}
+        Qt.callLater(root.continueDockSelection)
+        return true
+    }
+    function presentExternalFolder(action) {
+        if (!action.folderPath) return
+        if (programLoader.item) programLoader.item.prepareScreenshot()
+        if (!programModel.files || !programModel.files.openDirectory(action.folderPath))
+            filesOpenFailed()
     }
     function continueDockSelection() {
         if (!pendingDockAction || dockWaitingHome || programCloseTarget !== "") return
@@ -282,6 +276,7 @@ Item {
         if (local) {
             if (builtin && screenName==="program" && programId===action.appId) {
                 if(action.eventId && programLoader.item)programLoader.item.openCalendarEvent(action.eventId,action.eventDay)
+                presentExternalFolder(action)
                 return
             }
             if (action.kind==="manage") { manageApp(action.appId); return }
@@ -293,7 +288,8 @@ Item {
                 if(programId===action.appId) {
                     returnScreen=previous==="home"?"home":"apps"
                     if(action.eventId && programLoader.item)programLoader.item.openCalendarEvent(action.eventId,action.eventDay)
-                }
+                    presentExternalFolder(action)
+                } else if (action.folderPath) filesOpenFailed()
             }
         } else if (action.kind==="window") focusWindowRequested(action.appId,action.conId)
         else if (action.kind==="focus") focusRequested(action.appId)

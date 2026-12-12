@@ -25,7 +25,7 @@ view=QQuickView()
 view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
 view.resize(768,1024)
 full=load_config(HERE/"tests/full-tiles.json")
-example=load_config(HERE/"config/shell.example.json")
+example=load_config(HERE/"tests/legacy-shell.json")
 live={"clock":"12:34","date":"Субота, 5 грудня","today":{"day":"5","month":"Грудень","weekday":"Субота"},"tone":"night",
       "battery":{"state":"battery","percent":84,"severity":"normal"},
       "wifi":{"state":"up","arcs":3},"bluetooth":"on","volume":11}

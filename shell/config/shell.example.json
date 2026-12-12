@@ -1,37 +1,13 @@
 {
   "renderer": "software",
   "chrome_popups": true,
-  "files_in_dock": false,
-  "terminal_in_dock": false,
   "font": "Liberation Sans",
   "tone": "auto",
   "day_lux": 40,
   "night_lux": 10,
   "hold_s": 20,
   "search": "Пошук програм",
-  "apps": [
-    {
-      "name": "Термінал (запасний)",
-      "color": "#15212B",
-      "icon": "qterminal",
-      "command": [
-        "qterminal"
-      ],
-      "app_id": "qterminal",
-      "keyboard": true,
-      "fallback_icon": "prompt"
-    },
-    {
-      "name": "Файли (запасні)",
-      "color": "#327AA7",
-      "icon": "pcmanfm-qt",
-      "command": [
-        "pcmanfm-qt"
-      ],
-      "app_id": "pcmanfm-qt",
-      "fallback_icon": "folder"
-    }
-  ],
+  "apps": [],
   "dock": {
     "menu": {
       "name": "Перемкнути меню програм",
@@ -40,25 +16,10 @@
     },
     "apps": [
       {
-        "name": "Термінал (запасний)",
-        "color": "#15212B",
-        "icon": "qterminal",
-        "command": [
-          "qterminal"
-        ],
-        "app_id": "qterminal",
-        "keyboard": true,
-        "fallback_icon": "prompt"
+        "app_id": "sklo-terminal"
       },
       {
-        "name": "Файли (запасні)",
-        "color": "#347DAA",
-        "icon": "pcmanfm-qt",
-        "command": [
-          "pcmanfm-qt"
-        ],
-        "app_id": "pcmanfm-qt",
-        "fallback_icon": "folder"
+        "app_id": "sklo-files"
       }
     ]
   }

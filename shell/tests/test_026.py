@@ -36,7 +36,7 @@ class StorageTests(unittest.TestCase):
         by_id={r["app_id"]:r for r in rows}
         self.assertEqual(len(by_id),len(rows))
         self.assertEqual(len(rows),len(TILES)+3)
-        self.assertEqual(by_id["qterminal"]["kind"],"Запасна")
+        self.assertEqual(by_id["qterminal"]["kind"],"Зовнішня")
         self.assertEqual(by_id["sklo-notes"]["kind"],"Вбудована")
         self.assertFalse(by_id["chrome"]["canData"])
         self.assertTrue(by_id["sklo-notes"]["canData"])

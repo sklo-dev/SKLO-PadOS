@@ -12,7 +12,7 @@ from main import connect_shell_keyboard
 from user_dock import UserDock
 
 SHELL = Path(__file__).resolve().parents[1]
-CONFIG = json.loads((SHELL / "config/shell.example.json").read_text())
+CONFIG = json.loads((SHELL / "tests/legacy-shell.json").read_text())
 
 
 class HoldTests(unittest.TestCase):

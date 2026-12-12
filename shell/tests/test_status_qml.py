@@ -29,7 +29,7 @@ live=dict(clock="12:34",date="Середа, 9 грудня",tone="night",
     bluetoothExtra=3,wifiBand="2,4")
 warnings=[]
 view.engine().warnings.connect(lambda errors:warnings.extend(e.toString() for e in errors))
-view.setInitialProperties(dict(settings=load_config(HERE/"config/shell.example.json"),live=live,asyncAssets=False))
+view.setInitialProperties(dict(settings=load_config(HERE/"tests/legacy-shell.json"),live=live,asyncAssets=False))
 view.setSource(QUrl.fromLocalFile(str(HERE/"qml/Main.qml")))
 assert view.status()==QQuickView.Status.Ready,view.errors()
 root=view.rootObject()

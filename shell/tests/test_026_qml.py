@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory() as tmp:
     notes=Notes(home)
     note=notes.create()
     notes.save(note,"Private note")
-    config=external_settings(load_config(HERE/"config/shell.example.json"))
+    config=external_settings(load_config(HERE/"tests/legacy-shell.json"))
     pins=UserDock(config,home/".config/sklo-shell/user.json",builtin_tiles=TILES)
     view=QQuickView()
     programs=ProgramsModel(view,home=home,sound=False)

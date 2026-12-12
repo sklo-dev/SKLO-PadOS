@@ -50,6 +50,6 @@ class IconTests(unittest.TestCase):
     def test_config_accepts_real_icon_names(self):
         from main import load_config, validate_config, HERE
         for value in ("google-chrome", "keepassxc", "pcmanfm-qt", "/opt/icon.svg"):
-            cfg=load_config(HERE/"config/shell.example.json")
+            cfg=load_config(HERE/"tests/legacy-shell.json")
             cfg["apps"][0]["icon"]=value
             self.assertEqual(validate_config(cfg)["apps"][0]["icon"],value)

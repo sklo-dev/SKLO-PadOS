@@ -111,7 +111,7 @@ with tempfile.TemporaryDirectory() as tmp:
     controller.saveIconsRequested.connect(saved)
     live={"clock":"12:34","date":"Понеділок, 7 грудня","tone":"night","battery":{"state":"battery","percent":84,"severity":"normal"},
           "wifi":{"state":"up","arcs":3},"bluetooth":"on"}
-    view.setInitialProperties({"settings":load_config(HERE/"config/shell.example.json"),"live":live,
+    view.setInitialProperties({"settings":load_config(HERE/"tests/legacy-shell.json"),"live":live,
         "screenName":"home","settingsModel":controller,"asyncAssets":False})
     warnings=[]
     view.engine().warnings.connect(lambda errors:warnings.extend(e.toString() for e in errors))

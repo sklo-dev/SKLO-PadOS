@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as tmp:
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     from keyboard_bridge import attach_keyboard
     keyboard_bridge=attach_keyboard(view)
-    view.setInitialProperties(dict(settings=load_config(HERE/"config/shell.example.json"),live=live,
+    view.setInitialProperties(dict(settings=load_config(HERE/"tests/legacy-shell.json"),live=live,
         screenName="apps",programModel=model,programTiles=list(TILES),settingsModel=settings,asyncAssets=False))
     warnings=[]
     view.engine().warnings.connect(lambda es:warnings.extend(e.toString() for e in es))

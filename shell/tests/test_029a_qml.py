@@ -29,7 +29,7 @@ settings=SettingsModel(view,fixture=True)
 live={"clock":"12:34","date":"Четвер","tone":"day","battery":{"state":"battery","percent":84,"severity":"normal"},"wifi":{"state":"up","arcs":3},"bluetooth":"on","volume":10}
 view.resize(768,1024)
 view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
-view.setInitialProperties(dict(settings=load_config(HERE/"config/shell.example.json"),live=live,
+view.setInitialProperties(dict(settings=load_config(HERE/"tests/legacy-shell.json"),live=live,
     screenName="apps",settingsModel=settings,asyncAssets=False))
 warnings=[]
 view.engine().warnings.connect(lambda es:warnings.extend(e.toString() for e in es))

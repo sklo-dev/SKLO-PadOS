@@ -33,7 +33,7 @@ view=QQuickView()
 controller=SettingsModel(view, power=fixture.power, bus=Mock())
 model=CalibrationModel(view,engine=fixture.engine)
 controller.attach_calibration(model)
-config=external_settings(load_config(HERE/"config/shell.example.json"))
+config=external_settings(load_config(HERE/"tests/legacy-shell.json"))
 live={"clock":"12:34","date":"Середа","tone":"night",
       "battery":{"state":"battery","percent":50,"severity":"normal"},
       "wifi":{"state":"up","arcs":3},"bluetooth":"on","volume":10}

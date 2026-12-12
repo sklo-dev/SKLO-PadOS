@@ -5,7 +5,7 @@ from threading import Event
 from pathlib import Path
 import time
 from PySide6.QtCore import QObject, Property, Signal, Slot, Qt
-from app_storage import AppStorage, Visibility, catalog, FilesError, BACKUP
+from app_storage import AppStorage, Visibility, catalog, FilesError
 
 class AppManager(QObject):
     changed=Signal()
@@ -38,7 +38,6 @@ class AppManager(QObject):
         self._sizes={}
         self._pins=[]
         self._pin_targets={}
-        self._replacement={}
         self._job=None
         self._cancel=Event()
         self._worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix="app-storage")
@@ -49,13 +48,6 @@ class AppManager(QObject):
         pins=[a["app_id"] for a in config["dock"]["apps"]]
         self._pins=pins
         self._pin_targets={i:i for i in pins}
-        self._replacement={}
-        for external,builtin,flag in (("pcmanfm-qt","sklo-files","files_in_dock"),
-                                     ("qterminal","sklo-terminal","terminal_in_dock")):
-            if config.get(flag) and external in pins and builtin not in pins:
-                self._replacement[external]=builtin
-                self._pin_targets.pop(external,None)
-                self._pin_targets[builtin]=external
         if self._pending_pin:
             ident,was=self._pending_pin
             if (ident in self._pins)==was:self._error="Не вдалося змінити Dock"

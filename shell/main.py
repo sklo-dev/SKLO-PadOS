@@ -22,7 +22,7 @@ from launcher import Launcher, app_workspace, installed_settings
 from dock_model import RunningOrder, dock_entries, decorated_dock, app_menus
 from user_dock import UserDock
 from recent_apps import RecentApps
-from builtin_programs import BUILTIN_IDS, RETIRED_IDS, TILES
+from builtin_programs import BUILTIN_IDS, RETIRED_IDS, TILES, LEGACY_FILE_APPS
 
 HERE = Path(__file__).resolve().parent
 from app_icons import BUILTIN_ICONS as APP_ICONS, valid_icon, icon_sources
@@ -80,12 +80,18 @@ def _tile(value, path, allowed, application=False):
     return obj
 
 
-def _app_list(value, path, limit, icons):
+def _app_list(value, path, limit, icons, *, builtin_pins=False):
     if not isinstance(value, list) or len(value) > limit:
         raise ConfigError(f"{path}: потрібний масив від 0 до {limit} елементів")
     ids = set()
     for i, app in enumerate(value):
-        _tile(app, f"{path}[{i}]", icons, application=True)
+        if (builtin_pins and isinstance(app,dict) and isinstance(app.get("app_id"),str)
+                and app["app_id"] in BUILTIN_IDS and "command" not in app):
+            _object(app,f"{path}[{i}]",("app_id",),("name","icon","color"))
+            for k in ("name","icon","color"):
+                if k in app: _text(app[k],f"{path}[{i}].{k}")
+        else:
+            _tile(app, f"{path}[{i}]", icons, application=True)
         if app["app_id"] in ids:
             raise ConfigError(f"{path}: повторний app_id")
         ids.add(app["app_id"])
@@ -137,9 +143,10 @@ def validate_config(value):
     _app_list(config["apps"], "apps", 12, APP_ICONS)
     dock = _object(config["dock"], "dock", ("menu", "apps"))
     _tile(dock["menu"], "dock.menu", {"grid"})
-    _app_list(dock["apps"], "dock.apps", 5, APP_ICONS)
+    _app_list(dock["apps"], "dock.apps", 5, APP_ICONS, builtin_pins=True)
     by_id, names = {}, {}
     for app in config["apps"] + dock["apps"]:
+        if "command" not in app: continue
         name = app["name"]
         if (name.casefold() in {"next", "prev", "next_on_output", "prev_on_output",
                                 "back_and_forth", "current", "number", "дім"}
@@ -260,7 +267,31 @@ def external_settings(config):
                 item["app_id"] not in ("sklo-settings", "design-Налаштування") and
                 item["app_id"] not in BUILTIN_IDS | RETIRED_IDS)
     result["apps"] = [item for item in result["apps"] if external(item)]
-    result["dock"]["apps"] = [item for item in result["dock"]["apps"] if external(item)]
+    # A pin-only built-in identity is accepted; its appearance comes from TILES.
+    tiles={tile["app_id"]:tile for tile in TILES}
+    result["dock"]["apps"] = [
+        deepcopy(tiles[item["app_id"]]) if item["app_id"] in tiles and "command" not in item else item
+        for item in result["dock"]["apps"]
+        if (item["app_id"] in tiles and "command" not in item) or external(item)]
+    return result
+
+
+def migrate_file_apps(config):
+    """Translate legacy external roles before installed-program filtering."""
+    from copy import deepcopy
+    result=deepcopy(config)
+    tiles={tile["app_id"]:tile for tile in TILES}
+    result["apps"]=[app for app in result["apps"] if app["app_id"] not in LEGACY_FILE_APPS]
+    pins=[]
+    seen=set()
+    for app in result["dock"]["apps"]:
+        ident=LEGACY_FILE_APPS.get(app["app_id"],app["app_id"])
+        if ident not in seen:
+            pins.append(deepcopy(tiles[ident]) if ident in tiles else app)
+            seen.add(ident)
+    result["dock"]["apps"]=pins
+    result.pop("files_in_dock",None)
+    result.pop("terminal_in_dock",None)
     return result
 
 
@@ -306,7 +337,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             print(f"Рендер: {config['renderer']}", file=sys.stderr)
 
     try:
-        from PySide6.QtCore import QObject, QTimer, QUrl, Qt
+        from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Signal, Slot
         from PySide6.QtGui import QGuiApplication, QFontDatabase
         from PySide6.QtQuick import QQuickView
         from polling import SourcePoller
@@ -319,7 +350,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
 
     # Offscreen captures are explicit visual fixtures, not a way to launch
     # programs on the development machine.
-    config = external_settings(config)
+    config = migrate_file_apps(external_settings(config))
     can_launch = screenshot is None and fake_root is None
     user_dock = UserDock(installed_settings(config), builtin_tiles=TILES) if can_launch else None
     recent = None
@@ -493,6 +524,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     if screenshot is None:
         timers = []
         executor = None
+        files_server = None
         if can_launch:
             from concurrent.futures import ThreadPoolExecutor
             from osk_block import OskBlock
@@ -621,6 +653,33 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             observer.result.connect(received_windows)
             app.aboutToQuit.connect(observer.stop)
             observer.start()
+            if app.platformName().startswith("wayland"):
+                from files_open import OpenServer
+                from threading import Event
+                class FolderRequests(QObject):
+                    requested = Signal(object)
+                    def __init__(self,parent):
+                        super().__init__(parent)
+                        self.requested.connect(self.deliver,Qt.ConnectionType.QueuedConnection)
+                    def submit(self,path):
+                        done=Event()
+                        result=[False]
+                        self.requested.emit((path,done,result,time.monotonic()+1.5))
+                        return done.wait(1.5) and result[0]
+                    @Slot(object)
+                    def deliver(self,req):
+                        path,done,result,deadline=req
+                        if time.monotonic()<deadline:
+                            result[0]=bool(root.openExternalFolder(path))
+                        done.set()
+                folder_requests=FolderRequests(view)
+                root.filesOpenFailed.connect(lambda:print("Файли: зовнішнє відкриття не завершено",file=sys.stderr))
+                files_server=OpenServer(folder_requests.submit,log=lambda msg:print(msg,file=sys.stderr))
+                try:
+                    files_server.start()
+                except (OSError,ValueError):
+                    print("Файли: локальний канал відкриття недоступний",file=sys.stderr)
+                    files_server=None
 
         # Single-shot aligned to the next wall-clock second; a minute
         # rollover and system clock change are reflected without accumulation.
@@ -650,6 +709,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         try:
             return app.exec()
         finally:
+            if files_server is not None: files_server.stop()
             if layers is not None:
                 root.layeredChanged.disconnect(layer_mode_changed)
                 layers.close()

@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)/"local.png"
     img = QImage(256,128,QImage.Format.Format_ARGB32)
     img.fill(QColor("#00AA55")); assert img.save(str(path))
-    cfg = load_config(HERE/"config/shell.example.json")
+    cfg = load_config(HERE/"tests/legacy-shell.json")
     item = cfg["apps"][0]
     source = QUrl.fromLocalFile(str(path)).toString()
     live = {"clock":"12:34","date":"Субота, 5 грудня","tone":"night",

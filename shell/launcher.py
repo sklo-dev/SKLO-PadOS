@@ -13,6 +13,7 @@ from enum import Enum, auto
 
 from sway_ipc import request, GET_TREE, RUN_COMMAND
 from window_tree import notification_window, matching_windows, nodes
+from builtin_programs import BUILTIN_IDS
 
 
 HOME_PAIR_WINDOW = .5
@@ -31,7 +32,9 @@ def installed_settings(config, which=shutil.which):
         items = result["apps"] if key == "apps" else result["dock"]["apps"]
         for item in items:
             app_id = item["app_id"]
-            if app_id not in available:
+            if app_id in BUILTIN_IDS and "command" not in item:
+                available[app_id]=True
+            elif app_id not in available:
                 try:
                     available[app_id] = which(item["command"][0]) is not None
                 except OSError:
@@ -52,9 +55,7 @@ def workspace_name(name):
 
 
 def app_workspace(app):
-    # Keep the existing QTerminal workspace across menu renames. The
-    # built-in terminal lives inside the shell on Home.
-    return "Термінал" if app["app_id"] == "qterminal" else app["name"]
+    return app["name"]
 
 
 def focused_workspace(tree):

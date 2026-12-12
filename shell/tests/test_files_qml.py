@@ -19,7 +19,7 @@ from shiboken6 import delete,isValid
 from builtin_programs import TILES,Notes
 from programs_model import ProgramsModel
 from files_model import PreviewProvider
-from main import load_config,external_settings,HERE
+from main import load_config,external_settings,migrate_file_apps,HERE
 from dock_model import decorated_dock
 
 app=QGuiApplication([])
@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as tmp:
     photo=QImage(24,16,QImage.Format.Format_RGB32); photo.fill(0xff224466)
     assert photo.save(str(folder/'image.png'))
     notes=Notes(home); ident=notes.create(); notes.save(ident,'Стара нотатка')
-    config=external_settings(load_config(HERE/'config/shell.example.json')); config['files_in_dock']=True
+    config=migrate_file_apps(external_settings(load_config(HERE/'tests/legacy-shell.json')))
     view=QQuickView(); provider=PreviewProvider(); view.engine().addImageProvider('sklo-files',provider)
     model=ProgramsModel(view,home=home,sound=False,files_provider=provider)
     live={'clock':'12:34','date':'Середа','tone':'night','battery':{'state':'battery','percent':84,'severity':'normal'},'wifi':{'state':'up','arcs':3},'bluetooth':'on','volume':10}
@@ -66,18 +66,6 @@ with tempfile.TemporaryDirectory() as tmp:
             return root.property('displayDockModel').toVariant()
         assert any(tile['app_id']=='sklo-files' for tile in display_dock()['items'])
         assert all(tile['app_id']!='pcmanfm-qt' for tile in display_dock()['items'])
-        windows=[{'id':1,'title':'Перше вікно'},{'id':2,'title':'Друге вікно'}]
-        base_dock=decorated_dock(config,['pcmanfm-qt'],{'windows':{'pcmanfm-qt':windows}})
-        root.setProperty('dockModel', base_dock)
-        dock=display_dock()
-        backup=dock['items'][dock['pinnedCount']]
-        assert dock['hasExtra'] and backup['app_id']=='pcmanfm-qt' and backup['running']
-        assert [row['action'] for row in backup['menu']]==['focus','focus','close']
-        original=next(tile for tile in root.property('dockModel').toVariant()['items']
-                      if tile['app_id']=='pcmanfm-qt')
-        assert any(row['action']=='pin' for row in original['menu'])
-        root.setProperty('dockModel', decorated_dock(config,[]))
-
         for tone in ('night','day'):
             root.setProperty('live',dict(live,tone=tone))
             root.showProgram('sklo-files'); until(lambda: named('filesProgram') and model.files and not model.files.busy)
@@ -175,6 +163,50 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not keyboard.property('opened')
         root.longBack()
         assert isValid(root) and root.property('screenName')=='home' and not (home/'Не створювати').exists()
+        # External request enters the normal program navigation, without launcher commands.
+        assert root.openExternalFolder(str(folder))
+        until(lambda: named('filesProgram') and model.files.path==str(folder) and not model.files.busy)
+        page=named('filesProgram')[0]
+        field=named('filesSearch')[0]
+        field.setProperty('text','ПРИКЛАД')
+        tap(named('filesSearchApply')[0])
+        until(lambda:not model.files.busy and model.files.query=='ПРИКЛАД')
+        assert [r['name'] for r in model.files.rows]==['приклад.txt']
+        model.files.setQuery(''); until(lambda:not model.files.busy)
+        assert field.property('text')==''
+        model.files.select('приклад.txt')
+        page.beginDialog('trash'); tap(named('filesConfirmAction')[0])
+        until(lambda:not model.files.busy and not (folder/'приклад.txt').exists())
+        model.files.navigate('trash:'); until(lambda:model.files.inTrash and not model.files.busy)
+        row=next(r for r in model.files.rows if r['label']=='приклад.txt')
+        model.files.select(row['name'])
+        tap(named('filesRestore')[0]); until(lambda:page.property('dialog')=='restore')
+        tap(named('filesRestore-skip')[0])
+        until(lambda:not model.files.busy and (folder/'приклад.txt').exists())
+        model.files.navigate(str(folder)); until(lambda:not model.files.busy)
+        model.files.select('приклад.txt')
+        page.beginDialog('trash'); tap(named('filesConfirmAction')[0])
+        until(lambda:not model.files.busy and not (folder/'приклад.txt').exists())
+        model.files.navigate('trash:'); until(lambda:model.files.inTrash and not model.files.busy)
+        tap(named('filesEmptyTrash')[0])
+        assert page.property('dialog')=='emptyTrash' and page.property('emptyCount')==1
+        page.closeDialog()
+        assert model.files.trashCount==1
+        tap(named('filesEmptyTrash')[0]); tap(named('filesConfirmAction')[0])
+        until(lambda:not model.files.busy and model.files.trashCount==0)
+        root.longBack()
+        assert root.property('screenName')=='home'
+        # Simulate the existing sway completion signal from another workspace.
+        tokens=[]
+        root.dockHomeRequested.connect(tokens.append)
+        root.setProperty('homeWorkspace',False)
+        assert root.openExternalFolder(str(folder))
+        until(lambda:len(tokens)==1)
+        assert root.property('screenName')=='home'
+        root.dockHomeReady(tokens[0],True)
+        until(lambda:model.files.path==str(folder) and not model.files.busy)
+        assert root.property('homeWorkspace') and root.property('screenName')=='program'
+        root.longBack()
     finally:
         model.stop(); view.close(); view.setSource(QUrl()); app.processEvents(); delete(view)
     assert not warnings,warnings
