@@ -11,9 +11,10 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Property, Signal, Slot, Qt, QTimer, QMimeData, QByteArray
 from PySide6.QtGui import QGuiApplication
 from vault_store import VaultStore, VaultError, WrongPassword, GROUPS, KEY_TYPES, generate_password, password_strength
-from vault_auth import UnlockThrottle
+from vault_auth import UnlockThrottle, ERROR as AUTH_ERROR
 
 MIME = "application/x-sklo-vault-copy"
+CLIP_WARNING = "Не вдалося проконтролювати буфер: вставте щось інше, щоб прибрати пароль"
 
 
 def boot_time():
@@ -29,10 +30,12 @@ class VaultModel(QObject):
     _done = Signal(object)
 
     def __init__(self, parent=None, *, home=None, screen_on=lambda: True, clock=boot_time,
-                 monotonic=time.monotonic, clipboard=None, store=None, auth=None):
+                 monotonic=time.monotonic, clipboard=None, store=None, auth=None, screen_generation=lambda: None):
         super().__init__(parent)
         self.store = store if store is not None else VaultStore(home or Path.home())
         self._screen_on = screen_on
+        self._read_generation = screen_generation
+        self._screen_gen = None
         self._clock, self._monotonic = clock, monotonic
         self._sleep_offset = clock() - monotonic()
         self._screen_ok = True
@@ -47,9 +50,10 @@ class VaultModel(QObject):
         self._idle = 5
         self._last_use = clock()
         self._last_codes = None
-        self._auth=auth if auth is not None else UnlockThrottle()
+        self._auth=auth if auth is not None else UnlockThrottle(home if home is not None else (Path.home() if store is None else None),clock=clock)
         self._unlock_token=None
         self._cooldown = 0
+        self._auth_state = (False, "", False)
         self._generation = 0
         self._job = None
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vault")
@@ -85,6 +89,10 @@ class VaultModel(QObject):
     @Property(int, notify=changed)
     def cooldown(self): return self._cooldown
 
+    @Property(bool, notify=changed)
+    def canUnlock(self):
+        return self._auth.ready and not self._auth.error and self._auth.pending is None and self._cooldown==0
+
     @Property(int, notify=changed)
     def idleMinutes(self): return self._idle
 
@@ -118,14 +126,42 @@ class VaultModel(QObject):
         except Exception:
             return False
 
+    def _generation_value(self):
+        try:
+            value = self._read_generation()
+            return value if type(value) is int and value >= 0 else None
+        except Exception:
+            return None
+
+    def _generation_changed(self):
+        value = self._generation_value()
+        if value is None:
+            return False  # retain last known value through transient absence
+        changed = value != self._screen_gen
+        self._screen_gen = value
+        return changed
+
+    def _screen_transition(self):
+        if not self._generation_changed():
+            return False
+        if self._active:
+            self.lock()
+        self._clear_clipboard()
+        return True
+
     def activate(self):
         if self._closed:
             return
+        if self._clip_marker:
+            self._screen_transition()
+        value=self._generation_value()
+        if value is not None:self._screen_gen=value
         self._active, self._visible = True, True
         self._exists = self.store.exists()
         self._screen_ok = self._read_screen()
         self._sleep_offset = self._clock() - self._monotonic()
-        self._error = self._notice = ""
+        self._error = ""
+        if self._notice != CLIP_WARNING:self._notice=""
         self._last_use = self._clock()
         self._cooldown = max(0, math.ceil(self._auth.retry_at-self._clock()))
         self._timer.start()
@@ -149,6 +185,7 @@ class VaultModel(QObject):
     def touch(self):
         if self._closed or not self._active or not self._visible:
             return
+        if self._screen_transition():return
         now = self._clock()
         if self._unlocked and (now - self._last_use >= self._idle*60
                               or now - self._monotonic() - self._sleep_offset > .25
@@ -182,7 +219,8 @@ class VaultModel(QObject):
         self._tab, self._query = "password", ""
         self._rows, self._codes, self._draft = [], {}, {}
         self._last_codes = None
-        self._error = self._notice = ""
+        self._error = ""
+        if self._notice != CLIP_WARNING:self._notice=""
         if self._job is not None:
             self._job[1].cancel()
         if not self._closed:
@@ -202,7 +240,8 @@ class VaultModel(QObject):
         woke = offset - self._sleep_offset > .25
         self._sleep_offset = offset
         screen = self._read_screen()
-        if woke or (self._screen_ok and not screen):
+        changed_generation = self._screen_transition()
+        if not changed_generation and (woke or (self._screen_ok and not screen)):
             if self._active:
                 self.lock()
             self._clear_clipboard()
@@ -212,6 +251,11 @@ class VaultModel(QObject):
         if self._clip_marker and now >= self._clip_deadline:
             self._clear_clipboard()
         cooldown = max(0, math.ceil(self._auth.retry_at - now))
+        auth_state=(self._auth.ready,self._auth.error,self._auth.pending is not None)
+        if auth_state != self._auth_state:
+            self._auth_state=auth_state
+            if self._auth.error:self._error=self._auth.error
+            self.changed.emit()
         if cooldown != self._cooldown:
             self._cooldown = cooldown
             self.changed.emit()
@@ -229,18 +273,29 @@ class VaultModel(QObject):
         if self._closed or self._job is not None:
             return False
         generation = self._generation
+        token = self._unlock_token if kind=="unlock" else None
+        expected = self._screen_gen
         def run():
+            status, result, message = "error", None, ""
+            if token is not None and not self._auth.reserve(token,self._clock()):
+                return "error",None,AUTH_ERROR,False
             try:
+                current=self._generation_value()
+                if not self._read_screen() or (current is not None and current!=expected):
+                    raise VaultError("Екран змінився; розблокуйте повторно")
                 result = fn(*args)
-                return "ok", result, self.store.warning, self.store.db is not None
+                status, message = "ok", self.store.warning
             except WrongPassword:
-                return "password", None, "Невірний пароль або пошкоджений заголовок", False
+                status, message = "password", "Невірний пароль або пошкоджений заголовок"
             except VaultError as error:
-                # The storage layer raises only fixed, reviewed messages.
-                return "error", None, str(error), self.store.db is not None
+                message = str(error)
             except Exception:
                 self.store.lock()
-                return "error", None, "Паролі й ключі: не вдалося виконати операцію", False
+                message = "Паролі й ключі: не вдалося виконати операцію"
+            if token is not None and not self._auth.record(token,self._clock(),status):
+                self.store.lock()
+                return "error",None,AUTH_ERROR,False
+            return status,result,message,self.store.db is not None
         future = self._worker.submit(run)
         self._job = (kind, future, generation)
         future.add_done_callback(self._deliver)
@@ -258,14 +313,18 @@ class VaultModel(QObject):
         if (not self._available or not self._active or not self._visible or not self._read_screen()
                 or self._unlocked or self._job is not None or self._clock() < self._auth.retry_at):
             return
+        if self._auth.error:
+            self._error=self._auth.error;self.changed.emit();return
+        if self._screen_transition():return
         if not password or len(password) > 256 or (not self._exists and password != confirm):
             self._error = "Перевірте головний пароль і його повторення"
             self.changed.emit()
             return
         self._unlock_token=self._auth.begin(self._clock())
         if self._unlock_token is None:return
-        self._error = self._notice = ""
-        self.touch()
+        self._error = ""
+        if self._notice != CLIP_WARNING:self._notice=""
+        self._last_use=self._clock()
         creating = not self._exists
         def open_db(value):
             if creating:
@@ -278,6 +337,7 @@ class VaultModel(QObject):
             self._unlock_token=None
 
     def _guard(self):
+        if self._screen_transition():return False
         if not (self._unlocked and self._active and self._visible and self._read_screen()
                 and self._clock()-self._last_use < self._idle*60
                 and self._clock()-self._monotonic()-self._sleep_offset <= .25):
@@ -373,49 +433,74 @@ class VaultModel(QObject):
             self._submit("delete", self.store.delete, ident)
 
     def _mine(self):
-        if self._clipboard is None or not self._clip_marker:
-            return False
-        data = self._clipboard.mimeData()
-        return (data is not None and bytes(data.data(MIME)) == self._clip_marker and
-                hmac.compare_digest(hashlib.sha256(self._clip_marker + data.text().encode("utf-8")).digest(), self._clip_digest))
+        # True: own value, False: different value, None: cannot verify.
+        if not self._clip_marker:return False
+        try:
+            if self._clipboard is None:return None
+            data=self._clipboard.mimeData()
+            if data is None:return None
+            if not data.hasText():return None
+            marker=bytes(data.data(MIME))
+            if marker and marker!=self._clip_marker:return False
+            return hmac.compare_digest(
+                hashlib.sha256(self._clip_marker+data.text().encode("utf-8")).digest(),
+                self._clip_digest)
+        except Exception:
+            return None
+
+    def _forget_clip(self):
+        self._clip_marker=self._clip_digest=b""
+        self._clip_timer.stop()
+        if not self._active:self._timer.stop()
+
+    def _clip_warning(self):
+        self._notice=CLIP_WARNING
+        self.changed.emit()
 
     def _clipboard_changed(self):
-        if self._clip_marker and not self._mine():
-            self._clip_marker = self._clip_digest = b""
-            self._clip_timer.stop()
-            if not self._active:
-                self._timer.stop()
-            if self._notice == "Скопійовано — очиститься за 30 с":
-                self._notice = ""
+        if not self._clip_marker:return
+        mine=self._mine()
+        if mine is None:
+            self._clip_warning()
+        elif not mine:
+            self._forget_clip()
+            if self._notice in ("Скопійовано — очиститься за 30 с",CLIP_WARNING):
+                self._notice=""
                 self.changed.emit()
 
-    def _copy(self, text):
-        if self._clipboard is None or not isinstance(text, str) or not text:
-            return
-        self._clip_marker = secrets.token_bytes(24)
-        self._clip_digest = hashlib.sha256(self._clip_marker + text.encode("utf-8")).digest()
-        self._clip_deadline = self._clock()+30
-        mime = QMimeData()
+    def _copy(self,text):
+        if not isinstance(text,str) or not text:return
+        if self._clipboard is None:
+            self._clip_warning();return
+        self._clip_marker=secrets.token_bytes(24)
+        self._clip_digest=hashlib.sha256(self._clip_marker+text.encode("utf-8")).digest()
+        self._clip_deadline=self._clock()+30
+        mime=QMimeData()
         mime.setText(text)
-        mime.setData(MIME, QByteArray(self._clip_marker))
-        self._clipboard.setMimeData(mime)
-        if self._mine():
+        mime.setData(MIME,QByteArray(self._clip_marker))
+        try:self._clipboard.setMimeData(mime)
+        except Exception:
+            self._clip_warning()
+        mine=self._mine()
+        if mine is not False and self._clip_marker:
             self._clip_timer.start(30000)
-            self._notice = "Скопійовано — очиститься за 30 с"
+            self._notice="Скопійовано — очиститься за 30 с" if mine else CLIP_WARNING
         else:
-            self._clip_marker = self._clip_digest = b""
-            self._notice = "Автоматичне очищення буфера недоступне"
+            self._forget_clip()
+            self._clip_warning()
 
     def _clear_clipboard(self):
-        mine = self._mine()
-        self._clip_marker = self._clip_digest = b""
-        self._clip_timer.stop()
-        if not self._active:
-            self._timer.stop()
-        if mine:
-            self._clipboard.clear()
-        if self._notice == "Скопійовано — очиститься за 30 с":
-            self._notice = ""
+        if not self._clip_marker:return
+        mine=self._mine()
+        self._forget_clip()
+        if mine is True:
+            try:self._clipboard.clear()
+            except Exception:
+                self._clip_warning();return
+        elif mine is None:
+            self._clip_warning();return
+        if self._notice in ("Скопійовано — очиститься за 30 с",CLIP_WARNING):
+            self._notice=""
             self.changed.emit()
 
     @Slot(object)
@@ -439,6 +524,10 @@ class VaultModel(QObject):
             self._auth.finish(self._unlock_token,self._clock(),status)
             self._unlock_token=None
             self._cooldown=max(0,math.ceil(self._auth.retry_at-self._clock()))
+        if self._screen_transition():
+            self._exists=self.store.exists()
+            self.changed.emit()
+            return
         if generation != self._generation:
             self._exists = self.store.exists()
             self.changed.emit()

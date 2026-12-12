@@ -437,6 +437,9 @@ class Screen:
         if grabbed is None:
             log('automatic screen off cancelled: contact or queued input')
             return False
+        # Publish before the first darkening write. A failed off attempt may
+        # conservatively invalidate an unlock, never delay the power action.
+        publish_screen_generation()
         if not (wr(BL + '/brightness', 0) and wr(BL + '/bl_power', 4)):
             # Either write may have partially succeeded; restore both.
             restored_power = wr(BL + '/bl_power', power)
@@ -617,6 +620,40 @@ def power_menu_directory():
         os.close(fd)
         raise OSError('unsafe power-menu directory')
     return fd
+
+
+_screen_gen = 0
+
+
+def publish_screen_generation():
+    """Atomic small tmpfs update, no fsync, no logging or subprocess."""
+    global _screen_gen
+    directory=temporary=None
+    try:
+        directory=power_menu_directory()
+        # BOOTTIME seed prevents reuse after a service restart, even if its
+        # runtime directory was recreated. Only this process publishes.
+        seq=max(_screen_gen+1,time.clock_gettime_ns(time.CLOCK_BOOTTIME))
+        name=".screen-gen-"+secrets.token_hex(16)
+        fd=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,
+                   0o600,dir_fd=directory)
+        temporary=name
+        with os.fdopen(fd,"wb") as stream:
+            stream.write((str(seq)+"\n").encode("ascii"))
+            stream.flush()
+            os.fchmod(stream.fileno(),0o644)
+        os.replace(temporary,"screen-gen",src_dir_fd=directory,dst_dir_fd=directory)
+        temporary=None
+        _screen_gen=seq
+        return True
+    except (OSError,ValueError):
+        return False
+    finally:
+        if directory is not None:
+            try:
+                if temporary is not None:os.unlink(temporary,dir_fd=directory)
+            except OSError:pass
+            finally:os.close(directory)
 
 
 def publish_power_menu(event):
@@ -1077,6 +1114,7 @@ def run_loop(queue_volume_step, volume_busy):
     clear_shell_charge_requests()
     inputs = Inputs(now)
     inputs.refresh(now, state.on)
+    publish_screen_generation()  # new service generation, before screen handling
     scr, menu = Screen(inputs), Menu()
     down_at, long_fired, woke_on_press, last = None, False, False, {}
     chord = ScreenshotChord()
@@ -1411,6 +1449,7 @@ def run_loop(queue_volume_step, volume_busy):
             held_keys.clear()
             chord.reset()
             down_at, long_fired, woke_on_press = None, False, False
+            publish_screen_generation()
             result = bounded_command(['systemctl', '--no-block', 'suspend'], timeout=3)
             if result is None:
                 log('suspend submission failed or uncertain; pending observation')

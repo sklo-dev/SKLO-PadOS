@@ -198,6 +198,26 @@ class Fixture(unittest.TestCase):
         (self.root / "sys/class/rfkill/rfkill-unclassified/type").unlink()
         self.assertEqual(self.sources.bluetooth(), "unknown")
 
+    def test_screen_generation_reader_and_fallback(self):
+        self.assertIsNone(self.sources.screen_generation())
+        path=self.put("run/sklo-powerkey/screen-gen","123456789\n")
+        path.parent.chmod(0o755)
+        path.chmod(0o644)
+        self.assertEqual(self.sources.screen_generation(),123456789)
+        for value in ("-1\n","1 2\n","9"*100,"1","1\n2\n"):
+            path.write_text(value)
+            self.assertIsNone(self.sources.screen_generation())
+        path.write_text("42\n")
+        path.chmod(0o666)
+        self.assertIsNone(self.sources.screen_generation())
+        path.unlink()
+        elsewhere=self.put("unrelated","42\n")
+        path.symlink_to(elsewhere)
+        self.assertIsNone(self.sources.screen_generation())
+        path.unlink()
+        os.mkfifo(path)
+        self.assertIsNone(self.sources.screen_generation())
+
     def test_ambient_uses_only_service_state_even_with_iio_present(self):
         prefix = "sys/bus/iio/devices/iio:device17/"
         self.put(prefix + "in_illuminance_raw", 40000)

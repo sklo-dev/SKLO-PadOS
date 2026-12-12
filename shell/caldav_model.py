@@ -9,7 +9,7 @@ from PySide6.QtCore import QObject, Property, Signal, Slot, Qt
 from builtin_programs import boottime
 from caldav_client import CalDAVError
 from caldav_service import Service, UnlockError
-from vault_auth import UnlockThrottle
+from vault_auth import UnlockThrottle, ERROR as AUTH_ERROR
 from caldav_events import visible, mark_days
 from vault_store import VaultError
 
@@ -22,11 +22,13 @@ class CalDAVModel(QObject):
     resetRequested=Signal()
     _done=Signal(object)
 
-    def __init__(self,parent=None,*,home,zone,screen_on,service=None,clock=boottime,monotonic=time.monotonic,auth=None):
+    def __init__(self,parent=None,*,home,zone,screen_on,service=None,clock=boottime,monotonic=time.monotonic,auth=None,screen_generation=lambda:None):
         super().__init__(parent)
         self.service=service if service is not None else Service(home)
         self._zone=zone
         self._screen_on=screen_on
+        self._read_generation=screen_generation
+        self._screen_gen=None
         self._clock=clock
         self._monotonic=monotonic
         self._offset=clock()-monotonic()
@@ -40,7 +42,7 @@ class CalDAVModel(QObject):
         self._last_attempt=float("-inf")
         self._last_use=clock()
         self._idle=5
-        self._auth=auth if auth is not None else UnlockThrottle()
+        self._auth=auth if auth is not None else UnlockThrottle(home,clock=clock)
         self._unlock_token=None
         self._last_cooldown=0
         self._last_can_unlock=False
@@ -62,7 +64,7 @@ class CalDAVModel(QObject):
 
     @Property(bool,notify=changed)
     def canUnlock(self):
-        return not self.busy and not self._unlocked and self._auth.pending is None and self.cooldown==0
+        return self._auth.ready and not self._auth.error and not self.busy and not self._unlocked and self._auth.pending is None and self.cooldown==0
 
     @Property("QVariantList",notify=changed)
     def accounts(self):
@@ -118,8 +120,18 @@ class CalDAVModel(QObject):
         try:return self._screen_on() is True
         except Exception:return False
 
-    def _allowed(self,token,offset):
-        return (not token.is_set() and self._screen()
+    def _generation_value(self):
+        try:
+            value=self._read_generation()
+            return value if type(value) is int and value>=0 else None
+        except Exception:return None
+
+    def _same_generation(self,expected):
+        current=self._generation_value()
+        return current is None or current==expected
+
+    def _allowed(self,token,offset,screen_gen):
+        return (not token.is_set() and self._screen() and self._same_generation(screen_gen)
                 and self._clock()-self._monotonic()-offset<.25)
 
     def _submit(self,kind,fn,*args,network=False):
@@ -128,13 +140,17 @@ class CalDAVModel(QObject):
         token=self._cancel
         offset=self._offset
         generation=self._generation
-        def allowed():return self._allowed(token,offset)
+        auth_token=self._unlock_token if kind=="unlock" else None
+        screen_gen=self._screen_gen
+        def allowed():return self._allowed(token,offset,screen_gen)
         def run():
             ok=False
             value=None
             status=""
             auth_status="error"
             try:
+                if auth_token is not None and not self._auth.reserve(auth_token,self._clock()):
+                    raise CalDAVError(AUTH_ERROR)
                 if kind!="view" and not allowed():
                     raise CalDAVError("Синхронізацію призупинено")
                 if kind!="view":
@@ -158,6 +174,8 @@ class CalDAVModel(QObject):
                 status="Паролі й ключі: операція недоступна"
             except Exception:
                 status="Не вдалося прочитати або зберегти дані CalDAV"
+            if auth_token is not None and not self._auth.record(auth_token,self._clock(),auth_status):
+                self.service.lock();ok=False;status=AUTH_ERROR;auth_status="error"
             if kind!="view" and not allowed():
                 self.service.lock()
                 ok=False
@@ -187,6 +205,7 @@ class CalDAVModel(QObject):
             return
         self._cancel=threading.Event()
         self._offset=self._clock()-self._monotonic()
+        self._screen_gen=self._generation_value()
         if not self.busy:
             self._submit("view",self.service.view)
         self.changed.emit()
@@ -199,7 +218,7 @@ class CalDAVModel(QObject):
     def _guard(self,allow_busy=False):
         if not self._unlocked:return False
         now=self._clock()
-        if (not self._active or not self._screen() or self._cancel.is_set()
+        if (not self._active or not self._screen() or not self._same_generation(self._screen_gen) or self._cancel.is_set()
                 or now-self._monotonic()-self._offset>.25 or now-self._last_use>=self._idle*60):
             self.lock()
             return False
@@ -223,6 +242,7 @@ class CalDAVModel(QObject):
         if (not self._active or not self.canUnlock or not self._screen()
                 or not password or len(password)>256):
             return
+        self._screen_gen=self._generation_value()
         self._unlock_token=self._auth.begin(self._clock())
         if self._unlock_token is None:return
         self._cancel=threading.Event()
@@ -262,16 +282,19 @@ class CalDAVModel(QObject):
         now=self._clock()
         cooldown=self.cooldown
         ready=self.canUnlock
+        if self._auth.error and not self._unlocked and self._status!=AUTH_ERROR:
+            self._status=AUTH_ERROR;self.changed.emit()
         if cooldown!=self._last_cooldown or ready!=self._last_can_unlock:
             self._last_cooldown=cooldown
             self._last_can_unlock=ready
             self.changed.emit()
         offset=now-self._monotonic()
-        if not self._screen() or offset-self._offset>.25 or (
+        if not self._screen() or not self._same_generation(self._screen_gen) or offset-self._offset>.25 or (
                 self._unlocked and now-self._last_use>=self._idle*60):
             if self._unlocked or not self._cancel.is_set():
                 self.lock()
             self._offset=offset
+            self._screen_gen=self._generation_value()
             return
         if self._unlocked and not self.busy and now-self._last_attempt>=1800:
             # Automatic work must not extend the idle-unlock session.
@@ -296,12 +319,16 @@ class CalDAVModel(QObject):
                 self._submit("view",self.service.view)
             self.changed.emit()
             return
+        if kind!="view" and (not self._screen() or not self._same_generation(self._screen_gen)
+                or self._clock()-self._monotonic()-self._offset>.25):
+            self.lock()
+            return
         if view is not None:
             self._index,self._snapshots=view
             self.viewChanged.emit()
         if kind=="unlock":
             self._unlocked=(ok and not self._cancel.is_set() and self._screen()
-                            and self._clock()-self._monotonic()-self._offset<=.25)
+                            and self._same_generation(self._screen_gen) and self._clock()-self._monotonic()-self._offset<=.25)
             if opened and not self._unlocked:
                 self.lock()
                 self.changed.emit()

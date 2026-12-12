@@ -10,19 +10,22 @@ import unittest
 SHELL=Path(__file__).resolve().parents[1]
 SCRIPT=r'''
 import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from PySide6.QtCore import QMimeData,QByteArray
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
-from vault_model import VaultModel,MIME
+from vault_model import VaultModel,MIME,CLIP_WARNING
 from vault_fixture import VaultFixture
 
 app=QGuiApplication([])
 clock=[0.]
 monotonic=[0.]
 screen=[True]
+screen_gen=[10]
 store=VaultFixture()
-m=VaultModel(store=store,screen_on=lambda:screen[0],clock=lambda:clock[0],monotonic=lambda:monotonic[0])
+m=VaultModel(store=store,screen_on=lambda:screen[0],clock=lambda:clock[0],monotonic=lambda:monotonic[0],screen_generation=lambda:screen_gen[0])
 master="Synthetic vault master 048"
 def until(predicate):
     end=time.monotonic()+3
@@ -54,6 +57,14 @@ try:
     m.cancelEditor()
     m.copy("password",ident,"secret");ready()
     assert app.clipboard().text()=="synthetic value"
+    advance(29)
+    assert app.clipboard().text()=="synthetic value"
+    advance(1)
+    assert not app.clipboard().text()
+    m.copy("password",ident,"secret");ready()
+    # Clipboard manager republishes the same text without our MIME marker.
+    app.clipboard().setText("synthetic value")
+    assert not app.clipboard().mimeData().hasFormat(MIME)
     advance(29)
     assert app.clipboard().text()=="synthetic value"
     advance(1)
@@ -94,6 +105,37 @@ try:
     advance(2,sleep=True);locked()
     assert not app.clipboard().text()
     unlock()
+    m.copy("password",ident,"secret");ready()
+    app.clipboard().setText("synthetic value")
+    # Off and on occurred between polls; bl_power currently says on.
+    screen_gen[0]+=1
+    m.check();locked()
+    assert not app.clipboard().text()
+    unlock()
+    screen_gen[0]+=1
+    before=len(store.calls)
+    m.editEntry("password",ident);locked()
+    assert len(store.calls)==before
+    unlock()
+    known=screen_gen[0]
+    screen_gen[0]=None
+    m.check()
+    assert m.unlocked
+    screen_gen[0]=known
+    m.check()
+    assert m.unlocked
+    m.copy("password",ident,"secret");ready()
+    original_clip=m._clipboard
+    class Unavailable:
+        def mimeData(self):raise RuntimeError("fixture unavailable")
+    m._clipboard=Unavailable()
+    m._clipboard_changed()
+    assert m.notice==CLIP_WARNING
+    advance(30)
+    assert m.notice==CLIP_WARNING
+    m._clipboard=original_clip
+    assert original_clip.text()=="synthetic value"
+    original_clip.clear()
     m.setVisible(False);locked()
     m.setVisible(True)
     # A worker completing after lock cannot restore decrypted UI.
@@ -120,6 +162,41 @@ try:
     assert sum(k=="codes" for k,v in store.calls)==before
 finally:
     m.stop()
+
+# Normal UI integration: a fresh model uses the same home after restart.
+with TemporaryDirectory() as tmp:
+    home=Path(tmp)
+    persistent_store=VaultFixture()
+    persistent_store.created=True
+    persistent_clock=[500.]
+    def model():
+        return VaultModel(home=home,store=persistent_store,
+                          clock=lambda:persistent_clock[0],
+                          monotonic=lambda:persistent_clock[0])
+    first=model()
+    try:
+        first.activate()
+        until(lambda:first.canUnlock)
+        for _ in range(5):
+            first.unlock("synthetic wrong master","")
+            until(lambda:not first.busy)
+        assert first.cooldown==5
+    finally:
+        first.stop()
+    second=model()
+    try:
+        second.activate()
+        until(lambda:second.cooldown==5)
+        assert not second.canUnlock
+        second.unlock(master,master)
+        assert not second.busy and not second.unlocked
+        persistent_clock[0]+=5
+        second.check()
+        assert second.canUnlock
+        second.unlock(master,master)
+        until(lambda:second.unlocked and not second.busy)
+    finally:
+        second.stop()
 '''
 @unittest.skipUnless(importlib.util.find_spec("PySide6"),"Потрібний PySide6")
 class VaultModelTests(unittest.TestCase):

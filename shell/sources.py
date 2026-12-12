@@ -165,6 +165,30 @@ class Sources:
         # sklo-powerkey writes 4 when blanking the LCD and 0 when waking it.
         return text(self.root / "sys/class/backlight/lcd-backlight/bl_power") == "0"
 
+    def screen_generation(self):
+        """Bounded root-owned generation from the power service; None = fallback."""
+        directory=None
+        try:
+            directory=os.open(self.root / "run/sklo-powerkey",
+                os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+            ds=os.fstat(directory)
+            if ds.st_mode&0o022 or (self.root==Path("/") and ds.st_uid!=0):return None
+            fd=os.open("screen-gen",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,
+                       dir_fd=directory)
+            with os.fdopen(fd,"rb",buffering=0) as stream:
+                info=os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1
+                        or stat.S_IMODE(info.st_mode)!=0o644 or info.st_size>21
+                        or (self.root==Path("/") and info.st_uid!=0)):
+                    return None
+                data=stream.read(22)
+            if not re.fullmatch(rb"[0-9]{1,19}\n",data):return None
+            return int(data)
+        except (OSError,ValueError):
+            return None
+        finally:
+            if directory is not None:os.close(directory)
+
     def ambient_lux(self):
         """Read the smoothed lux published by sklo-autobright in /run."""
         try:

@@ -45,6 +45,7 @@ class ProgramsModel(QObject):
     def __init__(self, parent=None, *, home=None, notify=None, sound=True,
                  monotonic=None, countdown_clock=None, wall=None, zone=None, files_provider=None, rate_service=None, wake=None,
                  vault_screen_on=lambda: True, vault_can_open=lambda: True, alarm_clock=boottime,
+                 vault_screen_generation=lambda: None,
                  capture_alarm_keys=False, alarm_player=None, reminder_notify=None, calendar_notify=None):
         super().__init__(parent)
         home = Path.home() if home is None else Path(home)
@@ -57,9 +58,10 @@ class ProgramsModel(QObject):
         self._games = None
         self._vault_home = home
         self._vault_screen_on = vault_screen_on
+        self._vault_screen_generation=vault_screen_generation
         self._vault_can_open = vault_can_open
         self._vault = None
-        self._vault_auth=UnlockThrottle()
+        self._vault_auth=UnlockThrottle(home)
         self._vault_section_active = False
         self.notes = Notes(home)
         self.calc = Calculator()
@@ -133,7 +135,7 @@ class ProgramsModel(QObject):
             self, home=home, zone=self.scheduler.zone if self.scheduler else LocalZone(),
             wall=wall or time.time, notify=(lambda body: notify("Календар", body)) if notify else None,
             on_reminder=lambda body,sent: self._present_alert("sklo-calendar", "Календар", body, sent),
-            startup_grace=wake is not None,notify_event=calendar_notify,screen_on=vault_screen_on,vault_auth=self._vault_auth,
+            startup_grace=wake is not None,notify_event=calendar_notify,screen_on=vault_screen_on,vault_auth=self._vault_auth,screen_generation=vault_screen_generation,
             on_write_warning=lambda body:notify("Календар",body) if notify else False)
         self._calendar.eventsSaved.connect(self._wake_changed)
         self._reminders=RemindersModel(self,home=home,zone=self._calendar.zone,wall=wall or time.time,
@@ -331,7 +333,7 @@ class ProgramsModel(QObject):
             return True
         if self._vault is None:
             from vault_model import VaultModel
-            self._vault = VaultModel(self, home=self._vault_home, screen_on=self._vault_screen_on, auth=self._vault_auth)
+            self._vault = VaultModel(self, home=self._vault_home, screen_on=self._vault_screen_on, auth=self._vault_auth,screen_generation=self._vault_screen_generation)
         self._vault_section_active = True
         self._vault.activate()
         self.changed.emit()

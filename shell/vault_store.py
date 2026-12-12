@@ -219,6 +219,19 @@ def _read(fd, name):
         return data
 
 
+def _file_identity(st):
+    return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
+
+
+def _snapshot(fd,name):
+    before=_file_identity(os.stat(name,dir_fd=fd,follow_symlinks=False))
+    data=_read(fd,name)
+    after=_file_identity(os.stat(name,dir_fd=fd,follow_symlinks=False))
+    if before!=after:
+        raise VaultError("Файл змінено іншою програмою")
+    return data,after
+
+
 def _write_new(fd, name, data):
     filefd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
     try:
@@ -238,7 +251,7 @@ class VaultStore:
         self.home = Path(home)
         self.path = self.home / ".local/share/sklo-vault" / NAME
         self.fd = self.lockfd = None
-        self.db = self.raw = None
+        self.db = self.raw = self.raw_identity = None
         self.warning = ""
         self._last_backup = None
 
@@ -247,7 +260,7 @@ class VaultStore:
         return os.path.lexists(self.path)
 
     def lock(self):
-        self.db = self.raw = None
+        self.db = self.raw = self.raw_identity = None
         self.warning = ""
         if self.lockfd is not None:
             os.close(self.lockfd)
@@ -335,9 +348,9 @@ class VaultStore:
         _text(password, 256, True)
         try:
             self._begin()
-            raw = _read(self.fd, NAME)
+            raw,identity = _snapshot(self.fd,NAME)
             self.db = self._open(raw, password=password)
-            self.raw = raw
+            self.raw,self.raw_identity=raw,identity
         except BaseException:
             self.lock()
             raise
@@ -465,56 +478,98 @@ class VaultStore:
             os.unlink(name, dir_fd=self.fd)
         os.fsync(self.fd)
 
+    def _matches(self,data,identity):
+        try:return _snapshot(self.fd,NAME)==(data,identity)
+        except (OSError,VaultError):return False
+
+    def _publish_conflict(self,tmp):
+        stamp=datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        for i in range(1000):
+            name="vault.sklo-conflict-"+stamp+(f"-{i:03d}" if i else "")+".kdbx"
+            try:no_replace(tmp,name,self.fd,self.fd)
+            except FileExistsError:continue
+            os.fsync(self.fd)
+            return
+        raise VaultError("Не вдалося зберегти конфліктну копію")
+
     def _commit(self, password=None):
         """Backup previous ciphertext, verify staged and published ciphertext."""
         old = self.raw
+        old_identity=self.raw_identity
         old_key = self.db.transformed_key if old is not None else None
         tmp = ".vault-" + secrets.token_hex(16)
         staged = published = False
         stage_identity = None
+        published_identity = None
+        conflict_saved=False
         backup = None
         self.warning = ""
         cleanup_fd = os.dup(self.fd)
         try:
             if old is not None:
-                if _read(self.fd, NAME) != old:
-                    raise VaultError("Файл змінено іншою програмою; відкрийте базу повторно")
+                # Old ciphertext was authenticated at unlock/last save, so
+                # preserve it even if an external editor has already changed NAME.
                 backup = self._backup(old)
             raw = self._encode(password)
             _write_new(self.fd, tmp, raw)
             staged = True
             stage_stat = os.stat(tmp, dir_fd=self.fd, follow_symlinks=False)
             stage_identity = (stage_stat.st_dev, stage_stat.st_ino)
-            checked = self._open(_read(self.fd, tmp), password=password, key=old_key)
+            staged_raw,staged_identity=_snapshot(self.fd,tmp)
+            if staged_raw!=raw:raise VaultError("Тимчасовий запис не пройшов перевірку")
+            checked = self._open(staged_raw, password=password, key=old_key)
+            if _file_identity(os.stat(tmp,dir_fd=self.fd,follow_symlinks=False))!=staged_identity:
+                raise VaultError("Тимчасовий запис змінився")
             # Verify the exact staged ciphertext; then publish in the same directory.
             if old is not None:
-                if _read(self.fd, NAME) != old:
-                    raise VaultError("Файл змінено іншою програмою; відкрийте базу повторно")
+                # Last possible check before rename; no claim of an atomic CAS.
+                try:
+                    unchanged=self._matches(old,old_identity) and _file_identity(
+                        os.stat(NAME,dir_fd=self.fd,follow_symlinks=False))==old_identity
+                except OSError:unchanged=False
+                if not unchanged:
+                    self._publish_conflict(tmp)
+                    staged=False
+                    conflict_saved=True
+                    raise VaultError("Файл змінено іншою програмою; нашу версію збережено як vault.sklo-conflict-*.kdbx")
                 os.replace(tmp, NAME, src_dir_fd=self.fd, dst_dir_fd=self.fd)
                 staged = False
                 published = True
             else:
                 # Existing shell Linux renameat2(RENAME_NOREPLACE) helper.
-                no_replace(tmp, NAME, self.fd, self.fd)
+                try:no_replace(tmp, NAME, self.fd, self.fd)
+                except FileExistsError:
+                    self._publish_conflict(tmp)
+                    staged=False
+                    conflict_saved=True
+                    raise VaultError("Файл змінено іншою програмою; нашу версію збережено як vault.sklo-conflict-*.kdbx") from None
                 published = True
                 staged = False
+            current=os.stat(NAME,dir_fd=self.fd,follow_symlinks=False)
+            if (current.st_dev,current.st_ino)!=stage_identity:
+                raise VaultError("Файл змінено іншою програмою")
+            published_identity=_file_identity(current)
             os.fsync(self.fd)
-            actual = _read(self.fd, NAME)
-            if actual != raw:
+            actual,actual_identity = _snapshot(self.fd,NAME)
+            if actual != raw or actual_identity!=published_identity:
                 raise VaultError("Запис не пройшов перевірку")
             self.db = self._open(actual, key=checked.transformed_key)
-            self.raw = actual
+            self.raw,self.raw_identity=actual,actual_identity
         except Exception as failure:
             # Do not echo third-party exceptions (may include XML/secret data).
-            conflict = not published and old is not None and isinstance(failure, VaultError) and str(failure).startswith("Файл змінено")
+            conflict = conflict_saved or (not published and old is not None and not self._matches(old,old_identity))
             recovered = False
             try:
                 if published:
-                    current = os.stat(NAME, dir_fd=self.fd, follow_symlinks=False)
-                    if (current.st_dev, current.st_ino) != stage_identity:
-                        # Another application replaced our published inode.
-                        # Keep its file and all previous copies, never clobber it.
-                        raise VaultError("Файл змінено іншою програмою")
+                    if published_identity is None or not self._matches(raw,published_identity):
+                        # A replacement OR in-place edit after publication:
+                        # never roll back over it. Save our verified ciphertext.
+                        _write_new(self.fd,tmp,raw)
+                        staged=True
+                        self._publish_conflict(tmp)
+                        staged=False
+                        conflict=conflict_saved=True
+                        published=False
                 if published and old is not None:
                     # Restore from the durable previous encrypted copy, not
                     # the mutated in-memory XML. Keep backup intact.
@@ -525,6 +580,13 @@ class VaultStore:
                     rollback = ".vault-" + secrets.token_hex(16)
                     _write_new(self.fd, rollback, restored)
                     try:
+                        if not self._matches(raw,published_identity):
+                            _write_new(self.fd,tmp,raw)
+                            staged=True
+                            self._publish_conflict(tmp)
+                            staged=False
+                            conflict=conflict_saved=True
+                            raise VaultError("Файл змінено іншою програмою; нашу версію збережено як vault.sklo-conflict-*.kdbx")
                         os.replace(rollback, NAME, src_dir_fd=self.fd, dst_dir_fd=self.fd)
                         os.fsync(self.fd)
                     finally:
@@ -532,15 +594,24 @@ class VaultStore:
                             os.unlink(rollback, dir_fd=self.fd)
                         except FileNotFoundError:
                             pass
-                    self.db = self._open(_read(self.fd, NAME), key=old_key)
-                    self.raw = old
+                    restored,restored_identity=_snapshot(self.fd,NAME)
+                    if restored!=old:raise VaultError("Відкат не пройшов перевірку")
+                    self.db = self._open(restored, key=old_key)
+                    self.raw,self.raw_identity=old,restored_identity
                     recovered = True
                 elif published:
+                    if not self._matches(raw,published_identity):
+                        _write_new(self.fd,tmp,raw)
+                        staged=True
+                        self._publish_conflict(tmp)
+                        staged=False
+                        conflict=conflict_saved=True
+                        raise VaultError("Файл змінено іншою програмою; нашу версію збережено як vault.sklo-conflict-*.kdbx")
                     os.unlink(NAME, dir_fd=self.fd)
                     os.fsync(self.fd)
                     self.lock()
                     recovered = True
-                elif old is not None and not conflict and _read(self.fd, NAME) == old:
+                elif old is not None and not conflict and self._matches(old,old_identity):
                     self.db = self._open(old, key=old_key)
                     recovered = True
                 else:
@@ -548,9 +619,13 @@ class VaultStore:
                     recovered = old is None
             except BaseException:
                 self.lock()
+                if conflict_saved:
+                    raise VaultError("Файл змінено іншою програмою; нашу версію збережено як vault.sklo-conflict-*.kdbx") from None
                 raise VaultError("Запис не вдався. Перевірте резервні копії перед наступним відкриттям") from None
             if conflict:
-                raise VaultError("Файл змінено іншою програмою; відкрийте базу повторно") from None
+                if conflict_saved:
+                    raise VaultError("Файл змінено іншою програмою; нашу версію збережено як vault.sklo-conflict-*.kdbx") from None
+                raise VaultError("Файл змінено іншою програмою; конфліктну копію не вдалося зберегти") from None
             if not recovered:
                 raise VaultError("Файл змінено іншою програмою; відкрийте базу повторно") from None
             if isinstance(failure, VaultError):
@@ -688,6 +763,9 @@ class VaultStore:
                 if actual not in GROUPS:
                     continue
                 title, username = e.title or "", e.username or ""
+                if actual=="totp":
+                    try:username=parse_totp(e.otp)["account"]
+                    except VaultError:username=""
                 if query not in (title+" "+username+" "+(e.url or "")).casefold():
                     continue
                 row = dict(id=str(e.uuid), kind=actual, title=title, login=username,

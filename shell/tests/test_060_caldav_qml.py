@@ -16,7 +16,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
 from shiboken6 import delete
-from main import load_config,HERE
+from main import load_config,external_settings,migrate_file_apps,HERE
 from builtin_programs import TILES
 from programs_model import ProgramsModel
 from settings_model import SettingsModel
@@ -32,6 +32,7 @@ with tempfile.TemporaryDirectory() as tmp:
     clock=[100.]
     mono=[100.]
     screen=[True]
+    screen_gen=[100]
     model=ProgramsModel(view,home=Path(tmp),sound=False,zone=lambda:timezone.utc,
         wall=lambda:NOW,vault_screen_on=lambda:screen[0])
     settings=SettingsModel(view,fixture=True)
@@ -39,14 +40,14 @@ with tempfile.TemporaryDirectory() as tmp:
     vault=FakeVault()
     service=Service(tmp,vault=vault,send=server,wall=lambda:NOW)
     cal=CalDAVModel(model.calendar,home=tmp,zone=lambda:timezone.utc,screen_on=lambda:screen[0],
-                   service=service,clock=lambda:clock[0],monotonic=lambda:mono[0],auth=model._vault_auth)
+                   service=service,clock=lambda:clock[0],monotonic=lambda:mono[0],auth=model._vault_auth,screen_generation=lambda:screen_gen[0])
     model.calendar._caldav=cal
     cal.viewChanged.connect(model.calendar.refresh)
     live={"clock":"12:34","date":"Субота","tone":"night","battery":{"state":"battery","percent":84,"severity":"normal"},"wifi":{"state":"up","arcs":3},"bluetooth":"on","volume":10}
     view.resize(768,1024)
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     bridge=attach_keyboard(view)
-    view.setInitialProperties(dict(settings=load_config(HERE/"config/shell.example.json"),live=live,
+    view.setInitialProperties(dict(settings=migrate_file_apps(external_settings(load_config(HERE/"config/shell.example.json"))),live=live,
         screenName="apps",programModel=model,programTiles=list(TILES),settingsModel=settings,asyncAssets=False))
     warnings=[]
     view.engine().warnings.connect(lambda es:warnings.extend(e.toString() for e in es))
@@ -146,6 +147,12 @@ with tempfile.TemporaryDirectory() as tmp:
         cal.unlock(MASTER)
         until(lambda:cal.unlocked and not cal.busy)
         assert model._vault_auth.failures==0
+        # A quick blank/wake between polls must also close Calendar's vault.
+        screen_gen[0]+=1
+        cal.check()
+        until(lambda:not cal.unlocked and vault.db is None)
+        assert cal.status==LOCKED
+        assert screen[0]
         root.back()
         until(lambda:root.property("screenName")=="apps")
         assert not cal._active

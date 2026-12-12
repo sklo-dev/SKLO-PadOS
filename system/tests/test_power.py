@@ -821,7 +821,8 @@ class DiscoveryTests(unittest.TestCase):
                 else:
                     self.assertFalse(any(path.exists() for path in paths))
 
-    def test_056b_screen_off_write_failures_restore_both_values_and_grabs(self):
+    @patch.object(powerkey,"publish_screen_generation",return_value=True)
+    def test_056b_screen_off_write_failures_restore_both_values_and_grabs(self, generation):
         for failed in ('brightness','bl_power'):
             with self.subTest(failed=failed):
                 values = {'brightness':'72','bl_power':'0'}
@@ -859,7 +860,8 @@ class DiscoveryTests(unittest.TestCase):
                 write.assert_not_called()
                 log.assert_any_call('screen off cancelled: cannot read previous backlight state')
 
-    def test_056b_failed_rollback_retains_grabs_until_wake(self):
+    @patch.object(powerkey,"publish_screen_generation",return_value=True)
+    def test_056b_failed_rollback_retains_grabs_until_wake(self, generation):
         inputs=unittest.mock.Mock()
         inputs.grab_touch.return_value=[(124,object())]
         values={'brightness':'72','bl_power':'0'}
@@ -1065,6 +1067,7 @@ class MainLoopTests(unittest.TestCase):
         self.refresh_states, self.wake_checks, self.wake_removed, self.suspend_times = [], [], [], []
         self.grab_calls, self.sysfs_writes, self.cleared_requests = [], [], []
         self.snapshot_calls, self.power_snapshots, self.wake_attempt_times = [], [], []
+        self.generation_times=[]
         screen = SimpleNamespace(on=True)
         menu = powerkey.Menu() if graphical_menu else SimpleNamespace(active=False, t0=0)
         history = []
@@ -1284,6 +1287,8 @@ class MainLoopTests(unittest.TestCase):
                 self.suspend_times.append(clock.now)
                 if suspend_failure: raise suspend_failure
                 return subprocess.CompletedProcess(argv, 0)
+            stack.enter_context(patch.object(powerkey,'publish_screen_generation',
+                side_effect=lambda:self.generation_times.append(clock.now)))
             run = stack.enter_context(patch.object(powerkey.subprocess, 'run', side_effect=suspend))
             with self.assertRaises(StopIteration):
                 powerkey.main()
@@ -1302,6 +1307,7 @@ class MainLoopTests(unittest.TestCase):
         self.assertEqual(set(self.loop_inputs.devices),{11,12,13,123})
         self.assertEqual(self.grab_calls,[(120,fd,1) for fd in (11,12,13)])
         self.assertEqual(self.suspend_times,[420])
+        self.assertEqual(self.generation_times,[0,420])
         self.assertEqual(calls[0].kwargs['timeout'],3)
         self.assertFalse(any('waking screen' in x for x in self.loop_logs))
 
