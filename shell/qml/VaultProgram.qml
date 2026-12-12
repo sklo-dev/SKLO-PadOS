@@ -23,11 +23,15 @@ FocusScope {
     onVisibleChanged:syncVisible()
     onEnabledChanged:syncVisible()
     Component.onCompleted:syncVisible()
+    function clearSecrets(){
+        keyboardHideRequested()
+        if(body.item&&body.item.clearSecrets)body.item.clearSecrets()
+    }
+    Component.onDestruction: if (controller) controller.lock()
     Connections {
         target:vault.controller
         function onResetRequested(){
-            vault.keyboardHideRequested()
-            if(body.item&&body.item.clearSecrets)body.item.clearSecrets()
+            vault.clearSecrets()
         }
     }
     PointHandler {
@@ -105,6 +109,13 @@ FocusScope {
                     text:vault.controller.exists?"Розблокувати базу":"Створити зашифровану базу"
                 }
                 SettingText {
+                    objectName:"vaultCreationDescription"
+                    width:parent.width;height:visible?80:0;visible:!vault.controller.exists
+                    theme:vault.theme;typeface:vault.typeface;role:"muted"
+                    text:"Тут: паролі систем і програм, SSH- і API-ключі, коди 2FA"
+                    wrapMode:Text.WordWrap
+                }
+                SettingText {
                     width:parent.width;height:96;visible:!vault.controller.exists
                     theme:vault.theme;typeface:vault.typeface;role:"criticalFill"
                     text:"Якщо забудете головний пароль — відновити базу неможливо. Щонайменше 12 символів."
@@ -119,7 +130,7 @@ FocusScope {
                     onAccepted:if(vault.controller.exists)loginPage.submit()
                 }
                 Row {
-                    width:parent.width;spacing:8;visible:!vault.controller.exists
+                    width:parent.width;spacing:8;visible:!vault.controller.exists&&master.value.length>0
                     readonly property int score:vault.controller.strength(master.value)
                     Repeater {
                         model:4
@@ -131,7 +142,8 @@ FocusScope {
                     }
                 }
                 SettingText {
-                    width:parent.width;height:48;visible:!vault.controller.exists
+                    objectName:"vaultStrength"
+                    width:parent.width;height:48;visible:!vault.controller.exists&&master.value.length>0
                     theme:vault.theme;typeface:vault.typeface;role:"muted"
                     text:"Оцінка сили: "+["низька","низька","середня","добра","висока"][vault.controller.strength(master.value)]
                 }
@@ -150,6 +162,7 @@ FocusScope {
                     theme:vault.theme;typeface:vault.typeface
                     label:vault.controller.busy?"Зачекайте…":vault.controller.exists?"Розблокувати":"Створити"
                     enabled:!vault.controller.busy&&vault.controller.cooldown===0&&vault.controller.screenReady&&
+                        !master.tooLong&&(vault.controller.exists||!again.tooLong)&&
                         master.value.length>0&&(vault.controller.exists||(master.value.length>=12&&master.value===again.value))
                     onClicked:loginPage.submit()
                 }

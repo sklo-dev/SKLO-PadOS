@@ -14,7 +14,7 @@ import stat
 import string
 import time
 from datetime import datetime, timezone
-from urllib.parse import urlsplit, parse_qsl
+from urllib.parse import urlsplit, parse_qsl, unquote, quote, urlencode
 import fcntl
 from files_backend import checked_dir, no_replace
 
@@ -27,6 +27,7 @@ ITERATIONS, PARALLELISM = 3, 1
 MAX_FILE = 16 * 1024 * 1024
 MAX_ENTRIES = 512
 BACKUP_RE = re.compile(r"vault\.kdbx\.bak-\d{14}(?:-\d{3})?\Z")
+TEMP_RE = re.compile(r"\.(?:vault|prefs)-[0-9a-f]{32}\Z")
 NAME = "vault.kdbx"
 
 
@@ -90,7 +91,7 @@ def _otp_module():
     return pyotp
 
 
-def totp_uri(secret, issuer, account, digits=6, period=30, algorithm="SHA1"):
+def _normalize_base32(secret):
     raw = _text(secret, 1024, True).replace(" ", "").upper()
     if not re.fullmatch(r"[A-Z2-7]+={0,6}", raw):
         raise VaultError("Некоректний секрет Base32")
@@ -101,13 +102,39 @@ def totp_uri(secret, issuer, account, digits=6, period=30, algorithm="SHA1"):
             raise ValueError()
     except (ValueError, binascii.Error):
         raise VaultError("Некоректний або надто короткий секрет Base32") from None
+    if raw != unpadded and raw != unpadded + "=" * (-len(unpadded) % 8):
+        raise VaultError("Некоректне доповнення Base32")
+    return unpadded
+
+
+def _totp_values(secret, issuer, account, digits=6, period=30, algorithm="SHA1"):
+    secret = _normalize_base32(secret)
     issuer, account = _text(issuer, 256), _text(account, 256, True)
     if ":" in issuer or ":" in account:
         raise VaultError("Видавець та обліковий запис не повинні містити двокрапку")
-    if digits not in (6, 8) or period not in (30, 60) or algorithm not in DIGESTS:
+    if type(digits) is not int or type(period) is not int or digits not in (6, 8) or period not in (30, 60) or algorithm not in DIGESTS:
         raise VaultError("Непідтримувані параметри TOTP")
-    return _otp_module().TOTP(unpadded, name=account, issuer=issuer or None,
-                              digits=digits, interval=period, digest=DIGESTS[algorithm]).provisioning_uri()
+    return dict(secret=secret, issuer=issuer, account=account, digits=digits,
+                period=period, algorithm=algorithm)
+
+
+def _canonical_uri(values):
+    issuer, account = values["issuer"], values["account"]
+    label = quote(issuer, safe="") + ":" + quote(account, safe="") if issuer else quote(account, safe="")
+    params = {"secret": values["secret"]}
+    if issuer:
+        params["issuer"] = issuer
+    if values["algorithm"] != "SHA1":
+        params["algorithm"] = values["algorithm"]
+    if values["digits"] != 6:
+        params["digits"] = values["digits"]
+    if values["period"] != 30:
+        params["period"] = values["period"]
+    return "otpauth://totp/" + label + "?" + urlencode(params, quote_via=quote)
+
+
+def totp_uri(secret, issuer, account, digits=6, period=30, algorithm="SHA1"):
+    return _canonical_uri(_totp_values(secret, issuer, account, digits, period, algorithm))
 
 
 def parse_totp(uri):
@@ -116,16 +143,27 @@ def parse_totp(uri):
         u = urlsplit(uri)
         if u.scheme != "otpauth" or u.netloc != "totp" or not u.path or u.fragment:
             raise ValueError()
-        pairs = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, max_num_fields=12)
+        if re.search(r"%(?![0-9A-Fa-f]{2})", u.path + u.query):
+            raise ValueError()
+        pairs = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True,
+                          max_num_fields=12, errors="strict")
         names = [k for k, _ in pairs]
         if len(set(names)) != len(names) or not set(names) <= {"secret", "issuer", "digits", "period", "algorithm", "image"}:
             raise ValueError()
-        otp = _otp_module().parse_uri(uri)
-        if not isinstance(otp, _otp_module().TOTP):
+        params = dict(pairs)
+        # Decode each component once, never reparse decoded delimiters as query syntax.
+        # A colon in the decoded label is the issuer/account separator.
+        label = unquote(u.path[1:], errors="strict")
+        prefix, separator, account = label.partition(":")
+        if not separator:
+            account, prefix = prefix, ""
+        issuer = params.get("issuer", prefix)
+        if prefix and issuer != prefix:
             raise ValueError()
-        values = dict(secret=otp.secret, issuer=otp.issuer or "", account=otp.name or "",
-                      digits=otp.digits, period=otp.interval, algorithm=otp.digest().name.upper())
-        values["uri"] = totp_uri(**values)
+        values = _totp_values(params["secret"], issuer, account,
+                              int(params.get("digits", "6")), int(params.get("period", "30")),
+                              params.get("algorithm", "SHA1"))
+        values["uri"] = _canonical_uri(values)
         return values
     except VaultError:
         raise
@@ -136,8 +174,11 @@ def parse_totp(uri):
 def totp_code(uri, now=None):
     info = parse_totp(uri)
     now = time.time() if now is None else now
-    otp = _otp_module().TOTP(info["secret"], digits=info["digits"], interval=info["period"], digest=DIGESTS[info["algorithm"]])
-    return otp.at(datetime.fromtimestamp(now, timezone.utc)), info["period"] - int(now) % info["period"], info["period"]
+    try:
+        otp = _otp_module().TOTP(info["secret"], digits=info["digits"], interval=info["period"], digest=DIGESTS[info["algorithm"]])
+        return otp.at(datetime.fromtimestamp(now, timezone.utc)), info["period"] - int(now) % info["period"], info["period"]
+    except Exception:
+        raise VaultError("Не вдалося обчислити код TOTP") from None
 
 
 def _directory(home, create=True):
@@ -150,6 +191,7 @@ def _directory(home, create=True):
             if create:
                 try:
                     os.mkdir(component, 0o700, dir_fd=fd)
+                    os.fsync(fd)
                 except FileExistsError:
                     pass
             child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
@@ -198,6 +240,7 @@ class VaultStore:
         self.fd = self.lockfd = None
         self.db = self.raw = None
         self.warning = ""
+        self._last_backup = None
 
     def exists(self):
         # A symlink/invalid file is treated as existing, never recreated.
@@ -224,12 +267,31 @@ class VaultStore:
                     stat.S_IMODE(s.st_mode) != 0o600 or s.st_nlink != 1):
                 raise VaultError("Небезпечний файл блокування")
             fcntl.flock(self.lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._cleanup_orphans()
         except BlockingIOError:
             self.lock()
             raise VaultError("База вже відкрита іншим процесом") from None
         except BaseException:
             self.lock()
             raise
+
+    def _cleanup_orphans(self):
+        # Called only after taking .lock. Match our generated names exactly;
+        # unrelated files, symlinks, directories and hard links are not ours.
+        removed = False
+        for name in os.listdir(self.fd):
+            if not TEMP_RE.fullmatch(name):
+                continue
+            try:
+                s = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+                if (stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid()
+                        and stat.S_IMODE(s.st_mode) == 0o600 and s.st_nlink == 1):
+                    os.unlink(name, dir_fd=self.fd)
+                    removed = True
+            except FileNotFoundError:
+                continue
+        if removed:
+            os.fsync(self.fd)
 
     @staticmethod
     def _params(db):
@@ -251,12 +313,14 @@ class VaultStore:
     def _open(cls, raw, *, password=None, key=None):
         PyKeePass, _, _, _, CredentialsError, _ = libraries()
         try:
+            from vault_limits import check_outer, open_bounded
+            check_outer(raw)
             # decrypt=False still computes the transformed key in 4.1.1.
             # Supply a dummy precomputed value for header inspection before
             # allowing untrusted file parameters to allocate KDF memory.
             header = PyKeePass(io.BytesIO(raw), transformed_key=bytes(32), decrypt=False)
             cls._validate_header(header)
-            db = PyKeePass(io.BytesIO(raw), password=password, transformed_key=key)
+            db = open_bounded(raw, password, key, PyKeePass)
             db._password = None  # drop plaintext master password, retain only session key
             db.filename = None
             return db
@@ -330,27 +394,74 @@ class VaultStore:
             raise VaultError("База досягла обмеження розміру")
         return raw
 
-    def _backup(self, data):
-        stamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        for i in range(1000):
-            name = NAME + ".bak-" + stamp + (f"-{i:03d}" if i else "")
-            try:
-                _write_new(self.fd, name, data)
-                os.fsync(self.fd)
-                return name
-            except FileExistsError:
-                continue
-        raise VaultError("Не вдалося створити резервну копію")
-
-    def _rotate(self):
+    def _backup_names(self):
         names = []
         for name in os.listdir(self.fd):
             if BACKUP_RE.fullmatch(name):
-                s = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
-                if (stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid()
-                        and stat.S_IMODE(s.st_mode) == 0o600 and s.st_nlink == 1):
-                    names.append((s.st_mtime_ns, name))
-        for _, name in sorted(names, reverse=True)[10:]:
+                try:
+                    st = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if (stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid()
+                        and stat.S_IMODE(st.st_mode) == 0o600 and st.st_nlink == 1
+                        and 0 < st.st_size <= MAX_FILE):
+                    names.append(name)
+        return sorted(names, reverse=True)
+
+    def _backup(self, data):
+        # Current ciphertext is already authenticated. Equality with it is a
+        # stronger check than a name or timestamp, including legacy backups.
+        names = self._backup_names()
+        candidates = names[:1]
+        if self._last_backup in names and self._last_backup not in candidates:
+            candidates.append(self._last_backup)
+        for existing in candidates:
+            try:
+                fd = os.open(existing, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+                with os.fdopen(fd, "rb") as stream:
+                    st = os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                            or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600
+                            or st.st_size != len(data) or stream.read(MAX_FILE+1) != data):
+                        continue
+                    os.fsync(stream.fileno())
+                os.fsync(self.fd)
+                self._last_backup = existing
+                return existing
+            except OSError:
+                continue
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        tmp = ".vault-" + secrets.token_hex(16)
+        _write_new(self.fd, tmp, data)
+        try:
+            if _read(self.fd, tmp) != data:
+                raise VaultError("Резервна копія не пройшла перевірку")
+            for i in range(1000):
+                name = NAME + ".bak-" + stamp + (f"-{i:03d}" if i else "")
+                try:
+                    no_replace(tmp, name, self.fd, self.fd)
+                except FileExistsError:
+                    continue
+                os.fsync(self.fd)
+                self._last_backup = name
+                return name
+            raise VaultError("Не вдалося створити резервну копію")
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=self.fd)
+            except FileNotFoundError:
+                pass
+
+    def _rotate(self, keep=None):
+        names = self._backup_names()
+        # Existing local-time names have the same format as UTC names.
+        # Do not migrate or reinterpret them; use their literal name order.
+        # A backwards clock must not evict this transaction's backup.
+        limit = 10
+        if keep in names:
+            names.remove(keep)
+            limit -= 1
+        for name in sorted(names, reverse=True)[limit:]:
             os.unlink(name, dir_fd=self.fd)
         os.fsync(self.fd)
 
@@ -396,6 +507,7 @@ class VaultStore:
         except Exception as failure:
             # Do not echo third-party exceptions (may include XML/secret data).
             conflict = not published and old is not None and isinstance(failure, VaultError) and str(failure).startswith("Файл змінено")
+            recovered = False
             try:
                 if published:
                     current = os.stat(NAME, dir_fd=self.fd, follow_symlinks=False)
@@ -422,24 +534,29 @@ class VaultStore:
                             pass
                     self.db = self._open(_read(self.fd, NAME), key=old_key)
                     self.raw = old
+                    recovered = True
                 elif published:
                     os.unlink(NAME, dir_fd=self.fd)
                     os.fsync(self.fd)
                     self.lock()
+                    recovered = True
                 elif old is not None and not conflict and _read(self.fd, NAME) == old:
                     self.db = self._open(old, key=old_key)
+                    recovered = True
                 else:
                     self.lock()
+                    recovered = old is None
             except BaseException:
                 self.lock()
                 raise VaultError("Запис не вдався. Перевірте резервні копії перед наступним відкриттям") from None
-            if self.fd is not None:
-                try:
-                    self._rotate()
-                except OSError:
-                    pass
             if conflict:
                 raise VaultError("Файл змінено іншою програмою; відкрийте базу повторно") from None
+            if not recovered:
+                raise VaultError("Файл змінено іншою програмою; відкрийте базу повторно") from None
+            if isinstance(failure, VaultError):
+                # VaultError messages originate from our reviewed storage code.
+                # Never expose messages from third-party exceptions.
+                raise VaultError(str(failure)) from None
             raise VaultError("Запис не вдався; попередній стан збережено") from None
         finally:
             if staged:
@@ -449,7 +566,7 @@ class VaultStore:
                     pass
             os.close(cleanup_fd)
         try:
-            self._rotate()
+            self._rotate(backup)
         except OSError:
             self.warning = "Записано, але не вдалося очистити старі резервні копії"
 
@@ -525,11 +642,16 @@ class VaultStore:
                 row = dict(id=str(e.uuid), kind=actual, title=title, login=username,
                            keyType=e.get_custom_property("SkloKeyType") or "")
                 rows.append(row)
-        return sorted(rows, key=lambda row: (row["title"].casefold(), row["id"]))[:MAX_ENTRIES]
+        if len(rows) > MAX_ENTRIES:
+            raise VaultError("База містить понад 512 записів")
+        return sorted(rows, key=lambda row: (row["title"].casefold(), row["id"]))
 
     def codes(self, now=None):
         rows = {}
-        for e in self._entries("totp")[:MAX_ENTRIES]:
+        entries = self._entries("totp")
+        if len(entries) > MAX_ENTRIES:
+            raise VaultError("База містить понад 512 записів")
+        for e in entries:
             try:
                 code, remaining, period = totp_code(e.otp, now)
             except VaultError:
@@ -561,18 +683,32 @@ class VaultStore:
             raise VaultError("Невідомий тип ключа")
         otp = None
         if kind == "totp":
-            otp = (parse_totp(fields["uri"])["uri"] if fields.get("uri") else
-                   totp_uri(fields.get("secret", ""), fields.get("issuer", ""), fields.get("account", ""),
-                            fields.get("digits", 6), fields.get("period", 30), fields.get("algorithm", "SHA1")))
-            info = parse_totp(otp)
+            if fields.get("uri"):
+                info = parse_totp(fields["uri"])
+                otp = info["uri"]
+            else:
+                account = _text(fields.get("account", ""), 256)
+                if not account.strip():
+                    account = title
+                if not account.strip():
+                    raise VaultError("Вкажіть назву запису або обліковий запис TOTP")
+                info = _totp_values(fields.get("secret", ""), fields.get("issuer", ""), account,
+                                    fields.get("digits", 6), fields.get("period", 30), fields.get("algorithm", "SHA1"))
+                otp = _canonical_uri(info)
             login = info["account"]
             if not title.strip():
                 title = (info["issuer"] + " · " + info["account"] if info["issuer"] else info["account"])[:256]
         if ident:
             e = self._entry(ident, kind)
-            e.title, e.username, e.password, e.url, e.notes = title, login, secret, url, note
+            e.title, e.notes = title, note
+            if kind == "password":
+                e.username, e.password, e.url = login, secret, url
+            elif kind == "key":
+                e.password = secret
+            # For TOTP the account is in otp; preserve imported Username,
+            # Password and URL, which are not fields of this editor.
         else:
-            if sum(len(self._entries(k)) for k in [*GROUPS, "trash"]) >= MAX_ENTRIES:
+            if len(self.db.tree.xpath("//Entry[not(ancestor::History)]")) >= MAX_ENTRIES:
                 raise VaultError("Досягнуто обмеження кількості записів")
             e = self.db.add_entry(self._group(kind, create=True), title, login, secret,
                                   url=url, notes=note, force_creation=True)

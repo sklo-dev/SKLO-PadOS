@@ -2,6 +2,10 @@
 """048: synthetic credentials only, actual KDBX library when installed."""
 import base64
 import importlib.util
+import io
+import gzip
+import struct
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import stat
@@ -10,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from vault_store import (VaultStore, VaultError, WrongPassword, CLASSES, GROUPS, MEMORY,
-                         ITERATIONS, PARALLELISM, generate_password, password_strength,
+                         ITERATIONS, PARALLELISM, MAX_FILE, MAX_ENTRIES, generate_password, password_strength,
                          totp_uri, parse_totp, totp_code, _directory, _write_new, _read)
 
 HAVE_OTP = importlib.util.find_spec("pyotp") is not None
@@ -56,6 +60,22 @@ class PureVaultTests(unittest.TestCase):
             finally:
                 os.close(fd)
 
+    def test_read_file_size_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fd = _directory(Path(tmp))
+            try:
+                path = Path(tmp)/".local/share/sklo-vault/fixture"
+                _write_new(fd, "fixture", b"")
+                with path.open("r+b") as f:
+                    f.truncate(MAX_FILE)
+                self.assertEqual(len(_read(fd, "fixture")), MAX_FILE)
+                with path.open("r+b") as f:
+                    f.truncate(MAX_FILE+1)
+                with self.assertRaisesRegex(VaultError, "розмір"):
+                    _read(fd, "fixture")
+            finally:
+                os.close(fd)
+
     def test_refuse_vault_directory_symlink_or_loose_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             home=Path(tmp)
@@ -70,6 +90,35 @@ class PureVaultTests(unittest.TestCase):
             vault.mkdir(mode=0o755)
             with self.assertRaises(VaultError):
                 _directory(home)
+
+
+    def test_directory_fsync_each_created_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seen=[]
+            real=os.fsync
+            def sync(fd):
+                seen.append(os.readlink(f"/proc/self/fd/{fd}"))
+                real(fd)
+            with patch("vault_store.os.fsync",side_effect=sync):
+                fd=_directory(Path(tmp))
+                os.close(fd)
+            self.assertEqual(seen,[tmp,tmp+"/.local",tmp+"/.local/share"])
+
+    def test_bounded_payload_and_inner_header(self):
+        from vault_limits import decompress, check_inner
+        with patch("vault_limits.MAX_PAYLOAD",1024):
+            self.assertEqual(decompress(gzip.compress(b"x"*1024)),b"x"*1024)
+            with self.assertRaisesRegex(VaultError,"Розпакований"):
+                decompress(gzip.compress(b"x"*1025))
+            with self.assertRaises(VaultError):
+                decompress(gzip.compress(b"test")[:-1])
+        header=lambda tag,data:struct.pack("<BI",tag,len(data))+data
+        with patch("vault_limits.MAX_BINARIES",1):
+            with self.assertRaisesRegex(VaultError,"вкладень"):
+                check_inner(header(3,b"1")+header(3,b"2")+header(0,b""))
+        with patch("vault_limits.MAX_BINARY_BYTES",2):
+            with self.assertRaisesRegex(VaultError,"вкладень"):
+                check_inner(header(3,b"123")+header(0,b""))
 
 
 @unittest.skipUnless(HAVE_OTP,"Потрібний python3-pyotp")
@@ -105,6 +154,32 @@ class OtpTests(unittest.TestCase):
                     uri.replace(secret.rstrip("="),"NOT!BASE32")):
             with self.assertRaises(VaultError):
                 parse_totp(bad)
+
+
+    def test_decoded_delimiters_and_single_base32_normalization(self):
+        secret=base64.b32encode(RFC_SHA1).decode()
+        raw="otpauth://totp/Видавець%26%3D%23:Ім%27я+%23?secret="+secret.lower()+"&issuer=Видавець%26%3D%23"
+        info=parse_totp(raw)
+        self.assertEqual(info["issuer"],"Видавець&=#")
+        self.assertEqual(info["account"],"Ім'я+#")
+        self.assertEqual(info["secret"],secret)
+        self.assertEqual(parse_totp(info["uri"]),info)
+        with patch("pyotp.parse_uri",side_effect=AssertionError("must not reparse")):
+            self.assertEqual(totp_code(info["uri"],59)[0],"287082")
+        for bad in (raw+"&%73ecret="+secret,raw+"&%69ssuer=x",
+                    raw.replace("secret="+secret.lower(),"secret="+secret+"%26digits%3D8"),
+                    raw.replace("issuer=Видавець","issuer=Другий"),
+                    raw.replace("%23","%ZZ"), raw+"#raw"):
+            with self.subTest(bad=bad), self.assertRaises(VaultError):
+                parse_totp(bad)
+        padded=base64.b32encode(b"0123456789a").decode()
+        spaced=" ".join(padded.lower())
+        info=parse_totp(totp_uri(spaced,"","account"))
+        self.assertEqual(info["secret"],padded.rstrip("="))
+        self.assertEqual(totp_code(info["uri"],59),totp_code(totp_uri(padded,"","account"),59))
+        with patch("pyotp.TOTP.at",side_effect=RuntimeError("private fixture")):
+            with self.assertRaisesRegex(VaultError,"Не вдалося обчислити код TOTP"):
+                totp_code(info["uri"],59)
 
 
 @unittest.skipUnless(HAVE_KDBX,"Потрібні python3-pykeepass і python3-pyotp")
@@ -192,7 +267,7 @@ class KdbxTests(unittest.TestCase):
                 raise VaultError("synthetic verification failure")
             return original(*args,**kwargs)
         with patch.object(self.store,"_open",side_effect=reopen):
-            with self.assertRaises(VaultError):
+            with self.assertRaisesRegex(VaultError, "^synthetic verification failure$"):
                 self.store.save_entry("password",dict(id=ident,title="Changed synthetic",secret="fixture"))
         self.assertEqual(self.store.path.read_bytes(),previous)
         self.assertEqual(self.store.detail(ident,"password")["secret"],SECRET)
@@ -226,3 +301,252 @@ class KdbxTests(unittest.TestCase):
             self.add_password()
         self.assertEqual(self.store.path.read_bytes(),changed)
         self.assertIsNone(self.store.db)
+
+    def test_refuse_untrusted_kdf_header_before_decrypt(self):
+        from pykeepass import PyKeePass
+        from pykeepass.kdbx_parsing import kdf_uuids
+        key = self.store.db.transformed_key
+        for field, value in (("M", MEMORY+1024), ("I", 7),
+                             ("$UUID", kdf_uuids["argon2"]),
+                             ("$UUID", kdf_uuids["aeskdf"])):
+            with self.subTest(field=field, value=value):
+                db = PyKeePass(io.BytesIO(self.store.raw), transformed_key=key)
+                VaultStore._params(db)[field].value = value
+                db.kdbx.header.pop("data", None)
+                stream = io.BytesIO()
+                # Supply the known test key: build a real header without
+                # executing the untrusted KDF parameters.
+                db.save(stream, transformed_key=key)
+                with patch("pykeepass.PyKeePass", wraps=PyKeePass) as reader:
+                    with self.assertRaisesRegex(VaultError, "Параметри KDF"):
+                        VaultStore._open(stream.getvalue(), password=MASTER)
+                    self.assertEqual(reader.call_count, 1)
+                    self.assertIs(reader.call_args.kwargs["decrypt"], False)
+
+    def test_refuse_hard_links_to_database_and_lock(self):
+        self.store.lock()
+        directory = self.store.path.parent
+        for name in ("vault.kdbx", ".lock"):
+            with self.subTest(name=name):
+                alias = directory/"synthetic-hardlink"
+                os.link(directory/name, alias)
+                try:
+                    self.assertEqual((directory/name).stat().st_nlink, 2)
+                    with self.assertRaisesRegex(VaultError, "Небезпеч"):
+                        self.store.unlock(MASTER)
+                    self.assertIsNone(self.store.db)
+                    self.assertIsNone(self.store.fd)
+                    self.assertIsNone(self.store.lockfd)
+                finally:
+                    alias.unlink()
+        self.store.unlock(MASTER)
+
+    def test_orphan_cleanup_requires_lock_and_exact_private_files(self):
+        directory = self.store.path.parent
+        def private(name, data=b"synthetic ciphertext"):
+            path = directory/name
+            path.write_bytes(data)
+            path.chmod(0o600)
+            return path
+        orphans = [private(".vault-"+"a"*32), private(".prefs-"+"b"*32)]
+        retained = [private(".vault-unrelated"), private(".prefs-"+ "c"*32),
+                    private(".vault-"+"d"*32), private("vault.kdbx.bak-20261212010101")]
+        retained[1].chmod(0o644)
+        link = directory/(".vault-"+"e"*32)
+        link.symlink_to(retained[0].name)
+        retained.append(link)
+        hardlink = directory/(".prefs-"+"f"*32)
+        os.link(retained[2],hardlink)
+        retained.append(hardlink)
+        subdir = directory/(".vault-"+"1"*32)
+        subdir.mkdir(mode=0o700)
+        retained.append(subdir)
+        before = self.store.path.read_bytes()
+        other = VaultStore(self.store.home)
+        with self.assertRaises(VaultError):
+            other.unlock(MASTER)
+        self.assertTrue(all(path.exists() for path in orphans))
+        self.store.lock()
+        self.store.unlock(MASTER)
+        self.assertTrue(all(not path.exists() for path in orphans))
+        self.assertTrue(all(path.exists() for path in retained))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(retained[2].stat().st_nlink, 2)
+        self.assertEqual(self.store.path.read_bytes(), before)
+
+    def test_rotation_utc_name_order_and_backwards_clock(self):
+        directory = self.store.path.parent
+        prior = self.store.path.read_bytes()
+        self.add_password("Synthetic prior")
+        original = self.store.path.read_bytes()
+        for p in directory.glob("vault.kdbx.bak-*"):
+            p.unlink()
+        # Existing names have the legacy local-time format, and their
+        # deliberately reversed mtimes must not influence rotation.
+        names = [f"vault.kdbx.bak-202612120000{i:02d}" for i in range(10)]
+        for i, name in enumerate(names):
+            p = directory/name
+            p.write_bytes(prior)
+            p.chmod(0o600)
+            os.utime(p, (1000-i, 1000-i))
+        earlier = datetime(2026,12,11,23,0,0,tzinfo=timezone.utc)
+        with patch("vault_store.datetime") as mocked:
+            mocked.now.return_value = earlier
+            ident = self.add_password()
+            mocked.now.assert_called_once_with(timezone.utc)
+        kept = "vault.kdbx.bak-20261211230000"
+        self.assertEqual({p.name for p in directory.glob("vault.kdbx.bak-*")},
+                         set(names[1:]) | {kept})
+        self.assertEqual((directory/kept).read_bytes(),original)
+        before = self.store.path.read_bytes()
+        with patch("vault_store.datetime") as mocked:
+            mocked.now.return_value = datetime(2026,12,11,22,0,0,tzinfo=timezone.utc)
+            with patch.object(self.store,"_encode",side_effect=VaultError("База досягла обмеження розміру")):
+                with self.assertRaisesRegex(VaultError, "База досягла обмеження розміру"):
+                    self.store.save_entry("password",dict(id=ident,title="Fixture",secret=SECRET))
+            mocked.now.assert_called_once_with(timezone.utc)
+        newest = "vault.kdbx.bak-20261211220000"
+        self.assertEqual({p.name for p in directory.glob("vault.kdbx.bak-*")},
+                         set(names[1:]) | {kept, newest})
+        self.assertEqual((directory/newest).read_bytes(),before)
+        self.assertEqual(self.store.path.read_bytes(),before)
+
+    def test_encode_file_size_limit_and_safe_error(self):
+        before = self.store.path.read_bytes()
+        def oversized(stream, **kwargs):
+            stream.write(b"\0"*(MAX_FILE+1))
+        with patch.object(self.store.db,"save",side_effect=oversized):
+            with self.assertRaisesRegex(VaultError, "^База досягла обмеження розміру$"):
+                self.add_password()
+        self.assertEqual(self.store.path.read_bytes(), before)
+        self.assertFalse(self.store.rows("password"))
+        with patch.object(self.store,"_encode",side_effect=OSError("synthetic private detail")):
+            with self.assertRaisesRegex(VaultError, "^Запис не вдався; попередній стан збережено$"):
+                self.add_password()
+        self.assertEqual(self.store.path.read_bytes(), before)
+        self.assertFalse(self.store.rows("password"))
+
+    def test_entry_limit_counts_trash_and_all_kinds(self):
+        db = self.store.db
+        group = self.store._group("password")
+        for i in range(MAX_ENTRIES-2):
+            db.add_entry(group, f"Synthetic {i}", "", SECRET, force_creation=True)
+        other = db.add_entry(self.store._group("key"), "Synthetic trash", "", SECRET,
+                             force_creation=True)
+        other.set_custom_property("SkloKind","key")
+        db.trash_entry(other)
+        self.store.save_entry("key",dict(title="Synthetic last",secret=SECRET))
+        self.assertEqual(sum(len(self.store._entries(k)) for k in (*GROUPS,"trash")),MAX_ENTRIES)
+        before = self.store.path.read_bytes()
+        with self.assertRaisesRegex(VaultError, "обмеження кількості записів"):
+            self.store.save_entry("password",dict(title="Synthetic excess",secret=SECRET))
+        self.assertEqual(self.store.path.read_bytes(),before)
+        self.assertEqual(sum(len(self.store._entries(k)) for k in (*GROUPS,"trash")),MAX_ENTRIES)
+
+    def test_manual_totp_account_defaults_to_title(self):
+        secret = base64.b32encode(RFC_SHA1).decode()
+        self.store.save_entry("totp",dict(title="Synthetic account",secret=secret,
+                                          account="   ",digits=8,period=30,algorithm="SHA1"))
+        self.store.save_entry("totp",dict(title="Synthetic explicit",secret=secret,account="explicit"))
+        self.store.lock()
+        self.store.unlock(MASTER)
+        rows = {r["title"]:r["id"] for r in self.store.rows("totp")}
+        record = self.store.detail(rows["Synthetic account"],"totp")
+        self.assertEqual(record["account"],"Synthetic account")
+        self.assertEqual(record["login"],"Synthetic account")
+        self.assertEqual(self.store.codes(59)[rows["Synthetic account"]]["code"],"94287082")
+        self.assertEqual(self.store.detail(rows["Synthetic explicit"],"totp")["account"],"explicit")
+        before = self.store.path.read_bytes()
+        with self.assertRaisesRegex(VaultError, "Вкажіть назву запису або обліковий запис TOTP"):
+            self.store.save_entry("totp",dict(title="",account="",secret=secret))
+        self.assertEqual(self.store.path.read_bytes(),before)
+
+    def test_backup_atomic_and_no_rotation_after_failure(self):
+        before=self.store.path.read_bytes()
+        directory=self.store.path.parent
+        original_write=_write_new
+        def stage(fd,name,data):
+            self.assertTrue(name.startswith(".vault-"))
+            self.assertFalse(list(directory.glob("vault.kdbx.bak-*")))
+            original_write(fd,name,data[:-1])
+        with patch("vault_store._write_new",side_effect=stage):
+            with self.assertRaisesRegex(VaultError,"Резервна копія не пройшла"):
+                self.add_password()
+        self.assertFalse(list(directory.glob("vault.kdbx.bak-*")))
+        self.assertFalse(list(directory.glob(".vault-*")))
+        self.assertEqual(self.store.path.read_bytes(),before)
+        with patch.object(self.store,"_encode",side_effect=VaultError("Synthetic failure")), \
+                patch.object(self.store,"_rotate",side_effect=AssertionError("must not rotate")):
+            for i in range(3):
+                with self.assertRaisesRegex(VaultError,"Synthetic failure"):
+                    self.add_password()
+        backups=list(directory.glob("vault.kdbx.bak-*"))
+        self.assertEqual(len(backups),1)
+        self.assertEqual(backups[0].read_bytes(),before)
+        self.add_password()
+        self.assertEqual(list(directory.glob("vault.kdbx.bak-*")),backups)
+
+    def test_imported_editor_preserves_unedited_fields(self):
+        uri=totp_uri(base64.b32encode(RFC_SHA1).decode(),"fixture","account")
+        for kind in ("key","totp","password"):
+            with self.subTest(kind=kind):
+                entry=self.store.db.add_entry(self.store._group(kind), "Imported "+kind, "original username",
+                                               "original password", url="https://example.invalid", notes="old note")
+                entry.set_custom_property("Unrelated","original custom")
+                entry.otp=uri
+                ident=str(entry.uuid)
+                self.store._commit()
+                values=dict(id=ident,title="Edited "+kind,login="new login",secret=SECRET,url="https://new.invalid",note="new note")
+                if kind=="totp":
+                    values.update(uri=uri)
+                self.store.save_entry(kind,values)
+                e=self.store._entry(ident,kind)
+                self.assertEqual(e.notes,"new note")
+                self.assertEqual(e.get_custom_property("Unrelated"),"original custom")
+                self.assertEqual(e.otp,uri)
+                self.assertEqual(e.username,"new login" if kind=="password" else "original username")
+                self.assertEqual(e.url,"https://new.invalid" if kind=="password" else "https://example.invalid")
+                self.assertEqual(e.password,"original password" if kind=="totp" else SECRET)
+
+    def test_reject_real_encrypted_oversize_payload_and_entries(self):
+        from lxml.etree import SubElement
+        from pykeepass import PyKeePass
+        from vault_limits import MAX_PAYLOAD
+        key=self.store.db.transformed_key
+        before=self.store.path.read_bytes()
+        for mode in ("payload","xml","entries","history","attachments"):
+            with self.subTest(mode=mode):
+                db=PyKeePass(io.BytesIO(before),transformed_key=key)
+                group=db.root_group._element
+                entry=SubElement(group,"Entry")
+                if mode=="payload":
+                    SubElement(entry,"Fixture").text="a"*(MAX_PAYLOAD+1)
+                    expected="Розпакований"
+                elif mode=="xml":
+                    SubElement(entry,"Fixture").text="a"*(16*1024*1024+1)
+                    expected="XML бази"
+                elif mode=="entries":
+                    for i in range(MAX_ENTRIES):
+                        SubElement(group,"Entry")
+                    expected="понад 512"
+                elif mode=="history":
+                    history=SubElement(entry,"History")
+                    for i in range(33):
+                        SubElement(history,"Entry")
+                    expected="історії"
+                else:
+                    for i in range(129):
+                        db.add_binary(b"fixture",protected=False)
+                    expected="вкладень"
+                stream=io.BytesIO()
+                db.save(stream,transformed_key=key)
+                raw=stream.getvalue()
+                self.assertLess(len(raw),MAX_FILE)
+                self.store.lock()
+                self.store.path.write_bytes(raw)
+                with self.assertRaisesRegex(VaultError,expected):
+                    self.store.unlock(MASTER)
+                self.assertIsNone(self.store.db)
+                self.assertEqual(self.store.path.read_bytes(),raw)
+        self.store.path.write_bytes(before)
+        self.store.unlock(MASTER)

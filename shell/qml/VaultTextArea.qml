@@ -11,11 +11,35 @@ Item {
     property bool secret: false
     property bool revealed: false
     property int limit: 16384
+    readonly property bool tooLong: overLimit(input.text, limit)
+    property bool clearing: false
+    function overLimit(text, maximum){
+        if(text.length<=maximum)return false
+        let count=0
+        for(let i=0;i<text.length;i++){
+            const unit=text.charCodeAt(i)
+            if(unit>=0xD800&&unit<=0xDBFF&&i+1<text.length){
+                const next=text.charCodeAt(i+1)
+                if(next>=0xDC00&&next<=0xDFFF)i++
+            }
+            if(++count>maximum)return true
+        }
+        return false
+    }
+    function clear(){
+        clearing=true
+        hold.dismiss()
+        input.focus=false
+        input.text=""
+        input.deselect()
+        revealed=false
+        clearing=false
+    }
     property string fieldName: ""
     signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal activity()
     width: parent ? parent.width : 720
-    height: 230
+    height: tooLong ? 266 : 230
     SettingText {
         width: parent.width-290; height: 56
         theme: area.theme; typeface: area.typeface; text: area.label; role:"muted"
@@ -46,9 +70,14 @@ Item {
         Accessible.role:Accessible.Button
         Accessible.name:area.revealed?"Приховати ключ":"Показати ключ"
     }
+    SettingText {
+        y:230;width:parent.width;height:36;visible:area.tooLong
+        theme:area.theme;typeface:area.typeface;role:"criticalFill"
+        text:"Перевищено межу: "+area.limit+" символів"
+    }
     Rectangle {
-        y:60; width:parent.width;height:parent.height-y;radius:12
-        color:area.theme.colorFor("card");border.color:area.theme.colorFor("line")
+        y:60; width:parent.width;height:170;radius:12
+        color:area.theme.colorFor("card");border.color:area.theme.colorFor(area.tooLong?"criticalFill":"line")
         SettingText {
             anchors.fill: parent; anchors.margins: 12
             theme:area.theme;typeface:area.typeface;role:"muted"
@@ -73,10 +102,7 @@ Item {
                 textFormat:TextEdit.PlainText;wrapMode:TextEdit.Wrap
                 inputMethodHints:Qt.ImhSensitiveData|Qt.ImhNoPredictiveText
                 selectByMouse:false
-                onTextChanged:{
-                    if(text.length>area.limit)text=text.slice(0,area.limit)
-                    area.activity()
-                }
+                onTextChanged:if(!area.clearing)area.activity()
                 Keys.priority:Keys.BeforeItem
                 Keys.onPressed:function(e){
                     area.activity()
@@ -85,6 +111,7 @@ Item {
                        (shift&&e.key===Qt.Key_Delete))e.accepted=true
                 }
                 TextHold {
+                    id:hold
                     field:input;host:area.host;theme:area.theme;typeface:area.typeface;sensitive:true
                     onKeyboardRequested:function(f,p,e,t){area.keyboardRequested(f,p,e,t)}
                 }

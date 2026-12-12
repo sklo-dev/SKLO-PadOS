@@ -21,7 +21,18 @@ Item {
     signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
     function forward(f,p,e,t){keyboardRequested(f,p,e,t)}
+    readonly property bool tooLong: titleField.tooLong || noteField.tooLong ||
+        (kind==="password" && (loginField.tooLong || passwordField.tooLong || urlField.tooLong)) ||
+        (kind==="key" && keyField.tooLong) ||
+        (kind==="totp" && (uriMode ? uriField.tooLong : (issuerField.tooLong || accountField.tooLong || otpField.tooLong)))
+    function clearSecrets(){
+        keyboardHideRequested()
+        titleField.clear();loginField.clear();passwordField.clear();urlField.clear()
+        keyField.clear();uriField.clear();issuerField.clear();accountField.clear();otpField.clear();noteField.clear()
+        generatorOpen=false
+    }
     function save(){
+        if(tooLong || controller.busy)return
         keyboardHideRequested()
         controller.saveEntry({title:titleField.value,login:loginField.value,
             secret:kind==="key"?keyField.value:kind==="totp"?otpField.value:passwordField.value,
@@ -46,6 +57,7 @@ Item {
                 SettingButton {
                     objectName:"vaultSave";width:(parent.width-8)/2;height:56;filled:true
                     theme:form.theme;typeface:form.typeface;label:"Зберегти"
+                    enabled:!form.tooLong
                     onClicked:form.save()
                 }
             }
@@ -145,7 +157,7 @@ Item {
                 onActivity:form.controller.touch()
             }
             VaultField {
-                id:accountField;visible:form.kind==="totp"&&!form.uriMode;fieldName:"vaultAccount";label:"Обліковий запис"
+                id:accountField;visible:form.kind==="totp"&&!form.uriMode;fieldName:"vaultAccount";label:"Обліковий запис (або назва)"
                 value:form.record.account||"";theme:form.theme;typeface:form.typeface;host:form.host
                 onKeyboardRequested:function(f,p,e,t){form.forward(f,p,e,t)}
                 onActivity:form.controller.touch()

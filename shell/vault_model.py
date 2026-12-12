@@ -146,8 +146,15 @@ class VaultModel(QObject):
 
     @Slot()
     def touch(self):
-        if self._active and self._visible:
-            self._last_use = self._clock()
+        if self._closed or not self._active or not self._visible:
+            return
+        now = self._clock()
+        if self._unlocked and (now - self._last_use >= self._idle*60
+                              or now - self._monotonic() - self._sleep_offset > .25
+                              or not self._read_screen()):
+            self.lock()
+            return
+        self._last_use = now
 
     @Slot(str, result=int)
     def strength(self, value):
@@ -274,7 +281,7 @@ class VaultModel(QObject):
         if self._job is not None:
             return False
         self.touch()
-        return True
+        return self._unlocked
 
     def _refresh(self):
         if self._unlocked and self._visible:
@@ -318,6 +325,7 @@ class VaultModel(QObject):
 
     @Slot()
     def cancelEditor(self):
+        self.resetRequested.emit()
         self._draft = {}
         self._error = self._notice = ""
         self._last_codes = None
@@ -453,7 +461,7 @@ class VaultModel(QObject):
             self._failures = self._cooldown = 0
             self._retry_at = 0.
             self._idle = value
-            self.touch()
+            self._last_use = self._clock()
             self._refresh()
         elif kind == "rows":
             self._rows = value
@@ -472,6 +480,8 @@ class VaultModel(QObject):
             self._idle = value
             self._notice = "Час блокування збережено"
         else:
+            if self._draft:
+                self.resetRequested.emit()
             self._draft = {}
             self._last_codes = None
             self.draftChanged.emit()
