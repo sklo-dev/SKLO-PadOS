@@ -36,6 +36,15 @@ pk = load('sklo-powerkey')
 ch = load('sklo-charge')
 
 
+class InlineExecutor:
+    def submit(self, fn, *args):
+        from concurrent.futures import Future
+        f=Future()
+        try: f.set_result(fn(*args))
+        except Exception as error: f.set_exception(error)
+        return f
+
+
 class VTTests(unittest.TestCase):
     def test_graphical_and_text_kd_modes_authoritative(self):
         for mode, expected in ((pk.KD_GRAPHICS, True), (pk.KD_TEXT, False)):
@@ -113,29 +122,32 @@ class VTTests(unittest.TestCase):
             self.assertFalse(menu.active)
 
     def test_text_close_missing_vt_falls_back_to_one(self):
-        menu=pk.Menu()
+        menu=pk.Menu(return_executor=InlineExecutor())
         menu.active, menu.prev_vt, menu.prev_graphics = True,'7',False
         with patch.object(pk.os.path,'exists',return_value=False) as exists, \
-             patch.object(pk,'switch_vt',return_value=True) as switch, \
-             patch.object(pk,'wait_vt') as wait, \
-             patch.object(pk,'publish_power_menu') as event, \
-             patch.object(pk,'log') as log:
+             patch.object(pk,'confirm_vt_return',return_value=True) as switch, \
+             patch.object(pk,'publish_power_menu') as event, patch.object(pk,'log') as log:
             menu.close()
+            self.assertEqual(menu.prev_vt,'7')
+            menu.poll_return(pk.time.monotonic())
             exists.assert_called_once_with('/dev/tty7')
-            switch.assert_called_once_with('1')
-            wait.assert_not_called()
+            switch.assert_called_once_with('1',1.0)
             event.assert_not_called()
+            self.assertIsNone(menu.prev_vt)
             self.assertTrue(any('fallback to VT 1' in x.args[0] for x in log.call_args_list))
 
-    def test_text_close_uses_saved_vt_without_graphics_wait(self):
-        menu=pk.Menu()
+    def test_text_close_uses_saved_vt_and_checks_confirmation(self):
+        menu=pk.Menu(return_executor=InlineExecutor())
         menu.active, menu.prev_vt = True,'5'
         with patch.object(pk.os.path,'exists',return_value=True), \
-             patch.object(pk,'switch_vt',return_value=True) as switch, \
-             patch.object(pk,'wait_vt') as wait:
+             patch.object(pk,'active_vt',side_effect=['8','5']), \
+             patch.object(pk,'switch_vt',return_value=True) as switch:
             menu.close()
-            switch.assert_called_once_with('5')
-            wait.assert_not_called()
+            self.assertTrue(menu.returning)
+            menu.poll_return(pk.time.monotonic())
+            switch.assert_called_once_with('5',timeout=1.0,quiet=True)
+            self.assertFalse(menu.returning)
+            self.assertIsNone(menu.prev_vt)
 
     def test_wait_vt_success_and_timeout(self):
         for values, expected in ((['8','4'],True),(['8']*30,False)):
@@ -193,45 +205,71 @@ class VTTests(unittest.TestCase):
                 self.assertIn('graphical session check:',log.call_args.args[0])
 
     def test_menu_vt_is_not_saved_as_return_target(self):
-        menu=pk.Menu()
+        menu=pk.Menu(return_executor=InlineExecutor())
         with patch.object(pk,'current_vt',return_value='8'), \
              patch.object(pk,'graphical_session',return_value=False), \
              patch.object(pk,'open',mock_open(),create=True), \
              patch.object(pk.subprocess,'run'), patch.object(menu,'draw'), \
              patch.object(pk,'switch_vt',return_value=True) as switch, \
+             patch.object(pk,'confirm_vt_return',return_value=True) as ret, \
              patch.object(pk.os.path,'exists',return_value=True), \
              patch.object(pk,'log') as log:
             menu.open()
             self.assertEqual(menu.prev_vt,'1')
             self.assertTrue(any('menu VT 8; fallback to VT 1' in c.args[0] for c in log.call_args_list))
-            menu.close()
-            self.assertEqual([c.args for c in switch.call_args_list],[('8',),('1',)])
+            menu.close(); menu.poll_return(pk.time.monotonic())
+            self.assertEqual(switch.call_args.args,('8',))
+            self.assertEqual(ret.call_args.args[0],'1')
+            self.assertIsNone(menu.prev_vt)
 
     def test_open_switch_failure_rolls_back(self):
-        menu=pk.Menu()
+        menu=pk.Menu(return_executor=InlineExecutor())
         with patch.object(pk,'current_vt',return_value='4'), \
              patch.object(pk,'graphical_session',return_value=False), \
              patch.object(pk,'open',mock_open(),create=True), \
              patch.object(pk.subprocess,'run'), patch.object(menu,'draw'), \
-             patch.object(pk,'switch_vt',side_effect=[False,True]) as switch, \
-             patch.object(pk.os.path,'exists',return_value=True), \
-             patch.object(pk,'wait_vt') as wait:
+             patch.object(pk,'switch_vt',return_value=False) as switch, \
+             patch.object(pk,'confirm_vt_return',return_value=True) as ret, \
+             patch.object(pk.os.path,'exists',return_value=True):
             menu.open()
-            self.assertEqual([c.args for c in switch.call_args_list],[('8',),('4',)])
-            wait.assert_not_called()
+            self.assertTrue(menu.returning)
+            menu.poll_return(pk.time.monotonic())
+            self.assertEqual(switch.call_args.args,('8',))
+            self.assertEqual(ret.call_args.args[0],'4')
         self.assertEqual((menu.active,menu.prev_vt,menu.prev_graphics),(False,None,False))
 
-    def test_close_failed_switch_does_not_wait(self):
-        for error in (OSError('missing chvt'), subprocess.TimeoutExpired('chvt',3)):
-            menu=pk.Menu()
-            menu.active,menu.prev_vt,menu.prev_graphics=True,'4',False
-            with self.subTest(error=error), \
-                 patch.object(pk.os.path,'exists',return_value=True), \
-                 patch.object(pk.subprocess,'run',side_effect=error), \
-                 patch.object(pk,'wait_vt') as wait:
-                menu.close()
-                wait.assert_not_called()
-                self.assertFalse(menu.active)
+    def test_062_close_failed_switch_preserves_target_and_retries(self):
+        for successes in ([False,False,True],[False,False,False]):
+            with self.subTest(successes=successes):
+                menu=pk.Menu(return_executor=InlineExecutor())
+                menu.active,menu.prev_vt,menu.prev_graphics=True,'4',False
+                with patch.object(pk.os.path,'exists',return_value=True), \
+                     patch.object(pk,'confirm_vt_return',side_effect=successes) as switch, \
+                     patch.object(pk.time,'monotonic',return_value=0), patch.object(pk,'log') as log:
+                    menu.close()
+                    self.assertFalse(menu.active)
+                    for now in (0,.5,1,1.1,2.1,2.2,20):
+                        menu.poll_return(now)
+                    self.assertEqual(switch.call_count,3)
+                    self.assertEqual(menu.prev_vt,None if successes[-1] else '4')
+                    self.assertEqual(menu.returning,not successes[-1])
+                    self.assertEqual(sum('return pending' in c.args[0] for c in log.call_args_list),1)
+
+    def test_062_return_never_waits_for_worker(self):
+        from concurrent.futures import Future
+        future=Future()
+        executor=Mock()
+        executor.submit.return_value=future
+        menu=pk.Menu(return_executor=executor)
+        menu.active,menu.prev_vt=True,'4'
+        with patch.object(pk.os.path,'exists',return_value=True):
+            menu.close()
+            self.assertEqual(menu.prev_vt,'4')
+            menu.poll_return(pk.time.monotonic()+10)
+            executor.submit.assert_called_once()
+            future.set_result(True)
+            menu.poll_return(pk.time.monotonic()+11)
+            self.assertIsNone(menu.prev_vt)
 
 
 class GuiEventTests(unittest.TestCase):

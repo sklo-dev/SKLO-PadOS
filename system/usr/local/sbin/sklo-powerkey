@@ -7,7 +7,7 @@ import os, struct, select, time, glob, subprocess, syslog, fcntl, re, stat, json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
-from sklo_power_state import BusyDiagnostic, PowerConfig, PowerState, WakeRequest
+from sklo_power_state import BusyDiagnostic, PowerConfig, PowerState, WakeRequest, SuspendTransaction
 
 sys.path.insert(0, '/usr/local/lib/sklo')
 from sklo_volume import STORE_COMMAND, Volume, VolumeError, VOL_FILE, VOL_MAX, VOL_DEFAULT, execute, vol_db
@@ -96,17 +96,24 @@ class LidWake:
     def __init__(self):
         self.value = None
         self.missing_logged = False
+        self.last_attempt = None
+        self.next_retry = float('-inf')
 
-    def apply(self, value):
+    def apply(self, value, now=None):
+        now = time.monotonic() if now is None else now
         if value == self.value:
             return
-        self.value = value
+        if value == self.last_attempt and now < self.next_retry:
+            return
+        self.last_attempt, self.next_retry = value, now + 5
         if not os.path.exists(LID_WAKEUP):
             if not self.missing_logged:
                 log(f'lid wakeup unavailable: {LID_WAKEUP}')
                 self.missing_logged = True
             return
-        wr(LID_WAKEUP, 'enabled' if value else 'disabled')
+        if wr(LID_WAKEUP, 'enabled' if value else 'disabled'):
+            self.value = value
+            self.missing_logged = False
 
 
 def find_inputs():
@@ -135,7 +142,7 @@ CONTACT_KEYS = {BTN_TOUCH, *range(320, 329), *range(333, 336)}  # BTN_TOOL_*
 TOOL_KEYS = CONTACT_KEYS - {BTN_TOUCH}
 EV_ABS = 3
 WAKE_ATTEMPTS, WAKE_RETRY_S = 3, 1
-SUSPEND_PENDING_S = 15
+SUSPEND_SUCCESS = '/sys/power/suspend_stats/success'
 MENU_COMMAND_BUDGET = 4.0
 TOUCH_QUIET_S, TOUCH_RESYNC_S = 10, 5
 
@@ -568,15 +575,25 @@ def graphical_session(vt=_VT_UNSET):
         return False
 
 
-def switch_vt(vt, timeout=3):
+def switch_vt(vt, timeout=3, quiet=False):
     try:
         result = subprocess.run(['chvt', vt], timeout=timeout)
         if result.returncode == 0:
             return True
-        log(f'chvt {vt}: exit {result.returncode}')
+        if not quiet:
+            log(f'chvt {vt}: exit {result.returncode}')
     except (OSError, subprocess.SubprocessError) as error:
-        log(f'chvt {vt}: {error}')
+        if not quiet:
+            log(f'chvt {vt}: {error}')
     return False
+
+
+def confirm_vt_return(target, timeout):
+    # chvt waits for activation; independently verify the active console.
+    # This runs only in the return worker, never on the event loop.
+    if active_vt() == target:
+        return True
+    return switch_vt(target, timeout=timeout, quiet=True) and active_vt() == target
 
 
 def wait_vt(vt):
@@ -738,12 +755,51 @@ def bounded_command(argv, timeout=2, **kwargs):
 
 
 class Menu:
-    def __init__(self):
+    def __init__(self, return_executor=None):
         self.active, self.sel, self.t0, self.prev_vt, self.items = False, 0, 0, None, ITEMS
         self.prev_graphics, self.answered = False, False
         self.notice = None
         self.command_deadline = None
         self.switch_deadline = None
+        self.return_executor = return_executor
+        self.return_future = None
+        self.return_target = None
+        self.return_attempts = 0
+        self.return_next = 0
+        self.return_logged = False
+
+    @property
+    def returning(self):
+        return self.return_target is not None
+
+    def poll_return(self, now):
+        if not self.returning:
+            return
+        if self.return_future is not None:
+            if not self.return_future.done():
+                return
+            future, self.return_future = self.return_future, None
+            try:
+                confirmed = future.result()
+            except Exception:
+                confirmed = False
+            if confirmed:
+                self.prev_vt, self.prev_graphics = None, False
+                self.return_target = None
+                log('menu close')
+                return
+            if not self.return_logged:
+                log('menu return pending; up to 3 bounded attempts')
+                self.return_logged = True
+            self.return_next = now + 1
+        if self.return_attempts >= 3 or now < self.return_next:
+            return
+        if self.return_executor is None:
+            self.return_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='menu-return')
+        timeout = 1.0 if self.switch_deadline is None else max(.1, min(1., self.switch_deadline - now))
+        self.return_attempts += 1
+        self.return_future = self.return_executor.submit(confirm_vt_return, self.return_target, timeout)
+
     def command(self, argv, **kwargs):
         # Shared opening budget; standalone redraws bound battery to .6 s.
         remaining = .6 if self.command_deadline is None else self.command_deadline - time.monotonic()
@@ -775,6 +831,15 @@ class Menu:
     def open(self, items=None):
         if self.active:
             return  # never replace the original VT with the menu's VT
+        if self.returning:
+            # A new explicit long press may retry after exhaustion, but never
+            # replace the saved VT or consume automatic charge menu requests.
+            if items is None and self.return_future is None and self.return_attempts >= 3:
+                self.return_attempts = 0
+                self.return_next = time.monotonic()
+                self.return_logged = False
+                self.poll_return(self.return_next)
+            return
         # Direct callers must obey the same restriction as the automatic
         # request dispatcher. Explicit power menu remains available.
         previous = current_vt()
@@ -837,13 +902,11 @@ class Menu:
             log(f'previous VT {target} unavailable; fallback to VT 1')
             target = '1'
         self.active = False
-        if self.switch_deadline is None:
-            switch_vt(target)
-        else:
-            # Keep a small emergency VT return even if scheduling overran.
-            switch_vt(target, timeout=max(.1, min(1., self.switch_deadline - time.monotonic())))
-        self.prev_vt, self.prev_graphics = None, False
-        log('menu close')
+        self.return_target = target
+        self.return_attempts = 0
+        self.return_next = time.monotonic()
+        self.return_logged = False
+        self.poll_return(self.return_next)
     def move(self, d):
         if self.prev_graphics:
             if self.active and publish_power_menu('up' if d < 0 else 'down'):
@@ -1046,7 +1109,7 @@ def run_loop(queue_volume_step, volume_busy):
     config = PowerConfig(log=log)
     config.reload(now)
     lid_wake = LidWake()
-    lid_wake.apply(config.values['LID_WAKE'])
+    lid_wake.apply(config.values['LID_WAKE'], now)
     # Unknown status blocks suspend, but is not a fabricated charger transition.
     charger_unavailable = False
     next_charger_check, charger_raw = float('-inf'), None
@@ -1081,13 +1144,17 @@ def run_loop(queue_volume_step, volume_busy):
     down_at, long_fired, woke_on_press, last = None, False, False, {}
     chord = ScreenshotChord()
     held_keys = {}  # code -> (originating fd, last event, last snapshot)
-    suspend_pending, suspend_wake = None, False
+    sleep_tx = SuspendTransaction(log=log)
+    suspend_wake = False
     wake_attempts, next_wake = 0, now
 
     def sync_screen(now, automatic=False):
-        nonlocal wake_attempts, next_wake
-        if suspend_pending is not None:
-            return  # wake is latched until resume or pending deadline
+        nonlocal wake_attempts, next_wake, suspend_wake
+        if sleep_tx.pending and state.on:
+            suspend_wake = True
+            sleep_tx.wake()
+        if not sleep_tx.wake_allowed:
+            return  # positive sleep observation; latch wake until it clears
         if state.on and scr.on is not True:
             if now < next_wake:
                 return
@@ -1107,22 +1174,31 @@ def run_loop(queue_volume_step, volume_busy):
             next_wake = now
 
     def slept(): return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+    def resume_count():
+        value = rd(SUSPEND_SUCCESS)
+        return int(value) if value.isascii() and value.isdigit() and len(value) <= 20 else None
+
     sleep_mark, ignore_until = slept(), 0
+    success_mark = resume_count()
 
     def check_resume(now):
         # Called at the top of each iteration and right after select(): systemctl
         # suspend returns before the freeze, so the first select() after resume may
         # already hold queued key events; they must fall into the 2 s ignore window.
-        nonlocal sleep_mark, ignore_until, down_at, long_fired, next_charger_check, suspend_pending, suspend_wake
-        s = slept()
-        if s - sleep_mark > .1:  # щойно прокинулися зі сну
+        nonlocal sleep_mark, success_mark, ignore_until, down_at, long_fired, next_charger_check, suspend_wake
+        s, count = slept(), resume_count()
+        advanced = count is not None and success_mark is not None and count > success_mark
+        if count is not None:
+            success_mark = count
+        if s - sleep_mark > .1 or advanced:
             sleep_mark = s; ignore_until = now + 2.0
             charger.reset_pending()
             next_charger_check = float('-inf')
             down_at, long_fired = None, False
             chord.reset()
             held_keys.clear()
-            suspend_pending, suspend_wake = None, False
+            sleep_tx.resumed()
+            suspend_wake = False
             if menu.active: menu.close()
             state.wake(now)
             sync_screen(now)
@@ -1137,25 +1213,33 @@ def run_loop(queue_volume_step, volume_busy):
                         log(f'touch resume {device["path"]}: {error}')
                         inputs.remove(fd)
             log(f'resume detected, slept {s:.0f}s total; power key ignored 2s')
-    def expire_suspend(now):
-        nonlocal suspend_pending, suspend_wake
-        if suspend_pending is not None and now - suspend_pending >= SUSPEND_PENDING_S:
-            log('suspend request: no resume observed within pending interval')
-            suspend_pending = None
-            if suspend_wake or state.on:
-                state.wake(now)
+    def poll_suspend(now):
+        nonlocal suspend_wake
+        was_pending = sleep_tx.pending
+        sleep_tx.poll(now)
+        if was_pending and not sleep_tx.pending:
+            if state.on:
+                # A confirmed resume or explicit wake may already have
+                # lit the screen. Do not extend its activity deadline again.
+                if scr.on is not True:
+                    state.wake(now)
                 sync_screen(now)
-            # off_since was advanced when the request was submitted, so
-            # an expired request cannot cause an immediate retry.
+            elif state.off_since is not None:
+                state.off_since = now
             suspend_wake = False
+        elif sleep_tx.pending and suspend_wake and state.on and sleep_tx.wake_allowed:
+            if scr.on is not True:
+                state.wake(now)
+            sync_screen(now)
 
     next_ask_check = now
     while True:
         now = time.monotonic()
         check_resume(now)
-        expire_suspend(now)
+        poll_suspend(now)
+        menu.poll_return(now)
         config.reload(now)
-        lid_wake.apply(config.values['LID_WAKE'])
+        lid_wake.apply(config.values['LID_WAKE'], now)
         old_keys = {d['path'] for d in inputs.devices.values() if not d['touch']}
         if inputs.refresh(now, scr.on is True):
             state.wake(now)
@@ -1172,13 +1256,14 @@ def run_loop(queue_volume_step, volume_busy):
         r, _, _ = select.select(list(inputs.devices), [], [], timeout)
         now = time.monotonic()
         check_resume(now)
-        expire_suspend(now)
+        poll_suspend(now)
         if state.charger(charging(), now):
             log(f'charger changed: online={state.charging}')
             if state.charging is False:
                 clear_shell_charge_requests()
-            elif suspend_pending is not None:
+            elif sleep_tx.pending:
                 suspend_wake = True
+                sleep_tx.wake()
             sync_screen(now)
         # Consume activity before evaluating deadlines, including a contact at
         # the timeout boundary. evdev reads always contain whole input_event's.
@@ -1236,9 +1321,10 @@ def run_loop(queue_volume_step, volume_busy):
         wall = time.time()
         for stamp, code, val, fd in sorted(key_events, key=lambda e: e[0]):
             if now < ignore_until: continue
-            if suspend_pending is not None:
+            if sleep_tx.pending and not sleep_tx.wake_allowed:
                 if val == 1:
                     suspend_wake = True
+                    sleep_tx.wake()
                     state.wake(now)
                 continue
             age = wall - stamp
@@ -1309,7 +1395,9 @@ def run_loop(queue_volume_step, volume_busy):
         if step:
             queue_volume_step(step)
         if wake_request.poll(now):
-            if suspend_pending is not None: suspend_wake = True
+            if sleep_tx.pending:
+                suspend_wake = True
+                sleep_tx.wake()
             state.wake(now)
             sync_screen(now)
         for fd, device in list(inputs.devices.items()):
@@ -1376,13 +1464,13 @@ def run_loop(queue_volume_step, volume_busy):
                     log('power key: lost release reconciled')
                 else:
                     log(f'volume key {code}: lost release reconciled')
-        if long_due and down_at is not None and scr.on is True and suspend_pending is None:
+        if long_due and down_at is not None and scr.on is True and not sleep_tx.pending:
             long_fired = True
             state.wake(now)
             sync_screen(now)
             if not menu.active: menu.open()
         if menu.active and time.monotonic() - menu.t0 > 20: menu.close()
-        if now >= next_ask_check and state.on == scr.on and suspend_pending is None:
+        if now >= next_ask_check and state.on == scr.on and not sleep_tx.pending and not menu.returning:
             next_ask_check = now + 1
             handle_charge_request(menu, state, now, down_at, sync_screen)
             handle_charge_request(menu, state, now, down_at, sync_screen, permanent=True)
@@ -1391,13 +1479,13 @@ def run_loop(queue_volume_step, volume_busy):
         # A pending plug, unknown charger status or active volume work blocks
         # suspend without waking a dark screen or resetting off_since.
         reasons = tuple(reason for reason, active in (
-            ('contacts', state.on and contacts), ('touch unavailable', inputs.touch_unavailable), ('menu', menu.active),
+            ('contacts', state.on and contacts), ('touch unavailable', inputs.touch_unavailable), ('menu', menu.active or menu.returning),
             ('power key held', down_at is not None), ('chord', chord.pending is not None),
         ) if active and scr.on is True)
         busy = bool(reasons)
         busy_diagnostic.observe(now, state.on, config.values['SCREEN_OFF_AFTER'], reasons)
         action = None
-        if suspend_pending is None and scr.on is not None and state.on == scr.on and (state.on or busy or (charger_raw is False and not volume_busy())):
+        if not menu.returning and (not sleep_tx.pending or (sleep_tx.wake_allowed and state.on)) and scr.on is not None and state.on == scr.on and (state.on or busy or (charger_raw is False and not volume_busy())):
             action = state.tick(now, config.values, busy=busy)
         sync_screen(now, automatic=action == 'off')
         if action == 'suspend':
@@ -1407,15 +1495,14 @@ def run_loop(queue_volume_step, volume_busy):
             if state.on or scr.on is not False or state.charging is not False or charger_raw is not False:
                 continue
             log('screen off on battery -> suspend')
-            suspend_pending, suspend_wake = now, False
+            if not sleep_tx.request(now):
+                continue
+            suspend_wake = False
             held_keys.clear()
             chord.reset()
             down_at, long_fired, woke_on_press = None, False, False
-            result = bounded_command(['systemctl', '--no-block', 'suspend'], timeout=3)
-            if result is None:
-                log('suspend submission failed or uncertain; pending observation')
-            else:
-                log('suspend request submitted; awaiting resume')
+            # Submission and observation are bounded worker operations.
+            # logind does not return an owned job ID; no foreign job is cancelled.
 
 def terminate(signum, frame):
     raise SystemExit(0)

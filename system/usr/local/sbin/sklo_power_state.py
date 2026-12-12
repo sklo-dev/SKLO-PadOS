@@ -1,45 +1,63 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Device-free power policy and reloadable configuration (time is supplied by caller)."""
 import os
+import re
 import stat
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 DEFAULTS = {'SCREEN_OFF_AFTER': 120, 'SLEEP_AFTER': 300, 'LID_WAKE': 0}
 
 
 class WakeRequest:
-    """Screen wake hook for a running system, not a suspend wake source.
-
-    The root service creates the runtime directory; the producer creates a
-    regular request file. Successful removal consumes one request.
-    """
+    """Consume only a regular request in a trusted root-owned directory."""
     def __init__(self, path='/run/sklo-powerkey/wake', log=lambda message: None):
         self.path, self.log = path, log
-        self.directory = os.path.dirname(path)
+        self.directory, self.name = os.path.split(path)
         self.next_check = float('-inf')
         self.errors = set()
         self.enabled = False
         try:
+            created = False
             try:
                 os.mkdir(self.directory, 0o755)
+                created = True
             except FileExistsError:
                 pass
-            else:
-                # Exact mode even with a restrictive service umask. Existing
-                # directories keep their owner and permissions.
-                os.chmod(self.directory, 0o755)
-            self.enabled = self.valid_directory()
-        except OSError as error:
-            self.report(f'wake directory {self.directory}: {error}')
+            fd = self.open_directory()
+            try:
+                if created:
+                    os.fchmod(fd, 0o755)
+            finally:
+                os.close(fd)
+            self.enabled = True
+        except OSError:
+            self.report('wake directory unavailable or unsafe; disabled')
 
     def report(self, message):
         if message not in self.errors:
             self.log(message)
             self.errors.add(message)
 
+    def open_directory(self):
+        fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise OSError('unsafe wake directory')
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
     def valid_directory(self):
-        if not stat.S_ISDIR(os.lstat(self.directory).st_mode):
-            self.report(f'wake directory {self.directory}: not a directory or is a symlink; disabled')
+        try:
+            fd = self.open_directory()
+        except OSError:
+            self.report('wake directory unavailable or unsafe; disabled')
             return False
+        os.close(fd)
         return True
 
     def poll(self, now):
@@ -47,18 +65,24 @@ class WakeRequest:
             return False
         self.next_check = now + 1
         try:
-            if not self.valid_directory():
-                self.enabled = False
+            fd = self.open_directory()
+        except OSError:
+            self.enabled = False
+            self.report('wake directory unavailable or unsafe; disabled')
+            return False
+        try:
+            info = os.stat(self.name, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                self.report('wake request is not a regular file')
                 return False
-            if not stat.S_ISREG(os.lstat(self.path).st_mode):
-                self.report(f'wake request {self.path}: not a regular file')
-                return False
-            os.remove(self.path)
+            os.unlink(self.name, dir_fd=fd)
         except FileNotFoundError:
             return False
-        except OSError as error:
-            self.report(f'wake request {self.path}: {error}')
+        except OSError:
+            self.report('wake request could not be consumed')
             return False
+        finally:
+            os.close(fd)
         return True
 
 
@@ -178,3 +202,178 @@ class PowerState:
             self.off_since = now
             return 'suspend'
         return None
+
+
+# logind's property is true for the whole PrepareForSleep(true/false)
+# interval, including delay inhibitors. Also inspect jobs for direct
+# systemd sleep transactions. All process calls are in a worker.
+LOGIN = ('/usr/bin/busctl', '--system', '--allow-interactive-authorization=no', '--timeout=2')
+MANAGER = ('org.freedesktop.login1', '/org/freedesktop/login1', 'org.freedesktop.login1.Manager')
+SLEEP_UNITS = frozenset(('sleep.target', 'suspend.target', 'hibernate.target',
+                        'hybrid-sleep.target', 'suspend-then-hibernate.target',
+                        'systemd-suspend.service', 'systemd-hibernate.service',
+                        'systemd-hybrid-sleep.service', 'systemd-suspend-then-hibernate.service'))
+
+
+def sleep_status():
+    # A positive observation from either source wins over an unavailable
+    # other source. Only two successful negative observations prove idle.
+    preparing = None
+    try:
+        prop = subprocess.run([*LOGIN, 'get-property', *MANAGER, 'PreparingForSleep'],
+                              capture_output=True, text=True, timeout=3)
+        if not prop.returncode and prop.stdout.strip() in ('b true', 'b false'):
+            preparing = prop.stdout.strip() == 'b true'
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        pass
+    if preparing is True:
+        return 'busy'
+    try:
+        jobs = subprocess.run(['/usr/bin/systemctl', '--no-pager', '--no-legend', '--plain', 'list-jobs'],
+                              capture_output=True, text=True, timeout=2,
+                              env=dict(os.environ, LC_ALL='C'))
+        if jobs.returncode:
+            return 'unknown'
+        valid = True
+        for line in jobs.stdout.splitlines():
+            if not line.strip() or line.strip() == 'No jobs running.':
+                continue
+            fields = line.split()
+            if len(fields) != 4 or not fields[0].isdigit():
+                valid = False
+                continue
+            if fields[1] in SLEEP_UNITS:
+                return 'busy'
+        return 'idle' if valid and preparing is False else 'unknown'
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return 'unknown'
+
+
+def request_sleep():
+    # logind honors the normal sleep transaction/inhibitors. Unlike StartUnit
+    # directly, this does not bypass logind. Suspend returns no owned job ID.
+    try:
+        result = subprocess.run([*LOGIN, 'call', *MANAGER, 'Suspend', 'b', 'false'],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=3,
+                                text=True, errors='replace', env=dict(os.environ, LC_ALL='C'))
+    except OSError:
+        return 'not-sent'
+    except subprocess.SubprocessError:
+        return 'uncertain'
+    if result.returncode == 0:
+        return 'accepted'
+    # busctl renders sd_bus_error.message, not a reliable error name.
+    # Only known refusal messages (C locale) prove a refused request.
+    # systemd v257: src/login/logind-dbus.c, verify_shutdown_creds and
+    # method_do_shutdown_or_sleep. Never log the diagnostic itself.
+    error = (result.stderr or '').strip().lower()
+    prefix = 'call failed: '
+    if result.returncode < 0 or not error.startswith(prefix):
+        return 'uncertain'
+    message = error[len(prefix):]
+    refusals = {
+        'access denied', 'operation not permitted', 'permission denied',
+        'operation inhibited', 'access denied due to active block inhibitor',
+        'operation not supported', 'sleep verb not supported',
+        "sleep verb 'suspend' is disabled by config",
+        "sleep verb 'suspend' is not configured or configuration is not supported by kernel",
+        'operation already in progress', 'already in progress',
+    }
+    if (message in refusals or
+            re.fullmatch(r'action [a-z-]+ already in progress, refusing requested suspend operation\.', message)):
+        return 'refused'
+    return 'uncertain'
+
+
+class SuspendTransaction:
+    """One local request at a time; reconcile ambiguous replies by observations."""
+    IDLE_CONFIRMATIONS = 3
+    def __init__(self, log=lambda message: None, *, probe=sleep_status,
+                 submit=request_sleep, executor=None):
+        self.log, self.probe, self.submit_request = log, probe, submit
+        self.executor = executor or ThreadPoolExecutor(max_workers=1, thread_name_prefix='sleep')
+        self.pending = False
+        self.future = None
+        self.phase = None
+        self.next_probe = 0
+        self.result = None
+        self.observed = 'unknown'
+        self.idle_count = 0
+        self.saw_busy = self.resume_seen = self.wake_requested = False
+        self.cancel = Event()
+
+    def request(self, now):
+        if self.pending:
+            return False
+        self.pending = True
+        self.phase, self.result, self.observed = 'submit', None, 'unknown'
+        self.idle_count = 0
+        self.saw_busy = self.resume_seen = self.wake_requested = False
+        self.cancel = Event()
+        self.future = self.executor.submit(self._begin, self.cancel)
+        self.next_probe = now
+        return True
+
+    def _begin(self, cancel):
+        status = self.probe()
+        if status == 'busy':
+            return 'external', status
+        if status != 'idle' or cancel.is_set():
+            return 'not-sent', status
+        return self.submit_request(), status
+
+    def wake(self):
+        if self.pending:
+            self.wake_requested = True
+            self.cancel.set()  # only before the request is sent; never cancel another job
+
+    def resumed(self):
+        if self.pending:
+            self.resume_seen = True
+            self.observed = 'unknown'  # invalidate the pre-resume observation
+            self.cancel.set()
+
+    @property
+    def wake_allowed(self):
+        # Pending prevents another sleep request, not access to the
+        # display. Unknown is not positive evidence of ongoing sleep.
+        return not self.pending or self.observed != 'busy'
+
+    def poll(self, now):
+        if not self.pending:
+            return
+        if self.future is not None:
+            if not self.future.done():
+                return
+            future, self.future = self.future, None
+            try:
+                result = future.result()
+            except Exception:
+                result = ('uncertain', 'unknown') if self.phase == 'submit' else 'unknown'
+            if self.phase == 'submit':
+                self.result, self.observed = result
+                self.saw_busy = self.observed == 'busy'
+                if self.result in ('not-sent', 'refused'):
+                    self.pending = False
+                    self.log('suspend request ' + self.result)
+                    return
+                self.log('suspend request ' + self.result + '; observing transaction')
+            else:
+                self.observed = result
+                self.saw_busy |= result == 'busy'
+                self.idle_count = self.idle_count + 1 if result == 'idle' else 0
+                if result == 'idle':
+                    if self.saw_busy or self.resume_seen:
+                        self.pending = False
+                        self.log('suspend transaction finished')
+                        return
+                    if (self.result in ('accepted', 'uncertain') and
+                            self.idle_count >= self.IDLE_CONFIRMATIONS):
+                        self.pending = False
+                        self.log('suspend request ' + self.result +
+                                 '; three idle observations, no sleep confirmed')
+                        return
+            self.next_probe = now if self.phase == 'submit' else now + 1
+        if now >= self.next_probe:
+            self.phase = 'probe'
+            self.future = self.executor.submit(self.probe)

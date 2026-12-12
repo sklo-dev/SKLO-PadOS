@@ -19,6 +19,9 @@ ATTRS = {"enabled": "0", "dev_name": "eth0", "local_ip": "0.0.0.0",
          "local_port": "6665", "remote_ip": "0.0.0.0", "remote_port": "6666",
          "remote_mac": "ff:ff:ff:ff:ff:ff"}
 MAC = "02:11:22:33:44:55"
+HOME_UUID = "12345678-1234-4321-8765-123456789abc"
+HOME_UUID_2 = "abcdefab-1234-4321-8765-123456789abc"
+GUEST_UUID = "fedcbafe-1234-4321-8765-123456789abc"
 TOOLS = r'''#!/bin/sh
 # Cheap subprocess fixtures: keep real GNU timeout/flock, no live tools.
 set -eu
@@ -150,7 +153,7 @@ exec "$REAL_TIMEOUT" "$@"
     def configure(self, **changes):
         values = dict(ENABLED="1", TARGET_IP="192.168.2.186", TARGET_PORT="6666",
                       LOCAL_PORT="6665", IFACE="", TARGET_MAC="", CONSOLE_LOGLEVEL="7",
-                      SLEEP_POLICY="pause", ALLOWED_CONNECTIONS="")
+                      SLEEP_POLICY="pause", ALLOWED_CONNECTIONS=HOME_UUID)
         values.update(changes)
         self.config.write_text("# fixture\n"+"\n".join(f"{k}={v}" for k,v in values.items())+"\n")
         self.config.chmod(0o644)
@@ -200,6 +203,7 @@ exec "$REAL_TIMEOUT" "$@"
     def test_gateway_explicit_interface_and_mac(self):
         self.configure(TARGET_IP="10.8.0.5",IFACE="wifi-test")
         self.set_route(iface="wifi-test",target="10.8.0.5",gateway="192.168.2.1")
+        self.set_connection(iface="wifi-test")
         self.call(HELPER,"up")
         self.assertEqual(self.calls("ping"),[["-n","-I","wifi-test","-c","1","-W","1","192.168.2.1"]])
         self.assertIn(["-4","route","get","10.8.0.5","oif","wifi-test"],self.calls("ip"))
@@ -320,48 +324,77 @@ exec "$REAL_TIMEOUT" "$@"
         self.assertFalse(self.enabled())
         self.assertEqual(self.calls("write"),[["enabled","0"]])
 
-    def test_052b_profile_names_uuid_and_stale_event_env(self):
-        self.configure(ALLOWED_CONNECTIONS="Sklo_M5,Sklo_M5 5 ГГц")
+    def test_062_uuid_policy_and_stale_event_env(self):
+        self.configure(ALLOWED_CONNECTIONS=HOME_UUID+","+HOME_UUID_2)
         self.call(HELPER,"up");self.assertTrue(self.enabled())
-        self.set_connection("Sklo_M5 5 ГГц")
+        self.set_connection("Sklo_M5 5 ГГц", uuid=HOME_UUID_2)
         self.call(DISPATCH,"wlp1s0","dhcp4-change");self.assertTrue(self.enabled())
-        self.set_connection("Guest")
-        self.env.update(CONNECTION_ID="Sklo_M5",CONNECTION_UUID="12345678-1234-4321-8765-123456789abc")
+        # A foreign profile with an identical name is not allowed.
+        self.set_connection("Sklo_M5", uuid=GUEST_UUID)
+        self.env.update(CONNECTION_ID="Sklo_M5", CONNECTION_UUID=HOME_UUID)
         self.call(DISPATCH,"wlp1s0","up");self.assertFalse(self.enabled())
-        self.configure(ALLOWED_CONNECTIONS="12345678-1234-4321-8765-123456789abc")
+        self.set_connection("Renamed home", uuid=HOME_UUID)
         self.call(HELPER,"up");self.assertTrue(self.enabled())
-        self.set_connection("Guest",uuid="abcdefab-1234-4321-8765-123456789abc")
-        self.call(HELPER,"up",success=False);self.assertFalse(self.enabled())
         self.set_connection("Sklo_M5",state="30 (disconnected)")
         self.call(HELPER,"up",success=False);self.assertFalse(self.enabled())
-        self.configure(ALLOWED_CONNECTIONS="")
-        self.clear();self.call(HELPER,"up");self.assertTrue(self.enabled())
-        self.assertFalse(self.calls("nmcli"))
+
+    def test_062_empty_missing_and_named_allowlist_disable(self):
+        for value in ("", None, "Sklo_M5"):
+            with self.subTest(value=value):
+                self.configure();self.set_connection()
+                self.call(HELPER,"up");self.assertTrue(self.enabled())
+                self.configure(ALLOWED_CONNECTIONS=value or "")
+                if value is None:
+                    self.config.write_text(self.config.read_text().replace("ALLOWED_CONNECTIONS=\n",""))
+                self.clear();self.call(HELPER,"up",success=False)
+                self.assertFalse(self.enabled())
+                self.assertFalse(self.calls("nmcli"))
+                if not value:
+                    self.assertTrue(any("потрібен ALLOWED_CONNECTIONS" in row[0] for row in self.calls("log")))
+
+    def test_062_disabled_and_foreign_profile_prioritized_under_busy_lock(self):
+        for mode in ("disabled", "foreign", "empty"):
+            with self.subTest(mode=mode):
+                self.configure();self.set_connection()
+                self.call(HELPER,"up");self.assertTrue(self.enabled())
+                if mode=="disabled":
+                    self.configure(ENABLED="0")
+                elif mode=="foreign":
+                    self.set_connection("Sklo_M5",uuid=GUEST_UUID)
+                else:
+                    self.configure(ALLOWED_CONNECTIONS="")
+                fd=os.open(self.root/"run/sklo-netconsole",os.O_RDONLY|os.O_DIRECTORY)
+                try:
+                    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    self.call(HELPER,"event-up","wlp1s0",success=mode=="disabled")
+                    self.assertFalse(self.enabled())
+                    self.assertTrue(self.target.exists())
+                finally:os.close(fd)
 
     def test_052b_multiline_profile_cannot_spoof_allowed_name(self):
-        self.configure(ALLOWED_CONNECTIONS="Sklo_M5")
+        self.configure(ALLOWED_CONNECTIONS=HOME_UUID)
         self.call(HELPER,"up");self.assertTrue(self.enabled())
         self.set_connection("Sklo_M5\n100 (fake)")
         self.call(HELPER,"up",success=False)
         self.assertFalse(self.enabled())
 
     def test_052b_post_rechecks_profile_and_preserves_pending(self):
-        self.configure(ALLOWED_CONNECTIONS="Sklo_M5,Sklo_M5 5 ГГц")
+        self.configure(ALLOWED_CONNECTIONS=HOME_UUID+","+HOME_UUID_2)
         self.call(HELPER,"up");self.call(SLEEP,"pre","suspend")
-        self.set_connection("Guest")
+        self.set_connection("Guest",uuid=GUEST_UUID)
         self.call(SLEEP,"post","suspend",success=False)
         self.assertFalse(self.enabled())
         paused=self.root/"run/sklo-netconsole/paused"
         self.assertEqual(paused.read_text().strip(),"resume")
         self.assertFalse((paused.parent/"sleeping").exists())
-        self.set_connection("Sklo_M5 5 ГГц")
+        self.set_connection("Sklo_M5 5 ГГц",uuid=HOME_UUID_2)
         self.call(DISPATCH,"spare0","up");self.assertFalse(self.enabled())
         self.assertTrue(paused.exists())
         self.call(DISPATCH,"wlp1s0","up");self.assertTrue(self.enabled())
         self.assertFalse(paused.exists())
 
     def test_052b_failed_nmcli_disables_and_respects_budget(self):
-        self.configure(ALLOWED_CONNECTIONS="Sklo_M5")
+        self.configure(ALLOWED_CONNECTIONS=HOME_UUID)
         self.call(HELPER,"up")
         (self.root/"delay-nmcli").write_text("20")
         start=time.monotonic()
@@ -414,6 +447,8 @@ exec "$REAL_TIMEOUT" "$@"
         self.call(SLEEP,"pre","suspend",success=False)
         self.assertTrue(self.enabled())
         self.assertTrue((self.root/"run/sklo-netconsole/sleeping").exists())
+        self.assertEqual(self.calls("dmesg")[-1],["-n","1"])
+        self.assertTrue(any("sleep pause unconfirmed" in row[0] for row in self.calls("log")))
 
     def test_052b_post_lock_busy_clears_barrier_but_preserves_intent(self):
         self.call(HELPER,"up");self.call(SLEEP,"pre","suspend")
@@ -573,6 +608,30 @@ exec "$REAL_TIMEOUT" "$@"
         self.assertEqual(sleeping.read_text().strip(),"5")
         self.assertFalse(self.enabled())
         self.call(SLEEP,"post","suspend");self.assertTrue(self.enabled())
+
+    def test_062b_keep_denied_or_unconfirmed_profile_pauses(self):
+        for reason in ('guest','timeout','wrong-interface'):
+            with self.subTest(reason=reason):
+                self.configure()
+                self.set_route();self.set_connection()
+                self.call(HELPER,"up")
+                self.assertTrue(self.enabled())
+                self.configure(SLEEP_POLICY="keep")
+                if reason=="guest":
+                    self.set_connection(uuid=GUEST_UUID)
+                elif reason=="timeout":
+                    (self.root/"delay-nmcli").write_text("1")
+                else:
+                    self.set_route(iface="other0")
+                    self.set_connection(iface="other0")
+                self.clear()
+                self.call(SLEEP,"pre","suspend")
+                self.assertFalse(self.enabled())
+                self.assertIn(["enabled","0"],self.calls("write"))
+                self.assertEqual((self.root/"run/sklo-netconsole/paused").read_text().strip(),"resume")
+                (self.root/"delay-nmcli").unlink(missing_ok=True)
+                self.set_route();self.set_connection()
+                self.call(SLEEP,"post","suspend")
 
     def test_052v_keep_disabled_still_pauses(self):
         self.call(HELPER,"up");self.configure(ENABLED="0",SLEEP_POLICY="keep")

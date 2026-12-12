@@ -705,6 +705,26 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             poll(30000, lambda: poller.request(("bluetooth",)))
         if tone.mode == "auto":
             poll(2000, lambda: poller.request(("ambient_lux",)))
+        # A fresh inherited pipe belongs to this supervised process only.
+        # Report after Qt actually swaps its first frame, not after loading QML.
+        ready = os.environ.pop("SKLO_SHELL_READY_FD", None)
+        if ready is not None:
+            ready_fd = int(ready)
+            if ready_fd < 3:
+                raise ValueError("invalid shell readiness descriptor")
+            os.set_inheritable(ready_fd, False)
+            def first_frame():
+                nonlocal ready_fd
+                if ready_fd is None:
+                    return
+                fd, ready_fd = ready_fd, None
+                try:
+                    os.write(fd, b"1")
+                except OSError:
+                    print("Shell readiness notification failed", file=sys.stderr)
+                finally:
+                    os.close(fd)
+            view.frameSwapped.connect(first_frame, Qt.ConnectionType.QueuedConnection)
         view.showFullScreen()
         try:
             return app.exec()

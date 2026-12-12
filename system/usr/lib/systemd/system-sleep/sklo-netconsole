@@ -7,6 +7,19 @@ root=${root%/}
 if [ -z "$root" ]; then PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH; fi
 case ${1:-} in pre|post) phase=$1;; *) exit 0;; esac
 case ${2:-} in suspend|hibernate|hybrid-sleep|suspend-then-hibernate) ;; *) exit 0;; esac
-# The helper owns the complete budget. Return its actual result so systemd
-# journals a failure; system-sleep hooks cannot veto suspension.
-exec "$root/usr/local/sbin/sklo-netconsole" "$phase"
+# system-sleep hooks cannot veto suspension. Preserve the helper result;
+# if pre did not confirm disable, reduce global printk as a last resort.
+if [ "$phase" = post ]; then
+    exec "$root/usr/local/sbin/sklo-netconsole" "$phase"
+fi
+"$root/usr/local/sbin/sklo-netconsole" pre
+rc=$?
+if [ "$rc" != 0 ]; then
+    if timeout --foreground -k .05s .25s dmesg -n 1; then
+        message='sleep pause unconfirmed; global console loglevel reduced to 1'
+    else
+        message='sleep pause unconfirmed; console loglevel reduction failed'
+    fi
+    timeout --foreground -k .05s .15s logger -t sklo-netconsole -- "$message" || printf '%s\n' "$message" >&2
+fi
+exit "$rc"

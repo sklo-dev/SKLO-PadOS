@@ -57,6 +57,7 @@ valid_mac() {
     printf '%s\n' "$1" | grep -Eq '^[0-9a-fA-F][02468aAcCeE](:[0-9a-fA-F]{2}){5}$' && [ "$1" != 00:00:00:00:00:00 ]
 }
 load_config() {
+    config_error='invalid configuration'
     ENABLED=0 TARGET_IP= TARGET_PORT=6666 LOCAL_PORT=6665 IFACE= TARGET_MAC= CONSOLE_LOGLEVEL=7 SLEEP_POLICY=pause ALLOWED_CONNECTIONS=
     seen=' '
     if [ -e "$config" ] || [ -L "$config" ]; then
@@ -89,12 +90,13 @@ load_config() {
     [ -z "$TARGET_MAC" ] || valid_mac "$TARGET_MAC" || return 1
     case "$CONSOLE_LOGLEVEL" in [1-8]) ;; *) return 1;; esac
     case "$SLEEP_POLICY" in pause|keep) ;; *) return 1;; esac
-    # Commas are separators, names are literal (including internal spaces).
-    # Empty tokens and control characters are ambiguous, reject the config.
-    case "$ALLOWED_CONNECTIONS" in ,*|*,|*,,*) return 1;; esac
+    # Fail closed: only explicit NetworkManager profile UUIDs are allowed.
+    if [ "$ENABLED" = 1 ] && [ -z "$ALLOWED_CONNECTIONS" ]; then
+        config_error='потрібен ALLOWED_CONNECTIONS'
+        return 1
+    fi
     if [ -n "$ALLOWED_CONNECTIONS" ]; then
-        printf '%s\n' "$ALLOWED_CONNECTIONS" | grep -q '[[:cntrl:]]' && return 1
-        :
+        printf '%s\n' "$ALLOWED_CONNECTIONS" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(,[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})*$' || return 1
     fi
     return 0
 }
@@ -178,7 +180,7 @@ resolve_route() {
     mac=$(printf '%s' "$mac" | tr A-F a-f)
 }
 allowed_connection() {
-    [ -n "$ALLOWED_CONNECTIONS" ] || return 0
+    [ -n "$ALLOWED_CONNECTIONS" ] || return 1
     # Ask NM for the CURRENT profile, even on a dispatcher event. Environment
     # IDs describe the triggering event, which may have queued before a roam.
     active=$(LC_ALL=C.UTF-8 bounded nmcli --escape no -g GENERAL.CON-UUID,GENERAL.CONNECTION,GENERAL.STATE device show "$selected" 2>/dev/null) || return 1
@@ -201,9 +203,11 @@ allowed_connection() {
     esac
     printf '%s\n' "$uuid" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' || return 1
     [ -n "$name" ] && [ "$name" != -- ] || return 1
+    uuid=$(printf "%s" "$uuid" | tr A-F a-f)
+    allowed=$(printf "%s" "$ALLOWED_CONNECTIONS" | tr A-F a-f)
     old_ifs=$IFS; IFS=,
-    for entry in $ALLOWED_CONNECTIONS; do
-        if [ "$entry" = "$uuid" ] || [ "$entry" = "$name" ]; then IFS=$old_ifs; return 0; fi
+    for entry in $allowed; do
+        if [ "$entry" = "$uuid" ]; then IFS=$old_ifs; return 0; fi
     done
     IFS=$old_ifs
     return 1
@@ -251,21 +255,25 @@ level() {
     [ "$current" = "$CONSOLE_LOGLEVEL" ] || bounded dmesg -n "$CONSOLE_LOGLEVEL"
 }
 up() {
+    if [ "$ENABLED" = 0 ]; then
+        action=down; stop_mark="$state/stop.all"
+        stop_target locked || fail 'disabled: removal failed'
+        log 'disabled by configuration'; return 0
+    fi
     if sleep_barrier; then log 'up deferred during sleep'; return 2; fi
-    if [ "$ENABLED" = 0 ]; then remove_target || { disable_fast || :; fail 'disabled: removal failed'; }; log 'disabled by configuration'; return 0; fi
     if ! select_iface; then
         disable_fast || fail 'default route unavailable; disable failed'
         log 'default route unavailable; target disabled'; return 1
     fi
-    if [ "$action" = event-up ] && [ -n "$iface" ] && [ "$selected" != "$iface" ]; then
-        log 'event ignored: other interface'; return 2
-    fi
-    if stop_barrier; then log 'up interrupted by down'; return 2; fi
     if ! allowed_connection; then
         disable_fast || fail 'connection not allowed or unknown; disable failed'
         log 'connection not allowed or unknown; target disabled'
         return 1
     fi
+    if [ "$action" = event-up ] && [ -n "$iface" ] && [ "$selected" != "$iface" ]; then
+        log 'event ignored: other interface'; return 2
+    fi
+    if stop_barrier; then log 'up interrupted by down'; return 2; fi
     if ! resolve_route; then
         disable_fast || fail 'network unavailable; disable failed'
         log 'network or neighbor unavailable; target disabled; retry on next event'; return 1
@@ -347,6 +355,10 @@ pre() {
     log 'sleep pause: target disabled'
 }
 finish_restore() {
+    if [ "$ENABLED" = 0 ]; then
+        up
+        return $?
+    fi
     if sleep_barrier; then log 'up deferred during sleep'; return 0; fi
     if [ "$ENABLED" = 1 ]; then
         : > "$inflight" || fail 'cannot record in-flight activation'
@@ -370,7 +382,7 @@ post() {
         resume|retry) ;;
         *) fail 'invalid sleep state';;
     esac
-    load_config || { disable_fast || :; fail 'invalid configuration; restoration pending'; }
+    load_config || { disable_fast || :; fail "$config_error; restoration pending"; }
     finish_restore
 }
 status() {
@@ -428,10 +440,27 @@ priority_stop() {
     mark_stop || return 1
     return "$rc"
 }
+deny_policy() {
+    reason=$1
+    action=invalid-up
+    stop_mark="$state/stop.all"
+    priority_stop || fail "$reason; priority disable failed"
+    fail "$reason; target disabled"
+}
+disabled_policy() {
+    action=down
+    stop_mark="$state/stop.all"
+    priority_stop || fail 'disabled by configuration; priority disable failed'
+    log 'disabled by configuration'
+}
 locked() {
     case "$action" in
         up|event-up)
-            load_config || { disable_fast || fail 'invalid configuration; disable failed'; fail 'invalid configuration; target disabled'; }
+            if ! load_config; then
+                action=invalid-up; stop_mark="$state/stop.all"
+                stop_target locked || fail "$config_error; disable failed"
+                fail "$config_error; target disabled"
+            fi
             finish_restore;;
         status) status;;
         post) post;;
@@ -441,8 +470,16 @@ locked() {
 set -f
 # One outer process-group deadline. Internal invocation is not a public API.
 if [ "${1:-}" = --check-keep ]; then
-    load_config && [ "$ENABLED" = 1 ] && [ "$SLEEP_POLICY" = keep ]
-    exit $?
+    clock_cs || exit 1
+    work_end=$((tick + 25))
+    load_config && [ "$ENABLED" = 1 ] && [ "$SLEEP_POLICY" = keep ] &&
+        select_iface && allowed_connection || exit 1
+    # A changed default route or explicit IFACE must not authorize a
+    # different interface from the target that would remain enabled.
+    if [ -d "$target" ]; then
+        [ "$(read_attr dev_name)" = "$selected" ] || exit 1
+    fi
+    exit 0
 fi
 if [ "${1:-}" != --internal ]; then
     case "${1:-}" in
@@ -486,14 +523,27 @@ esac
 # post follows systemd's completed sleep phase. If flock is busy, the next
 # event can retry restoration instead of leaving a permanent sleep barrier.
 if [ "$action" = post ]; then rm -f -- "$sleeping" || fail 'cannot release sleep barrier'; fi
+case "$action" in
+    up|event-up|post)
+        # A denial is an urgent stop, not an ordinary queued activation.
+        load_config || deny_policy "$config_error"
+        if [ "$ENABLED" = 0 ]; then disabled_policy; exit $?; fi
+        # Determine a denial before waiting for the main lock. Revalidate
+        # after acquisition, since the connection may have changed.
+        if ! select_iface || ! allowed_connection; then
+            deny_policy 'connection not allowed or unknown'
+        fi;;
+esac
 (
     if ! flock -w .4 9; then
         case "$action" in
-            up|event-up)
-                if ! load_config; then
-                    action=invalid-up; stop_mark="$state/stop.all"
-                    priority_stop || fail 'invalid configuration; priority disable failed'
-                    fail 'invalid configuration; target disabled'
+            up|event-up|post)
+                load_config || deny_policy "$config_error"
+                if [ "$ENABLED" = 0 ]; then disabled_policy; exit $?; fi
+                # Never trust a stale event profile. A missing route or NM
+                # answer is also a denial; seal the in-flight up barrier.
+                if ! select_iface || ! allowed_connection; then
+                    deny_policy 'connection not allowed or unknown'
                 fi;;
         esac
         log 'lock busy; skipped'
