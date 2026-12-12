@@ -114,24 +114,6 @@ class PowerConfig:
         return True
 
 
-class BusyDiagnostic:
-    """Observe continuous busy time without changing the power policy."""
-    def __init__(self, log=lambda message: None):
-        self.log = log
-        self.since = None
-        self.last_report = float('-inf')
-
-    def observe(self, now, screen_on, timeout, reasons):
-        if not screen_on or not timeout or not reasons:
-            self.since = None
-            return
-        if self.since is None:
-            self.since = now
-        if now - self.since >= timeout and now - self.last_report >= 600:
-            self.log('screen off blocked by busy: ' + ', '.join(reasons))
-            self.last_report = now
-
-
 class PowerState:
     def __init__(self, now, charging):
         self.on = True

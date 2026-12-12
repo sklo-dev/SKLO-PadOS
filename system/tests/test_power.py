@@ -2,7 +2,6 @@
 import importlib.machinery
 import importlib.util
 import fcntl
-import errno
 import json
 import os
 from pathlib import Path
@@ -25,34 +24,12 @@ import sklo_audio_keys
 if Path(sklo_volume.__file__).resolve() != Path(SBIN).resolve().parent / 'lib/sklo/sklo_volume.py':
     raise ImportError(f'expected repository sklo_volume, got {sklo_volume.__file__}')
 
-from sklo_power_state import BusyDiagnostic, DEFAULTS, PowerConfig, PowerState, WakeRequest
+from sklo_power_state import DEFAULTS, PowerConfig, PowerState, WakeRequest
 
 loader = importlib.machinery.SourceFileLoader('powerkey', os.path.join(SBIN, 'sklo-powerkey'))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 powerkey = importlib.util.module_from_spec(spec)
 loader.exec_module(powerkey)
-
-
-class BusyDiagnosticTests(unittest.TestCase):
-    def test_duration_reasons_and_global_rate_limit(self):
-        logs = []
-        diagnostic = BusyDiagnostic(logs.append)
-        diagnostic.observe(0, True, 120, ('contacts',))
-        diagnostic.observe(119.99, True, 120, ('contacts',))
-        self.assertEqual(logs, [])
-        diagnostic.observe(120, True, 120, ('contacts', 'menu'))
-        diagnostic.observe(121, True, 120, ('contacts',))
-        diagnostic.observe(122, True, 120, ())
-        diagnostic.observe(130, True, 120, ('power key held',))
-        diagnostic.observe(250, True, 120, ('power key held',))
-        diagnostic.observe(719.99, True, 120, ('power key held',))
-        self.assertEqual(logs, ['screen off blocked by busy: contacts, menu'])
-        diagnostic.observe(720, True, 120, ('power key held', 'chord'))
-        self.assertEqual(logs[-1], 'screen off blocked by busy: power key held, chord')
-        self.assertEqual(len(logs), 2)
-        diagnostic.observe(2000, False, 120, ('contacts',))
-        diagnostic.observe(3000, True, 0, ('contacts',))
-        self.assertEqual(len(logs), 2)
 
 
 class PolicyTests(unittest.TestCase):
@@ -345,32 +322,9 @@ class TouchTests(unittest.TestCase):
         self.touch = powerkey.Touch(123)
         self.touch.grabbed = True
         self.touch.button = False
-        self.ioctl = patch.object(powerkey.fcntl, 'ioctl', side_effect=self.free_ioctl).start()
+        self.ioctl = patch.object(powerkey.fcntl, 'ioctl').start()
         self.ready = patch.object(powerkey.select, 'select', return_value=([], [], [])).start()
         self.addCleanup(patch.stopall)
-
-    @staticmethod
-    def free_ioctl(fd, request, buf, *args):
-        if request == powerkey.EVIOCGRAB: return 0
-        if request == powerkey.evread_ioctl(0x18, 96):
-            buf[:] = bytes(96)
-        elif request == powerkey.evread_ioctl(0x40 + powerkey.ABS_MT_SLOT, 24):
-            buf[:] = struct.pack('6i', 0, 0, 0, 0, 0, 0)
-        elif request == powerkey.evread_ioctl(0x0a, 8):
-            buf[:] = struct.pack('2i', powerkey.ABS_MT_TRACKING_ID, -1)
-        else:
-            raise AssertionError(request)
-        return 0
-
-    def assert_released_and_resynced(self):
-        self.assertEqual(self.ioctl.call_args_list[0],
-                         unittest.mock.call(123, powerkey.EVIOCGRAB, 0))
-        self.assertEqual([call.args[1] for call in self.ioctl.call_args_list[1:]], [
-            powerkey.evread_ioctl(0x18, 96),
-            powerkey.evread_ioctl(0x40 + powerkey.ABS_MT_SLOT, 24),
-            powerkey.evread_ioctl(0x0a, 8),
-        ])
-        self.assertFalse(self.touch.touching())
 
     def event(self, typ, code, value):
         return self.touch.event(typ, code, value)
@@ -391,7 +345,7 @@ class TouchTests(unittest.TestCase):
         self.ready.return_value = ([], [], [])
         self.touch.release_if_idle()
         self.assertFalse(self.touch.grabbed)
-        self.assert_released_and_resynced()
+        self.ioctl.assert_called_once_with(123, powerkey.EVIOCGRAB, 0)
 
     def test_awake_key_activity_without_grab(self):
         self.touch.grabbed = False
@@ -422,12 +376,11 @@ class TouchTests(unittest.TestCase):
         self.assertFalse(self.touch.grabbed)
 
     def test_keyboard_snapshot_and_dropped_events_keep_held_key_grabbed(self):
-        held = True
         def ioctl(fd, request, buf, *args):
             if request == powerkey.evread_ioctl(0x18, 96):
-                if held: buf[158 // 8] |= 1 << (158 % 8)
+                buf[158 // 8] |= 1 << (158 % 8)
             elif request != powerkey.EVIOCGRAB:
-                raise OSError(errno.EINVAL, 'keyboard has no ABS slots')
+                raise OSError('keyboard has no ABS slots')
         self.ioctl.side_effect = ioctl
         self.touch.grab()
         self.assertEqual(self.touch.keys_down, {158})
@@ -435,82 +388,10 @@ class TouchTests(unittest.TestCase):
         self.assertTrue(self.event(0, 0, 0))
         self.touch.release_if_idle()
         self.assertTrue(self.touch.grabbed)
-        held = False
         self.event(1, 158, 0)
         self.event(0, 0, 0)
         self.touch.release_if_idle()
         self.assertFalse(self.touch.grabbed)
-        self.assertFalse(self.touch.touching())
-
-    def test_056_snapshot_failure_does_not_partially_clear_state(self):
-        self.touch.button = True
-        self.touch.keys_down = {158}
-        self.touch.slots = {0: 42}
-        self.touch.has_slots = True
-        before = (self.touch.button, self.touch.keys_down.copy(), self.touch.slots.copy(),
-                  self.touch.slot, self.touch.has_slots)
-        for failed_request in (powerkey.evread_ioctl(0x18, 96),
-                               powerkey.evread_ioctl(0x40 + powerkey.ABS_MT_SLOT, 24),
-                               powerkey.evread_ioctl(0x0a, 8)):
-            def ioctl(fd, request, buf, *args):
-                if request == failed_request:
-                    raise OSError(errno.EIO, 'fixture read failed')
-                return self.free_ioctl(fd, request, buf, *args)
-            self.ioctl.side_effect = ioctl
-            with self.assertRaises(OSError):
-                self.touch.snapshot()
-            self.assertEqual((self.touch.button, self.touch.keys_down, self.touch.slots,
-                              self.touch.slot, self.touch.has_slots), before)
-            self.assertTrue(self.touch.touching())
-        self.ioctl.side_effect = self.free_ioctl
-        self.touch.snapshot()
-        self.assertFalse(self.touch.touching())
-
-    def test_056_grab_and_ungrab_snapshot_lost_release_without_events(self):
-        self.touch.grabbed = False
-        active = True
-        def ioctl(fd, request, buf, *args):
-            result = self.free_ioctl(fd, request, buf, *args)
-            if active and request == powerkey.evread_ioctl(0x18, 96):
-                buf[158 // 8] |= 1 << (158 % 8)
-            if active and request == powerkey.evread_ioctl(0x0a, 8):
-                buf[:] = struct.pack('2i', powerkey.ABS_MT_TRACKING_ID, 42)
-            return result
-        self.ioctl.side_effect = ioctl
-        self.touch.grab()
-        self.assertTrue(self.touch.touching())
-        self.assertEqual(self.touch.keys_down, {158})
-        self.assertEqual(self.touch.slots, {0: 42})
-        active = False
-        self.touch.release()
-        self.assertFalse(self.touch.grabbed)
-        self.assertFalse(self.touch.touching())
-        self.assertEqual(self.touch.slots, {0: -1})
-        self.assertFalse(self.touch.keys_down)
-        self.assertFalse(self.touch.button)
-
-    def test_056_per_device_quiet_time_and_queued_events(self):
-        clock = 0
-        with patch.object(powerkey.time, 'monotonic', side_effect=lambda: clock):
-            a, b = powerkey.Touch(123), powerkey.Touch(124)
-            a.event(1, 158, 1)
-            clock = 5
-            b.event(1, 158, 1)
-            clock = 9.99
-            self.assertFalse(a.resync_if_stale(clock))
-            clock = 10
-            self.ready.return_value = ([123], [], [])
-            self.assertFalse(a.resync_if_stale(clock))
-            self.ready.return_value = ([], [], [])
-            self.assertTrue(a.resync_if_stale(clock))
-            self.assertFalse(a.touching())
-            self.assertFalse(b.resync_if_stale(clock))
-            self.assertTrue(b.touching())
-            clock = 15
-            self.assertTrue(b.resync_if_stale(clock))
-            self.assertFalse(b.touching())
-            self.assertEqual([c.args[0] for c in self.ioctl.call_args_list
-                              if c.args[1] == powerkey.evread_ioctl(0x18, 96)], [123, 124])
 
     def test_snapshot_multitouch_mutable_ioctl_buffers(self):
         def ioctl(fd, request, buf, mutate):
@@ -533,8 +414,7 @@ class TouchTests(unittest.TestCase):
         self.assertEqual(self.touch.slots, {2: -1, 3: -1, 4: 82})
 
     def test_regrab_held_finger_refreshes_snapshot_without_second_grab(self):
-        self.touch.snapshot = unittest.mock.Mock(side_effect=lambda: setattr(
-            self.touch, 'slots', {0: 7} if self.touch.grabbed else {0: -1}))
+        self.touch.snapshot = lambda: setattr(self.touch, 'slots', {0: 7})
         self.touch.has_slots = True
         self.touch.grab()
         self.ioctl.assert_not_called()
@@ -546,8 +426,6 @@ class TouchTests(unittest.TestCase):
         self.event(0, 0, 0)
         self.touch.release_if_idle()
         self.assertFalse(self.touch.grabbed)
-        self.assertEqual(self.touch.snapshot.call_count, 2)
-        self.assertFalse(self.touch.touching())
 
     def test_snapshot_single_touch_fallback_mutable_ioctl_buffer(self):
         for active in (True, False):
@@ -557,7 +435,7 @@ class TouchTests(unittest.TestCase):
                         buf[powerkey.BTN_TOUCH // 8] = (1 << (powerkey.BTN_TOUCH % 8)) if active else 0
                     else:
                         self.assertEqual(request, powerkey.evread_ioctl(0x40 + powerkey.ABS_MT_SLOT, 24))
-                        raise OSError(errno.EINVAL, 'single touch: no slots')
+                        raise OSError('single touch: no slots')
                 self.ioctl.side_effect = ioctl
                 self.touch.snapshot()
                 self.assertEqual(self.touch.button, active)
@@ -575,7 +453,7 @@ class TouchTests(unittest.TestCase):
         self.event(0, 0, 0)
         self.touch.release_if_idle()
         self.assertFalse(self.touch.grabbed)
-        self.assert_released_and_resynced()
+        self.ioctl.assert_called_once_with(123, powerkey.EVIOCGRAB, 0)
 
     def test_multitouch_all_fingers_must_lift(self):
         for slot in (0, 1):
@@ -857,7 +735,6 @@ class MainLoopTests(unittest.TestCase):
         self.loop_logs, self.charger_reads, self.ask_checks = [], [], []
         self.refresh_states, self.wake_checks, self.wake_removed, self.suspend_times = [], [], [], []
         self.grab_calls, self.sysfs_writes, self.cleared_requests = [], [], []
-        self.snapshot_calls = []
         screen = SimpleNamespace(on=True)
         menu = powerkey.Menu() if graphical_menu else SimpleNamespace(active=False, t0=0)
         history = []
@@ -923,23 +800,15 @@ class MainLoopTests(unittest.TestCase):
                 if buf == 1 and grab_failure and grab_failure(clock.now):
                     raise OSError('grab failed')
                 return 0
-            if request == powerkey.evread_ioctl(0x18, 96):
-                self.snapshot_calls.append((clock.now, fd))
             if snapshot_failure and snapshot_failure(clock.now):
                 raise OSError('snapshot failed')
             if request == powerkey.evread_ioctl(0x18, 96):
                 buf[:] = bytes(96)
-                contact = clock.contact
-                keys = contact.get('keys', ()) if isinstance(contact, dict) else ()
-                button = contact.get('button', False) if isinstance(contact, dict) else contact
-                for key in (*keys, *((powerkey.BTN_TOUCH,) if button else ())):
-                    buf[key // 8] |= 1 << (key % 8)
+                if clock.contact: buf[powerkey.BTN_TOUCH // 8] |= 1 << (powerkey.BTN_TOUCH % 8)
             elif request == powerkey.evread_ioctl(0x40 + powerkey.ABS_MT_SLOT, 24):
                 buf[:] = struct.pack('6i', 1, 0, 1, 0, 0, 0)
             elif request == powerkey.evread_ioctl(0x0a, 12):
-                contact = clock.contact
-                active = contact.get('slot', False) if isinstance(contact, dict) else contact
-                buf[:] = struct.pack('3i', powerkey.ABS_MT_TRACKING_ID, -1, 42 if active else -1)
+                buf[:] = struct.pack('3i', powerkey.ABS_MT_TRACKING_ID, -1, 42 if clock.contact else -1)
             else: raise AssertionError(request)
             return 0
 
@@ -1041,91 +910,6 @@ class MainLoopTests(unittest.TestCase):
                 self.assertEqual(self.grab_calls, [(120, 124, 1)])
                 self.assertEqual(self.suspend_times, [420])
                 self.assertTrue(self.loop_inputs.devices[124]['touch'].grabbed)
-
-    def test_056_stale_touch_clears_after_ten_seconds_then_screen_blanks(self):
-        for events in (
-            [(124, 3, 57, 42), (124, 1, 330, 1), (124, 0, 0, 0)],
-            [(124, 1, 158, 1), (124, 0, 0, 0)],
-        ):
-            with self.subTest(events=events):
-                history, _ = self.run_loop([
-                    (1, events, '0', 0, True),
-                    (10.999, [], '0', 0, False),
-                    (11, [], '0', 0, False),
-                    (130.998, [], '0', 0, False),
-                    (130.999, [], '0', 0, False),
-                ], real_inputs=True)
-                self.assertEqual(history, [('off', 130.999)])
-                self.assertEqual(self.snapshot_calls, [(0, 124), (11, 124), (130.999, 124)])
-                self.assertFalse(self.loop_inputs.devices[124]['touch'].touching())
-
-    def test_056_real_stationary_slot_and_key_are_not_cleared(self):
-        for kernel in ({'slot': True}, {'keys': [158]}):
-            with self.subTest(kernel=kernel):
-                events = ([(124, 3, 57, 42), (124, 0, 0, 0)] if 'slot' in kernel
-                          else [(124, 1, 158, 1), (124, 0, 0, 0)])
-                history, _ = self.run_loop([
-                    (1, events, '0', 0, kernel),
-                    (11, [], '0', 0, kernel),
-                    (15.999, [], '0', 0, kernel),
-                    (16, [], '0', 0, kernel),
-                    (121, [], '0', 0, kernel),
-                    (122, [], '0', 0, kernel),
-                    (720, [], '0', 0, kernel),
-                    (721, [], '0', 0, kernel),
-                ], real_inputs=True)
-                self.assertEqual(history, [])
-                self.assertTrue(self.loop_inputs.devices[124]['touch'].touching())
-                self.assertEqual(self.snapshot_calls, [(0, 124), (11, 124), (16, 124),
-                                                        (121, 124), (720, 124)])
-                self.assertEqual([x for x in self.loop_logs if 'screen off blocked' in x],
-                                 ['screen off blocked by busy: contacts'] * 2)
-
-    def test_056_dark_stale_touch_recovers_without_wake_or_sleep_delay(self):
-        history, _ = self.run_loop([
-            (120, [], '0', 0, False),
-            (121, [(124, 3, 57, 42), (124, 1, 330, 1), (124, 0, 0, 0)], '0', 0, True),
-            (130.9, [], '0', 0, False),
-            (131, [], '0', 0, False),
-            (420, [], '0', 0, False),
-        ], real_inputs=True)
-        self.assertEqual(history, [('off', 120)])
-        self.assertEqual(self.suspend_times, [420])
-        self.assertEqual(self.snapshot_calls, [(0, 124), (120, 124), (131, 124)])
-        self.assertFalse(self.loop_inputs.devices[124]['touch'].touching())
-        self.assertEqual(self.grab_calls, [(120, 124, 1)])
-
-    def test_056_lost_release_while_grabbed_then_wake(self):
-        history, _ = self.run_loop([
-            (120, [], '0', 0, False),
-            (121, [(124, 3, 57, 42), (124, 1, 330, 1), (124, 0, 0, 0)], '0', 0, True),
-            (122, [(116, 1)], '0', 0, True),
-            (122.1, [(116, 0)], '0', 0, False),
-            (130.999, [], '0', 0, False),
-            (131, [], '0', 0, False),
-            (250.999, [], '0', 0, False),
-        ], real_inputs=True)
-        self.assertEqual(history, [('off', 120), ('wake', 122), ('off', 250.999)])
-        self.assertEqual(self.grab_calls, [(120, 124, 1), (131, 124, 0), (250.999, 124, 1)])
-        self.assertEqual(self.snapshot_calls, [(0, 124), (120, 124), (131, 124),
-                                               (131, 124), (250.999, 124)])
-        self.assertFalse(self.loop_inputs.devices[124]['touch'].touching())
-
-    def test_056_periodic_ioctl_failure_retries_without_fabricated_release(self):
-        history, _ = self.run_loop([
-            (1, [(124, 3, 57, 42), (124, 0, 0, 0)], '0', 0, True),
-            (11, [], '0', 0, False),
-            (15.999, [], '0', 0, False),
-            (16, [], '0', 0, False),
-            (21, [], '0', 0, False),
-            (135.999, [], '0', 0, False),
-            (136, [], '0', 0, False),
-        ], real_inputs=True, snapshot_failure=lambda now: 11 <= now < 21)
-        self.assertEqual(history, [('off', 136)])
-        self.assertEqual(self.snapshot_calls, [(0, 124), (11, 124), (16, 124), (21, 124), (136, 124)])
-        self.assertFalse(self.loop_inputs.devices[124]['touch'].touching())
-        self.assertEqual(sum('touch resync fake-touch:' in x for x in self.loop_logs), 1)
-        self.assertEqual(sum('touch resync recovered:' in x for x in self.loop_logs), 1)
 
     def test_awake_sensor_key_resets_idle_without_grabbing(self):
         history, _ = self.run_loop([

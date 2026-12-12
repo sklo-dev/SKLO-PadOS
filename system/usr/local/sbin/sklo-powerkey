@@ -3,11 +3,11 @@
 # SKLO Pad OS: кнопка живлення.
 # Коротке натискання: гасить/вмикає екран (система працює далі).
 # Довге (>=1.5 с): меню оболонки або аварійне текстове меню; +/- — вибір, живлення — підтвердити.
-import os, struct, select, time, glob, subprocess, syslog, fcntl, re, stat, json, secrets, signal, sys, errno
+import os, struct, select, time, glob, subprocess, syslog, fcntl, re, stat, json, secrets, signal, sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
-from sklo_power_state import BusyDiagnostic, PowerConfig, PowerState, WakeRequest
+from sklo_power_state import PowerConfig, PowerState, WakeRequest
 
 sys.path.insert(0, '/usr/local/lib/sklo')
 from sklo_volume import STORE_COMMAND, Volume, VolumeError, VOL_FILE, VOL_MAX, VOL_DEFAULT, execute, vol_db
@@ -132,7 +132,6 @@ def find_inputs():
 EVIOCGRAB = 0x40044590
 BTN_TOUCH, ABS_MT_SLOT, ABS_MT_TRACKING_ID = 330, 47, 57
 CONTACT_KEYS = {BTN_TOUCH, *range(320, 329), *range(333, 336)}  # BTN_TOOL_*
-TOUCH_QUIET_S, TOUCH_RESYNC_S = 10, 5
 
 
 def evread_ioctl(number, size):
@@ -146,9 +145,6 @@ class Touch:
         self.has_slots = False
         self.frame_complete = True
         self.keys_down = set()
-        self.dropped = False
-        self.last_event = time.monotonic()
-        self.last_snapshot = float('-inf')
 
     def touching(self):
         return bool(self.keys_down) or self.button is True or any(v >= 0 for v in self.slots.values())
@@ -161,67 +157,42 @@ class Touch:
         try:
             self.snapshot()
         except OSError:
-            if newly:
-                try: self.release()
-                except OSError as error: log(f'touch grab rollback: {error}')
+            if newly: self.release()
             raise
 
     def snapshot(self):
-        # Read into locals: a failed ioctl must not turn a held contact into
-        # an idle one. Only unsupported ABS_MT_SLOT means a non-MT device.
-        self.last_snapshot = time.monotonic()
+        # Snapshot contacts already held when a button blanks the screen.
         keys = bytearray(96)
         fcntl.ioctl(self.fd, evread_ioctl(0x18, len(keys)), keys, True)
-        button = bool(keys[BTN_TOUCH // 8] & (1 << (BTN_TOUCH % 8)))
-        keys_down = {code for code in range(len(keys) * 8)
-                     if code not in CONTACT_KEYS and keys[code // 8] & (1 << (code % 8))}
-        slot_info = bytearray(24)
+        self.button = bool(keys[BTN_TOUCH // 8] & (1 << (BTN_TOUCH % 8)))
+        self.keys_down = {code for code in range(len(keys) * 8)
+                          if code not in CONTACT_KEYS and keys[code // 8] & (1 << (code % 8))}
         try:
+            slot_info = bytearray(24)
             fcntl.ioctl(self.fd, evread_ioctl(0x40 + ABS_MT_SLOT, 24), slot_info, True)
-        except OSError as error:
-            if self.has_slots or error.errno not in (errno.EINVAL, errno.ENOTTY, errno.EOPNOTSUPP):
-                raise
-            slot, slots, has_slots = 0, {}, False
-        else:
-            slot, minimum, maximum, _, _, _ = struct.unpack('6i', slot_info)
+            self.slot, minimum, maximum, _, _, _ = struct.unpack('6i', slot_info)
             count = maximum - minimum + 1
-            if not 0 < count <= 256 or not minimum <= slot <= maximum:
-                raise OSError('invalid slot range')
+            if not 0 < count <= 256:
+                raise ValueError('invalid slot count')
             contacts = bytearray(struct.pack('i', ABS_MT_TRACKING_ID) + bytes(4 * count))
             fcntl.ioctl(self.fd, evread_ioctl(0x0a, len(contacts)), contacts, True)
-            slots = dict(zip(range(minimum, maximum + 1), struct.unpack(f'{count}i', contacts[4:])))
-            has_slots = True
-        self.button, self.keys_down = button, keys_down
-        self.slot, self.slots, self.has_slots = slot, slots, has_slots
-
-    def resync_if_stale(self, now):
-        # A silent device can still have a real stationary finger or key.
-        # Query only a potentially stuck tracker, never synthesize activity.
-        if (not (self.touching() or self.dropped or not self.frame_complete)
-                or now - self.last_event < TOUCH_QUIET_S
-                or now - self.last_snapshot < TOUCH_RESYNC_S):
-            return False
-        if select.select([self.fd], [], [], 0)[0]:
-            return False  # process queued events first
-        self.last_snapshot = now  # throttle attempts, including failures
-        self.snapshot()
-        self.dropped = False
-        self.frame_complete = True
-        return True
+            self.slots = dict(zip(range(minimum, maximum + 1), struct.unpack(f'{count}i', contacts[4:])))
+            self.has_slots = True
+        except (OSError, ValueError):
+            if self.has_slots:
+                raise OSError('cannot resync multitouch contacts')
+            self.has_slots = False  # single-touch devices use BTN_TOUCH
+            self.slots = {}
 
     def release(self):
         if self.grabbed:
             fcntl.ioctl(self.fd, EVIOCGRAB, 0)
             self.grabbed = False
-            # Reconcile the state at the grab/ungrab boundary; no activity
-            # signal is generated by a snapshot, even for an active slot.
-            self.snapshot()
 
     def event(self, typ, code, value):
-        self.last_event = time.monotonic()
         if typ == 0 and code == 3:  # SYN_DROPPED: discard until next frame, then query state
             self.dropped = True
-        if self.dropped:
+        if getattr(self, 'dropped', False):
             if typ == 0 and code == 0:
                 # Resync also when ungrabbed; never steal an awake sensor.
                 self.snapshot()
@@ -932,7 +903,6 @@ def run_loop(queue_volume_step, volume_busy):
             charger.value = charger_raw  # initial baseline, not a transition
         return charger.sample(value, now)
     state = PowerState(now, charging())
-    busy_diagnostic = BusyDiagnostic(log=log)
     wake_request = WakeRequest(log=log)
     clear_shell_charge_requests()
     inputs = Inputs(now)
@@ -1113,25 +1083,13 @@ def run_loop(queue_volume_step, volume_busy):
         if wake_request.poll(now):
             state.wake(now)
             sync_screen(now)
-        for fd, device in list(inputs.devices.items()):
-            tracker = device['touch']
-            if not tracker:
-                continue
-            try:
-                if tracker.resync_if_stale(now) and device.pop('resync_failed', False):
-                    log(f'touch resync recovered: {device["path"]}')
-            except OSError as error:
-                # Keep the last known state/grab on a failed periodic read;
-                # a failed query is not proof of release and must not wake.
-                if not device.get('resync_failed'):
-                    log(f'touch resync {device["path"]}: {error}')
-                    device['resync_failed'] = True
-                continue
-            if state.on:
-                try: tracker.release_if_idle()
-                except OSError as error:
-                    log(f'touch release {device["path"]}: {error}')
-                    inputs.remove(fd)
+        if state.on:
+            for fd, device in list(inputs.devices.items()):
+                if device['touch']:
+                    try: device['touch'].release_if_idle()
+                    except OSError as error:
+                        log(f'touch release {device["path"]}: {error}')
+                        inputs.remove(fd)
         if down_at is not None and not long_fired and now - down_at >= LONG:
             long_fired = True
             state.wake(now)
@@ -1146,12 +1104,7 @@ def run_loop(queue_volume_step, volume_busy):
                        for d in inputs.devices.values())
         # A pending plug, unknown charger status or active volume work blocks
         # suspend without waking a dark screen or resetting off_since.
-        reasons = tuple(reason for reason, active in (
-            ('contacts', state.on and contacts), ('menu', menu.active),
-            ('power key held', down_at is not None), ('chord', chord.pending is not None),
-        ) if active)
-        busy = bool(reasons)
-        busy_diagnostic.observe(now, state.on, config.values['SCREEN_OFF_AFTER'], reasons)
+        busy = menu.active or down_at is not None or chord.pending is not None or (state.on and contacts)
         action = None
         if state.on or busy or (charger_raw is False and not volume_busy()):
             action = state.tick(now, config.values, busy=busy)
