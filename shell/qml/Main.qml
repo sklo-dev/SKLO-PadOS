@@ -679,6 +679,7 @@ Item {
                 ProgramPanel {
                     settings: root.settings; theme: shellTheme
                     controller: root.programModel; appId: root.programId
+                    presented: root.homeWorkspace && !root.oskBlocked && root.screenName === "program"
                     format24:root.timePrefs.format24
                     availableHeight:root.keyboardAvailableHeight
                     keyboardController:keyboard

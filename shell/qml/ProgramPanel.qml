@@ -10,6 +10,7 @@ FocusScope {
     required property var controller
     required property string appId
     property bool format24:true
+    property bool presented: visible && enabled
     property real availableHeight: 1024
     property var keyboardController:null
     signal closeRequested()
@@ -20,7 +21,7 @@ FocusScope {
     readonly property bool terminalOpen: appId === "sklo-terminal"
     readonly property var titles: ({
         "sklo-notes": "Нотатки", "sklo-calculator": "Калькулятор", "sklo-stopwatch": "Секундомір",
-        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-reminders": "Нагадування"
+        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-reminders": "Нагадування", "sklo-games": "Ігри"
     })
     function openCalendarEvent(ident,day) {
         if(panel.appId==="sklo-calendar" && page.item)page.item.openEvent(ident,day)
@@ -53,6 +54,7 @@ FocusScope {
     SettingButton {
         x: 24; y: panel.theme.statusHeight + 8
         visible: !panel.filesOpen && !panel.terminalOpen
+        height: panel.appId === "sklo-games" ? 48 : 44
         theme: panel.theme; typeface: panel.typeface; label: "‹ Назад"
         onClicked: panel.back()
     }
@@ -73,7 +75,17 @@ FocusScope {
                          ["sklo-stopwatch", "sklo-timer", "sklo-alarm"].includes(panel.appId) ? clockPage :
                          panel.filesOpen ? filesPage :
                          panel.terminalOpen ? terminalPage : panel.appId === "sklo-calendar" ? calendarPage :
-                         panel.appId === "sklo-reminders" ? remindersPage : null
+                         panel.appId === "sklo-reminders" ? remindersPage :
+                         panel.appId === "sklo-games" ? gamesPage : null
+    }
+    Component {
+        id: gamesPage
+        GamesProgram {
+            theme: panel.theme; typeface: panel.typeface
+            controller: panel.controller ? panel.controller.games : null
+            presented: panel.presented && panel.appId === "sklo-games"
+            onCloseRequested: panel.closeRequested()
+        }
     }
     Component {
         id: notesPage
