@@ -35,6 +35,11 @@ struct helper {
     struct ime_state state;
     uint64_t activation_ns;
     struct frame frame;
+    struct focus focus;
+    struct command pending;
+    uint32_t last_ticket;
+    uint64_t deadline_ns, checked_ns;
+    bool waiting, authorized;
 };
 /* Do not let libwayland/xkb diagnostics accidentally print client payloads. */
 static void quiet_wayland(const char *fmt, va_list args) { (void)fmt; (void)args; }
@@ -56,7 +61,7 @@ static void state_line(struct helper *h) {
     bool surrounding = c->active && c->surrounding && !ime_sensitive(c);
     char line[320];
     int n = snprintf(line, sizeof(line),
-        "{\"v\":1,\"type\":\"state\",\"serial\":%u,\"epoch\":%u,\"active\":%s,"
+        "{\"v\":2,\"type\":\"state\",\"serial\":%u,\"epoch\":%u,\"active\":%s,"
         "\"purpose\":%u,\"hint\":%u,\"surrounding\":%s,\"length\":%u,\"cursor\":%u,\"anchor\":%u,\"activation_ns\":%llu}\n",
         h->state.serial, h->state.epoch, c->active ? "true" : "false",
         c->purpose, c->hint, surrounding ? "true" : "false",
@@ -65,18 +70,25 @@ static void state_line(struct helper *h) {
     if (n < 0 || (size_t)n >= sizeof(line)) h->status = 3;
     else (void)send_line(h, line);
 }
+static void clear_pending(struct helper *h) {
+    explicit_bzero(&h->pending, sizeof(h->pending));
+    h->waiting = h->authorized = false;
+    h->deadline_ns = h->checked_ns = 0;
+}
 static void activate(void *data, struct zwp_input_method_v2 *im) {
     (void)im;
     struct helper *h = data;
     struct timespec ts;
     h->activation_ns = clock_gettime(CLOCK_BOOTTIME, &ts) == 0
         ? (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec : 0;
+    clear_pending(h);
     ime_activate(&h->state);
 }
 static void deactivate(void *data, struct zwp_input_method_v2 *im) {
     (void)im;
     struct helper *h = data;
     h->activation_ns = 0;
+    clear_pending(h);
     ime_deactivate(&h->state);
 }
 static void surrounding(void *data, struct zwp_input_method_v2 *im,
@@ -97,6 +109,7 @@ static void content_type(void *data, struct zwp_input_method_v2 *im,
 static void done(void *data, struct zwp_input_method_v2 *im) {
     (void)im;
     struct helper *h = data;
+    clear_pending(h);
     ime_done(&h->state);
     state_line(h);
 }
@@ -186,11 +199,11 @@ static void virtual_key(struct helper *h, uint32_t code, uint32_t mods) {
     if (mask) zwp_virtual_keyboard_v1_modifiers(h->vk, 0, 0, 0, 0);
 }
 static bool execute(struct helper *h, const struct command *c) {
-    if (!ime_accept(&h->state, c)) return false;
+    if (!ime_accept(&h->state, c, &h->focus)) return false;
     if (c->op == OP_KEY) {
         uint32_t code = sklo_special_code(c->text);
         if (!code || !strcmp(c->text, "Ctrl") || !strcmp(c->text, "Alt")) return false;
-        uint32_t before = ime_backspace_bytes(&h->state, c);
+        uint32_t before = ime_backspace_bytes(&h->state, c, &h->focus);
         if (before) {
             zwp_input_method_v2_delete_surrounding_text(h->im, before, 0);
             zwp_input_method_v2_commit(h->im, h->state.serial);
@@ -223,23 +236,81 @@ static bool execute(struct helper *h, const struct command *c) {
     ime_invalidate_surrounding(&h->state.current);
     return true;
 }
+static uint64_t boot_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_BOOTTIME, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+static bool ticket_line(struct helper *h, const char *type, uint32_t ticket) {
+    char line[96];
+    int n = snprintf(line, sizeof(line), "{\"v\":2,\"type\":\"%s\",\"ticket\":%u}\n", type, ticket);
+    return n > 0 && (size_t)n < sizeof(line) && send_line(h, line);
+}
+static bool handle_command(struct helper *h, const struct command *c) {
+    if (c->op == OP_FOCUS) {
+        if (!focus_update(&h->focus, &c->focus)) return false;
+        clear_pending(h);
+        return true;
+    }
+    if (c->op == OP_ALLOW) {
+        if (!h->waiting || h->authorized || c->ticket != h->pending.ticket)
+            return true; /* stale permission after revoke/context change */
+        if (!focus_equal(&c->focus, &h->pending.focus)
+            || c->epoch != h->pending.epoch || c->serial != h->pending.serial
+            || c->active != h->pending.active) {
+            uint32_t ticket = h->pending.ticket;
+            clear_pending(h);
+            return ticket_line(h, "rejected", ticket);
+        }
+        h->checked_ns = c->checked_ns;
+        h->authorized = true;
+        return true;
+    }
+    if (c->ticket <= h->last_ticket || h->waiting) return false;
+    h->last_ticket = c->ticket;
+    uint64_t now = boot_ns();
+    if (!now || !ime_accept(&h->state, c, &h->focus))
+        return ticket_line(h, "rejected", c->ticket);
+    h->pending = *c;
+    h->waiting = true;
+    h->deadline_ns = now + UINT64_C(500000000);
+    return ticket_line(h, "check", c->ticket);
+}
 static bool receive_commands(struct helper *h) {
+    /* Process all already queued revocations before any authorized edit.
+     * Bounded drain: flooding is a protocol failure, not a way to starve Wayland. */
     unsigned char buf[SKLO_LINE_MAX];
-    ssize_t n = recv(h->ipc, buf, sizeof(buf), 0);
-    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return true;
-    if (n <= 0) return false;
-    for (ssize_t i = 0; i < n && !h->status; ++i) {
-        int result = frame_byte(&h->frame, buf[i]);
-        if (result < 0) return false;
-        if (result == 1) {
-            struct command c;
-            if (!parse_command(h->frame.data, &c)) return false;
-            if (!execute(h, &c)) {
-                if (!send_line(h, "{\"v\":1,\"type\":\"rejected\"}\n")) return false;
+    for (unsigned batch = 0; batch < 8; ++batch) {
+        ssize_t n = recv(h->ipc, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EAGAIN) return true;
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        for (ssize_t i = 0; i < n && !h->status; ++i) {
+            int result = frame_byte(&h->frame, buf[i]);
+            if (result < 0) return false;
+            if (result == 1) {
+                struct command c;
+                bool ok = parse_command(h->frame.data, &c) && handle_command(h, &c);
+                explicit_bzero(&c, sizeof(c));
+                explicit_bzero(h->frame.data, sizeof(h->frame.data));
+                if (!ok) return false;
             }
         }
+        explicit_bzero(buf, sizeof(buf));
     }
-    return true;
+    return false;
+}
+static bool finish_pending(struct helper *h) {
+    if (!h->waiting) return true;
+    uint64_t now = boot_ns();
+    bool expired = !now || now >= h->deadline_ns;
+    if (!expired && (!h->authorized || h->frame.used)) return true;
+    uint32_t ticket = h->pending.ticket;
+    bool fresh = h->checked_ns && now >= h->checked_ns
+        && now - h->checked_ns <= UINT64_C(100000000);
+    bool ok = !expired && fresh && execute(h, &h->pending);
+    clear_pending(h);
+    return ticket_line(h, ok ? "accepted" : "rejected", ticket);
 }
 static int connect_ipc(const char *path) {
     struct sockaddr_un address = {.sun_family = AF_UNIX};
@@ -271,7 +342,7 @@ static int run(struct helper *h) {
         }
         struct pollfd fds[2] = {{.fd = fd, .events = POLLIN},
                                 {.fd = h->ipc, .events = POLLIN}};
-        int wait_ms = -1;
+        int wait_ms = h->waiting ? 50 : -1;
         if (wl_display_flush(h->display) < 0) {
             if (errno != EAGAIN) { wl_display_cancel_read(h->display); return 4; }
             fds[0].events |= POLLOUT;
@@ -279,7 +350,12 @@ static int run(struct helper *h) {
             wait_ms = 2000;
         }
         int result = poll(fds, 2, wait_ms);
-        if (result == 0) { wl_display_cancel_read(h->display); return 4; }
+        if (result == 0) {
+            wl_display_cancel_read(h->display);
+            if (!fds[1].events) return 4;
+            if (!finish_pending(h)) return 3;
+            continue;
+        }
         if (result < 0) {
             wl_display_cancel_read(h->display);
             if (errno == EINTR) continue;
@@ -293,6 +369,7 @@ static int run(struct helper *h) {
         if (h->status) break;
         if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) return 3;
         if ((fds[1].revents & POLLIN) && !receive_commands(h)) return 3;
+        if (fds[1].events && !finish_pending(h)) return 3;
     }
     return h->status;
 }
@@ -321,10 +398,11 @@ int main(int argc, char **argv) {
     }
     if (h.status) goto out;
     h.ready = true;
-    if (!send_line(&h, "{\"v\":1,\"type\":\"ready\"}\n")) goto out;
+    if (!send_line(&h, "{\"v\":2,\"type\":\"ready\"}\n")) goto out;
     state_line(&h);
     h.status = run(&h);
 out:
+    clear_pending(&h);
     if (h.display) {
         /* Disconnect releases server resources even on protocol failure. */
         if (h.vk) wl_proxy_destroy((struct wl_proxy *)h.vk);

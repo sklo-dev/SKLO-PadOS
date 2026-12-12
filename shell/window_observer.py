@@ -58,6 +58,7 @@ class WindowObserver(QObject):
     _external_focus_observed = Signal(object)
     _external_focus_ready = Signal(object)
     _external_auto_ready = Signal(object)
+    _external_input_ready = Signal(object)
 
     def __init__(self, launcher, executor, requests, order, parent=None, *, workspace_watch=None,
                  back_notice=None, external_keyboard=None):
@@ -72,6 +73,12 @@ class WindowObserver(QObject):
         self.external_focus = None
         self.external_focus_since = None
         self._focus_generation = 0
+        # The watcher invalidates confirmations as soon as it receives an
+        # event, before the queued GUI callback runs. Only the watcher writes
+        # this counter in production.
+        self._focus_notice = 0
+        self._processed_notice = 0
+        self._input_check_busy = False
         self._focus_connected = workspace_watch is None
         self._focus_probe_busy = False
         self._focus_probe_again = False
@@ -85,12 +92,18 @@ class WindowObserver(QObject):
         self.osk_blocked = False
         self.focus_hide_busy = False
         self.latest_focus_hide = None
+        def notice(result):
+            self._focus_notice += 1
+            self._external_focus_observed.emit((*result, self._focus_notice))
+        def workspace_notice(name):
+            if external_keyboard is not None:
+                notice(("workspace", None))
+            self._workspace_changed.emit(name, launcher.clock())
         def watch():
-            args = (launcher.stopping,
-                    lambda name: self._workspace_changed.emit(name, launcher.clock()),
+            args = (launcher.stopping, workspace_notice,
                     lambda action: self._shortcut_requested.emit(action, launcher.clock()))
             if external_keyboard is not None:
-                workspace_watch(*args, focus_observed=self._external_focus_observed.emit)
+                workspace_watch(*args, focus_observed=notice)
             else:
                 workspace_watch(*args)
         self.workspace_thread = (Thread(target=watch, name="sklo-workspace")
@@ -109,8 +122,10 @@ class WindowObserver(QObject):
         self._external_focus_observed.connect(self.external_focus_observed, Qt.ConnectionType.QueuedConnection)
         self._external_focus_ready.connect(self.external_focus_ready, Qt.ConnectionType.QueuedConnection)
         self._external_auto_ready.connect(self.external_auto_ready, Qt.ConnectionType.QueuedConnection)
+        self._external_input_ready.connect(self.external_input_ready, Qt.ConnectionType.QueuedConnection)
         if external_keyboard is not None:
             external_keyboard.activationRequested.connect(self.request_external_auto)
+            external_keyboard.authorizationRequested.connect(self.request_external_input)
 
     def start(self):
         if not self.stopped:
@@ -164,19 +179,21 @@ class WindowObserver(QObject):
         self._focus_probe_busy = True
         self._focus_probe_again = False
         generation = self._focus_generation
+        notice = self._focus_notice
         def confirm():
             try:
                 target = external_focus_details(self.launcher.checked_tree())
             except Exception:
                 target = None
-            self._external_focus_ready.emit((generation, target))
+            self._external_focus_ready.emit((generation, notice, target))
         self.executor.submit(confirm)
 
     @Slot(object)
     def external_focus_ready(self, result):
-        generation, target = result
+        generation, notice, target = result
         self._focus_probe_busy = False
         if (not self.stopped and self._focus_connected and generation == self._focus_generation
+                and notice == self._focus_notice == self._processed_notice
                 and self.external_focus is None and target is not None):
             self.external_focus = target[0]
             self.external_focus_since = self.external_keyboard._boot_clock()
@@ -187,7 +204,11 @@ class WindowObserver(QObject):
     def external_focus_observed(self, result):
         if self.stopped:
             return
-        kind, identity = result
+        if len(result) == 2:  # direct synthetic events in tests
+            self._focus_notice += 1
+            result = (*result, self._focus_notice)
+        kind, identity, notice = result
+        self._processed_notice = notice
         if kind == "disconnected":
             self._focus_connected = False
             self._focus_probe_again = False
@@ -197,7 +218,7 @@ class WindowObserver(QObject):
             self._focus_connected = True
             self._reset_external_focus(probe=True)
         elif self._focus_connected:
-            self._reset_external_focus(identity, probe=kind == "close")
+            self._reset_external_focus(identity, probe=kind in ("close", "workspace"))
 
     @Slot(object)
     def request_external_auto(self, activation):
@@ -205,6 +226,7 @@ class WindowObserver(QObject):
         # compositor identity before activation and a fresh GET_TREE after it.
         if (self.stopped or self.osk_blocked or not self._focus_connected
                 or self.external_focus is None or self._auto_inflight
+                or self._focus_notice != self._processed_notice
                 or self.external_pending_kind == "menu"):
             return
         epoch, activated = activation
@@ -213,6 +235,8 @@ class WindowObserver(QObject):
         if self.external_focus_since is None or activated < self.external_focus_since:
             return
         expected = self.external_focus
+        focus_since = self.external_focus_since
+        notice = self._focus_notice
         self.external_epoch += 1
         token = self.external_epoch
         self.external_pending = token
@@ -225,28 +249,79 @@ class WindowObserver(QObject):
                 touch = reader()
             except Exception:
                 observed, touch = None, None
-            self._external_auto_ready.emit((token, epoch, activated, expected, observed, touch))
+            self._external_auto_ready.emit((token, epoch, activated, expected, observed, touch, focus_since, notice))
         self.executor.submit(confirm)
 
     @Slot(object)
     def external_auto_ready(self, result):
         self._auto_inflight = False
-        token, epoch, activated, expected, observed, touch = result
+        token, epoch, activated, expected, observed, touch, focus_since, notice = result
         if token != self.external_pending or self.external_pending_kind != "auto":
             return
         self.external_pending = None
         self.external_pending_kind = None
         if (not self.stopped and not self.osk_blocked and self._focus_connected
+                and notice == self._focus_notice == self._processed_notice
                 and expected == self.external_focus and observed is not None
                 and observed[0] == expected):
             self.external_keyboard.set_fallback(expected[1])
-            self.external_keyboard.show_automatic(epoch, activated, touch, expected, observed)
+            self.external_keyboard.show_automatic(epoch, activated, touch, expected, observed, focus_since)
+
+    @Slot(object)
+    def request_external_input(self, pending):
+        # Helper holds the key, not Wayland. Authorize only after a fresh
+        # GET_TREE, from the worker, and recheck all tokens on GUI delivery.
+        keyboard = self.external_keyboard
+        if (self.stopped or self.osk_blocked or not self._focus_connected
+                or self._focus_notice != self._processed_notice
+                or self._input_check_busy or not keyboard._pending_valid(pending)):
+            keyboard.hide()
+            return
+        expected = pending[-1]
+        if expected != self.external_focus:
+            keyboard.hide()
+            return
+        notice = self._focus_notice
+        generation = self._focus_generation
+        began = keyboard._boot_clock()
+        self._input_check_busy = True
+        def confirm():
+            try:
+                observed = external_focus_details(self.launcher.checked_tree())
+            except Exception:
+                observed = None
+            self._external_input_ready.emit((pending, notice, generation, began, observed, keyboard._boot_clock()))
+        try:
+            self.executor.submit(confirm)
+        except RuntimeError:
+            self._input_check_busy = False
+            keyboard.hide()
+
+    @Slot(object)
+    def external_input_ready(self, result):
+        self._input_check_busy = False
+        pending, notice, generation, began, observed, checked_ns = result
+        keyboard = self.external_keyboard
+        if not keyboard._pending_valid(pending):
+            return  # old check must not hide a new panel
+        if (self.stopped or self.osk_blocked or not self._focus_connected
+                or notice != self._focus_notice or notice != self._processed_notice
+                or generation != self._focus_generation
+                or observed is None or observed[0] != pending[-1]
+                or self.external_focus != pending[-1]
+                or not 0 <= keyboard._boot_clock() - began <= 300_000_000):
+            self.invalidate_external()
+            return
+        if not keyboard.authorize(pending, checked_ns):
+            self.invalidate_external()
 
     def request_external_toggle(self, received_at):
         keyboard = self.external_keyboard
         if keyboard.visible or self.external_pending_kind == "menu":
             keyboard.suppress_touch()
             self.invalidate_external()
+            return
+        if not self._focus_connected or self._focus_notice != self._processed_notice:
             return
         # Menu supersedes a pending automatic confirmation.
         if self.external_pending_kind == "auto":
@@ -256,24 +331,31 @@ class WindowObserver(QObject):
         self.external_pending = token
         self.external_pending_kind = "menu"
         began = self.launcher.clock() if received_at is None else received_at
+        notice = self._focus_notice
         def confirm_focus():
             try:
-                app_id = external_focus_target(self.launcher.checked_tree())
+                target = external_focus_details(self.launcher.checked_tree())
             except Exception:
-                app_id = None
-            self._external_toggle_ready.emit(token, began, app_id)
+                target = None
+            self._external_toggle_ready.emit(token, began, (target, notice))
         self.executor.submit(confirm_focus)
 
     @Slot(int, float, object)
-    def external_toggle_ready(self, token, began, app_id):
+    def external_toggle_ready(self, token, began, result):
         if token != self.external_pending or self.external_pending_kind != "menu":
             return
         self.external_pending = None
         self.external_pending_kind = None
-        if (not self.stopped and not self.osk_blocked and app_id is not None
-                and 0 <= self.launcher.clock() - began <= 1.5):
-            self.external_keyboard.set_fallback(app_id)
-            self.external_keyboard.toggle()
+        target, notice = result
+        if (not self.stopped and not self.osk_blocked and self._focus_connected
+                and notice == self._focus_notice == self._processed_notice
+                and target is not None and 0 <= self.launcher.clock() - began <= 1.5
+                and self.external_focus in (None, target[0])):
+            if self.external_focus is None:
+                self.external_focus = target[0]
+                self.external_focus_since = self.external_keyboard._boot_clock()
+            self.external_keyboard.set_fallback(target[0][1])
+            self.external_keyboard.show_manual(target[0])
 
     @Slot(bool)
     def hide_keyboard(self, any_workspace=False):

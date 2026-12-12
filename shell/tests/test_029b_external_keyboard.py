@@ -23,26 +23,43 @@ s.connect(sys.argv[-1])
 def send(obj):
     s.sendall(json.dumps(obj,separators=(",",":")).encode()+b"\n")
 def state(serial,epoch,purpose,active=True):
-    send(dict(v=1,type="state",serial=serial,epoch=epoch,active=active,purpose=purpose,
+    send(dict(v=2,type="state",serial=serial,epoch=epoch,active=active,purpose=purpose,
               hint=0,surrounding=purpose==5,length=3 if purpose==5 else 0,
               cursor=3 if purpose==5 else 0,anchor=3 if purpose==5 else 0,
               activation_ns=time.clock_gettime_ns(time.CLOCK_BOOTTIME) if active else 0))
-send(dict(v=1,type="ready"))
+send(dict(v=2,type="ready"))
 state(1,1,5)
 with s.makefile("rb") as stream:
+    focus=None
+    def receive():
+        global focus
+        while True:
+            msg=json.loads(stream.readline())
+            if msg["op"]=="focus":
+                focus=msg
+                continue
+            assert msg["op"] in ("text","key")
+            assert all(msg[k]==focus[k] for k in ("generation","con","pid","app"))
+            send(dict(v=2,type="check",ticket=msg["ticket"]))
+            allow=json.loads(stream.readline())
+            assert allow["op"]=="allow"
+            assert all(allow[k]==msg[k] for k in ("ticket","epoch","serial","active","generation","con","pid","app"))
+            send(dict(v=2,type="accepted",ticket=msg["ticket"]))
+            return msg
     count=0
     while True:
-        first=json.loads(stream.readline())
-        if first==dict(v=1,epoch=1,op="key",hex=b"Backspace".hex(),mods=0):
+        first=receive()
+        assert first["epoch"]==1 and first["serial"]==1 and first["active"]==1
+        if first["op"]=="key" and first["hex"]==b"Backspace".hex():
             count+=1
             continue
-        assert first==dict(v=1,epoch=1,op="text",hex="ї".encode().hex(),mods=0)
+        assert first["op"]=="text" and first["hex"]=="ї".encode().hex() and first["mods"]==0
         assert count>=2
         break
     state(2,2,8)
-    second=json.loads(stream.readline())
-    assert second==dict(v=1,epoch=2,op="text",hex="fixture-secret".encode().hex(),mods=0)
-    # Simulate the connection and process going away, not a live input method.
+    second=receive()
+    assert second["epoch"]==2 and second["serial"]==2 and second["active"]==1
+    assert second["op"]=="text" and second["hex"]=="fixture-secret".encode().hex() and second["mods"]==0
     sys.exit(17)
 '''
 
@@ -127,11 +144,15 @@ with tempfile.TemporaryDirectory() as tmp:
         QTest.mousePress(window,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,pos)
         QTest.qWait(720)
         QTest.mouseRelease(window,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,pos)
+        # v2 deliberately allows only one outstanding command; finish the
+        # last repeat before starting a new key in this protocol test.
+        wait(lambda:helper._pending is None)
+        assert helper.visible
         point=key.mapToScene(QPointF(key.width()/2,key.height()/2))
         QTest.mouseClick(window,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(round(point.x()),round(point.y())))
         wait(lambda:helper.purpose=="password" and not helper.visible)
         wait(lambda:"keyboard" not in layers.windows)
-        helper.toggle()
+        observer.shortcut_requested(OSK_TICK,time.monotonic())
         wait(lambda:"keyboard" in layers.windows)
         window=layers.windows["keyboard"]
         panel=next(i for i in items(window.contentItem()) if i.objectName()=="shellKeyboard")
@@ -162,9 +183,98 @@ with tempfile.TemporaryDirectory() as tmp:
 '''
 
 
+# Real socket, delayed authorization request for an inactive input method.
+# The fake helper waits for the focus revoke before asking about old input.
+FAKE_DELAY = r'''
+import json,socket,sys
+s=socket.socket(socket.AF_UNIX)
+s.settimeout(5)
+s.connect(sys.argv[-1])
+def send(**obj):
+    s.sendall(json.dumps(dict(v=2,**obj),separators=(",",":")).encode()+b"\n")
+def state(serial,epoch,active,purpose=0):
+    send(type="state",serial=serial,epoch=epoch,active=active,purpose=purpose,
+         hint=0,surrounding=False,length=0,cursor=0,anchor=0,activation_ns=0)
+send(type="ready")
+state(0,0,False)
+with s.makefile("rb") as stream:
+    def read():return json.loads(stream.readline())
+    a=read()
+    assert a["op"]=="focus" and a["con"]==11
+    first=read()
+    assert first["op"]=="text" and first["active"]==0 and first["con"]==11
+    assert first["generation"]==a["generation"]
+    revoked=read()
+    assert revoked["op"]=="focus" and revoked["con"]==0 and revoked["generation"]>a["generation"]
+    send(type="check",ticket=first["ticket"])
+    b=read()
+    assert b["op"]=="focus" and b["con"]==12 and b["generation"]>revoked["generation"]
+    second=read()
+    assert second["op"]=="text" and second["con"]==12 and second["active"]==0
+    send(type="check",ticket=second["ticket"])
+    allow=read()
+    assert allow["op"]=="allow" and all(allow[k]==second[k] for k in
+        ("ticket","epoch","serial","active","generation","con","pid","app"))
+    send(type="accepted",ticket=second["ticket"])
+    state(1,1,True,5)
+    while stream.readline():pass
+'''
+
+DELAY_TEST = r'''
+import sys,tempfile,time
+from types import SimpleNamespace
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtTest import QTest
+from external_keyboard import ExternalKeyboard
+from window_observer import WindowObserver,external_focus_details
+app=QGuiApplication([])
+class Executor:
+    def submit(self,fn,*args):fn(*args)
+def tree(con):
+    return {"type":"root","nodes":[{"type":"workspace","name":"external","nodes":[
+        {"type":"con","id":con,"focused":True,"app_id":"a" if con==11 else "b","pid":con+100}]}]}
+def wait(pred):
+    end=time.monotonic()+3
+    while not pred() and time.monotonic()<end:QTest.qWait(10)
+    assert pred()
+with tempfile.TemporaryDirectory() as tmp:
+    helper=ExternalKeyboard(runtime=tmp,argv=(sys.executable,"-B","-c",sys.argv[1]),retry_ms=5000)
+    current=[11]
+    launcher=SimpleNamespace(clock=time.monotonic,checked_tree=lambda:tree(current[0]))
+    observer=WindowObserver(launcher,Executor(),SimpleNamespace(),None,external_keyboard=helper)
+    try:
+        assert helper.start()
+        wait(lambda:helper.ready)
+        helper.set_allowed(True)
+        observer.external_focus_observed(("focus",external_focus_details(tree(11))[0]))
+        observer.request_external_toggle(None)
+        wait(lambda:helper.visible)
+        assert helper.send("text","x")
+        # A is gone while the command remains pending inside IPC.
+        current[0]=12
+        observer.external_focus_observed(("focus",external_focus_details(tree(12))[0]))
+        assert not helper.visible and helper._pending is None
+        QTest.qWait(100)
+        observer.request_external_toggle(None)
+        wait(lambda:helper.visible)
+        assert helper.send("text","y")
+        wait(lambda:helper.purpose=="url") # fake helper verified no allow for A
+        assert not helper.visible
+    finally:
+        observer.stopped=True
+        helper.stop()
+'''
+
+
 class ExternalKeyboardTests(unittest.TestCase):
+    def test_delayed_ipc_no_delivery_to_other_inactive_window(self):
+        result=subprocess.run([sys.executable,"-B","-c",DELAY_TEST,FAKE_DELAY],cwd=HERE,
+                              env=dict(os.environ,QT_QPA_PLATFORM="offscreen",QT_QUICK_BACKEND="software"),
+                              capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
     def test_wire_and_purposes(self):
-        state = dict(v=1,type="state",serial=1,epoch=1,active=True,purpose=8,hint=0,
+        state = dict(v=2,type="state",serial=1,epoch=1,active=True,purpose=8,hint=0,
                      surrounding=False,length=0,cursor=0,anchor=0)
         raw = json.dumps(state,separators=(",",":")).encode()
         self.assertEqual(decode_message(raw), state)
@@ -174,15 +284,19 @@ class ExternalKeyboardTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 with self.assertRaises(ValueError):
                     decode_message(json.dumps(dict(state,**changes)).encode())
-        for data in (b"",b" "*4096,b'{"v":1,"v":1,"type":"ready"}',b'{"v":1,"type":"ready"}\r'):
+        for data in (b"",b" "*4096,b'{"v":2,"v":2,"type":"ready"}',b'{"v":2,"type":"ready"}\r'):
             with self.assertRaises(ValueError): decode_message(data)
         for n, hint, expected in ((5,0,"url"),(6,0,"email"),(3,0,"number"),
                                    (13,0,"terminal"),(8,0,"password"),(0,128,"password"),(9,64,"pin")):
             self.assertEqual(layout_purpose(n,hint),expected)
-        self.assertEqual(encode_command(7,"text","ї"),b'{"v":1,"epoch":7,"op":"text","hex":"d197","mods":0}\n')
-        self.assertEqual(json.loads(encode_command(7,"backspace",""))["hex"],b"Backspace".hex())
+        kwargs=dict(ticket=8,serial=9,active=True,generation=10,identity=(11,"app",12,None))
+        obj=json.loads(encode_command(7,"text","ї",**kwargs))
+        self.assertEqual(obj,dict(v=2,op="text",ticket=8,epoch=7,serial=9,active=1,
+                                  generation=10,con=11,pid=12,app="617070",hex="d197",mods=0))
+        self.assertEqual(json.loads(encode_command(7,"backspace","",**kwargs))["hex"],b"Backspace".hex())
         for value in ("", "a\n", "a"*17):
-            with self.assertRaises(ValueError): encode_command(0,"text",value)
+            with self.assertRaises(ValueError): encode_command(0,"text",value,**kwargs)
+        with self.assertRaises(ValueError): decode_message(b'{"v":1,"type":"ready"}')
 
     def test_focus_target(self):
         def tree(name,node):

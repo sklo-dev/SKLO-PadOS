@@ -1,0 +1,87 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Exercise the actual helper's deferred IPC path without a live Wayland
+ * session. No vk/im objects: executing a stale key is a test failure/crash. */
+#define main sklo_helper_main
+#include "sklo-keyboard-helper.c"
+#undef main
+#include <assert.h>
+
+static void expect_ticket(int fd, const char *type, uint32_t ticket) {
+    char expected[96], actual[96] = {0};
+    int n = snprintf(expected, sizeof(expected),
+                     "{\"v\":2,\"type\":\"%s\",\"ticket\":%u}\n", type, ticket);
+    assert(n > 0 && (size_t)n < sizeof(expected));
+    ssize_t got = recv(fd, actual, sizeof(actual), MSG_DONTWAIT);
+    assert(got == n && !memcmp(actual, expected, (size_t)n));
+}
+static void expect_empty(int fd) {
+    char b;
+    assert(recv(fd, &b, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+}
+static void write_all(int fd, const char *line) {
+    size_t n = strlen(line);
+    assert(send(fd, line, n, MSG_NOSIGNAL) == (ssize_t)n);
+}
+int main(void) {
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+    struct helper h = {.ipc = sockets[0]};
+    int peer = sockets[1];
+    struct command grant = {.op = OP_FOCUS, .focus = {.generation=1, .con=11, .pid=101, .app="a"}};
+    assert(handle_command(&h, &grant));
+    /* A key delayed in the socket: helper may ask, but cannot execute until
+     * the shell has checked the actual compositor focus. */
+    struct command key = {.op=OP_TEXT, .ticket=1, .focus=grant.focus, .text="x"};
+    assert(handle_command(&h, &key));
+    expect_ticket(peer, "check", 1);
+    assert(h.waiting && !h.authorized);
+    assert(finish_pending(&h));
+    expect_empty(peer);
+    /* Even if authorization was queued before a newer revoke, both frames
+     * must be drained before finish_pending can emit anything to Wayland. */
+    write_all(peer, "{\"v\":2,\"op\":\"allow\",\"ticket\":1,\"epoch\":0,\"serial\":0,\"active\":0,\"generation\":1,\"con\":11,\"pid\":101,\"app\":\"61\",\"checked_ns\":1}\n"
+                    "{\"v\":2,\"op\":\"focus\",\"generation\":2,\"con\":0,\"pid\":0,\"app\":\"\"}\n");
+    assert(receive_commands(&h));
+    assert(!h.waiting && !h.authorized && h.focus.generation == 2);
+    assert(finish_pending(&h));
+    expect_empty(peer);
+    grant.focus = (struct focus){.generation=3, .con=12, .pid=102, .app="b"};
+    assert(handle_command(&h, &grant));
+    key.ticket = 2;  /* stale A even though B has no input-method either */
+    assert(handle_command(&h, &key));
+    expect_ticket(peer, "rejected", 2);
+    assert(!h.waiting);
+    /* Context changes between a pending command and its authorization. */
+    ime_activate(&h.state); ime_done(&h.state);
+    key = (struct command){.op=OP_TEXT, .ticket=3, .epoch=h.state.epoch,
+                           .serial=h.state.serial, .active=true, .focus=grant.focus, .text="y"};
+    assert(handle_command(&h, &key));
+    expect_ticket(peer, "check", 3);
+    struct command allow = key; allow.op=OP_ALLOW; allow.checked_ns=boot_ns();
+    assert(handle_command(&h, &allow));
+    /* Simulate a serial advance even if the caller failed to clear pending. */
+    ime_done(&h.state);
+    assert(finish_pending(&h));
+    expect_ticket(peer, "rejected", 3);
+    key.ticket=4; key.serial=h.state.serial;
+    assert(handle_command(&h, &key));
+    expect_ticket(peer, "check", 4);
+    deactivate(&h, NULL); /* the real callback drops the pending command */
+    done(&h, NULL);
+    allow = key; allow.op=OP_ALLOW; allow.checked_ns=boot_ns();
+    assert(handle_command(&h, &allow));
+    assert(!h.waiting && finish_pending(&h));
+    expect_empty(peer);
+    /* A delayed allow cannot resurrect expired input. */
+    key = (struct command){.op=OP_KEY, .ticket=5, .epoch=h.state.epoch,
+                           .serial=h.state.serial, .focus=grant.focus, .text="Backspace"};
+    assert(handle_command(&h, &key));
+    expect_ticket(peer, "check", 5);
+    allow = key; allow.op=OP_ALLOW; allow.checked_ns=1;
+    assert(handle_command(&h, &allow));
+    assert(finish_pending(&h));
+    expect_ticket(peer, "rejected", 5);
+    close(peer); close(h.ipc);
+    puts("deferred helper IPC tests passed");
+    return 0;
+}

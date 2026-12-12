@@ -61,41 +61,85 @@ class TouchPublicationTests(unittest.TestCase):
             self.assertFalse(powerkey.publish_touch(999))
 
     def test_rate_dark_grab_and_pending(self):
-        from concurrent.futures import Future
         from types import SimpleNamespace
         clock = [1_000_000_000]
         writes = []
-        class Executor:
-            def submit(self, fn, *args):
-                self.fn = lambda: fn(*args)
-                self.future = Future()
-                return self.future
-            def finish(self):
-                self.future.set_result(self.fn())
-            def shutdown(self, **kw): pass
-        executor = Executor()
-        publisher = powerkey.TouchPublisher(clock=lambda: clock[0],
-                                             writer=writes.append, executor=executor)
+        entered, release = Event(), Event()
+        def writer(stamp):
+            writes.append(stamp)
+            entered.set()
+            release.wait(2)
+        publisher = powerkey.TouchPublisher(clock=lambda: clock[0], writer=writer)
         tracker = SimpleNamespace(grabbed=False, contact_started=True)
-        with patch.object(powerkey.time, 'time_ns', side_effect=lambda: 10_000_000_000+clock[0]):
-            self.assertFalse(publisher.offer(tracker, False, 11, 0))
-            tracker.grabbed = True
-            self.assertFalse(publisher.offer(tracker, True, 11, 0))
-            tracker.grabbed = False
-            tracker.contact_started = False
-            self.assertFalse(publisher.offer(tracker, True, 11, 0))
-            tracker.contact_started = True
-            self.assertTrue(publisher.offer(tracker, True, 11, 0))
-            clock[0] += 200_000_000
-            self.assertFalse(publisher.offer(tracker, True, 11, 200000))
-            executor.finish()
-            clock[0] += 99_000_000
-            self.assertFalse(publisher.offer(tracker, True, 11, 299000))
-            clock[0] += 1_000_000
-            self.assertTrue(publisher.offer(tracker, True, 11, 300000))
-            executor.finish()
-        self.assertEqual(writes, [1_000_000_000, 1_300_000_000])
-        publisher.close()
+        def finish():
+            release.set()
+            end = perf_counter() + 2
+            while publisher.busy and perf_counter() < end:
+                powerkey.time.sleep(.001)
+            self.assertFalse(publisher.busy)
+            entered.clear()
+            release.clear()
+        try:
+            with patch.object(powerkey.time, 'time_ns', side_effect=lambda: 10_000_000_000+clock[0]):
+                self.assertFalse(publisher.offer(tracker, False, 11, 0))
+                tracker.grabbed = True
+                self.assertFalse(publisher.offer(tracker, True, 11, 0))
+                tracker.grabbed = False
+                tracker.contact_started = False
+                self.assertFalse(publisher.offer(tracker, True, 11, 0))
+                tracker.contact_started = True
+                self.assertTrue(publisher.offer(tracker, True, 11, 0))
+                self.assertTrue(entered.wait(2))
+                clock[0] += 200_000_000
+                self.assertFalse(publisher.offer(tracker, True, 11, 200000))
+                finish()
+                clock[0] += 99_000_000
+                self.assertFalse(publisher.offer(tracker, True, 11, 299000))
+                clock[0] += 1_000_000
+                self.assertTrue(publisher.offer(tracker, True, 11, 300000))
+                self.assertTrue(entered.wait(2))
+                finish()
+            self.assertEqual(writes, [1_000_000_000, 1_300_000_000])
+        finally:
+            release.set()
+            publisher.close()
+
+    def test_touch_worker_start_failure_disables_only_publication(self):
+        from types import SimpleNamespace
+        with patch.object(powerkey.Thread, 'start', side_effect=RuntimeError('no worker')):
+            pub = powerkey.TouchPublisher()
+        self.assertTrue(pub.closed)
+        self.assertFalse(pub.offer(SimpleNamespace(grabbed=False, contact_started=True), True, 1, 0))
+        pub.close()
+
+    def test_stalled_touch_worker_does_not_hold_interpreter(self):
+        # A real child interpreter must exit despite a writer blocked forever.
+        script = """
+import importlib.machinery, importlib.util, sys, threading, time
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, sys.argv[2])
+loader = importlib.machinery.SourceFileLoader('powerkey', sys.argv[1]+'/sklo-powerkey')
+spec = importlib.util.spec_from_loader(loader.name, loader)
+p = importlib.util.module_from_spec(spec)
+loader.exec_module(p)
+entered = threading.Event()
+def writer(stamp):
+    entered.set()
+    threading.Event().wait()
+pub = p.TouchPublisher(writer=writer)
+stamp = time.time_ns()
+assert pub.offer(SimpleNamespace(grabbed=False, contact_started=True), True,
+                 stamp//1000000000, stamp%1000000000//1000)
+assert entered.wait(1)
+pub.close()
+print('closed', flush=True)
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script, SBIN,
+                                 str(Path(SBIN).parent / 'lib/sklo')],
+                                capture_output=True, text=True, timeout=3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "closed")
 
 
 class BusyDiagnosticTests(unittest.TestCase):

@@ -5,7 +5,8 @@
 # Довге (>=1.5 с): меню оболонки або аварійне текстове меню; +/- — вибір, живлення — підтвердити.
 import os, struct, select, time, glob, subprocess, syslog, fcntl, re, stat, json, secrets, signal, sys
 from concurrent.futures import ThreadPoolExecutor
-from threading import Lock
+from threading import Lock, Thread
+from queue import SimpleQueue
 
 from sklo_power_state import BusyDiagnostic, PowerConfig, PowerState, WakeRequest
 
@@ -638,40 +639,64 @@ def publish_touch(stamp):
 
 
 class TouchPublisher:
-    """One outstanding write at most, drop on contention; no I/O in offer."""
+    """One outstanding write, no join or file I/O in the power loop.
+
+    SimpleQueue.put never blocks; only the main loop enqueues. The busy
+    flag remains set until the daemon finishes, so the queue cannot grow.
+    Shutdown does not wait for a stuck filesystem operation.
+    """
     def __init__(self, *, clock=lambda: time.clock_gettime_ns(time.CLOCK_BOOTTIME),
-                 writer=publish_touch, executor=None):
+                 writer=publish_touch):
         self.clock, self.writer = clock, writer
-        self.executor = executor or ThreadPoolExecutor(max_workers=1, thread_name_prefix='touch-intent')
-        self.future = None
+        self.queue = SimpleQueue()
+        self.busy = False
+        self.closed = False
         self.last_attempt = -TOUCH_PUBLISH_NS
         self.last_stamp = -1
         self.last_finished = -TOUCH_PUBLISH_NS
-
-    def _write(self, stamp):
+        self.worker = Thread(target=self._run, name='touch-intent', daemon=True)
         try:
-            return self.writer(stamp)
-        finally:
-            self.last_finished = self.clock()
+            self.worker.start()
+        except (RuntimeError, OSError):
+            # Resource pressure may prevent creation of the auxiliary
+            # worker. Disable this optional signal, not power management.
+            self.closed = True
+
+    def _run(self):
+        while True:
+            stamp = self.queue.get()
+            if stamp is None or self.closed:
+                return
+            try:
+                self.writer(stamp)
+            except Exception:
+                # Best effort only; no failure may affect the power loop.
+                pass
+            finally:
+                self.last_finished = self.clock()
+                self.busy = False
 
     def offer(self, tracker, screen_on, sec, usec):
-        if not screen_on or tracker.grabbed or not tracker.contact_started:
+        if self.closed or self.busy or not screen_on or tracker.grabbed or not tracker.contact_started:
             return False
         try:
             now = self.clock()
             stamp = touch_stamp(sec, usec, boot_ns=now)
             if (stamp is None or stamp <= self.last_stamp or
-                    now - max(self.last_attempt, self.last_finished) < TOUCH_PUBLISH_NS or
-                    (self.future is not None and not self.future.done())):
+                    now - max(self.last_attempt, self.last_finished) < TOUCH_PUBLISH_NS):
                 return False
             self.last_attempt, self.last_stamp = now, stamp
-            self.future = self.executor.submit(self._write, stamp)
+            self.busy = True
+            self.queue.put(stamp)
             return True
         except (OSError, RuntimeError, ValueError):
+            self.busy = False
             return False
 
     def close(self):
-        self.executor.shutdown(wait=False, cancel_futures=True)
+        if not self.closed:
+            self.closed = True
+            self.queue.put(None)
 
 
 def publish_power_menu(event):

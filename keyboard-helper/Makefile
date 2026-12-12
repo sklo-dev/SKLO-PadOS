@@ -22,7 +22,10 @@ build/sklo-keyboard-helper: sklo-keyboard-helper.c wire.c keymap.c wire.h keymap
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WAYLAND_CFLAGS) $(LDFLAGS) sklo-keyboard-helper.c wire.c keymap.c $(SOURCES) $(WAYLAND_LIBS) -o $@
 build/test-wire: test-wire.c wire.c keymap.c wire.h keymap.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WAYLAND_CFLAGS) $(LDFLAGS) test-wire.c wire.c keymap.c $(WAYLAND_LIBS) -o $@
-test: all build/test-wire
+build/test-helper: test-helper.c sklo-keyboard-helper.c wire.c keymap.c wire.h keymap.h $(HEADERS) $(SOURCES)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WAYLAND_CFLAGS) $(LDFLAGS) test-helper.c wire.c keymap.c $(SOURCES) $(WAYLAND_LIBS) -o $@
+test: all build/test-wire build/test-helper
 	./build/test-wire
+	./build/test-helper
 clean:
 	rm -rf build

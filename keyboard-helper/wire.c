@@ -23,6 +23,20 @@ static bool number(const char **p, uint32_t *out) {
     *p = q;
     return true;
 }
+static bool timestamp(const char **p, uint64_t *out) {
+    const char *q = *p;
+    uint64_t n = 0;
+    if (*q < '1' || *q > '9') return false;
+    do {
+        unsigned digit = (unsigned)(*q - '0');
+        if (n > (INT64_MAX - (uint64_t)digit) / 10) return false;
+        n = n * 10 + digit;
+        q++;
+    } while (*q >= '0' && *q <= '9');
+    *out = n;
+    *p = q;
+    return true;
+}
 static int hex_digit(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -71,25 +85,58 @@ static bool hex_text(const char **p, char *out) {
 }
 /* Canonical JSON subset: exact field order, lowercase hex for text. No generic
  * parser, no string interpolation or shell evaluation, no extra runtime lib. */
+static bool parse_focus(const char **p, struct focus *f) {
+    char app[SKLO_TEXT_MAX + 1];
+    if (!literal(p, ",\"generation\":") || !number(p, &f->generation)
+        || !f->generation || !literal(p, ",\"con\":") || !number(p, &f->con)
+        || !literal(p, ",\"pid\":") || !number(p, &f->pid)
+        || !literal(p, ",\"app\":\"") || !hex_text(p, app)
+        || strlen(app) >= sizeof(f->app)) return false;
+    if (!f->con && (f->pid || app[0])) return false;
+    memcpy(f->app, app, strlen(app)+1);
+    return true;
+}
+bool focus_equal(const struct focus *a, const struct focus *b) {
+    return a->generation == b->generation && a->con == b->con
+        && a->pid == b->pid && !strcmp(a->app, b->app);
+}
+bool focus_update(struct focus *current, const struct focus *next) {
+    if (next->generation <= current->generation) return false;
+    *current = *next;
+    return true;
+}
 bool parse_command(const char *p, struct command *out) {
     struct command c = {0};
-    if (!literal(&p, "{\"v\":1,\"epoch\":") || !number(&p, &c.epoch)
-        || !literal(&p, ",\"op\":\"")) return false;
-    if (literal(&p, "text\"")) c.op = OP_TEXT;
-    else if (literal(&p, "key\"")) c.op = OP_KEY;
-    else if (literal(&p, "preedit\"")) c.op = OP_PREEDIT;
-    else if (literal(&p, "delete\"")) c.op = OP_DELETE;
-    else return false;
-    if (c.op == OP_DELETE) {
-        if (!literal(&p, ",\"serial\":") || !number(&p, &c.serial)
-            || !literal(&p, ",\"before\":") || !number(&p, &c.before)
-            || !literal(&p, ",\"after\":") || !number(&p, &c.after)
-            || c.before > 4000 || c.after > 4000) return false;
+    uint32_t active = 0;
+    if (!literal(&p, "{\"v\":2,\"op\":\"")) return false;
+    if (literal(&p, "focus\"")) {
+        c.op = OP_FOCUS;
+        if (!parse_focus(&p, &c.focus)) return false;
     } else {
-        if (!literal(&p, ",\"hex\":\"") || !hex_text(&p, c.text)
-            || !literal(&p, ",\"mods\":") || !number(&p, &c.mods)
-            || c.mods > 3 || (c.op == OP_PREEDIT && c.mods)
-            || (c.op != OP_PREEDIT && !c.text[0])) return false;
+        if (literal(&p, "allow\"")) c.op = OP_ALLOW;
+        else if (literal(&p, "text\"")) c.op = OP_TEXT;
+        else if (literal(&p, "key\"")) c.op = OP_KEY;
+        else if (literal(&p, "preedit\"")) c.op = OP_PREEDIT;
+        else if (literal(&p, "delete\"")) c.op = OP_DELETE;
+        else return false;
+        if (!literal(&p, ",\"ticket\":") || !number(&p, &c.ticket) || !c.ticket
+            || !literal(&p, ",\"epoch\":") || !number(&p, &c.epoch)
+            || !literal(&p, ",\"serial\":") || !number(&p, &c.serial)
+            || !literal(&p, ",\"active\":") || !number(&p, &active) || active > 1
+            || !parse_focus(&p, &c.focus) || !c.focus.con) return false;
+        c.active = active != 0;
+        if (c.op == OP_DELETE) {
+            if (!literal(&p, ",\"before\":") || !number(&p, &c.before)
+                || !literal(&p, ",\"after\":") || !number(&p, &c.after)
+                || c.before > 4000 || c.after > 4000) return false;
+        } else if (c.op == OP_ALLOW) {
+            if (!literal(&p, ",\"checked_ns\":") || !timestamp(&p, &c.checked_ns)) return false;
+        } else {
+            if (!literal(&p, ",\"hex\":\"") || !hex_text(&p, c.text)
+                || !literal(&p, ",\"mods\":") || !number(&p, &c.mods)
+                || c.mods > 3 || (c.op == OP_PREEDIT && c.mods)
+                || (c.op != OP_PREEDIT && !c.text[0])) return false;
+        }
     }
     if (strcmp(p, "}")) return false;
     *out = c;
@@ -168,6 +215,8 @@ void ime_done(struct ime_state *s) {
         ime_invalidate_surrounding(&s->pending);
     }
     s->current = s->pending;
+    if (s->current.active)
+        s->inactive_blocked = ime_sensitive(&s->current) || s->current.purpose == 13;
     s->changed = false;
     /* The XML defines surrounding_text pending state as reset after done. */
     ime_invalidate_surrounding(&s->pending);
@@ -175,8 +224,14 @@ void ime_done(struct ime_state *s) {
 bool ime_sensitive(const struct context *c) {
     return c->purpose == 8 || c->purpose == 9 || (c->hint & 0xc0) != 0;
 }
-bool ime_accept(const struct ime_state *s, const struct command *c) {
-    if (s->changed || c->epoch != s->epoch) return false;
+bool ime_accept(const struct ime_state *s, const struct command *c, const struct focus *focus) {
+    if (s->changed || c->epoch != s->epoch || c->serial != s->serial
+        || c->active != s->current.active || !focus->con || !focus_equal(focus, &c->focus)
+        || c->op == OP_FOCUS || c->op == OP_ALLOW) return false;
+    if (!s->current.active)
+        return !s->inactive_blocked && strcmp(focus->app, "qterminal")
+            && !c->mods && (c->op == OP_TEXT || c->op == OP_KEY);
+    if (c->mods && s->current.purpose != 13) return false;
     if (c->op == OP_PREEDIT)
         return s->current.active && !ime_sensitive(&s->current);
     if (c->op == OP_DELETE)
@@ -190,10 +245,10 @@ bool ime_accept(const struct ime_state *s, const struct command *c) {
 }
 
 
-uint32_t ime_backspace_bytes(const struct ime_state *s, const struct command *c) {
+uint32_t ime_backspace_bytes(const struct ime_state *s, const struct command *c, const struct focus *focus) {
     const struct context *ctx = &s->current;
     if (c->op != OP_KEY || c->mods || strcmp(c->text, "Backspace")
-            || !ime_accept(s, c) || !ctx->active || ime_sensitive(ctx)
+            || !ime_accept(s, c, focus) || !ctx->active || ime_sensitive(ctx)
             || ctx->purpose == 13 || !ctx->surrounding
             || ctx->anchor != ctx->cursor || !ctx->backspace_bytes
             || ctx->backspace_bytes > ctx->cursor

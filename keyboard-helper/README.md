@@ -19,44 +19,55 @@ libwayland-bin (wayland-scanner), libxkbcommon-dev, linux-libc-dev.
 Звичайний runtime: libc6, libwayland-client0, libxkbcommon0; перед
 встановленням звірити наявність і ABI на планшеті (ldd/readelf), не додавати пакети.
 
-## IPC, версія 1
+## IPC, версія 2 (029д)
 
 Помічник приймає єдиний аргумент — Unix-сокет у /run/sklo-shell/ (каталог
 0700, власник користувач сеансу). Він перевіряє власника peer; оболонка
 перевіряє також PID свого QProcess. Не запускати root. Helper завершується
 при розриві IPC або Wayland; оболонка перезапускає з відкладенням 2–30 с.
 Код 42 — unavailable (інший input-method на seat або seat зник);
-автоматичні повтори зупиняються, щоб не змагатися з іншим власником.
-Коди 2/3/4 — неправильний запуск / IPC / Wayland.
+автоматичні повтори зупиняються. Коди 2/3/4 — неправильний запуск /
+IPC / Wayland. Версія 1 відхиляється: оновлювати/відкочувати пару
+оболонка + helper разом.
 
-Рядки JSON ASCII, максимум 4096 байтів разом із LF. Команди мають точний
-порядок полів; UTF-8 текст кодується lowercase hex (не шифрування). Не
-дозволено виконувати довільні команди. Наприклад:
+Рядки JSON ASCII, максимум 4096 байтів разом із LF, канонічний порядок
+полів. Текст і app_id кодуються lowercase hex (не шифрування). Приклад
+(синтетичні ідентифікатори й штамп; у реальному сеансі всі значення
+перевіряються):
 
-    {"v":1,"epoch":1,"op":"text","hex":"d197","mods":0}
-    {"v":1,"epoch":1,"op":"key","hex":"4261636b7370616365","mods":0}
-    {"v":1,"epoch":1,"op":"delete","serial":5,"before":2,"after":0}
-    {"v":1,"epoch":1,"op":"preedit","hex":"61","mods":0}
+    {"v":2,"op":"focus","generation":1,"con":9,"pid":42,"app":"61"}
+    {"v":2,"op":"text","ticket":1,"epoch":1,"serial":5,"active":1,"generation":1,"con":9,"pid":42,"app":"61","hex":"d197","mods":0}
+    {"v":2,"op":"allow","ticket":1,"epoch":1,"serial":5,"active":1,"generation":1,"con":9,"pid":42,"app":"61","checked_ns":1234567890123}
+    {"v":2,"op":"focus","generation":2,"con":0,"pid":0,"app":""}
 
-mods: 1 Ctrl, 2 Alt, 3 обидва. Для IME звичайний текст — commit_string,
-commit з актуальним serial (лічильником done); preedit і delete підтримані
-протокольно, UI їх поки не викликає. Backspace — віртуальна клавіша для
-збереження штатного видалення виділення. Delete дозволено лише при
-підтвердженому surrounding без виділення, з актуальним serial і коректними межами UTF-8;
-у секретному контексті delete/preedit заборонені. Термінал/модифікатори,
-спецклавіші, неактивний text-input — virtual-keyboard.
+Для key замість text — hex назви клавіші; preedit — hex і mods=0;
+delete — замість hex/mods поля before та after (байти). mods: 1 Ctrl,
+2 Alt, 3 обидва, лише активний термінальний контекст. Не дозволено
+виконувати довільні команди. Чинний focus має ненульовий con; con=0
+з порожнім app і pid=0 скасовує попереднє покоління.
 
-Події helper: ready; state (serial, epoch, active, purpose, hint,
-surrounding, length, cursor, anchor); rejected. Зміна контексту
-(activate/deactivate у done) змінює epoch, стара команда відхиляється.
-Вміст surrounding_text не зберігається і не передається: лише довжина,
-межі та індекси, а в password/PIN/hidden/sensitive всі метадані обнулені.
-Вміст введення, IPC та Wayland debug не журналюються. Не вмикати
-WAYLAND_DEBUG або трасування IPC із реальними паролями.
+Helper надсилає ready; state (serial, epoch, active, purpose, hint,
+surrounding, length, cursor, anchor, activation_ns); check, accepted,
+rejected (з ticket). Команда чекає check → новий GET_TREE оболонки →
+allow. Дозвіл дійсний 100 мс від checked_ns (CLOCK_BOOTTIME), команда
+500 мс; покоління, ticket, active, epoch та serial мають збігатися
+перед виконанням. Зміна focus/control або IM-контексту відкидає
+невиконане. Перед виконанням обробляються вже доступні кадри IPC.
+Не більше однієї команди у роботі, без повторного надсилання.
 
-Межі: без зовнішнього дотику, без гарантії доставки при зміні focus
-між відправленням і обробкою compositor. Немає буфера повторного
-надсилання. Virtual-keyboard fallback підтримує символи поточних
-розкладок UA/EN/DE/RU, знаки та спецклавіші; решта Unicode через
-commit_string за наявності text-input. Клієнти, які вимагають
-фізичних скан-кодів для всіх символів, потребують живої перевірки.
+В активному IME звичайний текст — commit_string + commit з чинним
+serial. Backspace — delete_surrounding_text за свіжого безпечного
+UTF-8 контексту, інакше virtual-keyboard. Delete/preedit заборонені
+для секретного контексту. Неактивний fallback — лише явно дозволене
+вікно; відомі password/PIN/terminal після deactivate та qterminal
+без text-input не допускаються. Surrounding text не зберігається
+і не передається: лише метадані, у чутливих полях — нульові.
+Вміст введення, IPC та Wayland debug не журналюються.
+
+Межі: залишається гонка після останнього GET_TREE/allow до обробки
+compositor. Virtual-keyboard працює на seat, а input-method-v2 не
+повідомляє ID цільового вікна. Неактивний клієнт не повідомляє тип
+поля. Це не гарантія доставки саме у потрібне вікно; потрібна жива
+проба тільки з синтетичним текстом. Підтримка символів UA/EN/DE/RU
+fallback не змінена. make test збирає wire/state/keymap та окремий
+тест відкладеного IPC реального коду helper через socketpair.

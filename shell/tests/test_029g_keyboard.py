@@ -21,8 +21,8 @@ def tree(con_id=9):
          "rect":{"x":0,"y":0,"width":768,"height":1024}}]}]}
 
 
-def state(serial, epoch, activation=0):
-    return dict(v=1,type="state",serial=serial,epoch=epoch,active=True,purpose=0,
+def state(serial, epoch, activation=0, *, active=True, purpose=0):
+    return dict(v=2,type="state",serial=serial,epoch=epoch,active=active,purpose=purpose,
                 hint=0,surrounding=False,length=0,cursor=0,anchor=0,activation_ns=activation)
 
 
@@ -110,10 +110,11 @@ class FocusTests(unittest.TestCase):
         now=[1_000_000_000]
         tap=[None]
         helper=ExternalKeyboard(clock=lambda:now[0],touch_reader=lambda:tap[0])
+        helper._write_frame=lambda line: True
         launcher=SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=lambda:tree())
         observer=WindowObserver(launcher,Executor(),SimpleNamespace(),None,external_keyboard=helper)
         try:
-            helper._apply(dict(v=1,type="ready"))
+            helper._apply(dict(v=2,type="ready"))
             helper.set_allowed(True)
             observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
             now[0]+=100_000_000
@@ -144,15 +145,107 @@ class FocusTests(unittest.TestCase):
             old=state(5,4);del old["activation_ns"]
             helper._apply(old)
             self.app.processEvents()
-            self.assertFalse(helper.visible) # legacy helper: manual only
+            self.assertFalse(helper.visible) # missing activation stamp: manual only
             now[0]+=100_000_000; tap[0]=TouchIntent(now[0]-10)
             observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
             helper._apply(state(6,5,now[0]-1))
             self.app.processEvents()
             self.assertFalse(helper.visible) # focus learned after activate
+            now[0]+=100_000_000; tap[0]=TouchIntent(now[0]) # tap in A
+            now[0]+=10_000_000
+            launcher.checked_tree=lambda:tree(10)
+            observer.external_focus_observed(("focus",external_focus_details(tree(10))[0]))
+            now[0]+=10_000_000
+            helper._apply(state(7,6,now[0]))
+            self.app.processEvents()
+            self.assertFalse(helper.visible) # A tap cannot open autofocus in B
+            now[0]+=10_000_000; tap[0]=TouchIntent(now[0])
+            helper._apply(state(8,7,now[0]))
+            self.app.processEvents()
+            self.assertTrue(helper.visible) # fresh tap after B gained focus
+
         finally:
             helper.stop()
             observer.stopped=True
+
+    def test_authorization_race_and_restricted_inactive(self):
+        class Executor:
+            def __init__(self):self.queue=[]
+            def submit(self,fn,*args):self.queue.append(lambda:fn(*args))
+            def run(self):
+                self.queue.pop(0)()
+        now=[1_000_000_000]
+        writes=[]
+        helper=ExternalKeyboard(clock=lambda:now[0])
+        helper._write_frame=lambda line:(writes.append(json.loads(line)) or True)
+        current=[9]
+        launcher=SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=lambda:tree(current[0]))
+        executor=Executor()
+        observer=WindowObserver(launcher,executor,SimpleNamespace(),None,external_keyboard=helper)
+        def focus(n):
+            current[0]=n
+            observer.external_focus_observed(("focus",external_focus_details(tree(n))[0]))
+        def menu():
+            observer.request_external_toggle(None)
+            executor.run()
+            self.app.processEvents()
+        def ask():
+            ticket=helper._pending[0]
+            helper._apply(dict(v=2,type="check",ticket=ticket))
+            return ticket
+        def allows():
+            return [x for x in writes if x["op"]=="allow"]
+        try:
+            helper._apply(dict(v=2,type="ready"))
+            helper._apply(state(0,0,active=False))
+            helper.set_allowed(True)
+            focus(9);menu()
+            self.assertTrue(helper.visible)
+            self.assertTrue(helper.send("text","x"))
+            ask()
+            executor.run() # GET_TREE A completed, queued GUI result
+            focus(10) # switch before GUI confirmation
+            self.app.processEvents()
+            self.assertFalse(allows())
+            self.assertFalse(helper.visible)
+            menu()
+            self.assertTrue(helper.send("text","y"))
+            ask()
+            current[0]=9 # compositor changed before focus event arrived
+            executor.run();self.app.processEvents()
+            self.assertFalse(allows())
+            self.assertFalse(helper.visible)
+            focus(9);menu()
+            self.assertTrue(helper.send("text","z"))
+            ask()
+            executor.run();self.app.processEvents()
+            self.assertEqual(len(allows()),1)
+            helper._apply(dict(v=2,type="accepted",ticket=helper._pending[0]))
+            # New active password context, followed by deactivation while
+            # the command is waiting for its fresh focus confirmation.
+            helper._apply(state(1,1,purpose=8))
+            menu()
+            self.assertTrue(helper.visible)
+            self.assertTrue(helper.send("text","x"))
+            ask()
+            helper._apply(state(2,2,active=False))
+            executor.run();self.app.processEvents()
+            self.assertEqual(len(allows()),1)
+            self.assertFalse(helper.visible)
+            menu()
+            self.assertFalse(helper.visible) # no inactive fallback after password
+            self.assertFalse(helper.send("text","x"))
+            helper._apply(state(3,3,purpose=0))
+            menu()
+            self.assertTrue(helper.visible)
+            self.assertTrue(helper.send("text","q"))
+            ask()
+            helper._apply(state(4,3,purpose=0)) # serial changes within epoch
+            executor.run();self.app.processEvents()
+            self.assertEqual(len(allows()),1)
+        finally:
+            observer.stopped=True
+            helper.stop()
 
     def test_settings_real_save_and_failure(self):
         with tempfile.TemporaryDirectory() as d:

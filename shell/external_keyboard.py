@@ -106,10 +106,13 @@ def decode_message(raw):
     if not raw or len(raw) + 1 > MAX_LINE or any(b < 32 or b > 126 for b in raw):
         raise ValueError("invalid frame")
     obj = json.loads(raw, object_pairs_hook=unique_pairs)
-    if type(obj) is not dict or type(obj.get("v")) is not int or obj["v"] != 1:
+    if type(obj) is not dict or type(obj.get("v")) is not int or obj["v"] != 2:
         raise ValueError("invalid version")
     kind = obj.get("type")
-    if kind in ("ready", "rejected") and set(obj) == {"v", "type"}:
+    if kind == "ready" and set(obj) == {"v", "type"}:
+        return obj
+    if (kind in ("check", "accepted", "rejected") and set(obj) == {"v", "type", "ticket"}
+            and uint32(obj["ticket"]) and obj["ticket"]):
         return obj
     fields = {
             "v", "type", "serial", "epoch", "active", "purpose", "hint",
@@ -138,8 +141,38 @@ def layout_purpose(purpose, hint):
     return PURPOSE.get(purpose, "text")
 
 
-def encode_command(epoch, action, value, ctrl=False, alt=False):
-    if not uint32(epoch) or type(value) is not str:
+def focus_fields(generation, identity):
+    if not uint32(generation) or not generation:
+        raise ValueError("invalid generation")
+    if identity is None:
+        return dict(generation=generation, con=0, pid=0, app="")
+    con, app, pid, _window = identity
+    pid = 0 if pid is None else pid
+    if not uint32(con) or not con or not uint32(pid) or not isinstance(app, str):
+        raise ValueError("invalid focus")
+    if len(app.encode("utf-8")) > 256 or not all(c.isprintable() for c in app):
+        raise ValueError("invalid application identity")
+    return dict(generation=generation, con=con, pid=pid, app=app.encode("utf-8").hex())
+
+
+def frame(obj):
+    line = json.dumps(obj, separators=(",", ":")).encode("ascii") + b"\n"
+    if len(line) > MAX_LINE:
+        raise ValueError("oversized command")
+    return line
+
+
+def command_header(op, ticket, epoch, serial, active, generation, identity):
+    if (not uint32(ticket) or not ticket or not uint32(epoch) or not uint32(serial)
+            or type(active) is not bool or identity is None):
+        raise ValueError("invalid command context")
+    return dict(v=2, op=op, ticket=ticket, epoch=epoch, serial=serial, active=int(active),
+                **focus_fields(generation, identity))
+
+
+def encode_command(epoch, action, value, ctrl=False, alt=False, *,
+                   ticket, serial, active, generation, identity):
+    if type(value) is not str:
         raise ValueError("invalid command")
     mods = int(bool(ctrl)) | (int(bool(alt)) << 1)
     if action == "text":
@@ -154,18 +187,15 @@ def encode_command(epoch, action, value, ctrl=False, alt=False):
         if value not in SPECIAL:
             raise ValueError("invalid key")
         op = "key"
-    # Exact canonical JSON subset expected by the C parser.
-    line = json.dumps(dict(v=1, epoch=epoch, op=op, hex=value.encode("utf-8").hex(),
-                           mods=mods), separators=(",", ":")).encode("ascii") + b"\n"
-    if len(line) > MAX_LINE:
-        raise ValueError("oversized command")
-    return line
+    return frame(dict(command_header(op, ticket, epoch, serial, active, generation, identity),
+                      hex=value.encode("utf-8").hex(), mods=mods))
 
 
 class ExternalKeyboard(QObject):
     changed = Signal()
     contextChanged = Signal()
     activationRequested = Signal(object)
+    authorizationRequested = Signal(object)
 
     def __init__(self, parent=None, *, runtime="/run/sklo-shell", argv=(HELPER,),
                  log=lambda _msg: None, retry_ms=2000, touch_reader=read_touch, clock=boot_ns):
@@ -184,6 +214,11 @@ class ExternalKeyboard(QObject):
         self._visible = False
         self._ready_seen = False
         self._state = None
+        self._target = None
+        self._generation = 0
+        self._ticket = 0
+        self._pending = None
+        self._inactive_blocked = False
         self._fallback = "text"
         self._text_language, self._terminal_language = "uk", "en"
         self._buf = bytearray()
@@ -210,6 +245,9 @@ class ExternalKeyboard(QObject):
         self._watchdog = QTimer(self)
         self._watchdog.setSingleShot(True)
         self._watchdog.timeout.connect(self._startup_timeout)
+        self._input_deadline = QTimer(self)
+        self._input_deadline.setSingleShot(True)
+        self._input_deadline.timeout.connect(self.hide)
 
     @Property(bool, notify=changed)
     def visible(self):
@@ -369,6 +407,8 @@ class ExternalKeyboard(QObject):
         self._buf.clear()
         self._ready_seen = False
         self._state = None
+        self._target = None
+        self._clear_pending()
         self._visible = False
         self.suppress_touch()
         self.contextChanged.emit()
@@ -412,27 +452,43 @@ class ExternalKeyboard(QObject):
             return
         if not self._ready_seen:
             raise ValueError("state before ready")
-        if kind == "rejected":
-            self.suppress_touch()
-            self.hide()
+        if kind in ("check", "accepted", "rejected"):
+            pending = self._pending
+            if pending is None or obj["ticket"] != pending[0]:
+                return
+            if kind == "check":
+                if self._pending_valid(pending):
+                    self.authorizationRequested.emit(pending)
+                else:
+                    self.hide()
+            elif kind == "accepted":
+                self._clear_pending()
+            else:
+                self.suppress_touch()
+                self.hide()
             return
         old = self._state
         if old is not None and obj["serial"] != ((old["serial"] + 1) & MAX_U32):
             raise ValueError("serial gap")
         if old is not None and obj["epoch"] not in (old["epoch"], (old["epoch"] + 1) & MAX_U32):
             raise ValueError("epoch gap")
+        new_context = old is None or old["epoch"] != obj["epoch"] or old["active"] != obj["active"]
+        if new_context:
+            self.hide()
+        elif old["serial"] != obj["serial"]:
+            self._clear_pending()
         self._state = obj
+        if obj["active"]:
+            self._inactive_blocked = self.purpose in ("password", "pin", "terminal")
         self._watchdog.stop()
-        new_context = old is None or old["epoch"] != obj["epoch"]
         if new_context:
             # Never carry a keyboard into an unverified new IM context.
-            # Old helpers lack the BOOTTIME stamp: manual mode only.
+            # Missing BOOTTIME evidence means manual mode only.
             activated = obj.get("activation_ns", 0)
             self._visible = False
             self.contextChanged.emit()
-        if old is not None and old["active"] and not obj["active"]:
-            self._visible = False
         if old is not None and layout_purpose(old["purpose"], old["hint"]) != layout_purpose(obj["purpose"], obj["hint"]):
+            self.hide()
             self.contextChanged.emit()
         self.changed.emit()
         if new_context and obj["active"] and activated and self._allowed:
@@ -442,16 +498,14 @@ class ExternalKeyboard(QObject):
         # Menu hide, overlays, helper restart: do not reuse an old tap.
         self._touch_floor = max(self._touch_floor, self._boot_clock())
 
-    def show_automatic(self, epoch, activated, touch, expected, observed):
+    def show_automatic(self, epoch, activated, touch, expected, observed, focus_since):
         if (not self._allowed or not self.ready or self._state["epoch"] != epoch
                 or not self._state["active"] or self._visible
                 or not touch_allows_show(touch, expected, observed, activated,
-                                         self._boot_clock(), self._touch_floor)):
+                                         self._boot_clock(), max(self._touch_floor, focus_since))):
             return False
         self._touch_floor = touch.stamp  # consume this event only once
-        self._visible = True
-        self.changed.emit()
-        return True
+        return self.show_manual(expected)
 
     def set_allowed(self, allowed):
         allowed = bool(allowed)
@@ -468,38 +522,102 @@ class ExternalKeyboard(QObject):
             self.contextChanged.emit()
             self.changed.emit()
 
-    @Slot()
-    def toggle(self):
-        if self._visible:
-            self.suppress_touch()
-            self.hide()
-        elif self._allowed and self.ready:
-            self.suppress_touch()
-            self._visible = True
-            self.changed.emit()
-
-    @Slot()
-    def hide(self):
-        if self._visible:
-            self._visible = False
-            self.contextChanged.emit()
-            self.changed.emit()
-
-    @Slot(str, str, bool, bool, result=bool)
-    def send(self, action, value, ctrl=False, alt=False):
-        if not self._visible or not self._allowed or not self.ready or self._socket is None:
-            return False
-        if (ctrl or alt) and self.purpose != "terminal":
-            return False
-        try:
-            line = encode_command(self._state["epoch"], action, value, ctrl, alt)
-        except (ValueError, UnicodeError):
-            return False
-        if (self._socket.bytesToWrite() + len(line) > MAX_LINE
+    def _write_frame(self, line):
+        # QLocalSocket.write queues asynchronously; never waitForBytesWritten.
+        if (self._socket is None or self._socket.bytesToWrite() + len(line) > MAX_LINE
                 or self._socket.write(line) != len(line)):
             self._fault()
             return False
         return True
+
+    def _clear_pending(self):
+        self._pending = None
+        self._input_deadline.stop()
+
+    def _change_target(self, identity):
+        self._clear_pending()
+        self._generation += 1
+        self._target = None
+        try:
+            line = frame(dict(v=2, op="focus", **focus_fields(self._generation, identity)))
+        except (ValueError, UnicodeError):
+            self._fault()
+            return False
+        if not self._write_frame(line):
+            return False
+        self._target = identity
+        return True
+
+    def _restricted_inactive(self):
+        return not self._state["active"] and (self._inactive_blocked or
+                                               self.purpose in ("password", "pin", "terminal"))
+
+    def show_manual(self, identity):
+        if (not self._allowed or not self.ready or identity is None
+                or self._restricted_inactive()):
+            self.hide()
+            return False
+        if not self._change_target(identity):
+            return False
+        self.suppress_touch()
+        self._visible = True
+        self.changed.emit()
+        return True
+
+    @Slot()
+    def toggle(self):
+        # Opening requires a verified target from WindowObserver.
+        if self._visible:
+            self.suppress_touch()
+            self.hide()
+
+    @Slot()
+    def hide(self):
+        was_visible = self._visible
+        had_target = self._target is not None
+        self._visible = False
+        self._clear_pending()
+        if had_target:
+            self._change_target(None)
+        if was_visible:
+            self.contextChanged.emit()
+            self.changed.emit()
+
+    def _pending_valid(self, pending):
+        return (self._pending == pending and self._visible and self._allowed and self.ready
+                and self._target is not None and not self._restricted_inactive()
+                and pending[1:] == (self._state["epoch"], self._state["serial"],
+                                    self._state["active"], self._generation, self._target))
+
+    def authorize(self, pending, checked_ns):
+        if (not self._pending_valid(pending) or not 0 < checked_ns < 2**63
+                or not 0 <= self._boot_clock() - checked_ns <= 100_000_000):
+            return False
+        ticket, epoch, serial, active, generation, identity = pending
+        return self._write_frame(frame(dict(command_header("allow", ticket, epoch, serial, active,
+                                                           generation, identity), checked_ns=checked_ns)))
+
+    @Slot(str, str, bool, bool, result=bool)
+    def send(self, action, value, ctrl=False, alt=False):
+        if not self._visible or not self._allowed or not self.ready or self._target is None:
+            return False
+        if self._restricted_inactive():
+            self.hide()
+            return False
+        if self._pending is not None or ((ctrl or alt) and self.purpose != "terminal"):
+            return False
+        self._ticket += 1
+        pending = (self._ticket, self._state["epoch"], self._state["serial"],
+                   self._state["active"], self._generation, self._target)
+        try:
+            line = encode_command(pending[1], action, value, ctrl, alt, ticket=pending[0],
+                                  serial=pending[2], active=pending[3],
+                                  generation=pending[4], identity=pending[5])
+        except (ValueError, UnicodeError):
+            return False
+        self._pending = pending
+        self._input_deadline.start(500)
+        return self._write_frame(line)
 
     @Slot()
     def stop(self):
