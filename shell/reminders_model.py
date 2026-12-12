@@ -327,7 +327,7 @@ class RemindersModel(QObject):
             row,utc=self._due.popleft()
             current=self.find(row["id"])
             if (current is not None and current["rev"]==row["rev"] and not current["done"]
-                    and not current["last"] and now-120<utc<=now and due_stamp(current,zone,self._state["date_time"])==utc):
+                    and not current["last"] and due_stamp(current,zone,self._state["date_time"])==utc):
                 self._send(current,utc)
                 break
 

@@ -14,6 +14,7 @@ class TrashTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.home=Path(self.temp.name)
         self.notes=Notes(self.home)
+        self.enterContext(patch("builtin_programs.ntp_synchronized",return_value=True))
         self.path=self.home/"Документи"/"Нотатки"
         self.trash=self.path/".Trash"
     def put(self,text):
@@ -63,7 +64,7 @@ class TrashTests(unittest.TestCase):
         self.assertFalse((self.trash/b).exists())
         with self.assertRaises(FileNotFoundError):self.notes.delete_trash(b)
         unrelated=self.trash/"keep.txt";unrelated.write_text("untouched")
-        self.notes.clear_trash()
+        self.notes.clear_trash(dict(self.notes._trash_snapshot))
         self.assertEqual(self.notes.trash_listing(),[])
         self.assertEqual(unrelated.read_text(),"untouched")
     def test_bad_ids_and_unsafe_links(self):
@@ -106,17 +107,17 @@ class TrashTests(unittest.TestCase):
         self.path.chmod(0o700)
         marker=self.trash/TRASH_PURGE_MARKER
         marker.write_text(str(now-TRASH_DAY_NS)+"\n");marker.chmod(0o600)
-        with patch("builtin_programs.ntp_synchronized",return_value=True), patch("builtin_programs.time.time_ns",return_value=now):
+        with patch("builtin_programs.boot_ns",return_value=TRASH_DAY_NS), patch("builtin_programs.time.time_ns",return_value=now):
             self.notes.listing("")
             self.assertFalse((self.trash/old).exists())
             rows={r["id"]:r["daysLeft"] for r in self.notes.trash_listing()}
             self.assertEqual(rows,{boundary:0,recent:1,future:-1,legacy:-1})
             self.assertEqual((self.trash/TRASH_PURGE_MARKER).stat().st_mode&0o777,0o600)
-        with patch("builtin_programs.ntp_synchronized",return_value=True), patch("builtin_programs.time.time_ns",return_value=now+1):
+        with patch("builtin_programs.boot_ns",return_value=TRASH_DAY_NS+1), patch("builtin_programs.time.time_ns",return_value=now+1):
             restarted=Notes(self.home)
             restarted.trash_listing()
             self.assertTrue((self.trash/boundary).exists())
-        with patch("builtin_programs.ntp_synchronized",return_value=True), patch("builtin_programs.time.time_ns",return_value=now+TRASH_DAY_NS):
+        with patch("builtin_programs.boot_ns",return_value=2*TRASH_DAY_NS), patch("builtin_programs.time.time_ns",return_value=now+TRASH_DAY_NS):
             restarted.trash_listing()
             self.assertFalse((self.trash/boundary).exists())
             self.assertTrue((self.trash/recent).exists())
@@ -142,7 +143,7 @@ class TrashTests(unittest.TestCase):
             restarted=Notes(self.home)
             self.assertIn("Перевірте дату",restarted.purge_expired())
             self.assertTrue(old.exists())
-        self.assertEqual(marker.read_text(),str(jump)+" hold\n")
+        self.assertTrue(marker.read_text().startswith(str(jump)+" hold "))
 
     def test_061_missing_baseline_only_records_time(self):
         now=1800000000000000000
@@ -152,6 +153,48 @@ class TrashTests(unittest.TestCase):
         with patch("builtin_programs.ntp_synchronized",return_value=True),patch("builtin_programs.time.time_ns",return_value=now):
             self.assertIn("Перевірте дату",self.notes.purge_expired())
         self.assertTrue(old.exists())
+
+    def test_061b_unknown_start_and_boottime_hold(self):
+        day=TRASH_DAY_NS; now=1800000000000000000
+        ident=self.notes.create();self.notes.save(ident,"keep")
+        with patch("builtin_programs.ntp_synchronized",return_value=False):
+            self.notes.trash(ident)
+            row,=self.notes.trash_listing()
+            self.assertIn("-0-",row["id"]);self.assertEqual(row["daysLeft"],-1)
+        with patch("builtin_programs.time.time_ns",return_value=now),patch("builtin_programs.boot_ns",return_value=100):
+            row,=self.notes.trash_listing()
+            self.assertIn("-"+str(now)+"-",row["id"])
+            self.assertEqual(row["daysLeft"],-1)
+            name=row["id"]
+        # Forward wall-clock jump cannot release a monotonic hold.
+        with patch("builtin_programs.time.time_ns",return_value=now+2*day),patch("builtin_programs.boot_ns",return_value=200):
+            self.assertIn("Перевірте дату",self.notes.purge_expired())
+            self.assertTrue((self.trash/name).exists())
+        with patch("builtin_programs.time.time_ns",return_value=now+29*day),patch("builtin_programs.boot_ns",return_value=29*day+100):
+            self.notes.purge_expired();self.assertTrue((self.trash/name).exists())
+        with patch("builtin_programs.time.time_ns",return_value=now+31*day),patch("builtin_programs.boot_ns",return_value=31*day+100):
+            self.notes.purge_expired();self.assertFalse((self.trash/name).exists())
+
+    def test_061b_hold_reboot_restarts_period(self):
+        now=1800000000000000000;day=TRASH_DAY_NS
+        _,name=self.put("keep")
+        marker=self.trash/TRASH_PURGE_MARKER
+        marker.write_text(f"{now} hold 11111111-1111-1111-1111-111111111111 100\\n".replace("\\n","\n"))
+        with patch("builtin_programs.boot_identity",return_value="22222222-2222-2222-2222-222222222222"),patch("builtin_programs.boot_ns",return_value=2*day),patch("builtin_programs.time.time_ns",return_value=now+2*day):
+            self.assertIn("Перевірте дату",self.notes.purge_expired())
+        self.assertIn("22222222-2222-2222-2222-222222222222",marker.read_text())
+        self.assertTrue((self.trash/name).exists())
+
+    def test_061b_clear_keeps_unconfirmed_and_changed(self):
+        _,a=self.put("a");_,b=self.put("b")
+        self.notes.trash_listing()
+        confirmed=dict(self.notes._trash_snapshot)
+        _,c=self.put("c")
+        (self.trash/b).write_text("changed")
+        self.assertIn("залишилися",self.notes.clear_trash(confirmed))
+        self.assertFalse((self.trash/a).exists())
+        self.assertEqual((self.trash/b).read_text(),"changed")
+        self.assertEqual((self.trash/c).read_text(),"c")
 
     def test_054_invalid_marker_is_fail_closed(self):
         ident,name=self.put("safe")

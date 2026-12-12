@@ -183,6 +183,17 @@ class ReminderModelTests(unittest.TestCase):
         self.assertEqual(len(self.fallback),1)
         self.assertEqual(self.store.load()["rows"][0]["last"],NOW+3600)
 
+    def test_061b_five_slow_receipts_do_not_expire_detected_rows(self):
+        m=self.model([self.row(str(i)) for i in range(5)])
+        self.advance(3600);m.tick()
+        for i in range(5):
+            self.assertEqual(len(self.receipts),i+1)
+            self.advance(30)
+            self.receipts[i].set_result(True)
+            m.tick();self.settle(m);m.tick()
+        self.assertEqual(len(self.notices),5)
+        self.assertTrue(all(r["last"]==NOW+3600 for r in self.store.load()["rows"]))
+
     def test_receipt_timeout(self):
         m=self.model([self.row()])
         self.advance(3600)

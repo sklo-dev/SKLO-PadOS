@@ -575,6 +575,49 @@ class ModelTests(unittest.TestCase):
         self.assertFalse(m.alarms[0]["enabled"])
         self.assertEqual(m.store.load(), m.alarms)
 
+    def test_061b_edit_other_alarm_cannot_skip_due_tick(self):
+        m=self.model
+        local=self.alarm_due_next_minute()
+        m.tick()
+        self.wall+=1;self.mono+=1
+        self.assertTrue(m.alarmSave("",23,59,list(range(7))))
+        self.until(lambda:not m.alarmSaving)
+        m.tick()
+        self.until(lambda:not m.alarmSaving)
+        self.assertEqual(len(self.notifications),1)
+        self.assertEqual(m.ringingAlarm["hour"],local.hour)
+        self.assertEqual(m.ringingAlarm["minute"],local.minute)
+
+    def test_061b_dismiss_requires_own_delivered_id(self):
+        m=self.model
+        self.alarm_due_next_minute()
+        from threading import Event
+        entered,release=Event(),Event()
+        original=m.store.save
+        def delayed(rows,**session):
+            entered.set()
+            assert release.wait(3)
+            return original(rows,**session)
+        with patch.object(m.store,"save",side_effect=delayed):
+            self.assertTrue(m.alarmSave("",23,59,list(range(7))))
+            try:
+                self.assertTrue(entered.wait(2))
+                self.advance_alarm(1)
+                self.assertTrue(m.ringing)
+                key=m.ringingAlarm["occurrence"]
+                m.dismissAlarm()
+                self.assertTrue(m.dismissPending)
+                self.assertNotIn(key,m._alarm_job[-1])
+            finally:release.set()
+            # Process the preceding acknowledgment directly, not the next one.
+            first=m._alarm_job[0];first.result(timeout=3)
+            m._complete_alarm_write(first)
+            self.assertTrue(m.dismissPending)
+            self.assertTrue(m.ringing)
+            self.assertIn(key,m._alarm_job[-1])
+            self.until(lambda:not m.alarmSaving and not m.dismissPending)
+            self.assertFalse(m.ringing)
+
     def test_alarm_create_toggle_and_delete(self):
         m=self.model
         self.assertTrue(m.alarmSave("",7,30,[0,1.0,2]))
@@ -642,6 +685,30 @@ class ModelTests(unittest.TestCase):
         self.until(lambda:not m.alarmSaving and not m.dismissPending)
         self.assertFalse(m.ringing)
 
+    def test_061b_new_occurrence_while_snooze_waits_for_rtc(self):
+        m=self.model;m._ring.clock=lambda:self.mono
+        self.alarm_due_next_minute();self.advance_alarm(1)
+        self.until(lambda:not m.alarmSaving)
+        first=m.ringingAlarm["occurrence"]
+        class Wake:
+            available=True;error="";status={}
+            def replace(self,entries):return True
+        m._wake=Wake()
+        # Hold RTC acknowledgment until the next regular occurrence is detected.
+        with patch.object(m,"_wake_changed"),patch.object(m,"_sync_wake"):
+            m.snoozeAlarm()
+            self.until(lambda:not m.alarmSaving)
+            self.assertTrue(m.snoozePending)
+            self.wall+=7*86400;self.mono+=1
+            m.tick();self.until(lambda:not m.alarmSaving)
+            self.assertEqual(len(m._ring.queue),2)
+            second=m._ring.queue[1][0]["occurrence"]
+            self.assertNotEqual(first,second)
+            self.assertEqual([x["occurrence"] for x in m.store.load_session()[1]],[second])
+            m._complete_snooze(False)
+            self.assertEqual(m.ringingAlarm["occurrence"],second)
+        m._wake=None
+
     def test_snooze_storage_failure_keeps_ring_actionable(self):
         m=self.model
         self.alarm_due_next_minute()
@@ -693,13 +760,14 @@ class ModelTests(unittest.TestCase):
 
     def test_061_restart_after_700s_only_missed_notice(self):
         m=self.model
+        m._ring.clock=lambda:self.mono
         self.alarm_due_next_minute();self.advance_alarm(1)
         self.until(lambda:not m.alarmSaving)
         self.assertTrue(m.ringing)
         m.stop()
         self.wall+=700;self.mono+=700
         restarted=load_model()(home=Path(self.tmp.name),sound=False,notify=self.notify,
-             wall=lambda:self.wall,monotonic=lambda:self.mono,zone=lambda:ZoneInfo("Europe/Berlin"),countdown_clock=lambda:self.boot)
+             wall=lambda:self.wall,monotonic=lambda:self.mono,zone=lambda:ZoneInfo("Europe/Berlin"),countdown_clock=lambda:self.boot,alarm_clock=lambda:self.mono)
         self.addCleanup(restarted.stop)
         self.assertFalse(restarted.ringing)
         self.until(lambda:not restarted.alarmSaving)

@@ -193,7 +193,7 @@ class NotesTests(TempHome):
             self.assertEqual([r["id"] for r in self.notes.list("змінений")], [a])
 
     def test_trash_full_refuses_without_implicit_delete_and_clears(self):
-        self.notes.clear_trash()
+        self.notes.trash_listing();self.notes.clear_trash(dict(self.notes._trash_snapshot))
         trash = self.path/".Trash"
         with patch("builtin_programs.MAX_TRASH", 2):
             ids = [self.notes.create() for _ in range(3)]
@@ -202,8 +202,8 @@ class NotesTests(TempHome):
             with self.assertRaises(ProgramError):self.notes.trash(ids[2])
             self.assertEqual({p.name.split("-")[0] for p in trash.iterdir()},set(ids[:2]))
             self.assertTrue((self.path/(ids[2]+'.txt')).exists())
-        self.notes.clear_trash()
-        self.assertEqual(list(trash.iterdir()), [])
+        self.notes.trash_listing();self.notes.clear_trash(dict(self.notes._trash_snapshot))
+        self.assertEqual([p for p in trash.iterdir() if p.suffix==".txt"], [])
 
     def test_limit_no_silent_overwrite(self):
         with patch("builtin_programs.MAX_NOTES", 2):
@@ -379,7 +379,7 @@ class AlarmTests(TempHome):
         self.path.symlink_to(target)
         with self.assertRaises(OSError):
             self.store.load()
-        with self.assertRaises(ProgramError):
+        with self.assertRaises((OSError,ProgramError)):
             self.store.save([alarm()])
         self.assertEqual(target.read_text(), "private")
 

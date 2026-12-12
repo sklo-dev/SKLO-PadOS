@@ -103,11 +103,12 @@ class RingQueue:
         return self.queue[0][1] if self.queue else 0
 
     def add(self, rows, *, started=None):
-        known={r["id"] for r,_ in self.queue}
+        known={r.get("occurrence",r["id"]) for r,_ in self.queue}
         for row in rows:
-            if row["id"] not in known:
+            key=row.get("occurrence",row["id"])
+            if key not in known:
                 self.queue.append((dict(row),self.clock() if started is None else started))
-                known.add(row["id"])
+                known.add(key)
 
     def dismiss(self):
         if self.queue:

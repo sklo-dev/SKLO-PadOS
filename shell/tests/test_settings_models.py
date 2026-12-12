@@ -838,17 +838,17 @@ class NmTests(unittest.TestCase):
             cfg["autoconnect"]=False
             return subprocess.CompletedProcess(argv,0,stderr="")
         with patch("nm_model.subprocess.run",side_effect=run):
-            self.assertFalse(self.model.set_autoconnect("/saved",False)["saved"][0]["autoconnect"])
+            self.assertFalse(self.model.set_autoconnect("/saved",uuid,False)["saved"][0]["autoconnect"])
         for failure,expected in ((subprocess.TimeoutExpired("nmcli",7),"час очікування"),
             (OSError("private detail"),"nmcli недоступний")):
             with patch("nm_model.subprocess.run",side_effect=failure):
-                with self.assertRaisesRegex(BusError,expected):self.model.set_autoconnect("/saved",True)
+                with self.assertRaisesRegex(BusError,expected):self.model.set_autoconnect("/saved",uuid,True)
         with patch("nm_model.subprocess.run",return_value=subprocess.CompletedProcess([],1,stderr="Permission denied: secret fixture")):
-            with self.assertRaisesRegex(BusError,ACCESS_DENIED) as error:self.model.set_autoconnect("/saved",True)
+            with self.assertRaisesRegex(BusError,ACCESS_DENIED) as error:self.model.set_autoconnect("/saved",uuid,True)
             self.assertNotIn("secret",str(error.exception))
-        self.model.uuids["/saved"]="-bad"
+        cfg["uuid"]="22345678-1234-4abc-8def-123456789abc"
         with patch("nm_model.subprocess.run") as run:
-            with self.assertRaises(BusError):self.model.set_autoconnect("/saved",True)
+            with self.assertRaises(BusError):self.model.set_autoconnect("/saved",uuid,True)
             run.assert_not_called()
         self.assertFalse(any(c[3] in ("GetSecrets","Update","Update2") for c in self.bus.calls))
 
@@ -865,7 +865,7 @@ class NmTests(unittest.TestCase):
                 cfg["autoconnect"]=False
                 return original()
             with patch.dict(os.environ,{"PATH":str(root)+":"+os.environ["PATH"],"TEST_ARGS":str(log)}),patch.object(self.model,"refresh",side_effect=refreshed):
-                self.model.set_autoconnect("/saved",False)
+                self.model.set_autoconnect("/saved",uuid,False)
             self.assertEqual(log.read_text().splitlines(),["--wait","5","connection","modify","uuid",uuid,"connection.autoconnect","no"])
 
     def test_unavailable_and_invalid(self):

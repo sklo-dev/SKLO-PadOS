@@ -146,6 +146,19 @@ def atomic_write(fd, name, data):
             pass
 
 
+def boot_identity():
+    try:
+        value=Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        return value if re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}",value) else None
+    except (OSError,ValueError):
+        return None
+
+
+def boot_ns():
+    try:return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    except (OSError,AttributeError):return None
+
+
 def ntp_synchronized():
     try:
         result=subprocess.run(["/usr/bin/timedatectl","show","-p","NTPSynchronized","--value"],
@@ -165,6 +178,7 @@ class Notes:
         self._summaries = {}
         self._query = ""
         self._purge_warning = ''
+        self._trash_snapshot = {}
 
     @staticmethod
     def name(ident):
@@ -276,7 +290,8 @@ class Notes:
             if len(entries)>=MAX_TRASH:
                 raise ProgramError('Кошик нотаток заповнено; звільніть місце вручну')
             # Unique name; same filesystem, no copy/delete window.
-            target = f"{ident}-{time.time_ns()}-{uuid.uuid4().hex}.txt"
+            stamp=time.time_ns() if ntp_synchronized() else 0
+            target = f"{ident}-{max(0,stamp)}-{uuid.uuid4().hex}.txt"
             os.rename(name, target, src_dir_fd=fd, dst_dir_fd=trash)
             self._summaries.pop(name, None)
             try:
@@ -293,29 +308,42 @@ class Notes:
         return name
 
     def purge_expired(self):
-        """Only a synchronized, plausible clock may cause irreversible expiry."""
-        now=time.time_ns()
+        """Unknown deletion dates start at first trusted observation."""
         try:
             with directory(self.home,self.parts+(".Trash",)) as fd:
-                previous=None
-                hold=False
+                if not ntp_synchronized():return TRASH_DATE_WARNING
+                now=time.time_ns()
+                boot,ident=boot_ns(),boot_identity()
+                if now<=0 or boot is None or ident is None:return TRASH_DATE_WARNING
+                previous=None;hold=False;old_boot=None;old_id=None
                 try:
-                    raw,_=read_file(fd,TRASH_PURGE_MARKER,64)
-                    match=re.fullmatch(rb"([1-9][0-9]{0,19})( hold)?\n",raw)
+                    raw,_=read_file(fd,TRASH_PURGE_MARKER,256)
+                    match=re.fullmatch(rb"([1-9][0-9]{0,19})( hold)?(?: ([0-9a-f-]{36}) ([0-9]{1,20}))?\n",raw)
                     if not match:raise ProgramError("Некоректна мітка очищення")
                     previous=int(match[1]);hold=bool(match[2])
+                    if match[3]:old_id=match[3].decode("ascii");old_boot=int(match[4])
                 except FileNotFoundError:pass
-                if now<=0 or not ntp_synchronized():
+                # Rename unknown dates without replacing any existing note.
+                # Legacy names without a timestamp remain unknown indefinitely.
+                for stamp,name in self._trash_entries(fd):
+                    if TRASH_NOTE.fullmatch(name)[1]=="0":
+                        target=f"{name[:32]}-{now}-{name[-36:]}"
+                        self._rename_noreplace(fd,name,fd,target)
+                        os.fsync(fd)
+                def mark(wait):
+                    atomic_write(fd,TRASH_PURGE_MARKER,
+                                 f"{now}{' hold' if wait else ''} {ident} {boot}\n".encode())
+                # A legacy non-hold marker may migrate, but no hold (including
+                # a legacy hold) can be released without same-boot evidence.
+                if (previous is None or now<previous or now-previous>TRASH_JUMP_NS
+                        or old_id is not None and (old_id!=ident or boot<old_boot)
+                        or hold and old_id is None):
+                    mark(True)
                     return TRASH_DATE_WARNING
-                # A missing baseline or a suspicious jump needs a fresh
-                # observation period. Never purge during that observation.
-                if previous is None or now<previous or now-previous>TRASH_JUMP_NS:
-                    atomic_write(fd,TRASH_PURGE_MARKER,f"{now} hold\n".encode())
-                    return TRASH_DATE_WARNING
-                if now-previous<TRASH_DAY_NS:
+                if now-previous<TRASH_DAY_NS or old_boot is not None and boot-old_boot<TRASH_DAY_NS:
                     return TRASH_DATE_WARNING if hold else ""
                 entries=self._trash_entries(fd)
-                atomic_write(fd,TRASH_PURGE_MARKER,f"{now}\n".encode())
+                mark(False)
                 expired=[(stamp,name) for stamp,name in entries if TRASH_NOTE.fullmatch(name)[1]
                          and 0<stamp<now-TRASH_RETENTION_NS]
                 if expired:self._remove_trash(fd,expired)
@@ -327,6 +355,7 @@ class Notes:
     def trash_listing(self):
         warning=self.purge_expired()
         self._purge_warning=warning
+        self._trash_snapshot={}
         now=time.time_ns()
         try:
             with directory(self.home,self.parts+(".Trash",)) as fd:
@@ -338,6 +367,7 @@ class Notes:
                     try:
                         data,info=read_file(fd,name,MAX_TEXT)
                         row=self._summary(name,info,data.decode("utf-8"),"")[1]
+                        self._trash_snapshot[name]=self._file_key(info)
                     except FileNotFoundError:continue
                     except UnsafeLink:raise
                     except (OSError,ValueError):
@@ -400,12 +430,20 @@ class Notes:
             except OSError:return "Нотатку видалено, але не вдалося завершити запис кошика"
         return ""
 
-    def clear_trash(self):
+    def clear_trash(self,confirmed):
         try:
-            with directory(self.home, self.parts + (".Trash",)) as fd:
-                self._remove_trash(fd, self._trash_entries(fd))
-        except FileNotFoundError:
-            pass
+            with directory(self.home,self.parts+(".Trash",)) as fd:
+                for _,name in self._trash_entries(fd):
+                    if name not in confirmed:continue
+                    try:
+                        info=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                        check_file(info)
+                        if self._file_key(info)==confirmed[name]:os.unlink(name,dir_fd=fd)
+                    except FileNotFoundError:continue
+                os.fsync(fd)
+                if self._trash_entries(fd):return "Нові або змінені нотатки залишилися в кошику"
+        except FileNotFoundError:pass
+        return ""
 
 
 # Recursive descent: ASCII decimal numbers; no Python grammar, eval, or functions.
@@ -649,14 +687,17 @@ class AlarmStore:
         if (type(delivered) is not list or len(delivered)>4096
                 or any(type(x) is not str or not re.fullmatch(r"a-[0-9a-f]{30}",x) for x in delivered)
                 or len(set(delivered))!=len(delivered)
-                or type(rings) is not list or len(rings)>MAX_ALARMS):
+                or type(rings) is not list or len(rings)>128):
             raise ProgramError("Некоректний стан спрацювань")
         known=set(delivered);ids=set()
         for item in rings:
-            if type(item) is not dict or set(item)!={"row","occurrence","utc","started_utc","ring_time"}:
+            fields={"row","occurrence","utc","started_utc","ring_time"}
+            if type(item) is not dict or set(item) not in (fields,fields|{"boot_id","started_boottime_ns"}):
                 raise ProgramError("Некоректний активний дзвінок")
             row=valid_alarm(item["row"])
-            if (row["id"] in ids or type(item["utc"]) is not int or not 0<item["utc"]<=4102444799
+            if "boot_id" in item and (item["boot_id"] is not None and (type(item["boot_id"]) is not str or not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}",item["boot_id"])) or type(item["started_boottime_ns"]) is not int or item["started_boottime_ns"]<0):
+                raise ProgramError("Некоректний час активного дзвінка")
+            if (type(item["occurrence"]) is not str or item["occurrence"] in ids or type(item["utc"]) is not int or not 0<item["utc"]<=4102444799
                     or type(item["started_utc"]) not in (int,float)
                     or not 0<item["started_utc"]<=4102444799
                     or type(item["ring_time"]) is not str
@@ -664,7 +705,7 @@ class AlarmStore:
                     or item["occurrence"]!=occurrence_id("a",row["id"],item["utc"])
                     or item["occurrence"] not in known):
                 raise ProgramError("Некоректний активний дзвінок")
-            ids.add(row["id"])
+            ids.add(item["occurrence"])
         return rings,delivered
 
     def load_session(self):
@@ -687,10 +728,9 @@ class AlarmStore:
     def save(self, rows, *, rings=None, delivered=None):
         rows=self.validate(rows)
         if rings is None and delivered is None:
-            value=rows
-        else:
-            rings,delivered=self.validate_session(rings,delivered)
-            value=dict(version=2,rows=rows,rings=rings,delivered=delivered)
+            _,rings,delivered=self.load_session()
+        rings,delivered=self.validate_session(rings,delivered)
+        value=dict(version=2,rows=rows,rings=rings,delivered=delivered)
         data=json.dumps(value,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode("utf-8")+b"\n"
         if len(data)>256*1024:raise ProgramError("Сховище будильників завелике")
         with directory(self.home,self.parts,True) as fd:
@@ -726,18 +766,24 @@ class AlarmScheduler:
         self.startup = resume_clock is not None
         self.rows,self.saved_rings,self.delivered=store.load_session()
         self.fired={}
+        self._edit_floor={}
         self.previous_zone=self.zone()
         self.previous = wall()
         self.previous_mono = monotonic()
 
     def replace(self, rows):
         """Apply a saved configuration."""
-        self.rows = rows
-        self.previous = self.wall()
-        self.previous_mono = self.monotonic()
-        self.previous_boot = self.resume_clock() if self.resume_clock else None
-        self.startup = False
-        self.previous_zone=self.zone()
+        old={r["id"]:r for r in self.rows}
+        now=self.wall()
+        floors={}
+        for row in rows:
+            before=old.get(row["id"])
+            if before is None or any(row[k]!=before[k] for k in ("hour","minute","days","enabled")):
+                floors[row["id"]]=now
+            elif row["id"] in self._edit_floor:
+                floors[row["id"]]=self._edit_floor[row["id"]]
+        self._edit_floor=floors
+        self.rows=rows
         self.sync_wake()
 
     def sync_wake(self):
@@ -775,11 +821,13 @@ class AlarmScheduler:
         known=set(self.delivered)
         rows=[]
         for row in self.rows:
-            regular=next_regular_alarm(row,before,zone)
+            floor=self._edit_floor.pop(row["id"],before)
+            start=max(before,floor) if floor<=now else before
+            regular=next_regular_alarm(row,start,zone)
             snooze=row.get("snooze_until",0)
             candidates=[]
             if regular is not None and regular<=now:candidates.append((regular,True))
-            if row["enabled"] and before<snooze<=now:candidates.append((snooze,False))
+            if row["enabled"] and start<snooze<=now:candidates.append((snooze,False))
             fresh=[]
             for stamp,is_regular in candidates:
                 key=occurrence_id("a",row["id"],stamp)

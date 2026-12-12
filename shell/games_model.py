@@ -143,19 +143,28 @@ class GamesModel(QObject):
             self._update_timer()
         self.changed.emit()
 
+    def _snapshot(self):
+        return deepcopy({"version":1,"records":self.records,
+                         "games":{k:v.state() for k,v in self.games.items()}})
+
     def save(self):
+        if self.store.read_failed:return True # volatile session, never overwrite unread data
         if self._discard:
             return self._job is None
         if self._job is not None:
             return False
         if not self._dirty:
             return True
-        snapshot={"version":1,"records":deepcopy(self.records),
-                  "games":{k:v.state() for k,v in self.games.items()}}
+        snapshot=self._snapshot()
         self._dirty=False
         self._job=self._worker.submit(self.store.save_snapshot,snapshot)
-        self._job.add_done_callback(self._saved.emit)
+        self._job.add_done_callback(self._save_completed)
         return False
+
+    def _save_completed(self,future):
+        if not self._closed:
+            try:self._saved.emit(future)
+            except RuntimeError:pass # QObject may have been destroyed at shutdown
 
     def _accept_save(self, future):
         self._job=None
@@ -222,29 +231,24 @@ class GamesModel(QObject):
             self._discard=True
 
     def close(self):
+        if self._closed:return
         self._close_timer.stop()
         self._presented=False
         self._closed=True
         self._stop_mine_clock()
         self._timer.stop()
-        deadline=time.monotonic()+3
-        # Normal close is reached only after acknowledgment. On full shell
-        # shutdown, allow a bounded final drain, then report uncertainty.
-        self.save()
-        while self._job is not None:
-            future=self._job
-            try:
-                future.result(timeout=max(0,deadline-time.monotonic()))
-            except TimeoutError:
-                self._warning="Запис ігор не підтверджено"
-                break
-            except (OSError,ValueError):
-                pass
-            if not self._accept_save(future):break
-            if self.save():break
+        # Enqueue the latest independent snapshot before waiting, even if
+        # an earlier write has not completed. No GUI callback is required.
+        future=self._job
+        if not self._discard and not self.store.read_failed and self._dirty:
+            future=self._worker.submit(self.store.save_snapshot,self._snapshot())
+            self._dirty=False
         self._worker.shutdown(wait=False,cancel_futures=False)
-        if (self._job is not None or self._dirty) and not self._discard:
-            print("Ігри: не вдалося підтвердити запис перед завершенням",file=sys.stderr)
+        if future is not None:
+            try:future.result(timeout=3)
+            except (TimeoutError,OSError,ValueError):
+                print("Ігри: не вдалося підтвердити запис перед завершенням",file=sys.stderr)
+
 
     def _update_timer(self):
         interval = 0

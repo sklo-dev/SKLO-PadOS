@@ -22,8 +22,9 @@ from alarm_ring import ramp
 app=QGuiApplication([])
 home=Path(sys.argv[1]);phase=sys.argv[2]
 stamp=int(datetime(2026,12,12,7,0,tzinfo=timezone.utc).timestamp())
-clock=[stamp-2 if phase=="fire" else stamp+int(phase)]
-mono=[100.0]
+age=0 if phase=="fire" else 10 if phase in ("ahead","reboot","legacy") else 700 if phase=="back" else int(phase)
+clock=[stamp-2 if phase=="fire" else stamp+3600 if phase=="ahead" else stamp+10 if phase=="back" else stamp+age]
+mono=[100.0 if phase=="fire" else 102.0+age]
 notices=[]
 class Player:
     child=None
@@ -40,6 +41,13 @@ player=Player()
 row=dict(id="a"*32,hour=7,minute=0,days=list(range(7)),enabled=True,last="")
 store=AlarmStore(home)
 if phase=="fire":store.save([row])
+if phase in ("reboot","legacy"):
+    rows,rings,delivered=store.load_session()
+    if phase=="reboot":
+        rings[0]["boot_id"]="00000000-0000-0000-0000-000000000000"
+    else:
+        rings[0].pop("boot_id");rings[0].pop("started_boottime_ns")
+    store.save(rows,rings=rings,delivered=delivered)
 m=ProgramsModel(home=home,sound=True,alarm_player=player,
     wall=lambda:clock[0],monotonic=lambda:mono[0],countdown_clock=lambda:mono[0],
     zone=lambda:timezone.utc,alarm_clock=lambda:mono[0],
@@ -57,13 +65,13 @@ if phase=="fire":
     assert store.load_session()[1][0]["occurrence"]==occurrence_id("a",row["id"],stamp)
     assert store.load_session()[1][0]["started_utc"]==stamp
     os._exit(0) # no stop(), destructors or final flush
-elif phase=="10":
+elif phase in ("10","ahead"):
     assert m.ringing and len(player.starts)==1 and notices==[]
     assert player.starts[0][2]==mono[0]-10
     assert abs(ramp(mono[0]-player.starts[0][2],80)-ramp(10,80))<1e-10
     assert m.ringingAlarm["occurrence"]==occurrence_id("a",row["id"],stamp)
     os._exit(0)
-elif phase=="700":
+elif phase in ("700","back","reboot","legacy"):
     assert not m.ringing and not player.starts
     until(lambda:not m.alarmSaving)
     assert notices==[("Будильник","Пропущений будильник 07:00")],notices
@@ -77,10 +85,11 @@ else:
 @unittest.skipUnless(importlib.util.find_spec("PySide6"),"Потрібний PySide6")
 class AlarmCrashTests(unittest.TestCase):
     def test_061_crash_restart_resume_and_expire(self):
-        with tempfile.TemporaryDirectory() as h:
-            for phase in ("fire","10","700","701"):
-                with self.subTest(phase=phase):
-                    result=subprocess.run([sys.executable,"-B","-c",SCRIPT,h,phase],
-                        cwd=SHELL,env={**os.environ,"QT_QPA_PLATFORM":"offscreen"},
-                        capture_output=True,text=True,timeout=12)
-                    self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        for sequence in (("fire","ahead","back","701"),("fire","reboot"),("fire","legacy")):
+            with tempfile.TemporaryDirectory() as h:
+                for phase in sequence:
+                    with self.subTest(phase=phase):
+                        result=subprocess.run([sys.executable,"-B","-c",SCRIPT,h,phase],
+                            cwd=SHELL,env={**os.environ,"QT_QPA_PLATFORM":"offscreen"},
+                            capture_output=True,text=True,timeout=12)
+                        self.assertEqual(result.returncode,0,result.stdout+result.stderr)

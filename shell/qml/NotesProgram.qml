@@ -13,6 +13,7 @@ Item {
     property bool trashOpen:false
     function openTrash(){keyboardHideRequested();searchDelay.stop();trashOpen=true;controller.listTrash()}
     property string targetNote: ""
+    property int clearRevision: 0
     property var noteMenuRow: null
     property point menuPoint: Qt.point(0, 0)
     Connections {
@@ -170,7 +171,7 @@ Item {
         SettingButton{
             anchors.right:parent.right;y:0;width:180;height:48
             theme:notes.theme;typeface:notes.typeface;label:"Очистити все";role:"criticalFill"
-            onClicked:notes.confirmation="clear"
+            onClicked:{notes.clearRevision=notes.controller.trashRevision;notes.confirmation="clear"}
         }
         SettingText {
             x:0;y:52;width:parent.width;height:56
@@ -253,7 +254,7 @@ Item {
             anchors.centerIn: parent; width: 420; spacing: 16
             SettingText {
                 width: parent.width; height: 104; theme: notes.theme; typeface: notes.typeface; metric: theme.typeScale.title2
-                text: notes.confirmation === "clear" ? "Остаточно видалити нотатки з кошика?" :
+                text: notes.confirmation === "clear" ? "Остаточно видалити показані нотатки з кошика?" :
                       notes.confirmation==="delete"?"Видалити цю нотатку назавжди?":
                       notes.targetNote === notes.controller.selectedNote ?
                       "Перемістити до кошика? Незбережені зміни буде втрачено." : "Перемістити вибрану нотатку до кошика?"
@@ -267,7 +268,7 @@ Item {
                 width: parent.width; theme: notes.theme; typeface: notes.typeface
                 label: notes.confirmation === "clear" ? "Очистити" : notes.confirmation==="delete"?"Видалити назавжди":"Перемістити"; role: "criticalFill"
                 onClicked: {
-                    if (notes.confirmation === "clear") notes.controller.clearTrash()
+                    if (notes.confirmation === "clear") notes.controller.clearTrash(notes.clearRevision)
                     else if(notes.confirmation==="delete")notes.controller.deleteTrash(notes.targetNote)
                     else notes.controller.trashNoteById(notes.targetNote)
                     notes.targetNote = ""

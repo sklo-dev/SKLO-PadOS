@@ -14,7 +14,7 @@ from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer, QProcess, QS
 from PySide6.QtGui import QGuiApplication
 from builtin_programs import (Notes, Calculator, Stopwatch, Countdown, AlarmStore,
                               AlarmScheduler, LocalZone, ProgramError, MAX_ALARMS,
-                              BUILTIN_IDS, CLOCK_IDS, boottime, alarm_occurrences)
+                              BUILTIN_IDS, CLOCK_IDS, boottime, alarm_occurrences, boot_identity)
 from time_client import WAKE_HORIZON, WAKE_LEAD, occurrence_id
 from calendar_model import CalendarModel
 from vault_auth import UnlockThrottle
@@ -107,6 +107,7 @@ class ProgramsModel(QObject):
         self.notify = notify
         self.sound_enabled = sound
         self._ring=RingQueue(alarm_clock)
+        self._ring_boot_id=boot_identity() if hasattr(time,"CLOCK_BOOTTIME") else None
         self._ring_announcements={}
         self._missed_pending=[]
         self._dismiss_pending=None
@@ -151,6 +152,8 @@ class ProgramsModel(QObject):
         self._storage_locked = False
         self._notes, self._query, self._selected, self._text = [], "", "", ""
         self._trash_rows=[]
+        self._trash_confirmed={}
+        self._trash_revision=0
         self._saved_text = self._notes_warning = ""
         self._notes_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="notes")
         self._note_done.connect(self._complete_note, Qt.ConnectionType.QueuedConnection)
@@ -242,7 +245,7 @@ class ProgramsModel(QObject):
         self._wake_next=time.monotonic()+(60 if self._wake_available and not self._wake_error else 15)
         self.alarmsChanged.emit()
         if self._snooze_committed:
-            ident,stamp=self._snooze_pending
+            _,stamp,ident=self._snooze_pending
             status=getattr(self._wake,"status",None) or {}
             expected=dict(id=occurrence_id("a",ident,stamp),utc=stamp)
             verified=self._wake_available and not self._wake_error and expected in status.get("alarms",[])
@@ -493,6 +496,8 @@ class ProgramsModel(QObject):
     def listTrash(self):
         if self._app!="sklo-notes" or self.noteBusy or self.stopped:return
         self._trash_rows=[]
+        self._trash_confirmed={}
+        self._trash_revision+=1
         self._request_note("trash-list")
 
     @Slot(str)
@@ -503,9 +508,13 @@ class ProgramsModel(QObject):
     def deleteTrash(self,ident):
         if any(r["id"]==ident for r in self._trash_rows):self._request_note("delete-trash",ident)
 
-    @Slot()
-    def clearTrash(self):
-        self._request_note("clear")
+    @Property(int,notify=changed)
+    def trashRevision(self):return self._trash_revision
+
+    @Slot(int)
+    def clearTrash(self,revision):
+        if revision==self._trash_revision:
+            self._request_note("clear",dict(self._trash_confirmed))
 
     def _request_note(self, action, *args):
         if self._app != "sklo-notes" or self.noteBusy or self.stopped:
@@ -560,7 +569,7 @@ class ProgramsModel(QObject):
 
     def _trash_listing(self):
         rows=self.notes.trash_listing()
-        return rows,self.notes._purge_warning
+        return rows,self.notes._purge_warning,dict(self.notes._trash_snapshot)
 
     def _change_trash(self, job, operation, *args):
         # Also report failures when the panel or shell closes during the job.
@@ -607,12 +616,16 @@ class ProgramsModel(QObject):
             if action == "list":
                 self._notes, self._notes_warning = result
             elif action!="trash-list":
-                self._error = (result or "") if action in ("trash","restore","delete-trash") else ""
+                self._error = (result or "") if action in ("trash","restore","delete-trash","clear") else ""
             if action == "save":
                 self._saved_text = args[1]
-            elif action=="trash-list":self._trash_rows,self._notes_warning=result
+            elif action=="trash-list":
+                self._trash_rows,self._notes_warning,self._trash_confirmed=result
+                self._trash_revision+=1
             elif action in ("restore","delete-trash","clear"):
                 self._trash_rows=[]
+                self._trash_confirmed={}
+                self._trash_revision+=1
                 if not self._closing:self._note_request=("trash-list",())
             elif action == "copy":
                 if self._app == "sklo-notes":
@@ -823,20 +836,22 @@ class ProgramsModel(QObject):
         result=[]
         for row,_ in self._ring.queue:
             if (row["occurrence"]==self._dismiss_pending or
-                    self._snooze_pending and self._snooze_pending[0]==row["id"]):
+                    self._snooze_pending and self._snooze_pending[0]==row["occurrence"]):
                 continue
             result.append(dict(row={k:v for k,v in row.items()
-                                   if k not in ("occurrence","utc","started_utc","ring_time")},
+                                   if k not in ("occurrence","utc","started_utc","ring_time","boot_id","started_boottime_ns")},
                                occurrence=row["occurrence"],utc=row["utc"],
-                               started_utc=row["started_utc"],ring_time=row["ring_time"]))
+                               started_utc=row["started_utc"],ring_time=row["ring_time"],
+                               boot_id=row.get("boot_id"),started_boottime_ns=row.get("started_boottime_ns",0)))
         return result
 
     def _restore_rings(self):
-        now=self.scheduler.wall()
+        now=self._ring.clock()
         for item in self._alarm_saved_rings:
             row=dict(item["row"],**{k:v for k,v in item.items() if k!="row"})
-            age=now-item["started_utc"]
-            if 0<=age<RING_SECONDS:
+            age=now-item.get("started_boottime_ns",0)/1e9
+            if (self._ring_boot_id is not None and item.get("boot_id")==self._ring_boot_id
+                    and "started_boottime_ns" in item and 0<=age<RING_SECONDS):
                 self._ring.add([row],started=self._ring.clock()-age)
             else:
                 self._missed_pending.append(row)
@@ -847,9 +862,8 @@ class ProgramsModel(QObject):
         rings=self._ring_records()
         delivered=self.scheduler.delivered[:]
         # Pin IDs of still-active rings even if the bounded ledger rotates.
-        for item in rings:
-            if item["occurrence"] not in delivered:delivered.append(item["occurrence"])
-        delivered=delivered[-4096:]
+        pinned={r["occurrence"] for r,_ in self._ring.queue}
+        delivered=[key for key in delivered if key not in pinned][-max(0,4096-len(pinned)):]+sorted(pinned)
         self.scheduler.delivered=delivered[:]
         future = self._alarm_worker.submit(self.store.save, rows, rings=rings, delivered=delivered)
         self._alarm_job = future, rows, replace, reset_form, rings, delivered
@@ -890,7 +904,7 @@ class ProgramsModel(QObject):
             old=current.get(row["id"])
             if old and all(row[k]==old[k] for k in ("hour","minute","days")):
                 row=dict(row,last=old["last"])
-                if (pending is None or pending[0]!=row["id"]) and row["enabled"]:
+                if (pending is None or pending[2]!=row["id"]) and row["enabled"]:
                     for key in ("snooze_until","snooze_count"):
                         if key in old:row[key]=old[key]
                         else:row.pop(key,None)
@@ -906,7 +920,7 @@ class ProgramsModel(QObject):
         self._alarm_job = None
         pending=self._snooze_pending if not self._snooze_committed else None
         ring_keys={r['occurrence'] for r in rings}
-        clearing=self._dismiss_pending if self._dismiss_pending and self._dismiss_pending not in ring_keys else None
+        clearing=self._dismiss_pending if self._dismiss_pending in delivered and self._dismiss_pending not in ring_keys else None
         try:
             future.result()
         except (OSError, ValueError) as error:
@@ -1091,7 +1105,7 @@ class ProgramsModel(QObject):
         until=math.ceil(self.scheduler.wall()+60*current.get("snooze_minutes",9))
         count=min(999,current.get("snooze_count",0)+1)
         rows=[dict(r,snooze_until=until,snooze_count=count) if r["id"]==row["id"] else r for r in self.scheduler.rows]
-        self._snooze_pending=(row['id'],until)
+        self._snooze_pending=(current['occurrence'],until,row['id'])
         self._snooze_committed=False
         if self.save_alarms(rows):
             self._ring_action_error=""
@@ -1101,10 +1115,10 @@ class ProgramsModel(QObject):
 
     def _complete_snooze(self,verified):
         if not self._snooze_committed or self._snooze_pending is None:return
-        ident,stamp=self._snooze_pending
+        occurrence,stamp,ident=self._snooze_pending
         self._snooze_pending=None
         self._snooze_committed=False
-        if self.ringing and self._ring.current["id"]==ident:self._dismiss_ring()
+        if self.ringing and self._ring.current["occurrence"]==occurrence:self._dismiss_ring()
         zone=self.scheduler.zone()
         body="Відкладено до "+datetime.fromtimestamp(stamp,zone or timezone.utc).strftime("%H:%M")+(" UTC" if zone is None else "")
         body+=" · RTC підтверджено" if verified else " · пробудження RTC не підтверджено"
@@ -1119,7 +1133,7 @@ class ProgramsModel(QObject):
         if missed:
             for row in missed:
                 self._ring_announcements.pop(row["occurrence"],None)
-                if self._snooze_pending and self._snooze_pending[0]==row["id"]:continue
+                if self._snooze_pending and self._snooze_pending[0]==row["occurrence"]:continue
                 if row["occurrence"]==self._dismiss_pending:continue
                 self._missed_pending.append(row)
             if previous is not self._ring.current:self._start_ring()
@@ -1198,10 +1212,12 @@ class ProgramsModel(QObject):
                 now=self.scheduler.wall()
                 for r in due:
                     stamp=self.scheduler.fired[r["id"]]
+                    started=self._ring.clock()
                     row=dict(r,utc=stamp,occurrence=occurrence_id("a",r["id"],stamp),
-                             started_utc=now,ring_time=datetime.fromtimestamp(stamp,self.scheduler.zone()).strftime("%H:%M"))
-                    if not any(old["id"]==r["id"] for old,_ in self._ring.queue):
-                        self._ring.add([row])
+                             started_utc=now,ring_time=datetime.fromtimestamp(stamp,self.scheduler.zone()).strftime("%H:%M"),
+                             boot_id=self._ring_boot_id,started_boottime_ns=round(started*1e9))
+                    if not any(old["occurrence"]==row["occurrence"] for old,_ in self._ring.queue):
+                        self._ring.add([row],started=started)
                         self._ring_announcements[row["occurrence"]]=row
             if (self._ring.current and self._ring_announcements
                     and self._ring.clock()-self._ring.started>=2):

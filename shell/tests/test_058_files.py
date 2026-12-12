@@ -241,6 +241,20 @@ class TrashTests(FileFixture):
         self.assertIn('replacement',[p.read_text() for p in data.iterdir()])
         self.assertEqual(len(list(data.iterdir())),3)
 
+    def test_061b_uncheckable_entry_counts_and_disables_bulk(self):
+        self.trash_file("one.txt")
+        data=self.store.trash_root/"files"
+        # Linux permits a non-UTF-8 byte in a filename. It cannot safely
+        # be represented by the UI and must not disappear from the count.
+        raw=os.fsencode(data)+b"/bad-\xff"
+        with open(raw,"wb") as stream:stream.write(b"keep")
+        rows=self.trash_rows()
+        self.assertEqual(rows.all_count,2)
+        self.assertIsNone(rows.snapshot)
+        with self.assertRaises(FilesError):
+            self.store.empty_trash(rows.all_count,rows.snapshot)
+        self.assertTrue(os.path.exists(raw))
+
     def test_061_new_nested_child_not_deleted(self):
         row=self.trash_file('one.txt')
         data=self.store.trash_root/'files'

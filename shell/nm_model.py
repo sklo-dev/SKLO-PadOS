@@ -207,6 +207,7 @@ class NmModel:
                     if isinstance(uuid,str) and UUID.fullmatch(uuid):
                         self.uuids[path]=uuid
                         row["canAuto"]=True
+                        row["uuid"]=uuid
                     band=cfg.get("802-11-wireless",{}).get("band","")
                     row["band"]=band if isinstance(band,str) else "unknown"
                     priority=connection.get("autoconnect-priority",0)
@@ -352,9 +353,11 @@ class NmModel:
         self._control(ROOT,NAME,"ActivateConnection","ooo",(path,self.device,ap_path),timeout=20000)
         return self.refresh()
 
-    def set_autoconnect(self,path,enabled):
-        uuid=self.uuids.get(path)
-        if path not in self.saved or not uuid or not UUID.fullmatch(uuid) or type(enabled) is not bool:
+    def set_autoconnect(self,path,uuid,enabled):
+        if not isinstance(uuid,str) or not UUID.fullmatch(uuid) or type(enabled) is not bool:
+            raise BusError("Збережений профіль Wi-Fi більше не підтверджено")
+        self.refresh()
+        if path not in self.saved or self.uuids.get(path)!=uuid:
             raise BusError("Збережений профіль Wi-Fi більше не підтверджено")
         try:
             result=subprocess.run(["nmcli","--wait","5","connection","modify","uuid",uuid,

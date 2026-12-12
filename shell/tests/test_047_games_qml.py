@@ -95,6 +95,48 @@ with TemporaryDirectory() as h:
         assert game.store.load()[1]["merge"].score==4
     game.close()
 with TemporaryDirectory() as h:
+    from threading import Timer,Event
+    from time import monotonic
+    game=GamesModel(home=h);game.setPresented(True);game.select("cards")
+    g=game.games["cards"]
+    entered=Event();release=Event();completed=Event();snapshots=[]
+    nested={"values":[[1,2]]}
+    with patch.object(g,"state",return_value=nested):
+        copied=game._snapshot()
+    nested["values"][0].append(3)
+    assert copied["games"]["cards"]=={"values":[[1,2]]}
+    original=game.store.save_snapshot
+    def slow(snapshot):
+        snapshots.append(snapshot)
+        if len(snapshots)==1:
+            entered.set();assert release.wait(8)
+        original(snapshot)
+        if len(snapshots)==2:completed.set()
+    with patch.object(game.store,"save_snapshot",side_effect=slow):
+        game.save();assert entered.wait(1)
+        first=[x[:] for x in g.tableau]
+        g.tableau[0].append(51);game._changed()
+        assert snapshots[0]["games"]["cards"]["tableau"]==first
+        # Restore a valid deck and create a real final state.
+        g.tableau=first;game.deal()
+        final=g.state()
+        start=monotonic()
+        timer=Timer(3.2,release.set);timer.start()
+        game.close()
+        assert monotonic()-start<3.5
+        assert completed.wait(3)
+        timer.join()
+        assert snapshots[1]["games"]["cards"]==final
+with TemporaryDirectory() as h:
+    game=GamesModel(home=h);game.setPresented(True);game.select("merge")
+    game.close()
+    path=Path(h)/".config/sklo-shell/games.json";before=path.read_bytes()
+    with patch("games_store.read_file",side_effect=OSError("read failure")):
+        blocked=GamesModel(home=h)
+    assert blocked.store.read_failed and "заблоковано" in blocked.warning
+    blocked.setPresented(True);blocked.select("merge");blocked.close()
+    assert path.read_bytes()==before
+with TemporaryDirectory() as h:
     screen=[True]
     model=ProgramsModel(home=h,sound=False,vault_screen_on=lambda:screen[0])
     view=QQuickView()

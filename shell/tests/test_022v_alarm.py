@@ -184,6 +184,33 @@ class ScheduleTests(unittest.TestCase):
             with self.assertRaises(ProgramError):
                 self.store.save([dict(self.row, **fields)])
 
+    def test_061b_new_or_rescheduled_alarm_does_not_ring_retroactively(self):
+        wall,mono=Clock(self.when-1),Clock(0)
+        old=dict(self.row,hour=8)
+        self.store.save([old])
+        s=AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono)
+        self.assertEqual(s.tick(),[])
+        wall.value=self.when;mono.value=1
+        new=dict(self.row,id="b"*32)
+        s.replace([self.row,new])
+        self.assertEqual(s.tick(),[])
+        self.assertEqual(s.delivered,[])
+        wall.value+=86400;mono.value+=86400
+        self.assertEqual(len(s.tick()),2)
+
+    def test_061b_rows_only_save_keeps_session_v2(self):
+        import json
+        key=occurrence_id("a",self.row["id"],self.when)
+        ring=dict(row=self.row,occurrence=key,utc=self.when,started_utc=self.when,
+                  ring_time="07:00",boot_id="11111111-1111-1111-1111-111111111111",
+                  started_boottime_ns=1)
+        self.store.save([self.row],rings=[ring],delivered=[key])
+        updated=dict(self.row,hour=8)
+        self.store.save([updated])
+        self.assertEqual(self.store.load_session(),([updated],[ring],[key]))
+        path=Path(self.tmp.name)/".config/sklo-shell/alarms.json"
+        self.assertEqual(json.loads(path.read_bytes())["version"],2)
+
     def test_snooze_persist_and_wake_plan(self):
         stamp = self.when+9*60
         row = dict(self.row,last='2026-12-12',snooze_until=stamp,snooze_count=1,snooze_minutes=9)

@@ -233,6 +233,17 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(self.store.load(),(empty_record(),{}))
             self.assertTrue(self.store.warning)
 
+    def test_061b_read_error_blocks_write_until_successful_read(self):
+        self.store.save(self.records,self.games)
+        before=self.file.read_bytes()
+        with patch("games_store.read_file",side_effect=OSError("test read")):
+            self.assertEqual(self.store.load(),(empty_record(),{}))
+        self.assertTrue(self.store.read_failed)
+        with self.assertRaises(ValueError):self.store.save(empty_record(),{})
+        self.assertEqual(self.file.read_bytes(),before)
+        self.assertEqual(self.store.load()[0],self.records)
+        self.assertFalse(self.store.read_failed)
+
     def test_symlink_and_unsafe_file_not_overwritten(self):
         self.store.save(self.records,self.games)
         target=self.home/"target";target.write_text("unchanged");target.chmod(0o600)

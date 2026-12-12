@@ -452,11 +452,13 @@ class FileStore:
                     nonlocal total,all_count,safe
                     for e in entries:
                         checkpoint(cancel)
+                        all_count+=1
                         try:
                             name_ok(e.name,existing=True)
                             st=e.stat(follow_symlinks=False)
-                        except (OSError,ValueError): continue
-                        all_count+=1
+                        except (OSError,ValueError):
+                            safe=False;confirmed.clear()
+                            continue
                         origin,date,token=self._trash_record(meta,e.name)
                         if safe and all_count<=LIMIT:
                             try:

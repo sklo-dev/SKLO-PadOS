@@ -460,7 +460,7 @@ Item {
                 x: 20; y: 78; width: parent.width-40; height: 100; theme: page.theme; typeface: page.typeface
                 text: page.dialog === "trash" ? "Вибрано: "+page.count+". Відновити можна в розділі Кошик." :
                       page.dialog === "deleteTrash" ? "Вибрано: "+page.count+". Повернути ці дані з кошика буде неможливо." :
-                      page.dialog === "emptyTrash" ? "Усього: "+page.emptyCount+". Будуть остаточно видалені лише підтверджені записи (включно з непоказаними пошуком). Нові або змінені записи залишаться." :
+                      page.dialog === "emptyTrash" ? "Усього: "+page.emptyCount+". Очищення за підтвердженим списком (включно з непоказаними пошуком). Не змінюйте кошик іншими програмами під час очищення." :
                       "Для всіх конфліктів цієї операції. При заміні звичайного файла попередня версія йде до кошика. Теки не замінюються."
                 visible: ["trash","paste","deleteTrash","emptyTrash"].includes(page.dialog)
             }
