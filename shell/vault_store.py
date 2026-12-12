@@ -157,7 +157,7 @@ def _directory(home, create=True):
             fd = child
             s = checked_dir(fd, writable=True)
             if component == "sklo-vault" and stat.S_IMODE(s.st_mode) != 0o700:
-                raise VaultError("Тека сховища повинна мати права 0700")
+                raise VaultError("Тека бази повинна мати права 0700")
         return fd
     except BaseException:
         os.close(fd)
@@ -170,10 +170,10 @@ def _read(fd, name):
         s = os.fstat(f.fileno())
         if (not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid() or s.st_nlink != 1
                 or stat.S_IMODE(s.st_mode) != 0o600 or s.st_size > MAX_FILE):
-            raise VaultError("Небезпечні права або розмір файла сховища")
+            raise VaultError("Небезпечні права або розмір файла бази")
         data = f.read(MAX_FILE + 1)
         if len(data) > MAX_FILE:
-            raise VaultError("Файл сховища завеликий")
+            raise VaultError("Файл бази завеликий")
         return data
 
 
@@ -226,7 +226,7 @@ class VaultStore:
             fcntl.flock(self.lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             self.lock()
-            raise VaultError("Сховище вже відкрите іншим процесом") from None
+            raise VaultError("База вже відкрита іншим процесом") from None
         except BaseException:
             self.lock()
             raise
@@ -367,7 +367,7 @@ class VaultStore:
         try:
             if old is not None:
                 if _read(self.fd, NAME) != old:
-                    raise VaultError("Файл змінено іншою програмою; відкрийте сховище повторно")
+                    raise VaultError("Файл змінено іншою програмою; відкрийте базу повторно")
                 backup = self._backup(old)
             raw = self._encode(password)
             _write_new(self.fd, tmp, raw)
@@ -378,7 +378,7 @@ class VaultStore:
             # Verify the exact staged ciphertext; then publish in the same directory.
             if old is not None:
                 if _read(self.fd, NAME) != old:
-                    raise VaultError("Файл змінено іншою програмою; відкрийте сховище повторно")
+                    raise VaultError("Файл змінено іншою програмою; відкрийте базу повторно")
                 os.replace(tmp, NAME, src_dir_fd=self.fd, dst_dir_fd=self.fd)
                 staged = False
                 published = True
@@ -439,7 +439,7 @@ class VaultStore:
                 except OSError:
                     pass
             if conflict:
-                raise VaultError("Файл змінено іншою програмою; відкрийте сховище повторно") from None
+                raise VaultError("Файл змінено іншою програмою; відкрийте базу повторно") from None
             raise VaultError("Запис не вдався; попередній стан збережено") from None
         finally:
             if staged:
@@ -455,7 +455,7 @@ class VaultStore:
 
     def _group(self, kind, create=False):
         if self.db is None or kind not in GROUPS:
-            raise VaultError("Сховище заблоковано")
+            raise VaultError("Базу заблоковано")
         matches = [g for g in self.db.root_group.subgroups if g.name == GROUPS[kind]]
         if len(matches) > 1:
             raise VaultError("Неоднозначні групи бази")
@@ -467,7 +467,7 @@ class VaultStore:
 
     def _entries(self, kind):
         if self.db is None:
-            raise VaultError("Сховище заблоковано")
+            raise VaultError("Базу заблоковано")
         group = self.db.recyclebin_group if kind == "trash" else self._group(kind)
         return group.entries if group is not None else []
 

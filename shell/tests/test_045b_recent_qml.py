@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as tmp:
     running=["test-recent"]
     recent=RecentApps([a["app_id"] for a in config["apps"]]+[a["app_id"] for a in TILES],
                       home/".config/sklo-shell/recent.json")
-    recent.note_many(["test-recent","sklo-calculator","sklo-notes","sklo-vault"])
+    recent.note_many(["test-recent","sklo-calculator","sklo-notes","sklo-timer"])
     recent_ids=list(recent.ids)
     view=QQuickView()
     provider=PreviewProvider()
@@ -128,7 +128,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "pin" in rows and "forgetRecent" in rows and "close" not in rows
         tap(rows["forgetRecent"])
         until(lambda:forgot==["sklo-calculator"])
-        until(lambda:extras()==["test-recent","sklo-notes","sklo-vault"])
+        until(lambda:extras()==["test-recent","sklo-notes","sklo-timer"])
         assert "sklo-calculator" not in RecentApps(recent.allowed,recent.path).ids
         # The same action also works from the overlay.
         root.showSettings();root.showDockOverlay()
@@ -136,7 +136,7 @@ with tempfile.TemporaryDirectory() as tmp:
         hold(tile("test-recent"))
         tap(next(x for x in named("dockMenuRow") if x.property("actionKey")=="forgetRecent"))
         until(lambda:forgot==["sklo-calculator","test-recent"])
-        until(lambda:extras()==["sklo-notes","sklo-vault"])
+        until(lambda:extras()==["sklo-notes","sklo-timer"])
         root.closeDockOverlay()
         assert not warnings,warnings
     finally:

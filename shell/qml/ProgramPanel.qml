@@ -19,7 +19,7 @@ FocusScope {
     readonly property bool terminalOpen: appId === "sklo-terminal"
     readonly property var titles: ({
         "sklo-notes": "Нотатки", "sklo-calculator": "Калькулятор", "sklo-stopwatch": "Секундомір",
-        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-vault": "Сховище", "sklo-reminders": "Нагадування"
+        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-reminders": "Нагадування"
     })
     function prepareScreenshot() {
         if (filesOpen && page.item) page.item.prepareScreenshot()
@@ -69,8 +69,7 @@ FocusScope {
                          ["sklo-stopwatch", "sklo-timer", "sklo-alarm"].includes(panel.appId) ? clockPage :
                          panel.filesOpen ? filesPage :
                          panel.terminalOpen ? terminalPage : panel.appId === "sklo-calendar" ? calendarPage :
-                         panel.appId === "sklo-reminders" ? remindersPage :
-                         panel.appId === "sklo-vault" && panel.controller && panel.controller.vault ? vaultPage : null
+                         panel.appId === "sklo-reminders" ? remindersPage : null
     }
     Component {
         id: notesPage
@@ -102,14 +101,6 @@ FocusScope {
             theme:panel.theme;typeface:panel.typeface;controller:panel.controller.reminders
             wakeAvailable:panel.controller.wakeAvailable;wakeError:panel.controller.wakeError
             onKeyboardRequested:function(f,p,e,t){panel.showKeyboard(f,p,e,t)}
-            onKeyboardHideRequested:panel.hideKeyboard()
-        }
-    }
-    Component {
-        id: vaultPage
-        VaultProgram {
-            theme:panel.theme;typeface:panel.typeface;controller:panel.controller.vault
-            onKeyboardRequested:function(field,purpose,enterLabel,terminalTarget){panel.showKeyboard(field,purpose,enterLabel,terminalTarget)}
             onKeyboardHideRequested:panel.hideKeyboard()
         }
     }

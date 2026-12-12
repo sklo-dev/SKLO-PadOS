@@ -56,6 +56,7 @@ class ProgramsModel(QObject):
         self._vault_screen_on = vault_screen_on
         self._vault_can_open = vault_can_open
         self._vault = None
+        self._vault_section_active = False
         self.notes = Notes(home)
         self.calc = Calculator()
         self._converter = ConverterModel(self, home=home, service=rate_service)
@@ -261,7 +262,7 @@ class ProgramsModel(QObject):
 
     @Slot(str, result=bool)
     def open(self, app_id):
-        if self.stopped or self._storage_locked or app_id not in BUILTIN_IDS:
+        if self.stopped or self._storage_locked or self._vault_section_active or app_id not in BUILTIN_IDS:
             return False
         if app_id == self._app:
             self.opened.emit(app_id)
@@ -280,13 +281,6 @@ class ProgramsModel(QObject):
                 self._terminal = TerminalModel(self, home=self._terminal_home)
                 self._terminal.exitReady.connect(self.closeReady.emit)
             self._terminal.activate()
-        elif app_id == "sklo-vault":
-            if not self._vault_can_open():
-                return False
-            if self._vault is None:
-                from vault_model import VaultModel
-                self._vault = VaultModel(self, home=self._vault_home, screen_on=self._vault_screen_on)
-            self._vault.activate()
         self._app = app_id
         if app_id=="sklo-reminders":self._reminders.set_active(True)
         self._error = ""
@@ -310,14 +304,37 @@ class ProgramsModel(QObject):
     def vault(self):
         return self._vault
 
+    @Property(bool, notify=changed)
+    def vaultSectionActive(self):
+        return self._vault_section_active
+
     def vault_active(self):
-        return self._app == "sklo-vault"
+        return self._vault_section_active
+
+    @Slot(result=bool)
+    def openVaultSection(self):
+        if self.stopped or self._app or self._storage_locked or not self._vault_can_open():
+            return False
+        if self._vault_section_active:
+            return True
+        if self._vault is None:
+            from vault_model import VaultModel
+            self._vault = VaultModel(self, home=self._vault_home, screen_on=self._vault_screen_on)
+        self._vault_section_active = True
+        self._vault.activate()
+        self.changed.emit()
+        return True
+
+    @Slot()
+    def closeVaultSection(self):
+        if not self._vault_section_active:
+            return
+        self._vault.deactivate()
+        self._vault_section_active = False
+        self.changed.emit()
 
     @Slot(result=bool)
     def prepareClose(self):
-        if self._app == "sklo-vault" and self._vault is not None:
-            self._vault.lock()
-            return True
         if self._app == "sklo-files":
             return True
         if self._app == "sklo-terminal" and self._terminal is not None:
@@ -344,8 +361,6 @@ class ProgramsModel(QObject):
     @Slot()
     def close(self):
         if self._app=="sklo-reminders":self._reminders.set_active(False)
-        if self._app == "sklo-vault" and self._vault is not None:
-            self._vault.deactivate()
         if self._app == "sklo-files" and self._files is not None:
             self._files.deactivate()
         if self._app == "sklo-calculator":
@@ -1093,6 +1108,7 @@ class ProgramsModel(QObject):
         self._alarm_player.stop()
         self._release_alarm_keys()
         if self._vault is not None:
+            self.closeVaultSection()
             self._vault.stop()
         if self._files is not None:
             self._files.stop()

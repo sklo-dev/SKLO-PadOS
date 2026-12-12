@@ -83,7 +83,10 @@ Item {
     property string returnScreen: "home"
     property string presentedScreen: ""
     property bool animateDesktop: false
-    onScreenNameChanged: { closeDockOverlay(); presentScreen() }
+    onScreenNameChanged: {
+        if (screenName !== "settings" && vaultSectionOpen) programModel.closeVaultSection()
+        closeDockOverlay(); presentScreen()
+    }
     Component.onCompleted: {
         presentScreen()
         statusBar.setClockCompact(desiredClockCompact, false)
@@ -114,6 +117,7 @@ Item {
                                      settingsModel.data.timePrefs : ({format24: true, style: "large"})
     property var notificationModel: null
     property var programModel: null
+    readonly property bool vaultSectionOpen: !!programModel && programModel.vaultSectionActive === true
     readonly property bool alarmWanted: !!programModel && programModel.ringing === true
     onAlarmWantedChanged: {
         if (alarmWanted) {
@@ -133,7 +137,7 @@ Item {
         !alarmWanted && !switcherOpen && !shadeOpen && !(settingsModel && settingsModel.menuOpen)
     readonly property bool screenshotFlashWanted: !alarmWanted && !!screenshotModel && screenshotModel.flash
     function screenshotFromShade() {
-        if (!screenshotModel || screenshotModel.busy) return
+        if (!screenshotModel || screenshotModel.busy || vaultSectionOpen) return
         shadeOpen = false
         screenshotModel.request()
     }
@@ -623,13 +627,15 @@ Item {
             id: settingsLoader
             objectName: "settingsLoader"
             active: root.screenName === "settings"
-            enabled: !root.shadeOpen && !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
+            enabled: !root.shadeOpen && !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen) &&
+                     (!root.vaultSectionOpen || (root.homeWorkspace && !root.oskBlocked))
             sourceComponent: Component {
                 SettingsPanel {
                     settings: root.settings; theme: shellTheme
                     availableHeight:root.keyboardAvailableHeight
                     keyboardController:keyboard
                     controller: root.settingsModel
+                    programController: root.programModel
                     initialPage: root.settingsPage
                     initialApp: root.managedAppId
                     manager: root.appManager
@@ -733,7 +739,7 @@ Item {
                 QuickShade {
                     theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel
                     notifications: root.notificationModel
-                    screenshotAvailable: !!root.screenshotModel && root.programId !== "sklo-vault"
+                    screenshotAvailable: !!root.screenshotModel && !root.vaultSectionOpen
                     screenshotBusy: !!root.screenshotModel && root.screenshotModel.busy
                     onScreenshotRequested: root.screenshotFromShade()
                     onCloseRequested: root.shadeOpen = false

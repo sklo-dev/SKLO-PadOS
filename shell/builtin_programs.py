@@ -28,11 +28,10 @@ TILES = (
     dict(name="Нагадування", color="#F6F4EF", icon="sklo-reminders", app_id="sklo-reminders"),
     dict(name="Файли", color="#327AA7", icon="folder", app_id="sklo-files"),
     dict(name="Термінал", color="#313C48", icon="prompt", app_id="sklo-terminal"),
-    dict(name="Сховище", color="#385566", icon="sklo-vault", app_id="sklo-vault"),
 )
 BUILTIN_IDS = frozenset(t["app_id"] for t in TILES)
 CLOCK_IDS = frozenset({"sklo-stopwatch", "sklo-timer", "sklo-alarm"})
-RETIRED_IDS = frozenset({"sklo-clock"})
+RETIRED_IDS = frozenset({"sklo-clock", "sklo-vault"})
 MAX_TEXT = 64 * 1024
 MAX_NOTES = 256
 MAX_TRASH = 64
