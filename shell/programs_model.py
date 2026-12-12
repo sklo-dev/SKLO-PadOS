@@ -32,6 +32,7 @@ class ProgramsModel(QObject):
     noteChanged = Signal()
     closeReady = Signal(bool)
     fileNoteRequested = Signal(str)
+    scanFolderRequested = Signal(str)
     _note_done = Signal(object)
     clockChanged = Signal()
     alarmsChanged = Signal()
@@ -50,6 +51,8 @@ class ProgramsModel(QObject):
         self._files_home = home
         self._files_provider = files_provider
         self._files = None
+        self._printing = None
+        self._scanner = None
         self._terminal_home = home
         self._terminal = None
         self._games_home = home
@@ -277,6 +280,7 @@ class ProgramsModel(QObject):
                 from files_model import FilesModel
                 self._files = FilesModel(self, home=self._files_home, provider=self._files_provider)
                 self._files.noteRequested.connect(self.fileNoteRequested.emit)
+                self._files.printRequested.connect(self._print_file)
             self._files.activate()
         elif app_id == "sklo-terminal":
             if self._terminal is None:
@@ -284,6 +288,12 @@ class ProgramsModel(QObject):
                 self._terminal = TerminalModel(self, home=self._terminal_home)
                 self._terminal.exitReady.connect(self.closeReady.emit)
             self._terminal.activate()
+        elif app_id == "sklo-scanner":
+            if self._scanner is None:
+                from print_model import ScanModel
+                self._scanner = ScanModel(self, self._files_home)
+                self._scanner.folderRequested.connect(self.scanFolderRequested.emit)
+            self._scanner.activate()
         elif app_id == "sklo-games":
             from games_model import GamesModel
             self._games = GamesModel(self, home=self._games_home, screen_on=self._vault_screen_on)
@@ -297,6 +307,29 @@ class ProgramsModel(QObject):
         self.changed.emit()
         self.opened.emit(app_id)
         return True
+
+    @Property(QObject, notify=changed)
+    def printing(self): return self._printing
+
+    @Property(QObject, notify=changed)
+    def scanner(self): return self._scanner
+
+    def _ensure_printing(self):
+        if self._printing is None:
+            from print_model import PrintModel
+            self._printing = PrintModel(self, self._files_home)
+            self.changed.emit()
+        return self._printing
+
+    @Slot()
+    def printNote(self):
+        if self._app == "sklo-notes" and self._selected and not self.noteBusy and not self.stopped:
+            self._ensure_printing().beginNote(self._text)
+
+    @Slot(str, object)
+    def _print_file(self, folder, row):
+        if self._app == "sklo-files" and self._files and not self.stopped:
+            self._ensure_printing().begin_file(self._files.store, folder, row)
 
     @Property(QObject, notify=changed)
     def games(self):
@@ -345,6 +378,9 @@ class ProgramsModel(QObject):
 
     @Slot(result=bool)
     def prepareClose(self):
+        if self._printing is not None and self._printing.active and not self._printing.dismiss():
+            self.closeReady.emit(False)
+            return False
         if self._app == "sklo-games" and self._games is not None:
             if self._games.prepare_close():
                 return True
@@ -375,6 +411,10 @@ class ProgramsModel(QObject):
 
     @Slot()
     def close(self):
+        if self._printing is not None and self._printing.active:
+            self._printing.dismiss()
+        if self._app == "sklo-scanner":
+            self._scanner.deactivate()
         if self._games is not None:
             self._games.close()
             self._games.deleteLater()
@@ -1125,6 +1165,10 @@ class ProgramsModel(QObject):
         if self.stopped:
             return
         self.stopped = True
+        if self._printing is not None:
+            self._printing.stop()
+        if self._scanner is not None:
+            self._scanner.stop()
         if self._games is not None:
             self._games.close()
             self._games.deleteLater()

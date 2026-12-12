@@ -1,0 +1,65 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Transform an existing CUPS config on stdin; never modify live files."""
+import re
+import sys
+
+SETTINGS = {
+    "listen": ("Listen /run/cups/cups.sock", "Listen localhost:631"),
+    "port": (),
+    "browsing": ("Browsing Off",),
+    "webinterface": ("WebInterface No",),
+    "idleexittimeout": ("IdleExitTimeout 60",),
+    "defaultshared": ("DefaultShared No",),
+    "preservejobfiles": ("PreserveJobFiles No",),
+    "preservejobhistory": ("PreserveJobHistory 86400",),
+    "loglevel": ("LogLevel warn",),
+    "pagelogformat": ('PageLogFormat ""',),
+}
+
+def transform(text):
+    if len(text) > 1024 * 1024 or "\x00" in text:
+        raise ValueError("Invalid cupsd.conf")
+    result, stack = [], []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == "# SKLO 049 — local, on demand":
+            continue
+        if not stripped or stripped.startswith("#"):
+            result.append(line)
+            continue
+        if stripped.endswith("\\"):
+            raise ValueError("Continued directive: inspect configuration manually")
+        if stripped.startswith("<"):
+            match = re.fullmatch(r"<(/?)([A-Za-z]+)(?:\s+[^>]*)?>", stripped)
+            if not match:
+                raise ValueError("Unknown block")
+            if match[1]:
+                if not stack or stack.pop() != match[2].lower():
+                    raise ValueError("Unbalanced block")
+            else:
+                stack.append(match[2].lower())
+            result.append(line)
+            continue
+        key = stripped.split(None, 1)[0].lower()
+        if key in ("include", "includeoptional"):
+            raise ValueError("Included configuration must be reviewed manually")
+        if not stack and key in SETTINGS:
+            continue
+        # Reject customized remote access policy, do not rewrite authentication.
+        if key == "allow" and not re.fullmatch(r"Allow\s+(?:from\s+)?(?:localhost|127\.0\.0\.1|::1)", stripped, re.I):
+            raise ValueError("Remote Allow directive: review manually")
+        result.append(line)
+    if stack:
+        raise ValueError("Unbalanced block")
+    return "\n".join(result).rstrip() + "\n\n# SKLO 049 — local, on demand\n" + "\n".join(
+        line for lines in SETTINGS.values() for line in lines) + "\n"
+
+if __name__ == "__main__":
+    try:
+        # idempotent including generated marker
+        raw = sys.stdin.read(1024 * 1024 + 1)
+        sys.stdout.write(transform(raw))
+    except (ValueError, OSError) as exc:
+        print("SKLO 049:", exc, file=sys.stderr)
+        sys.exit(1)

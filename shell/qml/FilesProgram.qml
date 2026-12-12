@@ -238,7 +238,8 @@ Item {
         Row {
             x: 0; y: page.height-100; spacing: 8
             SettingButton { width: 180; height: 48; theme: page.theme; typeface: page.typeface; label: "Поділитися шляхом"; visible:!page.inTrash; enabled: page.ready && page.hasSelection; onClicked: page.controller.share() }
-            SettingText { width: page.width-190; height: 48; theme: page.theme; typeface: page.typeface; role: "muted"; text: !page.controller ? "" : page.controller.busy ? "Виконується… "+page.controller.progress : page.controller.status || (page.count ? "Вибрано: "+page.count : "Елементів: "+page.controller.rows.length); maximumLineCount: 2; elide: Text.ElideRight }
+            SettingButton { objectName:"filesPrintButton"; width: 100; height: 48; theme:page.theme;typeface:page.typeface;label:"Друк";visible:!page.inTrash;enabled:page.ready && page.count===1;onClicked:page.controller.requestPrint(page.controller.selected[0]) }
+            SettingText { width: page.width-296; height: 48; theme: page.theme; typeface: page.typeface; role: "muted"; text: !page.controller ? "" : page.controller.busy ? "Виконується… "+page.controller.progress : page.controller.status || (page.count ? "Вибрано: "+page.count : "Елементів: "+page.controller.rows.length); maximumLineCount: 2; elide: Text.ElideRight }
         }
         SettingText {
             x: 0; y: page.height-48; width: page.width; height: 48
@@ -356,10 +357,11 @@ Item {
         Row {
             x: 0; y: parent.height-58; spacing: 10
             visible: previewPanel.isImage
-            SettingButton { width: 160; height: 48; theme: page.theme; typeface: page.typeface; label: "‹ Попереднє"; enabled: page.ready; onClicked: page.controller.stepImage(-1) }
-            SettingButton { width: 160; height: 48; theme: page.theme; typeface: page.typeface; label: "Наступне ›"; enabled: page.ready; onClicked: page.controller.stepImage(1) }
-            SettingButton { width: 200; height: 48; theme: page.theme; typeface: page.typeface; label: "Копіювати шлях"; enabled: page.ready; onClicked: page.controller.share() }
-            SettingText { width: 160; height: 48; theme: page.theme; typeface: page.typeface; role: "muted"; text: page.controller ? page.controller.error || page.controller.status || (page.controller.busy ? "Завантаження…" : "Масштаб — двома пальцями") : ""; maximumLineCount: 2 }
+            SettingButton { width: 140; height: 48; theme: page.theme; typeface: page.typeface; label: "‹ Попереднє"; enabled: page.ready; onClicked: page.controller.stepImage(-1) }
+            SettingButton { width: 140; height: 48; theme: page.theme; typeface: page.typeface; label: "Наступне ›"; enabled: page.ready; onClicked: page.controller.stepImage(1) }
+            SettingButton { width: 180; height: 48; theme: page.theme; typeface: page.typeface; label: "Копіювати шлях"; enabled: page.ready; onClicked: page.controller.share() }
+            SettingButton { objectName:"previewPrintButton";width:100;height:48;theme:page.theme;typeface:page.typeface;label:"Друк";enabled:page.ready;onClicked:page.controller.requestPrint(page.controller.previewName) }
+            SettingText { width: 120; height: 48; theme: page.theme; typeface: page.typeface; role: "muted"; text: page.controller ? page.controller.error || page.controller.status || (page.controller.busy ? "Завантаження…" : "Масштаб — двома пальцями") : ""; maximumLineCount: 2 }
         }
     }
     Component {

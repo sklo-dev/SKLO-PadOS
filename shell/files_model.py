@@ -123,6 +123,7 @@ class FilesModel(QObject):
     statusChanged = Signal()
     previewChanged = Signal()
     noteRequested = Signal(str)
+    printRequested = Signal(str, object)
     restorePlanChanged = Signal()
     _finished = Signal(object)
     _progress = Signal(object)
@@ -464,6 +465,14 @@ class FilesModel(QObject):
             self.statusChanged.emit()
             return None
         return row
+    @Slot(str)
+    def requestPrint(self, name):
+        if not self.active or self.stopped or self.busy or self.inTrash:
+            return
+        row = self._action_row(name)
+        if row is not None:
+            self.printRequested.emit(self._path, row.copy())
+
     @Slot(str)
     def open(self,name):
         if self.busy: return

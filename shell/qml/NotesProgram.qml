@@ -135,10 +135,17 @@ Item {
         }
     }
     SettingButton {
-        x:286;y:0;width:190;height:48
+        x:286;y:0;width:150;height:48
         theme:notes.theme;typeface:notes.typeface;label:"Зберегти";filled:true
         enabled:!!notes.controller.selectedNote
         onClicked:{notes.keyboardHideRequested();notes.controller.flush()}
+    }
+    SettingButton {
+        objectName: "notesPrintButton"
+        x: 444; y: 0; width: 140; height: 48
+        theme: notes.theme; typeface: notes.typeface; label: "Друк"
+        enabled: !!notes.controller.selectedNote && !notes.controller.noteBusy
+        onClicked: { notes.keyboardHideRequested(); notes.controller.printNote() }
     }
     SettingButton {
         objectName:"notesTrashButton"

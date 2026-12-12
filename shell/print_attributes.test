@@ -1,0 +1,11 @@
+{
+  NAME "SKLO printer capabilities"
+  OPERATION Get-Printer-Attributes
+  GROUP operation-attributes-tag
+  ATTR charset attributes-charset utf-8
+  ATTR naturalLanguage attributes-natural-language en
+  ATTR uri printer-uri $uri
+  ATTR keyword requested-attributes printer-make-and-model,printer-state,printer-state-reasons,printer-is-accepting-jobs,print-color-mode-supported,media-supported,marker-names,marker-levels
+  STATUS successful-ok
+  EXPECT printer-make-and-model
+}
