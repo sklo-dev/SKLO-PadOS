@@ -104,9 +104,20 @@ def safe_xml(data):
         root=ET.fromstring(text,parser=ET.XMLParser(target=BoundedTree()))
         if root.tag != DAV + "multistatus":
             raise ValueError
-        return root
     except (ET.ParseError, UnicodeError, ValueError, RecursionError):
         raise CalDAVError("Некоректна або небезпечна XML-відповідь CalDAV") from None
+    validate_multistatus(root)
+    return root
+
+
+def validate_multistatus(root):
+    allowed={DAV+"response",DAV+"responsedescription",DAV+"sync-token"}
+    if (root.tag!=DAV+"multistatus" or (root.text or "").strip()
+            or any(child.tag not in allowed or (child.tail or "").strip() for child in root)
+            or any(len(root.findall(tag))>1 for tag in (DAV+"responsedescription",DAV+"sync-token"))
+            or any(len(node) for tag in (DAV+"responsedescription",DAV+"sync-token")
+                   for node in root.findall(tag))):
+        raise CalDAVError("Неповна відповідь CalDAV; кеш збережено")
 
 
 class Budget:
@@ -163,9 +174,23 @@ def resolve(host, port, budget):
         return addresses[:16]
 
 
+def tls_context():
+    # create_default_context() reads SSLKEYLOGFILE and may create the file
+    # immediately. Construct directly, without consulting that variable.
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    # Preserve CPython 3.13's default verification flags (Debian 13).
+    ctx.verify_flags |= ssl.VERIFY_X509_STRICT | ssl.VERIFY_X509_PARTIAL_CHAIN
+    ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
+    ctx.keylog_filename = None
+    return ctx
+
+
 class HTTPS(http.client.HTTPSConnection):
     def __init__(self, host, port, budget):
-        super().__init__(host, port, timeout=min(10,budget.remaining()), context=ssl.create_default_context())
+        super().__init__(host, port, timeout=min(10,budget.remaining()), context=tls_context())
         self.budget = budget
         self._create_connection = self._connect_bounded
 
@@ -248,26 +273,60 @@ def transport(method, url, headers, body, budget):
         connection.close()
 
 
-def _status_ok(value):
-    return bool(value and re.fullmatch(r"HTTP/\d(?:\.\d)? 200(?: .*)?", value.strip()))
+def _status_code(value):
+    match=re.fullmatch(r"HTTP/\d(?:\.\d)? ([1-5]\d{2})(?: .*)?",(value or "").strip())
+    return int(match[1]) if match else None
 
 
-def properties(root):
+def properties(root, required=()):
+    """Yield a complete property map, or None for explicit resource 404.
+
+    A property 404 is not a resource 404. Only optional properties may
+    be absent; every other unsuccessful status is treated as incomplete.
+    """
+    validate_multistatus(root)
+    required=set(required)
+    def incomplete():
+        return CalDAVError("Неповна відповідь CalDAV; кеш збережено")
     for response in root.findall(DAV+"response"):
-        href = response.findtext(DAV+"href")
-        if not href:
-            raise CalDAVError("У відповіді CalDAV відсутня адреса ресурсу")
-        props = {}
-        for propstat in response.findall(DAV+"propstat"):
-            if not _status_ok(propstat.findtext(DAV+"status")):
-                continue
-            node = propstat.find(DAV+"prop")
-            if node is not None:
-                for prop in node:
-                    if prop.tag in props:
-                        raise CalDAVError("Неоднозначні властивості CalDAV")
-                    props[prop.tag] = prop
-        yield href, props
+        hrefs=response.findall(DAV+"href")
+        if len(hrefs)!=1 or not hrefs[0].text or len(hrefs[0]):
+            raise incomplete()
+        href=hrefs[0].text
+        statuses=response.findall(DAV+"status")
+        groups=response.findall(DAV+"propstat")
+        if response.find(DAV+"error") is not None:
+            raise incomplete()
+        if statuses:
+            if (len(statuses)!=1 or len(statuses[0]) or groups
+                    or _status_code(statuses[0].text)!=404):
+                raise incomplete()
+            yield href,None
+            continue
+        if not groups:
+            raise incomplete()
+        props={}
+        seen=set()
+        for propstat in groups:
+            nodes=propstat.findall(DAV+"prop")
+            statuses=propstat.findall(DAV+"status")
+            if (len(nodes)!=1 or len(statuses)!=1 or len(statuses[0])
+                    or propstat.find(DAV+"error") is not None):
+                raise incomplete()
+            code=_status_code(statuses[0].text)
+            if code not in (200,404) or (code==404 and not len(nodes[0])):
+                raise incomplete()
+            for prop in nodes[0]:
+                if prop.tag in seen:
+                    raise CalDAVError("Неоднозначні властивості CalDAV; кеш збережено")
+                seen.add(prop.tag)
+                if code==200:
+                    props[prop.tag]=prop
+                elif prop.tag in required:
+                    raise incomplete()
+        if not required.issubset(props):
+            raise incomplete()
+        yield href,props
 
 
 class Client:
@@ -323,9 +382,13 @@ class Client:
     def property_href(self, base, root, tag):
         # A depth-0 result must identify the requested resource.
         found=[]
-        for href,props in properties(root):
-            resource=same_origin(base,href)
-            if resource.rstrip("/") != base.rstrip("/"):
+        seen=set()
+        for href,props in properties(root,(tag,)):
+            resource=same_origin(base,href).rstrip("/")
+            if resource in seen:
+                raise CalDAVError("Повторний ресурс CalDAV; кеш збережено")
+            seen.add(resource)
+            if resource != base.rstrip("/") or props is None:
                 continue
             value=props.get(tag)
             if value is not None:
@@ -346,19 +409,45 @@ class Client:
         base,root=self.propfind(home,[DAV+"resourcetype",DAV+"displayname",
                                     CAL+"supported-calendar-component-set",APPLE+"calendar-color"],1)
         result={}
-        for href,props in properties(root):
-            resource=props.get(DAV+"resourcetype")
-            if resource is None:
-                raise CalDAVError("Неповний список календарів; кеш збережено")
+        seen=set()
+        home_seen=False
+        home_key=base.rstrip("/")
+        # Validate even non-calendar responses before returning a catalog.
+        entries=list(properties(root,(DAV+"resourcetype",)))
+        for href,props in entries:
+            url=same_origin(base,href)
+            key=url.rstrip("/")
+            if key in seen:
+                raise CalDAVError("Повторний ресурс у списку календарів; кеш збережено")
+            seen.add(key)
+            if key==home_key:
+                if props is None:
+                    raise CalDAVError("Неповний список календарів; кеш збережено")
+                resource=props[DAV+"resourcetype"]
+                if resource.find(DAV+"collection") is None:
+                    raise CalDAVError("Некоректна колекція календарів; кеш збережено")
+                home_seen=True
+                continue
+            # Depth 1 describes the home and its direct members only.
+            prefix=home_key+"/"
+            if not key.startswith(prefix) or "/" in key[len(prefix):]:
+                raise CalDAVError("Неоднозначний список календарів; кеш збережено")
+            if props is None:  # explicit 404 for a direct member, not the home
+                continue
+            resource=props[DAV+"resourcetype"]
             if resource.find(CAL+"calendar") is None:
                 continue
             supported=props.get(CAL+"supported-calendar-component-set")
-            if supported is not None and not any(c.get("name")=="VEVENT" for c in supported):
-                continue
-            url=same_origin(base,href)
+            if supported is not None:
+                names=[c.get("name","") for c in supported]
+                if (not names or any(c.tag!=CAL+"comp" for c in supported)
+                        or any(not re.fullmatch(r"[A-Za-z0-9-]+",name) for name in names)):
+                    raise CalDAVError("Неоднозначний тип подій календаря; кеш збережено")
+                if not any(name.upper()=="VEVENT" for name in names):
+                    continue
             ident=calendar_id(url)
             if ident in result:
-                raise CalDAVError("Повторний календар у відповіді")
+                raise CalDAVError("Повторний календар у відповіді; кеш збережено")
             label=self.label_filter(props[DAV+"displayname"].text if DAV+"displayname" in props else None)
             color=props[APPLE+"calendar-color"].text if APPLE+"calendar-color" in props else None
             if not isinstance(color,str) or not re.fullmatch(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?",color):
@@ -366,6 +455,8 @@ class Client:
             result[ident]={"id":ident,"url":url,"name":label,"color":color[:7]}
             if len(result)>MAX_CALENDARS:
                 raise CalDAVError("Забагато календарів на сервері")
+        if not home_seen:
+            raise CalDAVError("Немає запису колекції календарів; кеш збережено")
         return list(result.values())
 
     def report(self, url, start, end):
@@ -381,20 +472,23 @@ class Client:
         base,reply=self.request("REPORT",url,ET.tostring(root,encoding="utf-8"),1)
         results=[]
         seen=set()
-        skipped=0
-        for href,props in properties(reply):
+        for href,props in properties(reply,(CAL+"calendar-data",)):
             resource=same_origin(base,href)
             if resource in seen:
                 raise CalDAVError("Повторна відповідь для ресурсу CalDAV")
             seen.add(resource)
-            # Do not silently erase the old cache on an incomplete REPORT.
-            data=props.get(CAL+"calendar-data")
-            if data is None or data.text is None:
-                skipped+=1
-                continue
-            results.append(data.text)
-            if len(results)+skipped>2048:
+            if len(seen)>2048:
                 raise CalDAVError("Забагато ресурсів календаря")
-        if skipped:
-            raise CalDAVError("Неповна відповідь календаря; збережено попередній кеш")
+            # Do not silently erase the old cache on an incomplete REPORT.
+            if props is None:
+                # A missing member is positive evidence of removal. A 404
+                # for the queried collection itself is not an empty calendar.
+                prefix=base.rstrip("/")+"/"
+                if not resource.startswith(prefix) or resource.rstrip("/")==base.rstrip("/"):
+                    raise CalDAVError("Неповна відповідь календаря; кеш збережено")
+                continue
+            data=props[CAL+"calendar-data"]
+            if data.text is None or not data.text.strip() or len(data):
+                raise CalDAVError("Неповна відповідь календаря; кеш збережено")
+            results.append(data.text)
         return results

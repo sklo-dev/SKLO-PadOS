@@ -56,11 +56,16 @@ def valid_index(data):
 
 
 def valid_snapshot(data):
-    if (type(data) is not dict or set(data)!={"updated","skipped","rows"}
+    if (type(data) is not dict or set(data) not in ({"updated","skipped","rows"},
+            {"updated","skipped","rows","broken","unsupported"})
             or not stamp(data["updated"]) or type(data["skipped"]) is not int
             or not 0<=data["skipped"]<=4096 or type(data["rows"]) is not list
             or len(data["rows"])>MAX_OCCURRENCES):
         raise ValueError
+    if "broken" in data:
+        if (any(type(data[k]) is not int or not 0<=data[k]<=4096 for k in ("broken","unsupported"))
+                or data["broken"]+data["unsupported"]!=data["skipped"]):
+            raise ValueError
     seen=set()
     for row in data["rows"]:
         if (type(row) is not dict or set(row)!={"id","title","utc","end","day","endDay"}

@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 from caldav_client import (DAV,CAL,APPLE,MAX_XML,Budget,CalDAVError,Client,endpoint,
                            safe_xml,same_origin,transport)
 from caldav_events import parse_resources,visible,mark_days
-from caldav_cache import Cache
+from caldav_cache import Cache, valid_snapshot
 from caldav_service import Service
 from local_calendar import CalendarStore,event
 from vault_store import VaultStore, VaultError, WrongPassword, libraries
@@ -66,12 +66,36 @@ def result(*entries):
     return ET.tostring(root,encoding="utf-8")
 
 
+def with_error(data):
+    root=ET.fromstring(data)
+    ET.SubElement(ET.SubElement(root,DAV+"error"),DAV+"number-of-matches-within-limits")
+    return ET.tostring(root,encoding="utf-8")
+
+
+def with_status(data,href,code):
+    root=ET.fromstring(data)
+    r=ET.SubElement(root,DAV+"response")
+    ET.SubElement(r,DAV+"href").text=href
+    ET.SubElement(r,DAV+"status").text=f"HTTP/1.1 {code} Fixture"
+    return ET.tostring(root,encoding="utf-8")
+
+
+def with_propstat(data,tag,code,index=0):
+    root=ET.fromstring(data)
+    r=root.findall(DAV+"response")[index]
+    ps=ET.SubElement(r,DAV+"propstat")
+    ET.SubElement(ps,DAV+"status").text=f"HTTP/1.1 {code} Fixture"
+    ET.SubElement(ET.SubElement(ps,DAV+"prop"),tag)
+    return ET.tostring(root,encoding="utf-8")
+
+
 class FakeServer:
     def __init__(self):
         self.resources=[GOOD,ALLDAY,BAD,TZ]
         self.calls=[]
         self.failure=None
         self.report_failure=None
+        self.discovery_reply=None
         self.name="Родина"
         self.thread_ids=[]
     def __call__(self,method,url,headers,body,budget):
@@ -94,6 +118,8 @@ class FakeServer:
             return 207,None,result((path,{CAL+"calendar-home-set":(DAV+"href",{},"/home/")}))
         if path=="/home/":
             assert headers["Depth"]=="1"
+            if self.discovery_reply is not None:
+                return 207,None,self.discovery_reply
             return 207,None,result((path,{DAV+"resourcetype":(DAV+"collection",{})}),
                 ("/home/family/",{DAV+"resourcetype":(CAL+"calendar",{}),
                     DAV+"displayname":self.name,APPLE+"calendar-color":"#123456FF",
@@ -192,9 +218,9 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(CalDAVError):self.client(server).discover()
         self.assertEqual(len(server.calls),1)
     def test_ics_dates_exceptions_and_known_tzid(self):
-        rows,skipped=parse_resources([GOOD,ALLDAY,BAD,TZ],NOW-30*86400,NOW+365*86400,
+        rows,counts=parse_resources([GOOD,ALLDAY,BAD,TZ],NOW-30*86400,NOW+365*86400,
                                       ZoneInfo("Europe/Berlin"),Budget())
-        self.assertEqual(skipped,1)
+        self.assertEqual((counts.total,counts.broken,counts.unsupported),(4,0,1))
         allday=[r for r in rows if r["day"]]
         self.assertEqual([r["day"] for r in allday],["2026-12-12","2026-12-26"])
         self.assertEqual(allday[0]["endDay"],"2026-12-15")
@@ -205,14 +231,100 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(len(later),1)
         self.assertTrue(later[0]["readonly"] and later[0]["allDay"])
         self.assertEqual(later[0]["reminder"],-1)
+    def test_count_dst_and_exdate(self):
+        berlin=ZoneInfo("Europe/Berlin")
+        def dates(first,last,dt,extra=()):
+            start=datetime.fromisoformat(first).replace(tzinfo=berlin)
+            end=datetime.fromisoformat(last).replace(tzinfo=berlin)
+            rows,counts=parse_resources([ics(vevent("dst","DTSTART;TZID=Europe/Berlin:"+dt,
+                "RRULE:FREQ=DAILY;COUNT=3",*extra))],int(start.timestamp()),int(end.timestamp()),UTC,Budget())
+            self.assertEqual((counts.total,counts.broken,counts.unsupported),(1,0,0))
+            return [datetime.fromtimestamp(r["utc"],berlin).isoformat() for r in rows]
+        self.assertEqual(dates("2026-03-27","2026-04-04","20260328T023000"),
+            ["2026-03-28T02:30:00+01:00","2026-03-30T02:30:00+02:00","2026-03-31T02:30:00+02:00"])
+        self.assertEqual(dates("2026-03-27","2026-04-04","20260328T023000",
+            ("EXDATE;TZID=Europe/Berlin:20260330T023000",)),
+            ["2026-03-28T02:30:00+01:00","2026-03-31T02:30:00+02:00"])
+        # A horizon starting later must not reset COUNT.
+        self.assertEqual(dates("2026-03-31","2026-04-04","20260328T023000"),
+            ["2026-03-31T02:30:00+02:00"])
+        self.assertEqual(dates("2026-10-23","2026-10-30","20261024T023000"),
+            ["2026-10-24T02:30:00+02:00","2026-10-25T02:30:00+02:00","2026-10-26T02:30:00+01:00"])
+
+    def test_structural_ics_errors(self):
+        malformed=(
+            "", GOOD.split("END:VCALENDAR")[0],
+            GOOD.replace("END:VEVENT",""),
+            GOOD.replace("END:VEVENT","END:VALARM"),
+            GOOD.replace("UID:one",""),
+            GOOD.replace("DTSTART:20261212T140000Z","DTSTART:broken"),
+            GOOD.replace("UID:one","UID:one\r\nUID:duplicate"),
+            GOOD.replace("SUMMARY:Перша подія","broken-line"),
+            GOOD.replace("SUMMARY:Перша подія","SUMMARY;broken:Перша подія"),
+            GOOD.replace("DTSTART:20261212T140000Z","DTSTART:20260230T140000Z"),
+            GOOD.replace("END:VEVENT","BEGIN:VALARM\r\nACTION:DISPLAY\r\nEND:VEVENT"),
+            ics("BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin",vevent("good","DTSTART:20261212T120000Z")),
+            ics("BEGIN:VTODO\r\nUID:task\r\nEND:VTODO"),
+        )
+        for resource in malformed:
+            with self.subTest(resource=resource):
+                with self.assertRaisesRegex(CalDAVError,"кеш збережено"):
+                    parse_resources([GOOD,resource],NOW-86400,NOW+86400*7,UTC,Budget())
+
+    def test_valid_nested_components_and_quoted_parameters(self):
+        data=ics("BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:STANDARD\r\nEND:STANDARD\r\nEND:VTIMEZONE",
+            vevent("event","DTSTART;TZID=Europe/Berlin:20261212T120000",
+                   'SUMMARY;ALTREP="https://example.invalid/a;b":Synthetic\t title',
+                   "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Alarm\r\nEND:VALARM"))
+        rows,counts=parse_resources([data],NOW-86400,NOW+86400*7,UTC,Budget())
+        self.assertEqual((counts.total,counts.broken,counts.unsupported),(1,0,0))
+        self.assertEqual([r["title"] for r in rows],["Synthetic title"])
+
     def test_skip_only_unsupported_event_and_overrides(self):
         master=vevent("rec","SUMMARY:Серія","DTSTART:20261212T110000Z","RRULE:FREQ=DAILY")
         override=vevent("rec","SUMMARY:Зміна","DTSTART:20261213T120000Z","RECURRENCE-ID:20261213T110000Z")
-        bad=vevent("bad","SUMMARY:Bad","DTSTART:broken")
+        bad=vevent("bad","SUMMARY:Bad","DTSTART:20261212T120000Z","RRULE:FREQ=DAILY;INTERVAL=2")
         good=vevent("good","SUMMARY:Good","DTSTART:20261212T120000Z")
-        rows,skipped=parse_resources([ics(master,good,bad),ics(override)],NOW-86400,NOW+86400*7,UTC,Budget())
-        self.assertEqual(skipped,3)
+        rows,counts=parse_resources([ics(master,good,bad),ics(override)],NOW-86400,NOW+86400*7,UTC,Budget())
+        self.assertEqual((counts.total,counts.broken,counts.unsupported),(4,0,3))
         self.assertEqual([r["title"] for r in rows],["Good"])
+
+
+    def test_060b2_semantics_separate_from_unsupported(self):
+        bad_end=vevent("backward","DTSTART:20261212T140000Z","DTEND:20261212T130000Z")
+        bad_count=vevent("zero","DTSTART:20261212T140000Z","RRULE:FREQ=DAILY;COUNT=0")
+        bad_type=vevent("type","DTSTART;VALUE=DATE:20261212","DTEND:20261213T140000Z")
+        unsupported=vevent("complex","DTSTART:20261212T140000Z","RRULE:FREQ=WEEKLY;BYDAY=MO,WE")
+        rows,counts=parse_resources([GOOD,BAD,ics(bad_end,bad_count,bad_type,unsupported)],
+                                    NOW-86400,NOW+86400*7,UTC,Budget())
+        self.assertEqual((counts.total,counts.broken,counts.unsupported),(6,3,2))
+        self.assertEqual([r["title"] for r in rows],["Перша подія"])
+
+    def test_060b2_complete_discovery_allows_optional_and_member_404(self):
+        server=FakeServer()
+        home=("/home/",{DAV+"resourcetype":(DAV+"collection",{})})
+        child=("/home/family/",{DAV+"resourcetype":(CAL+"calendar",{})})
+        server.discovery_reply=with_status(with_propstat(result(home,child),APPLE+"calendar-color",404,1),
+                                          "/home/deleted/",404)
+        self.assertEqual(len(self.client(server).discover()),1)
+        server.discovery_reply=with_status(result(child),"/home/",404)
+        with self.assertRaises(CalDAVError):self.client(server).discover()
+
+    def test_060b2_complete_report_allows_optional_and_resource_404(self):
+        server=FakeServer()
+        c=self.client(server)
+        url=c.discover()[0]["url"]
+        data=result(("/home/family/one.ics",{CAL+"calendar-data":GOOD}))
+        data=with_propstat(data,DAV+"getetag",404)
+        data=with_status(data,"/home/family/deleted.ics",404)
+        root=ET.fromstring(data)
+        ET.SubElement(root,DAV+"responsedescription").text="Fixture"
+        ET.SubElement(root,DAV+"sync-token").text="fixture-token"
+        server.report_failure=(207,None,ET.tostring(root,encoding="utf-8"))
+        self.assertEqual(c.report(url,NOW-86400,NOW+86400),[GOOD.replace("\r\n","\n")])
+        server.report_failure=(207,None,with_status(result(),"/home/family/",404))
+        with self.assertRaises(CalDAVError):c.report(url,NOW-86400,NOW+86400)
+
 
 
 def exercise(self,service,server,home):
@@ -260,6 +372,158 @@ def exercise(self,service,server,home):
 
 
 class ServiceTests(unittest.TestCase):
+    def setup_snapshot(self,tmp):
+        server=FakeServer()
+        service=Service(tmp,vault=FakeVault(),send=server,wall=lambda:NOW)
+        service.unlock(MASTER,lambda:True)
+        service.add("caldav",BASE,LOGIN,SECRET,lambda:True)
+        account=service.cache.index()[0]
+        ident,cal=account["id"],account["calendars"][0]["id"]
+        service.choose(ident,cal,True,"#654321")
+        self.assertIn("Оновлено календарів: 1",service.sync(UTC,lambda:True))
+        self.addCleanup(service.lock)
+        return service,server,ident,cal
+
+    def test_incomplete_discovery_preserves_index_and_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service,server,ident,cal=self.setup_snapshot(tmp)
+            directory=Path(tmp)/".local/share/sklo-calendar/caldav"
+            index=directory/"index.json"
+            snapshot=directory/service.cache.filename(ident,cal)
+            before=index.read_bytes(),snapshot.read_bytes()
+            mtimes=index.stat().st_mtime_ns,snapshot.stat().st_mtime_ns
+            home=("/home/",{DAV+"resourcetype":(DAV+"collection",{})})
+            child=("/home/family/",{DAV+"resourcetype":(CAL+"calendar",{})})
+            for reply in (result(),result(child),result(home,home),
+                          result(home,("/home",{DAV+"resourcetype":(DAV+"collection",{})})),
+                          result(("/home/",{DAV+"resourcetype":(CAL+"calendar",{})})),
+                          result(home,child,child),result(home,("/elsewhere/",child[1])),
+                          result(home,(child[0],{**child[1],CAL+"supported-calendar-component-set":None})),
+                          result(home,child).replace(b"HTTP/1.1 200 OK",b"HTTP/1.1 404 Not Found",1)):
+                server.discovery_reply=reply
+                message=service.sync(UTC,lambda:True)
+                self.assertIn("кеш збережено",message)
+                self.assertEqual((index.read_bytes(),snapshot.read_bytes()),before)
+                self.assertEqual((index.stat().st_mtime_ns,snapshot.stat().st_mtime_ns),mtimes)
+                self.assertTrue(service.cache.index()[0]["calendars"][0]["selected"])
+            # A complete home-only response is positive evidence of removal.
+            server.discovery_reply=result(home)
+            self.assertIn("Оновлено календарів: 0",service.sync(UTC,lambda:True))
+            self.assertEqual(service.cache.index()[0]["calendars"],[])
+            self.assertFalse(snapshot.exists())
+
+    def test_broken_report_preserves_snapshot_but_unsupported_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service,server,ident,cal=self.setup_snapshot(tmp)
+            path=Path(tmp)/".local/share/sklo-calendar/caldav"/service.cache.filename(ident,cal)
+            before=path.read_bytes()
+            service.wall=lambda:NOW+60
+            for broken in (GOOD.split("END:VCALENDAR")[0],GOOD.replace("END:VEVENT",""),"","   "):
+                server.resources=[GOOD,broken]
+                message=service.sync(UTC,lambda:True)
+                self.assertIn("недоступно: 1",message)
+                self.assertEqual(path.read_bytes(),before)
+            server.resources=[GOOD,ics(vevent("complex","DTSTART:20261212T120000Z",
+                                             "RRULE:FREQ=WEEKLY;BYDAY=MO,WE"))]
+            self.assertIn("Оновлено календарів: 1",service.sync(UTC,lambda:True))
+            snap=service.cache.snapshot(ident,cal)
+            self.assertEqual(snap["updated"],NOW+60)
+            self.assertEqual(snap["skipped"],1)
+            self.assertEqual(len(snap["rows"]),1)
+            # Empty REPORT (no resources at all) is a valid empty calendar.
+            server.resources=[]
+            self.assertIn("Оновлено календарів: 1",service.sync(UTC,lambda:True))
+            self.assertEqual(service.cache.snapshot(ident,cal)["rows"],[])
+
+    def test_060b2_incomplete_multistatus_preserves_bytes_and_mtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service,server,ident,cal=self.setup_snapshot(tmp)
+            directory=Path(tmp)/".local/share/sklo-calendar/caldav"
+            index=directory/"index.json"
+            snapshot=directory/service.cache.filename(ident,cal)
+            before=index.read_bytes(),snapshot.read_bytes()
+            mtime=snapshot.stat().st_mtime_ns
+            home=("/home/",{DAV+"resourcetype":(DAV+"collection",{})})
+            child=("/home/family/",{DAV+"resourcetype":(CAL+"calendar",{})})
+            service.wall=lambda:NOW+60
+            for reply in (with_error(result()),with_error(result(home)),
+                          with_status(result(home),"/home/incomplete/",507),
+                          with_status(result(home),"/home/incomplete/",200),
+                          with_propstat(result(home,child),DAV+"displayname",507,1),
+                          with_propstat(result(home),DAV+"resourcetype",404)):
+                server.discovery_reply=reply
+                message=service.sync(UTC,lambda:True)
+                self.assertIn("кеш збережено",message)
+                self.assertEqual((index.read_bytes(),snapshot.read_bytes()),before)
+                self.assertEqual(snapshot.stat().st_mtime_ns,mtime)
+            server.discovery_reply=None
+            good=result(("/home/family/one.ics",{CAL+"calendar-data":GOOD}))
+            unknown=ET.fromstring(good)
+            ET.SubElement(unknown,"unknown")
+            nested=ET.fromstring(good)
+            ET.SubElement(ET.SubElement(nested.find(DAV+"response"),DAV+"error"),
+                          DAV+"number-of-matches-within-limits")
+            bare=ET.Element(DAV+"multistatus")
+            ET.SubElement(ET.SubElement(bare,DAV+"response"),DAV+"href").text="/home/family/bare.ics"
+            text=ET.Element(DAV+"multistatus")
+            text.text="not an empty multistatus"
+            for reply in (with_error(result()),with_error(good),
+                          with_status(result(),"/home/family/incomplete.ics",507),
+                          with_status(good,"/home/family/incomplete.ics",403),
+                          with_status(good,"/home/family/incomplete.ics",200),
+                          with_propstat(good,DAV+"getetag",507),
+                          with_propstat(result(("/home/family/one.ics",{DAV+"getetag":"v1"})),
+                                        CAL+"calendar-data",404),
+                          *(ET.tostring(root,encoding="utf-8") for root in (unknown,nested,bare,text))):
+                server.report_failure=(207,None,reply)
+                message=service.sync(UTC,lambda:True)
+                self.assertIn("недоступно: 1",message)
+                self.assertEqual(snapshot.read_bytes(),before[1])
+                self.assertEqual(snapshot.stat().st_mtime_ns,mtime)
+            # Valid resource 404 and optional property 404 are not an error.
+            server.report_failure=(207,None,with_status(
+                with_propstat(good,DAV+"getetag",404),"/home/family/gone.ics",404))
+            self.assertIn("Оновлено календарів: 1",service.sync(UTC,lambda:True))
+            self.assertEqual(len(service.cache.snapshot(ident,cal)["rows"]),1)
+
+    def test_060b2_all_broken_preserves_but_mixed_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service,server,ident,cal=self.setup_snapshot(tmp)
+            path=Path(tmp)/".local/share/sklo-calendar/caldav"/service.cache.filename(ident,cal)
+            before=path.read_bytes()
+            mtime=path.stat().st_mtime_ns
+            bad_end=ics(vevent("backward","DTSTART:20261212T140000Z","DTEND:20261212T130000Z"))
+            bad_count=ics(vevent("zero","DTSTART:20261212T140000Z","RRULE:FREQ=DAILY;COUNT=0"))
+            service.wall=lambda:NOW+60
+            server.resources=[bad_end,bad_count]
+            self.assertIn("Пошкоджений ресурс ICS",service.sync(UTC,lambda:True))
+            self.assertEqual(path.read_bytes(),before)
+            self.assertEqual(path.stat().st_mtime_ns,mtime)
+            server.resources=[GOOD,bad_end,bad_count,BAD]
+            self.assertIn("Оновлено календарів: 1",service.sync(UTC,lambda:True))
+            snapshot=service.cache.snapshot(ident,cal)
+            self.assertEqual((snapshot["skipped"],snapshot["broken"],snapshot["unsupported"]),(3,2,1))
+            self.assertEqual(len(snapshot["rows"]),1)
+            self.assertEqual(snapshot["updated"],NOW+60)
+            # A valid event outside the horizon still means not all broken.
+            server.resources=[bad_end,ics(vevent("past","DTSTART:20200101T140000Z"))]
+            self.assertIn("Оновлено календарів: 1",service.sync(UTC,lambda:True))
+            snapshot=service.cache.snapshot(ident,cal)
+            self.assertEqual((snapshot["rows"],snapshot["broken"],snapshot["unsupported"]),([],1,0))
+            # Without previous rows the all-broken calendar can report counts.
+            server.resources=[bad_end,bad_count]
+            self.assertIn("Оновлено календарів: 1",service.sync(UTC,lambda:True))
+            snapshot=service.cache.snapshot(ident,cal)
+            self.assertEqual((snapshot["rows"],snapshot["broken"],snapshot["unsupported"]),([],2,0))
+
+    def test_060b2_snapshot_counter_compatibility(self):
+        old=dict(updated=NOW,skipped=2,rows=[])
+        self.assertEqual(valid_snapshot(old),old)
+        self.assertEqual(valid_snapshot(dict(old,broken=1,unsupported=1))["broken"],1)
+        for extra in (dict(broken=1),dict(broken=-1,unsupported=3),
+                      dict(broken=2,unsupported=1),dict(broken=True,unsupported=1)):
+            with self.assertRaises(ValueError):valid_snapshot(dict(old,**extra))
+
     def test_private_cache_repeat_remove_and_offline(self):
         with tempfile.TemporaryDirectory() as tmp:
             server=FakeServer()

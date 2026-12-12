@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Loopback-only HTTPS fixture; never install a CA in the system trust store."""
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+import os
 import shutil
 import ssl
 import subprocess
@@ -10,7 +11,7 @@ import time
 from pathlib import Path
 import unittest
 from unittest.mock import patch
-from caldav_client import Budget,CalDAVError,Client,transport
+from caldav_client import Budget,CalDAVError,Client,transport,tls_context
 
 XML=b'<D:multistatus xmlns:D="DAV:"/>'
 
@@ -59,12 +60,21 @@ class TLSTests(unittest.TestCase):
                 # The real system trust store must reject our self-signed cert.
                 with self.assertRaises(CalDAVError):
                     transport("PROPFIND",base+"/",headers,b"",Budget(seconds=3))
-                trusted=ssl.create_default_context(cafile=str(cert))
-                self.assertTrue(trusted.check_hostname)
-                self.assertEqual(trusted.verify_mode,ssl.CERT_REQUIRED)
-                with patch("caldav_client.ssl.create_default_context",return_value=trusted):
+                keylog=Path(tmp)/"tls-keys.log"
+                with patch.dict(os.environ,{"SSL_CERT_FILE":str(cert),"SSLKEYLOGFILE":str(keylog)}):
+                    trusted=tls_context()
+                    self.assertTrue(trusted.check_hostname)
+                    self.assertEqual(trusted.verify_mode,ssl.CERT_REQUIRED)
+                    self.assertGreaterEqual(trusted.minimum_version,ssl.TLSVersion.TLSv1_2)
+                    self.assertIsNone(trusted.keylog_filename)
+                    self.assertFalse(keylog.exists())
                     status,_,data=transport("PROPFIND",base+"/",headers,b"",Budget(seconds=3))
                     self.assertEqual((status,data),(207,XML))
+                    self.assertFalse(keylog.exists())
+                    keylog.write_bytes(b"synthetic-existing-content\n")
+                    status,_,data=transport("PROPFIND",base+"/",headers,b"",Budget(seconds=3))
+                    self.assertEqual((status,data),(207,XML))
+                    self.assertEqual(keylog.read_bytes(),b"synthetic-existing-content\n")
                     with self.assertRaises(CalDAVError):
                         transport("PROPFIND",base.replace("127.0.0.1","localhost")+"/",headers,b"",Budget(seconds=3))
                     before=time.monotonic()
@@ -81,6 +91,7 @@ class TLSTests(unittest.TestCase):
                             transport("PROPFIND",base+"/slow",headers,b"",Budget(lambda:not stop.is_set(),seconds=3))
                         self.assertLess(time.monotonic()-before,2)
                     finally:timer.cancel();timer.join()
+                    self.assertEqual(keylog.read_bytes(),b"synthetic-existing-content\n")
             finally:
                 server.shutdown()
                 server.server_close()
