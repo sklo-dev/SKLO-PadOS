@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO zram swap with optional eMMC writeback
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service systemd-udev-trigger.service systemd-sysctl.service zramswap.service
+Before=swap.target shutdown.target
+Conflicts=zramswap.service shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=SKLO_ZRAM_PERCENT=50
+ExecStart=/usr/local/sbin/sklo-zram start --percent ${SKLO_ZRAM_PERCENT}
+TimeoutStartSec=150s
+UMask=0077
+
+[Install]
+WantedBy=swap.target

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO bounded cold zram writeback
+After=sklo-zram.service
+Requisite=sklo-zram.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sklo-zram writeback
+TimeoutStartSec=10min
+UMask=0077
