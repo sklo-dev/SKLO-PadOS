@@ -3,6 +3,9 @@
 from contextlib import contextmanager, ExitStack
 from datetime import datetime
 import ctypes
+import configparser
+import hashlib
+import heapq
 import mimetypes
 import os
 from pathlib import Path
@@ -11,7 +14,7 @@ import shutil
 import stat
 import subprocess
 import uuid
-from urllib.parse import quote_from_bytes
+from urllib.parse import quote_from_bytes, unquote_to_bytes
 
 from builtin_programs import is_private_group
 
@@ -27,11 +30,12 @@ class Cancelled(FilesError):
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 LIMIT = 4096
+TRASH_PLACE = 'trash:'
 CHUNK = 256 * 1024
 IMAGE_SUFFIXES = frozenset(('.png', '.jpg', '.jpeg', '.webp', '.bmp'))
 STAGE_PREFIX = '.sklo-copy-'
-STAGE_MESSAGE = ('Можливий залишок копіювання. Перевірте його в запасному '
-                 'файловому менеджері після завершення копіювання.')
+STAGE_MESSAGE = ('Можливий залишок незавершеного копіювання. Звичайні дії з ним '
+                 'заблоковано; потрібна окрема перевірка даних.')
 
 
 def name_ok(name, *, existing=False):
@@ -121,6 +125,35 @@ def trash_name(name, suffix, limit):
     return (stem or '_') + suffix + ext
 
 
+class FileListing(list):
+    """List-compatible bounded result; total counts matching visible entries."""
+    def __init__(self, rows, total):
+        super().__init__(rows)
+        self.total = total
+
+
+def name_filter(query):
+    if not isinstance(query, str) or len(query)>256 or any(ord(c)<32 or ord(c)==127 for c in query):
+        raise FilesError('Некоректний пошук')
+    return query.casefold()
+
+
+def sort_key(sort):
+    key = {'name':lambda r:r.get('label',r['name']).casefold(), 'date':lambda r:-r['mtime'],
+           'size':lambda r:-int(r['size'] or 0)}.get(sort)
+    if key is None: raise FilesError('Невідоме сортування')
+    return lambda r:(r['kind']!='folder', key(r),r['name'])
+
+
+def file_row(name, s, category):
+    try:
+        date = datetime.fromtimestamp(s.st_mtime).strftime('%d.%m.%Y %H:%M')
+    except (OSError, ValueError, OverflowError):
+        date = '—'
+    return dict(name=name,kind=category,size=str(s.st_size) if regular(s) else '',
+                mtime=s.st_mtime,date=date,token=':'.join(str(x) for x in identity(s)))
+
+
 class FileStore:
     def __init__(self, home, media=None):
         self.home = Path(home).absolute()
@@ -134,7 +167,7 @@ class FileStore:
             raise FilesError('Шлях недоступний')
         if p.is_relative_to(self.home):
             if p.is_relative_to(self.trash_root):
-                raise FilesError('Кошик доступний у запасному файловому менеджері')
+                raise FilesError('Відкрийте Кошик у переліку місць')
             return self.home, p.relative_to(self.home).parts
         if not write and p.is_relative_to(self.media):
             return self.media, p.relative_to(self.media).parts
@@ -160,7 +193,7 @@ class FileStore:
             os.close(fd)
 
     def places(self):
-        rows = [dict(name='Домівка', path=str(self.home))]
+        rows = [dict(name='Домівка', path=str(self.home)),dict(name='Кошик',path=TRASH_PLACE)]
         # Read XDG assignment syntax only, never source/evaluate a script.
         try:
             with self.directory(self.home / '.config') as d:
@@ -197,31 +230,29 @@ class FileStore:
         except (OSError, ValueError): pass
         return rows
 
-    def listing(self, path, hidden=False, sort='name', cancel=lambda: False):
-        rows = []
-        with self.directory(path) as d, os.scandir(d) as entries:
-            for i, e in enumerate(entries):
+    def listing(self, path, hidden=False, sort='name', cancel=lambda: False, query=''):
+        if path == TRASH_PLACE: return self.trash_listing(sort,cancel,query)
+        query = name_filter(query)
+        key = sort_key(sort)
+        total = 0
+
+        def candidates(entries):
+            nonlocal total
+            for e in entries:
                 checkpoint(cancel)
-                if i >= LIMIT: raise FilesError('Тека містить понад 4096 записів; відкрийте її запасним менеджером')
                 staging = e.name.startswith(STAGE_PREFIX)
                 if not staging and not hidden and e.name.startswith('.'): continue
+                if query not in e.name.casefold(): continue
                 try:
                     name_ok(e.name, existing=True)
                     if (Path(path)/e.name).is_relative_to(self.trash_root): continue
                     s = e.stat(follow_symlinks=False)
                 except (OSError, ValueError): continue
-                try:
-                    date = datetime.fromtimestamp(s.st_mtime).strftime('%d.%m.%Y %H:%M')
-                except (OSError, ValueError, OverflowError):
-                    date = '—'
-                rows.append(dict(name=e.name, kind='staging' if staging else kind(s,e.name),
-                                 size=str(s.st_size) if regular(s) else '',
-                                 mtime=s.st_mtime, date=date,
-                                 token=':'.join(str(x) for x in identity(s))))
-        key = {'name':lambda r:r['name'].casefold(), 'date':lambda r:-r['mtime'],
-               'size':lambda r:-int(r['size'] or 0)}.get(sort)
-        if key is None: raise FilesError('Невідоме сортування')
-        return sorted(rows, key=lambda r:(r['kind']!='folder', key(r),r['name']))
+                total += 1
+                yield file_row(e.name, s, 'staging' if staging else kind(s,e.name))
+        with self.directory(path) as d, os.scandir(d) as entries:
+            rows = heapq.nsmallest(LIMIT, candidates(entries), key=key)
+        return FileListing(rows, total)
 
     def selected(self, d, row, write=False):
         n = name_ok(row['name']); s = info(d,n)
@@ -247,24 +278,36 @@ class FileStore:
                 self._validate_move(d,n,s,cancel); same(d,n,s); no_replace(n,new,d,d); os.fsync(d)
 
     @contextmanager
-    def trash_dirs(self):
+    def trash_dirs(self, create=True):
         # Build the conventional home trash, never follow path links.
         d = os.open(self.home,DIR)
         try:
             checked_dir(d, True)
             base_mount=mount_id(d)
             for part in ('.local','share','Trash'):
-                try: os.mkdir(part,0o700,dir_fd=d)
-                except FileExistsError: pass
+                if create:
+                    try:
+                        os.mkdir(part,0o700,dir_fd=d)
+                        os.fsync(d)
+                    except FileExistsError: pass
                 child=os.open(part,DIR,dir_fd=d); os.close(d); d=child
                 checked_dir(d,True)
                 if mount_id(d)!=base_mount: raise FilesError('Кошик на іншій файловій системі')
             with ExitStack() as stack:
                 handles=[]
                 for part in ('files','info'):
-                    try: os.mkdir(part,0o700,dir_fd=d)
-                    except FileExistsError: pass
-                    fd=os.open(part,DIR,dir_fd=d); stack.callback(os.close,fd)
+                    if create:
+                        try:
+                            os.mkdir(part,0o700,dir_fd=d)
+                            os.fsync(d)
+                        except FileExistsError: pass
+                    try: fd=os.open(part,DIR,dir_fd=d)
+                    except FileNotFoundError:
+                        if not create and part=='info':
+                            handles.append(None)
+                            continue
+                        raise
+                    stack.callback(os.close,fd)
                     checked_dir(fd,True)
                     if mount_id(fd)!=base_mount: raise FilesError('Кошик на іншій файловій системі')
                     handles.append(fd)
@@ -321,6 +364,236 @@ class FileStore:
                 os.fsync(dst); os.fsync(src)
                 return ident
             raise FilesError('Не вдалося підібрати вільну назву в кошику')
+
+    def _trash_record(self, meta, name):
+        """Only a bounded, ordinary metadata file. Unknown origin stays deletable."""
+        if meta is None: return '', '', ''
+        record = name + '.trashinfo'
+        try:
+            with os.fdopen(os.open(record, READ, dir_fd=meta), 'rb') as stream:
+                st = os.fstat(stream.fileno())
+                if (not regular(st) or st.st_uid!=os.getuid() or st.st_nlink!=1
+                        or st.st_size>16384 or mount_id(stream.fileno())!=mount_id(meta)):
+                    return '', '', ''
+                data = stream.read(16385)
+                if len(data)>16384 or identity(os.fstat(stream.fileno()))!=identity(st):
+                    return '', '', ''
+            parser=configparser.ConfigParser(interpolation=None,strict=True)
+            parser.optionxform=str
+            text=data.decode('utf-8')
+            if not text.splitlines() or text.splitlines()[0]!='[Trash Info]':
+                return '', '', ''
+            parser.read_string(text)
+            if parser.defaults() or parser.sections()!=['Trash Info']: return '', '', ''
+            section=parser['Trash Info']
+            raw=section['Path']
+            if re.search(r'%(?![0-9a-fA-F]{2})',raw): return '', '', ''
+            origin=unquote_to_bytes(raw).decode('utf-8')
+            p=Path(origin)
+            self.location(p,True)
+            if p==self.home or self.trash_root.is_relative_to(p): return '', '', ''
+            for part in p.relative_to(self.home).parts: name_ok(part)
+            date=datetime.strptime(section['DeletionDate'],'%Y-%m-%dT%H:%M:%S')
+            token=':'.join(str(x) for x in identity(st))+':'+hashlib.sha256(data).hexdigest()
+            return str(p),date.strftime('%d.%m.%Y %H:%M:%S'),token
+        except (OSError,ValueError,KeyError,configparser.Error):
+            return '', '', ''
+
+    def trash_listing(self, sort='name', cancel=lambda:False, query=''):
+        query=name_filter(query)
+        key=sort_key(sort)
+        total=all_count=0
+        try:
+            with self.trash_dirs(False) as (data,meta), os.scandir(data) as entries:
+                snapshot=identity(os.fstat(data))
+                def candidates():
+                    nonlocal total,all_count
+                    for e in entries:
+                        checkpoint(cancel)
+                        try:
+                            name_ok(e.name,existing=True)
+                            st=e.stat(follow_symlinks=False)
+                        except (OSError,ValueError): continue
+                        all_count+=1
+                        origin,date,token=self._trash_record(meta,e.name)
+                        label=Path(origin).name if origin else e.name
+                        if query not in label.casefold() and query not in e.name.casefold(): continue
+                        total+=1
+                        row=file_row(e.name,st,kind(st,e.name))
+                        row.update(label=label,origin=origin,date=date or 'Невідоме походження',
+                                   metaToken=token,restorable=bool(origin) and (regular(st) or folder(st)))
+                        if date:
+                            row['mtime']=datetime.strptime(date,'%d.%m.%Y %H:%M:%S').timestamp()
+                        yield row
+                result=FileListing(heapq.nsmallest(LIMIT,candidates(),key=key),total)
+                if identity(os.fstat(data))!=snapshot:
+                    raise FilesError('Кошик змінився; оновіть список')
+                result.snapshot=snapshot
+        except FileNotFoundError:
+            result=FileListing([],0)
+            result.snapshot=None
+        result.all_count=all_count
+        return result
+
+    def _trash_selected(self,data,row):
+        n=name_ok(row['name'],existing=True)
+        s=info(data,n)
+        if row.get('token')!=':'.join(str(x) for x in identity(s)):
+            raise FilesError('Запис кошика змінився; оновіть список')
+        if s.st_uid!=os.getuid() or s.st_dev!=os.fstat(data).st_dev:
+            raise FilesError('Чужий файл або вкладений носій')
+        return n,s
+
+    def restore_plan(self,row):
+        with self.trash_dirs(False) as (data,meta):
+            n,s=self._trash_selected(data,row)
+            origin,_,token=self._trash_record(meta,n)
+            if not origin or token!=row.get('metaToken') or not (regular(s) or folder(s)):
+                raise FilesError('Невідоме походження або запис змінився')
+        missing=False
+        try:
+            with self.directory(Path(origin).parent,True): pass
+        except FileNotFoundError:
+            missing=True
+        return dict(origin=origin,missing=missing)
+
+    def _make_parent(self,path):
+        root,parts=self.location(path,True)
+        fd=os.open(root,DIR)
+        try:
+            base=checked_dir(fd,True)
+            mount=mount_id(fd)
+            for part in parts:
+                name_ok(part)
+                try: os.mkdir(part,0o700,dir_fd=fd)
+                except FileExistsError: pass
+                else: os.fsync(fd)
+                child=os.open(part,DIR,dir_fd=fd)
+                os.close(fd);fd=child
+                st=checked_dir(fd,True)
+                if st.st_dev!=base.st_dev or mount_id(fd)!=mount:
+                    raise FilesError('Вкладений носій')
+        finally: os.close(fd)
+
+    def _remove_record(self,meta,name,old):
+        if old is None or meta is None: return
+        record=name+'.trashinfo'
+        try: same(meta,record,old)
+        except (FileNotFoundError,FilesError):
+            raise FilesError('Дані переміщено або видалено; запис походження змінився') from None
+        if folder(old): raise FilesError('Дані оброблено; запис походження є текою')
+        if old.st_uid!=os.getuid(): raise FilesError('Дані оброблено; чужий запис походження залишено')
+        os.unlink(record,dir_fd=meta)
+        os.fsync(meta)
+
+    def restore(self,row,policy='skip',destination='',create=False,cancel=lambda:False):
+        if policy not in ('skip','both','replace'): raise FilesError('Невідома дія конфлікту')
+        with self.trash_dirs(False) as (data,meta):
+            n,s=self._trash_selected(data,row)
+            origin,_,token=self._trash_record(meta,n)
+            if not origin or token!=row.get('metaToken') or not (regular(s) or folder(s)):
+                raise FilesError('Невідоме походження або запис змінився')
+            record=info(meta,n+'.trashinfo')
+            original=Path(origin)
+            parent=Path(destination) if destination else original.parent
+            self.location(parent/original.name,True)
+            if self.trash_root.is_relative_to(parent/original.name):
+                raise FilesError('Не можна замінити теку з кошиком')
+            self._validate_move(data,n,s,cancel)
+            checkpoint(cancel)
+            if create:
+                if destination: raise FilesError('Створення іншої теки не погоджено')
+                self._make_parent(parent)
+            with self.directory(parent,True) as dst:
+                if mount_id(data)!=mount_id(dst): raise FilesError('Інша файлова система')
+                target,old=self.target(dst,original.name,policy,s)
+                if target is None: return False
+                self.location(parent/target,True)
+                if self.trash_root.is_relative_to(parent/target):
+                    raise FilesError('Не можна замінити теку з кошиком')
+                same(data,n,s);same(meta,n+'.trashinfo',record)
+                checkpoint(cancel)
+                if old is not None:
+                    same(dst,target,old)
+                    self._trash_at(dst,parent,target,old)
+                same(data,n,s);same(meta,n+'.trashinfo',record)
+                no_replace(n,target,data,dst)
+                os.fsync(data);os.fsync(dst)
+                self._remove_record(meta,n,record)
+                return True
+
+    def _delete_tree(self,parent,name,old,cancel,device,mount,depth=0,count=None):
+        """No symlink traversal, no crossing nested/bind mounts."""
+        if count is None: count=[0]
+        checkpoint(cancel);count[0]+=1
+        if depth>32 or count[0]>10000 or old.st_uid!=os.getuid() or old.st_dev!=device:
+            raise FilesError('Межа дерева, чужі дані або вкладений носій')
+        same(parent,name,old)
+        if folder(old):
+            fd=os.open(name,DIR,dir_fd=parent)
+            try:
+                checked_dir(fd,True)
+                if identity(os.fstat(fd))!=identity(old) or mount_id(fd)!=mount:
+                    raise FilesError('Тека змінилася або є точкою монтування')
+                with os.scandir(fd) as children:
+                    for child in children:
+                        self._delete_tree(fd,child.name,child.stat(follow_symlinks=False),
+                                          cancel,device,mount,depth+1,count)
+                os.fsync(fd)
+                current=info(parent,name)
+                if (current.st_dev,current.st_ino,current.st_mode)!=(old.st_dev,old.st_ino,old.st_mode):
+                    raise FilesError('Тека змінилася')
+                os.rmdir(name,dir_fd=parent)
+            finally: os.close(fd)
+        elif regular(old) or stat.S_ISLNK(old.st_mode):
+            # O_PATH checks bind-mounted files without reading their content.
+            fd=os.open(name,os.O_PATH|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=parent)
+            try:
+                if identity(os.fstat(fd))!=identity(old) or mount_id(fd)!=mount:
+                    raise FilesError('Файл змінився або є точкою монтування')
+                same(parent,name,old)
+                os.unlink(name,dir_fd=parent)
+            finally: os.close(fd)
+        else: raise FilesError('Спеціальний файл у кошику')
+
+    def _delete_trash_at(self,data,meta,n,s,cancel):
+        record=None
+        if meta is not None:
+            try: record=info(meta,n+'.trashinfo')
+            except FileNotFoundError: pass
+        self._validate_move(data,n,s,cancel)
+        self._delete_tree(data,n,s,cancel,s.st_dev,mount_id(data))
+        os.fsync(data)
+        self._remove_record(meta,n,record)
+
+    def delete_trash(self,row,cancel=lambda:False):
+        with self.trash_dirs(False) as (data,meta):
+            n,s=self._trash_selected(data,row)
+            self._delete_trash_at(data,meta,n,s,cancel)
+
+    def empty_trash(self,expected,snapshot,cancel=lambda:False):
+        # Count on the open directory, then stream; no unbounded snapshot.
+        # Refuse a changed count/directory before deleting anything.
+        with self.trash_dirs(False) as (data,meta):
+            start=identity(os.fstat(data))
+            if start!=snapshot: raise FilesError('Кошик змінився; підтвердьте знову')
+            count=0
+            with os.scandir(data) as entries:
+                for e in entries:
+                    checkpoint(cancel)
+                    name_ok(e.name,existing=True)
+                    count+=1
+            if count!=expected or identity(os.fstat(data))!=start:
+                raise FilesError('Кошик змінився; оновіть список і підтвердьте знову')
+            done=0
+            with os.scandir(data) as entries:
+                for e in entries:
+                    checkpoint(cancel)
+                    if done>=expected: raise FilesError('Кошик змінився під час очищення')
+                    self._delete_trash_at(data,meta,e.name,e.stat(follow_symlinks=False),cancel)
+                    done+=1
+            if done!=expected: raise FilesError('Кошик змінився під час очищення')
+            return done
 
     def target(self,d,n,policy,s):
         try: old=info(d,n)

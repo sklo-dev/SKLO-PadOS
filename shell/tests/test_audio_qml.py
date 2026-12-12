@@ -20,7 +20,7 @@ from pathlib import Path
 app = QGuiApplication([])
 view = QQuickView()
 model = SettingsModel(view, fixture=True, audio_enabled=True)
-config = load_config(Path('config/shell.example.json'))
+config = load_config(Path('tests/legacy-shell.json'))
 live = {"clock":"12:34","date":"Вівторок, 8 грудня","tone":"night",
         "battery":{"state":"battery","percent":84,"severity":"normal"},
         "wifi":{"state":"up","arcs":3},"bluetooth":"on"}

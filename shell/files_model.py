@@ -6,11 +6,12 @@ import errno
 from pathlib import Path
 from threading import Event, Lock
 import re
+import sys
 import time
 from PySide6.QtCore import QObject, Property, Signal, Slot, Qt, QByteArray, QBuffer, QIODevice, QSize
 from PySide6.QtGui import QGuiApplication, QImage, QImageReader
 from PySide6.QtQuick import QQuickImageProvider
-from files_backend import FileStore, FilesError, Cancelled, IMAGE_SUFFIXES, STAGE_MESSAGE, checkpoint
+from files_backend import FileStore, FilesError, Cancelled, IMAGE_SUFFIXES, STAGE_MESSAGE, checkpoint, TRASH_PLACE
 from builtin_programs import Notes, ProgramError
 
 
@@ -122,6 +123,7 @@ class FilesModel(QObject):
     statusChanged = Signal()
     previewChanged = Signal()
     noteRequested = Signal(str)
+    restorePlanChanged = Signal()
     _finished = Signal(object)
     _progress = Signal(object)
 
@@ -138,6 +140,10 @@ class FilesModel(QObject):
         self._path = str(self.store.home)
         self._rows, self._places, self.history, self._selected = [], [], [], []
         self._hidden, self._sort = False, 'name'
+        self._query, self._total = '', 0
+        self._trash_count, self._trash_snapshot = 0, None
+        self._restore_plan = {}
+        self._pending_directory = None
         self.clip = None
         self._error = self._status = self._preview = self._text = self._source = ''
         self._preview_name = self._preview_size = ''
@@ -154,6 +160,7 @@ class FilesModel(QObject):
     def selected(self): return self._selected
     @Property('QVariantList', notify=crumbsChanged)
     def crumbs(self):
+        if self._path==TRASH_PLACE: return [dict(name='Кошик',path=TRASH_PLACE)]
         p = Path(self._path)
         root = self.store.home if p.is_relative_to(self.store.home) else self.store.media
         return [dict(name='Домівка' if root==self.store.home else 'Носії',path=str(root))] + [dict(name=x.name,path=str(x)) for x in reversed(p.parents) if x!=root and x.is_relative_to(root)] + ([dict(name=p.name,path=str(p))] if p!=root else [])
@@ -163,6 +170,16 @@ class FilesModel(QObject):
     def hidden(self): return self._hidden
     @Property(str, notify=stateChanged)
     def sort(self): return self._sort
+    @Property(str, notify=stateChanged)
+    def query(self): return self._query
+    @Property(int, notify=rowsChanged)
+    def total(self): return self._total
+    @Property(int, notify=rowsChanged)
+    def trashCount(self): return self._trash_count
+    @Property(bool, notify=crumbsChanged)
+    def inTrash(self): return self._path==TRASH_PLACE
+    @Property('QVariantMap', notify=restorePlanChanged)
+    def restorePlan(self): return self._restore_plan
     @Property(str, notify=statusChanged)
     def error(self): return self._error
     @Property(str, notify=statusChanged)
@@ -172,7 +189,7 @@ class FilesModel(QObject):
     @Property(bool, notify=stateChanged)
     def canPaste(self): return self.clip is not None
     @Property(bool, notify=crumbsChanged)
-    def writable(self): return Path(self._path).is_relative_to(self.store.home)
+    def writable(self): return not self.inTrash and Path(self._path).is_relative_to(self.store.home)
     @Property(str, notify=previewChanged)
     def preview(self): return self._preview
     @Property(str, notify=previewChanged)
@@ -190,6 +207,9 @@ class FilesModel(QObject):
         self._path = str(self.store.home)
         self._error = self._status = ''
         self.history = []
+        self._query, self._total = '', 0
+        self._trash_count,self._trash_snapshot=0,None
+        self.clearRestorePlan()
         self.crumbsChanged.emit()
         self.statusChanged.emit()
         if not self.job: self._scan(self._path)
@@ -200,6 +220,7 @@ class FilesModel(QObject):
         self.cancel()
         self._rows, self._places, self._selected, self.history = [], [], [], []
         self.clip = None
+        self.clearRestorePlan()
         self.provider.clear_rows()
         self.closePreview()
         self.rowsChanged.emit()
@@ -243,6 +264,7 @@ class FilesModel(QObject):
     @Slot()
     def cancel(self):
         self._pending_screenshot = None
+        self._pending_directory = None
         if self.job: self.job[2].set()
 
     @Slot(object)
@@ -253,7 +275,7 @@ class FilesModel(QObject):
         if self.stopped: return
         if not self.active or generation!=self.generation:
             if self.active:
-                if not self._start_pending_screenshot(): self._scan(self._path)
+                if not self._start_pending_screenshot() and not self._start_pending_directory(): self._scan(self._path)
             else:
                 self.stateChanged.emit()
                 self.progressChanged.emit()
@@ -264,15 +286,24 @@ class FilesModel(QObject):
         except Exception as error:
             self._error = error_message(error)
             if kind=='mutation': self._status='Операція могла завершитися частково; перевірте список і кошик'
+            if kind=='scan' and extra[1]=='external': print('Файли: зовнішню теку відхилено',file=sys.stderr)
         else:
             if kind=='scan':
-                path,mode = extra
+                path,mode,query = extra
                 path_changed = path != self._path
-                if mode=='push' and path_changed: self.history.append(self._path)
+                if mode in ('push','external') and path_changed: self.history.append(self._path)
                 elif mode=='back' and self.history: self.history.pop()
                 self._path = path
                 self._rows, places = result
-                self.provider.set_rows(self.store,path,self._rows)
+                self._total = getattr(self._rows,'total',len(self._rows))
+                self._trash_count=getattr(self._rows,'all_count',0)
+                self._trash_snapshot=getattr(self._rows,'snapshot',None)
+                self._query = query
+                self.clearRestorePlan()
+                if path==TRASH_PLACE:
+                    self.provider.clear_rows()
+                    for row in self._rows: row['thumb']=''
+                else: self.provider.set_rows(self.store,path,self._rows)
                 if path_changed: self.crumbsChanged.emit()
                 if places != self._places:
                     self._places = places
@@ -280,10 +311,13 @@ class FilesModel(QObject):
                 self.clearSelection()
                 self.rowsChanged.emit()
             elif kind == 'screenshot':
-                path, rows, places, name, size, image = result
+                path, rows, places, name, size, image, query = result
                 if path != self._path:
                     self.history.append(self._path)
                 self._path, self._rows, self._places = path, rows, places
+                self._total = getattr(rows,'total',len(rows))
+                self._query = query
+                self._trash_count,self._trash_snapshot=0,None
                 self.provider.set_rows(self.store, path, rows)
                 self.clearSelection()
                 self.crumbsChanged.emit()
@@ -296,6 +330,9 @@ class FilesModel(QObject):
                 self.provider.set(key, image)
                 self._source = 'image://sklo-files/' + key
                 self.previewChanged.emit()
+            elif kind=='restorePlan':
+                self._restore_plan=result
+                self.restorePlanChanged.emit()
             elif kind in ('text', 'image'):
                 self._preview = kind
                 self._preview_name, self._preview_size = extra
@@ -311,7 +348,7 @@ class FilesModel(QObject):
             elif kind=='open': self._status='Передано програмі перегляду'
             elif kind=='mutation': self._status=result
         self.statusChanged.emit()
-        if self._start_pending_screenshot():
+        if self._start_pending_screenshot() or self._start_pending_directory():
             return
         if kind=='mutation' and self._scan(self._path, clear_status=False):
             return
@@ -338,25 +375,53 @@ class FilesModel(QObject):
         path, name = str(target.parent), target.name
         hidden, sort, store = self._hidden, self._sort, self.store
         def work(cancel, progress):
+            query=''
             rows = store.listing(path, hidden, sort, cancel)
+            if not any(r['name']==name for r in rows):
+                query=name
+                rows = store.listing(path, hidden, sort, cancel, query=query)
             row = next((r for r in rows if r['name'] == name and r['kind'] == 'image'), None)
             if row is None:
                 raise FilesError('Знімок недоступний')
             checkpoint(cancel)
             image = decode_image(store.image_data(path, row))
-            return path, rows, store.places(), name, row['size'], image
+            return path, rows, store.places(), name, row['size'], image, query
         return self._submit('screenshot', work)
 
-    def _scan(self, path, mode='same', *, clear_status=True):
+    def _scan(self, path, mode='same', *, clear_status=True, query=None):
         hidden,sort=self._hidden,self._sort
-        return self._submit('scan',lambda c,p:(self.store.listing(path,hidden,sort,c),self.store.places()),
-                            (path,mode),clear_status=clear_status)
+        query = (self._query if path==self._path else '') if query is None else query
+        return self._submit('scan',lambda c,p:(self.store.listing(path,hidden,sort,c,query=query),self.store.places()),
+                            (path,mode,query),clear_status=clear_status)
+
+    @Slot(str, result=bool)
+    def openDirectory(self,path):
+        if not self.active or self.stopped or (self.job and self.job[0]!='scan'):
+            return False
+        self.closePreview()
+        self.clearSelection()
+        self._pending_directory = path
+        if self.job:
+            # Supersede initial or old scans, never interrupt a write.
+            self.generation += 1
+            self.job[2].set()
+            return True
+        return self._start_pending_directory()
+
+    def _start_pending_directory(self):
+        if self._pending_directory is None or self.job or not self.active: return False
+        path, self._pending_directory = self._pending_directory, None
+        return self._scan(path,'external',query='')
 
     @Slot()
     def refresh(self): self._scan(self._path)
     @Slot(str)
     def navigate(self,path):
         if path!=self._path: self._scan(path,'push')
+    @Slot(str)
+    def setQuery(self,query):
+        if not self.busy and query!=self._query:
+            self._scan(self._path,query=query)
     @Slot(result=bool)
     def back(self):
         if self._preview: self.cancel(); self.closePreview(); return True
@@ -366,6 +431,8 @@ class FilesModel(QObject):
         return False
     @Slot()
     def up(self):
+        if self.inTrash:
+            self.navigate(str(self.store.home)); return
         p=Path(self._path)
         if p not in (self.store.home,self.store.media): self.navigate(str(p.parent))
     @Slot()
@@ -381,10 +448,12 @@ class FilesModel(QObject):
     @Slot(str)
     def select(self,name):
         if self.busy or not self._action_row(name): return
+        self.clearRestorePlan()
         self._selected=[n for n in self._selected if n!=name] if name in self._selected else self._selected+[name]
         self.selectionChanged.emit()
     @Slot()
     def clearSelection(self):
+        self.clearRestorePlan()
         if self._selected:
             self._selected = []
             self.selectionChanged.emit()
@@ -398,6 +467,8 @@ class FilesModel(QObject):
     @Slot(str)
     def open(self,name):
         if self.busy: return
+        if self.inTrash:
+            self.select(name);return
         row=self._action_row(name)
         if row is None: return
         path=self._path
@@ -425,7 +496,7 @@ class FilesModel(QObject):
     @Slot(bool)
     def stage(self,move):
         rows=self._selection()
-        if self.busy or not rows or (move and not self.writable): return
+        if self.inTrash or self.busy or not rows or (move and not self.writable): return
         self.clip=(self._path,rows,move)
         self.clearSelection()
         self._status='Виберіть теку призначення'
@@ -466,8 +537,44 @@ class FilesModel(QObject):
             return f'До кошика: {len(rows)}'
         self._submit('mutation',run)
     @Slot()
+    def clearRestorePlan(self):
+        if self._restore_plan:
+            self._restore_plan={}
+            self.restorePlanChanged.emit()
+    @Slot()
+    def prepareRestore(self):
+        rows=self._selection()
+        if not self.inTrash or len(rows)!=1 or not rows[0].get('restorable'): return
+        self.clearRestorePlan()
+        self._submit('restorePlan',lambda c,p:self.store.restore_plan(rows[0]))
+    @Slot(str,str,bool)
+    def restoreTrash(self,policy,destination,create):
+        rows=self._selection()
+        if self.busy or not self.inTrash or len(rows)!=1 or not self._restore_plan: return
+        row=rows[0]
+        if create and not self._restore_plan.get('missing'): return
+        def run(c,p):
+            done=self.store.restore(row,policy,destination,create,c)
+            return 'Відновлено' if done else 'Конфлікт: пропущено'
+        if self._submit('mutation',run): self.clearRestorePlan()
+    @Slot()
+    def deleteTrash(self):
+        rows=self._selection()
+        if self.busy or not self.inTrash or not rows: return
+        def run(c,p):
+            for row in rows:
+                checkpoint(c);self.store.delete_trash(row,c)
+            return f'Остаточно видалено: {len(rows)}'
+        self._submit('mutation',run)
+    @Slot(int)
+    def emptyTrash(self,expected):
+        if (self.busy or not self.inTrash or expected<=0 or expected!=self._trash_count
+                or self._trash_snapshot is None): return
+        snapshot=self._trash_snapshot
+        self._submit('mutation',lambda c,p:f'Остаточно видалено: {self.store.empty_trash(expected,snapshot,c)}')
+    @Slot()
     def share(self):
-        if self.busy: return
+        if self.inTrash or self.busy: return
         paths=([str(Path(self._path)/self._preview_name)] if self._preview and self._row(self._preview_name)
                else [str(Path(self._path)/r['name']) for r in self._selection()])
         if paths: QGuiApplication.clipboard().setText('\n'.join(paths)); self._status='Шлях скопійовано'; self.statusChanged.emit()

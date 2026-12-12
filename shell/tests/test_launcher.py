@@ -17,7 +17,7 @@ SHELL=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(SHELL))
 from launcher import Launcher, installed_settings, workspace_name
 
-CONFIG=json.loads((SHELL/"config/shell.example.json").read_text())
+CONFIG=json.loads((SHELL/"tests/legacy-shell.json").read_text())
 TERM=CONFIG["apps"][0]
 FILES=CONFIG["apps"][1]
 
@@ -371,7 +371,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(f.spawn.call_args.args[0],["/fixture/qterminal",*args])
         self.assertIs(f.spawn.call_args.kwargs["shell"],False)
         self.assertEqual(f.commands,[
-            '[con_id=42] move container to workspace "Термінал"; [con_id=42] border none; [con_id=42] fullscreen disable; [con_id=42] floating disable; [con_id=42] focus'])
+            '[con_id=42] move container to workspace "Інша назва QTerminal"; [con_id=42] border none; [con_id=42] fullscreen disable; [con_id=42] floating disable; [con_id=42] focus'])
         self.assertEqual(f.calls[-1],["dbus-send","--session","--print-reply","--reply-timeout=2000",
                          "--dest=sm.puri.OSK0","/sm/puri/OSK0","sm.puri.OSK0.SetVisible","boolean:true"])
 

@@ -74,7 +74,7 @@ controller = SettingsModel(view, radio=radio, bus=Bus())
 live = {"clock": "12:34", "tone": "night", "bluetooth": "on",
         "battery": {"state": "battery", "percent": 84, "severity": "normal"},
         "wifi": {"state": "up", "arcs": 3}}
-view.setInitialProperties({"settings": load_config(HERE/"config/shell.example.json"), "live": live,
+view.setInitialProperties({"settings": load_config(HERE/"tests/legacy-shell.json"), "live": live,
                            "screenName": "settings" if surface == "settings" else "home",
                            "settingsModel": controller, "asyncAssets": False})
 warnings = []

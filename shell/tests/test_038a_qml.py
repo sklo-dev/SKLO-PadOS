@@ -46,8 +46,10 @@ with tempfile.TemporaryDirectory() as temp:
     (home / "two.txt").write_text("two")
     for i in range(24):
         (home / f"z{i:02}.txt").touch()
-    config = external_settings(load_config(HERE / "config/shell.example.json"))
+    config = external_settings(load_config(HERE / "tests/legacy-shell.json"))
     config.update(files_in_dock=False, terminal_in_dock=False)
+    for tile in config["apps"]+config["dock"]["apps"]:
+        tile["name"] += " (зовнішня тестова)"
     path = home / ".config/sklo-shell/user.json"
     pins = UserDock(config, path, builtin_tiles=TILES)
     view = QQuickView()
@@ -253,16 +255,18 @@ with tempfile.TemporaryDirectory() as temp:
         root.back()
         until(lambda: root.property("screenName") == "apps")
 
-        root.setProperty("settings", dict(config, files_in_dock=True, terminal_in_dock=True))
-        for builtin_id, external_id, tile_name in (
-                ("sklo-files", "pcmanfm-qt", "dockAppTile"),
-                ("sklo-terminal", "qterminal", "appTile")):
-            data = variant(tile("dockAppTile", builtin_id).property("tileData"))
-            assert data["pinTarget"] == external_id
-            hold(tile(tile_name, builtin_id), "dockContextMenu")
+        # Built-ins own their pin identities; no visual alias of an external pin.
+        for ident in list(pins.pins):
+            if ident.startswith("sklo-"):
+                assert pins.toggle(ident)
+        refresh()
+        for builtin_id in ("sklo-files","sklo-terminal"):
+            hold(tile("appTile",builtin_id),"dockContextMenu")
             choose("pin")
-            assert changes[-1] == (external_id, True)
-            assert external_id not in pins.pins and builtin_id not in pins.pins
+            assert changes[-1]==(builtin_id,True) and builtin_id in pins.pins
+            hold(tile("dockAppTile",builtin_id),"dockContextMenu")
+            choose("pin")
+            assert changes[-1]==(builtin_id,True) and builtin_id not in pins.pins
 
         root.showProgram("sklo-notes")
         until(lambda: named("notesProgram") and len(model.noteRows) == 2 and not model.noteBusy)

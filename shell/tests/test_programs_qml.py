@@ -434,7 +434,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
 
 
 def run(app, tmp):
-    config=load_config(HERE/'config/shell.example.json')
+    config=load_config(HERE/'tests/legacy-shell.json')
     original=config['apps'][0]
     for tile in TILES:
         config['apps'].append(dict(original,app_id=tile['app_id']))

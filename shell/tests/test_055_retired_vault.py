@@ -17,7 +17,7 @@ SHELL = Path(__file__).resolve().parents[1]
 
 class RetiredVaultTests(unittest.TestCase):
     def test_retired_catalog_and_legacy_files_without_write(self):
-        config = load_config(SHELL / "config/shell.example.json")
+        config = load_config(SHELL / "tests/legacy-shell.json")
         legacy = dict(config["apps"][0], name="Сховище", app_id="sklo-vault")
         config["apps"].append(legacy)
         config["dock"]["apps"].append(legacy)

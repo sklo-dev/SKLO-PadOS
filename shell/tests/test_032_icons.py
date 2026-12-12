@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 import app_icons
-from app_icons import (MAX_FILE, MAX_SVG_USES, MIN_QTERMINAL_PACKAGE_PX, icon_sources,
+from app_icons import (MAX_FILE, MAX_SVG_USES, icon_sources,
                        resolve_app, resolve_icon, safe_svg, valid_icon)
 from icon_fixtures import SVG, png
 
@@ -190,15 +190,11 @@ class LocalIcons(unittest.TestCase):
             with self.subTest(svg=data[:160]):
                 self.assertFalse(safe_svg(data))
 
-    def test_qterminal_package_raster_threshold_with_configured_name(self):
-        app = dict(self.app, icon='qterminal', fallback_icon='prompt')
-        small = self.icon('qterminal', '64x64', png(64, 64), 'png')
-        self.desktop('qterminal', 'qterminal', 'qterminal')
-        self.assertEqual(self.resolve(app), '')
-        px = MIN_QTERMINAL_PACKAGE_PX
-        preferred = self.icon('qterminal', f'{px}x{px}', png(px, px), 'png')
-        self.assertEqual(self.resolve(app), preferred.as_uri())
-        self.assertEqual(self.resolve(dict(app, icon=str(small))), small.as_uri())
+    def test_small_package_raster_is_allowed_for_external_programs(self):
+        app=dict(self.app,icon='qterminal',fallback_icon='prompt')
+        small=self.icon('qterminal','64x64',png(64,64),'png')
+        self.desktop('qterminal','qterminal','qterminal')
+        self.assertEqual(self.resolve(app),small.as_uri())
 
     def test_io_caches_hicolor_and_skips_duplicate_candidates(self):
         missing = dict(self.app, icon='qterminal')

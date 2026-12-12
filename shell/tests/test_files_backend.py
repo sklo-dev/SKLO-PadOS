@@ -140,7 +140,7 @@ class FileTests(unittest.TestCase):
             lambda: self.store.transfer(self.src, row, share, move=True),
         )
         for operation in operations:
-            with self.assertRaisesRegex(FilesError, 'Кошик доступний'):
+            with self.assertRaisesRegex(FilesError, 'Відкрийте Кошик'):
                 operation()
             self.assertFalse(self.store.trash_root.exists())
         self.assertEqual(local_file.read_bytes(), b'hello')
@@ -311,7 +311,12 @@ class FileTests(unittest.TestCase):
     def test_directory_limit_and_mount_guard(self):
         self.make('a.txt'); self.make('b.txt')
         with patch('files_backend.LIMIT',1):
-            with self.assertRaises(FilesError): self.store.listing(self.src)
+            rows=self.store.listing(self.src)
+            self.assertEqual([r['name'] for r in rows],['a.txt'])
+            self.assertEqual(rows.total,2)
+            rows=self.store.listing(self.src,query='b.TXT')
+            self.assertEqual([r['name'] for r in rows],['b.txt'])
+            self.assertEqual(rows.total,1)
         with patch('files_backend.mount_id',side_effect=[1,2]):
             with self.assertRaises(FilesError): self.store.mkdir(self.src,'no')
 

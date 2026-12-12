@@ -20,7 +20,6 @@ SYSTEM_ICON = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 MAX_FILE = 512 * 1024
 MAX_DESKTOP = 64 * 1024
 ALIASES = {"keepassxc": "org.keepassxc.KeePassXC"}
-MIN_QTERMINAL_PACKAGE_PX = 96
 MAX_SVG_DIMENSION = 4096
 MAX_SVG_USES = 32
 SVG_NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
@@ -365,7 +364,6 @@ def resolve_app(app, root=Path("/usr/share"), *, home=None, size=152,
         return ""
     command = app.get("command", [])
     exe = executable(command)
-    min_raster = MIN_QTERMINAL_PACKAGE_PX if exe == "qterminal" else 1
     checked = set()
 
     def lookup(name, *, desktop=False):
@@ -378,7 +376,7 @@ def resolve_app(app, root=Path("/usr/share"), *, home=None, size=152,
         checked.add(key)
         return resolve_icon(name, root, size, extra=(local,), hicolor_cache=hicolor_cache,
                             absolute_roots=(root, local) if desktop else None,
-                            min_raster=1 if name.startswith("/") and not desktop else min_raster)
+                            min_raster=1)
 
     explicit = lookup(app.get("icon", ""))
     if explicit:

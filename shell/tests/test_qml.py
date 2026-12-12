@@ -26,7 +26,7 @@ view = QQuickView()
 live = {"clock": "12:34", "date": "Субота, 5 грудня", "tone": "day",
         "battery": {"state": "charging", "percent": 100, "severity": "normal"},
         "wifi": {"state": "up", "arcs": 3}, "bluetooth": "on"}
-view.setInitialProperties({"settings": load_config(HERE / "config/shell.example.json"),
+view.setInitialProperties({"settings": load_config(HERE / "tests/legacy-shell.json"),
                            "live": live, "asyncAssets": False})
 view.setSource(QUrl.fromLocalFile(str(HERE / "qml/Main.qml")))
 assert view.status() == QQuickView.Status.Ready, view.errors()
@@ -106,7 +106,7 @@ print(f"100% ink inside frame: {left}..{right}; frame right {frame_right:.2f}pt"
                     png = root / f"{screen}-{tone}.png"
                     result = subprocess.run(
                         [sys.executable, str(SHELL / "main.py"), "--config",
-                         str(SHELL / "config/shell.example.json"), "--screen", screen,
+                         str(SHELL / "tests/legacy-shell.json"), "--screen", screen,
                          "--tone", tone, "--fake-root", str(root), "--screenshot", str(png)],
                         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
                         capture_output=True, text=True, timeout=20)

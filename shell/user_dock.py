@@ -7,6 +7,7 @@ import sys
 import tempfile
 from copy import deepcopy
 from pathlib import Path
+from builtin_programs import migrate_app_ids
 
 
 def unique_pairs(pairs):
@@ -59,7 +60,9 @@ class UserDock:
                     and all(type(i) is str for i in obj["pinned"])
                     and len(set(obj["pinned"])) == len(obj["pinned"])):
                 raise ValueError("bad pins")
-            ids = [i for i in obj["pinned"] if i in self.by_id]
+            if len(obj["pinned"])>5:
+                raise ValueError("bad pins")
+            ids = migrate_app_ids(obj["pinned"],self.by_id)
             if not self.valid(ids):
                 raise ValueError("bad pins")
             return ids

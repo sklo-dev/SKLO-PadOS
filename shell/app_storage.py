@@ -20,10 +20,8 @@ DATA={"sklo-notes":((NOTES,"notes"),),"sklo-alarm":((ALARMS,"file"),),
       "chrome":((CHROME,"tree"),),"google-chrome":((CHROME,"tree"),),
       "google-chrome-stable":((CHROME,"tree"),),"keepassxc":((KEEPASS,"tree"),)}
 CACHE={"sklo-calculator":((RATES,"file"),)}
-BACKUP=frozenset(("qterminal","pcmanfm-qt"))
 PACKAGES={"chrome":"google-chrome-stable","google-chrome":"google-chrome-stable",
-          "google-chrome-stable":"google-chrome-stable","qterminal":"qterminal",
-          "pcmanfm-qt":"pcmanfm-qt","keepassxc":"keepassxc"}
+          "google-chrome-stable":"google-chrome-stable","keepassxc":"keepassxc"}
 EPHEMERAL=frozenset(("sklo-stopwatch","sklo-timer"))
 HIDDEN_NAME="hidden-apps.json"
 HIDDEN_PARTS=(".config","sklo-shell")
@@ -100,7 +98,7 @@ def catalog(config,tiles):
         builtin=ident in BUILTIN_IDS
         result[ident]=dict(app_id=ident,name=app["name"],icon=app["icon"],
                            color=app["color"],fallback_icon=app.get("fallback_icon",""),
-                           kind="Вбудована" if builtin else "Запасна" if ident in BACKUP else "Зовнішня",
+                           kind="Вбудована" if builtin else "Зовнішня",
                            builtin=builtin,package="" if builtin else PACKAGES.get(ident,""),
                            canData=ident=="sklo-notes",canCache=ident in CACHE)
     return list(result.values())

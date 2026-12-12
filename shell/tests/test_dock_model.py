@@ -14,7 +14,7 @@ from dock_model import RunningOrder,dock_entries
 from main import validate_config
 from test_launcher import Fixture, TERM, FILES, tree
 
-CONFIG=json.loads((SHELL/"config/shell.example.json").read_text())
+CONFIG=json.loads((SHELL/"tests/legacy-shell.json").read_text())
 
 
 def extended(n=6):

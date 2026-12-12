@@ -23,7 +23,7 @@ from back_button import SHELL_BACK
 from builtin_programs import TILES
 from dock_model import decorated_dock
 from launcher import Launcher
-from main import load_config, external_settings, HERE
+from main import load_config, external_settings, migrate_file_apps, HERE
 from programs_model import ProgramsModel
 from sway_ipc import HOME_TICK
 from switcher_controller import SwitcherController
@@ -84,13 +84,12 @@ with tempfile.TemporaryDirectory() as home:
     model._terminal = TerminalModel(model, home=Path(home), factory=FakeSession)
     model._terminal.exitReady.connect(model.closeReady.emit)
     terminal = model._terminal
-    config = external_settings(load_config(HERE/'config/shell.example.json'))
-    config['terminal_in_dock'] = True
-    config['files_in_dock'] = True
+    legacy=external_settings(load_config(HERE/'tests/legacy-shell.json'))
+    config=migrate_file_apps(legacy)
     live={'clock':'12:34','date':'Середа','tone':'night','battery':{'state':'battery','percent':84,'severity':'normal'},'wifi':{'state':'up','arcs':3},'bluetooth':'on','volume':10}
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     view.resize(768,1024)
-    dock = decorated_dock(config, ['qterminal', 'pcmanfm-qt'])
+    dock = decorated_dock(config, [], builtin_tiles=TILES)
     from keyboard_bridge import attach_keyboard
     keyboard_bridge=attach_keyboard(view)
     view.setInitialProperties({'settings':config,'live':live,'screenName':'home','asyncAssets':False,
@@ -146,30 +145,15 @@ with tempfile.TemporaryDirectory() as home:
         def terminal_tiles():
             return [item for item in property_value(root, 'displayDockModel')['items']
                     if item['app_id'] in ('qterminal', 'sklo-terminal')]
-        tiles = terminal_tiles()
-        assert [item['app_id'] for item in tiles] == ['sklo-terminal', 'qterminal'], tiles
-        assert tiles[1]['running'] and [entry['action'] for entry in tiles[1]['menu']] == ['close'], tiles
-        displayed = property_value(root, 'displayDockModel')
-        assert displayed['pinnedCount'] == 2 and displayed['hasExtra']
-        assert [item['app_id'] for item in displayed['items']] == [
-            'sklo-terminal', 'sklo-files', 'qterminal', 'pcmanfm-qt']
-        assert [entry['action'] for entry in displayed['items'][-1]['menu']] == ['close']
-        assert [item['app_id'] for item in dock['items']] == ['qterminal', 'pcmanfm-qt']
-        root.setProperty('settings', dict(config, terminal_in_dock=False))
-        assert [item['app_id'] for item in terminal_tiles()] == ['qterminal']
-        root.setProperty('settings', dict(config, files_in_dock=False))
-        assert [item['app_id'] for item in property_value(root, 'displayDockModel')['items']] == [
-            'sklo-terminal', 'pcmanfm-qt', 'qterminal']
-        root.setProperty('settings', config)
-        root.setProperty('dockModel', decorated_dock(config, []))
-        assert [item['app_id'] for item in terminal_tiles()] == ['sklo-terminal']
-        root.setProperty('dockModel', decorated_dock(config, [], {'states':{'qterminal':'opening'}}))
-        assert terminal_tiles()[1]['state'] == 'opening'
-        root.setProperty('dockModel', dock)
+        tiles=terminal_tiles()
+        assert [item['app_id'] for item in tiles]==['sklo-terminal'],tiles
+        displayed=property_value(root,'displayDockModel')
+        assert displayed['pinnedCount']==2 and not displayed['hasExtra']
+        assert [item['app_id'] for item in displayed['items']]==['sklo-terminal','sklo-files']
 
         launcher = TestLauncher()
         switcher = SwitcherController(root, SimpleNamespace(menuOpen=False, dialog={}),
-                                      launcher, worker, {'qterminal':config['apps'][0]}, view)
+                                      launcher, worker, {'qterminal':legacy['apps'][0]}, view)
         observer = WindowObserver(launcher, worker, SimpleNamespace(launch_future=None), None, view)
         observer.home_shortcut.connect(switcher.close_for_home)
         observer.home_arrived.connect(root.homeArrived, Qt.ConnectionType.QueuedConnection)

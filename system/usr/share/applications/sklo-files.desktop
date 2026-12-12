@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Файли
+Exec=/opt/sklo-shell/shell/bin/sklo-files-open %U
+NoDisplay=true
+Terminal=false
+MimeType=inode/directory;
