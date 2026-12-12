@@ -3,7 +3,7 @@
 # SKLO Pad OS: кнопка живлення.
 # Коротке натискання: гасить/вмикає екран (система працює далі).
 # Довге (>=1.5 с): меню оболонки або аварійне текстове меню; +/- — вибір, живлення — підтвердити.
-import os, struct, select, time, glob, subprocess, syslog, fcntl, re, stat, json, secrets, signal, sys, errno
+import os, struct, select, time, glob, subprocess, syslog, fcntl, re, stat, json, secrets, signal, sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
@@ -132,11 +132,27 @@ def find_inputs():
 EVIOCGRAB = 0x40044590
 BTN_TOUCH, ABS_MT_SLOT, ABS_MT_TRACKING_ID = 330, 47, 57
 CONTACT_KEYS = {BTN_TOUCH, *range(320, 329), *range(333, 336)}  # BTN_TOOL_*
+TOOL_KEYS = CONTACT_KEYS - {BTN_TOUCH}
+EV_ABS = 3
+WAKE_ATTEMPTS, WAKE_RETRY_S = 3, 1
 TOUCH_QUIET_S, TOUCH_RESYNC_S = 10, 5
 
 
 def evread_ioctl(number, size):
     return 0x80000000 | (size << 16) | (ord('E') << 8) | number
+
+def read_keys(fd):
+    keys = bytearray(96)
+    fcntl.ioctl(fd, evread_ioctl(0x18, len(keys)), keys, True)
+    return {code for code in range(len(keys) * 8)
+            if keys[code // 8] & (1 << (code % 8))}
+
+
+def mt_capable(fd):
+    # EVIOCGBIT(EV_ABS): EVIOCGABS alone can succeed for unsupported axes.
+    axes = bytearray(8)  # ABS_MAX = 0x3f
+    fcntl.ioctl(fd, evread_ioctl(0x20 + EV_ABS, len(axes)), axes, True)
+    return bool(axes[ABS_MT_SLOT // 8] & (1 << (ABS_MT_SLOT % 8)))
 
 
 class Touch:
@@ -144,6 +160,8 @@ class Touch:
         self.fd, self.grabbed = fd, False
         self.button, self.slots, self.slot = None, {}, 0
         self.has_slots = False
+        self.mt_supported = None
+        self.tools_down = set()
         self.frame_complete = True
         self.keys_down = set()
         self.dropped = False
@@ -151,7 +169,8 @@ class Touch:
         self.last_snapshot = float('-inf')
 
     def touching(self):
-        return bool(self.keys_down) or self.button is True or any(v >= 0 for v in self.slots.values())
+        return (bool(self.keys_down) or self.button is True or
+                bool(self.tools_down) or any(v >= 0 for v in self.slots.values()))
 
     def grab(self):
         newly = not self.grabbed
@@ -167,22 +186,17 @@ class Touch:
             raise
 
     def snapshot(self):
-        # Read into locals: a failed ioctl must not turn a held contact into
-        # an idle one. Only unsupported ABS_MT_SLOT means a non-MT device.
+        # Commit only a successful complete snapshot; errors are not release.
         self.last_snapshot = time.monotonic()
-        keys = bytearray(96)
-        fcntl.ioctl(self.fd, evread_ioctl(0x18, len(keys)), keys, True)
-        button = bool(keys[BTN_TOUCH // 8] & (1 << (BTN_TOUCH % 8)))
-        keys_down = {code for code in range(len(keys) * 8)
-                     if code not in CONTACT_KEYS and keys[code // 8] & (1 << (code % 8))}
-        slot_info = bytearray(24)
-        try:
+        if self.mt_supported is None:
+            self.mt_supported = mt_capable(self.fd)
+        keys = read_keys(self.fd)
+        button = BTN_TOUCH in keys
+        keys_down = keys - CONTACT_KEYS
+        tools = keys & TOOL_KEYS if not self.mt_supported else set()
+        if self.mt_supported:
+            slot_info = bytearray(24)
             fcntl.ioctl(self.fd, evread_ioctl(0x40 + ABS_MT_SLOT, 24), slot_info, True)
-        except OSError as error:
-            if self.has_slots or error.errno not in (errno.EINVAL, errno.ENOTTY, errno.EOPNOTSUPP):
-                raise
-            slot, slots, has_slots = 0, {}, False
-        else:
             slot, minimum, maximum, _, _, _ = struct.unpack('6i', slot_info)
             count = maximum - minimum + 1
             if not 0 < count <= 256 or not minimum <= slot <= maximum:
@@ -190,9 +204,10 @@ class Touch:
             contacts = bytearray(struct.pack('i', ABS_MT_TRACKING_ID) + bytes(4 * count))
             fcntl.ioctl(self.fd, evread_ioctl(0x0a, len(contacts)), contacts, True)
             slots = dict(zip(range(minimum, maximum + 1), struct.unpack(f'{count}i', contacts[4:])))
-            has_slots = True
-        self.button, self.keys_down = button, keys_down
-        self.slot, self.slots, self.has_slots = slot, slots, has_slots
+        else:
+            slot, slots = 0, {}
+        self.button, self.keys_down, self.tools_down = button, keys_down, tools
+        self.slot, self.slots, self.has_slots = slot, slots, self.mt_supported
 
     def resync_if_stale(self, now):
         # A silent device can still have a real stationary finger or key.
@@ -205,6 +220,8 @@ class Touch:
             return False  # process queued events first
         self.last_snapshot = now  # throttle attempts, including failures
         self.snapshot()
+        if select.select([self.fd], [], [], 0)[0]:
+            return False  # a frame arrived during the snapshot
         self.dropped = False
         self.frame_complete = True
         return True
@@ -235,6 +252,9 @@ class Touch:
             elif value == 0: self.keys_down.discard(code)
         if typ == 1 and code == BTN_TOUCH:
             self.button = bool(value)
+        if typ == 1 and code in TOOL_KEYS and self.mt_supported is False:
+            if value: self.tools_down.add(code)
+            else: self.tools_down.discard(code)
         if typ == 3 and code == ABS_MT_SLOT:
             self.slot = value
         if typ == 3 and code == ABS_MT_TRACKING_ID:
@@ -245,13 +265,14 @@ class Touch:
         return key_press or (touching and (typ == 3 or (typ == 1 and code == BTN_TOUCH)))
 
     def release_if_idle(self):
-        touching = self.touching()
-        if (self.grabbed and self.frame_complete and not touching
-                and (self.button is not None or self.has_slots)
+        if (self.grabbed and self.frame_complete and not self.dropped
+                and not self.touching() and (self.button is not None or self.has_slots)
                 and not select.select([self.fd], [], [], 0)[0]):
-            # The entire read batch and kernel queue must be consumed first:
-            # a later frame in the same batch could already start another touch.
-            self.release()
+            self.snapshot()
+            if (not self.touching() and not self.dropped and self.frame_complete
+                    and not select.select([self.fd], [], [], 0)[0]):
+                # Still a small non-atomic window before EVIOCGRAB=0.
+                self.release()
 
 
 class Inputs:
@@ -299,25 +320,43 @@ class Inputs:
         os.close(fd)  # close releases EVIOCGRAB even on an unplugged device
         log(f'input disappeared: {device["path"]}')
 
-    def grab_touch(self):
+    def rollback_grabs(self, grabbed):
+        for fd, tracker in grabbed:
+            try: tracker.release()
+            except OSError as error:
+                log(f'touch rollback: {error}')
+                if fd in self.devices: self.remove(fd)
+
+    def grab_touch(self, automatic=False):
         grabbed = []
-        touches = [d for d in self.devices.values() if d['touch']]
+        touches = [(fd, d) for fd, d in self.devices.items() if d['touch']]
         if not touches and not self.absent_logged:
             log('touch absent: screen off without touch grab')
             self.absent_logged = True
-        for device in touches:
-            tracker = device['touch']
-            already_grabbed = tracker.grabbed
-            try:
-                tracker.grab()
-                if not already_grabbed: grabbed.append(tracker)
-            except OSError as error:
-                log(f'touch grab {device["path"]}: {error}')
-                for previous in grabbed:
-                    try: previous.release()
-                    except OSError as release_error:
-                        log(f'touch rollback: {release_error}')
-                raise
+        try:
+            for fd, device in touches:
+                tracker = device['touch']
+                already_grabbed = tracker.grabbed
+                try: tracker.grab()
+                except OSError as error:
+                    log(f'touch grab {device["path"]}: {error}')
+                    if tracker.grabbed and not already_grabbed:
+                        self.remove(fd)
+                    raise
+                if not already_grabbed: grabbed.append((fd, tracker))
+            if automatic:
+                # After all grabs, recheck every device, not only the first.
+                for fd, device in touches:
+                    device['touch'].snapshot()
+                if (any(d['touch'].touching() or d['touch'].dropped or not d['touch'].frame_complete
+                        for _, d in touches)
+                        or (touches and select.select([fd for fd, _ in touches], [], [], 0)[0])):
+                    self.rollback_grabs(grabbed)
+                    return None
+        except OSError:
+            self.rollback_grabs(grabbed)
+            raise
+        return grabbed
 
 
 class Screen:
@@ -330,7 +369,10 @@ class Screen:
         if rd(BL + '/bl_power') == '4' or brightness == '0':
             if brightness not in ('', '0'):
                 self.saved = brightness
-            self.wake()
+            self.on = False
+            if not self.wake() and self.inputs is not None:
+                try: self.inputs.grab_touch()
+                except OSError: log('startup: unable to grab touch after failed wake')
         else:
             self.update_led()
 
@@ -354,23 +396,53 @@ class Screen:
             wr(KEYS_LED + '/trigger', 'none')
             wr(KEYS_LED + '/brightness', keys_level() if self.on else 0)
 
-    def off(self):
-        try: self.inputs.grab_touch()
+    def off(self, automatic=False):
+        # Obtain rollback values before grabbing, so the final contact check
+        # is immediately followed by the backlight writes.
+        b, power = rd(BL + '/brightness'), rd(BL + '/bl_power')
+        try:
+            if int(b) < 0 or int(power) < 0:
+                raise ValueError('negative backlight state')
+        except ValueError:
+            log('screen off cancelled: cannot read previous backlight state')
+            return False
+        if int(b) > 0: self.saved = b
+        try: grabbed = self.inputs.grab_touch(automatic=automatic)
         except OSError: return False
-        b = rd(BL + '/brightness')
-        if b and int(b) > 0: self.saved = b
-        wr(BL + '/brightness', 0); wr(BL + '/bl_power', 4)
+        if grabbed is None:
+            log('automatic screen off cancelled: contact or queued input')
+            return False
+        if not (wr(BL + '/brightness', 0) and wr(BL + '/bl_power', 4)):
+            # Either write may have partially succeeded; restore both.
+            restored_power = wr(BL + '/bl_power', power)
+            restored_brightness = wr(BL + '/brightness', b)
+            if restored_power and restored_brightness:
+                self.inputs.rollback_grabs(grabbed)
+                log('screen off failed; restored previous state')
+            else:
+                self.on = False  # possibly dark: retain grabs until successful wake
+                log('screen off rollback incomplete; wake recovery required')
+            return False
         self.on = False
         self.led()
         log('screen off')
         return True
 
     def wake(self):
-        wr(BL + '/bl_power', 0); wr(BL + '/brightness', self.saved or 31)
+        power = wr(BL + '/bl_power', 0)
+        brightness = wr(BL + '/brightness', self.saved or 31)
+        if not (power and brightness):
+            dark_brightness = wr(BL + '/brightness', 0)
+            dark_power = wr(BL + '/bl_power', 4)
+            if not (dark_brightness and dark_power):
+                log('screen wake rollback incomplete; backlight state unknown')
+            log('screen wake failed')
+            return False
         self.on = True
         self.led()
         # Release after the final contact's SYN_REPORT and draining the queue.
         log('screen on')
+        return True
 
 # Гучність: поза меню кнопки +/- змінюють загальну гучність (SST codec_out0, діє на динаміки й навушники).
 # Рівні 0..16: 0 = тиша (-144 дБ), 1..16 = від -45 до 0 дБ кроком 3 дБ. Рівень зберігається.
@@ -620,6 +692,17 @@ def handle_charge_request(menu, state, now, down_at, sync_screen, permanent=Fals
         if menu.active:
             log('perm offer shown' if permanent else 'charge menu shown (plugged)')
 
+def bounded_command(argv, timeout=2, **kwargs):
+    try:
+        result = subprocess.run(argv, timeout=timeout, **kwargs)
+        if result.returncode:
+            log(f'{argv[0]} failed: exit {result.returncode}')
+            return None
+        return result
+    except (OSError, subprocess.SubprocessError) as error:
+        log(f'{argv[0]} failed: {error}')
+        return None
+
 
 class Menu:
     def __init__(self):
@@ -630,7 +713,8 @@ class Menu:
     def draw(self):
         if self.prev_graphics:
             return  # graphics never writes a console
-        bat = subprocess.run(['/usr/local/bin/sklo-battery'], capture_output=True, text=True).stdout.strip()
+        battery = bounded_command(['/usr/local/bin/sklo-battery'], capture_output=True, text=True)
+        bat = battery.stdout.strip() if battery else 'Стан батареї недоступний'
         lines = ['\033[2J\033[H', '\n   SKLO Pad\n', f'   {bat}\n']
         air = 'увімкнено' if airplane_state() else 'вимкнено'
         lines.append(f'   Авіарежим: {air}\n')
@@ -675,9 +759,12 @@ class Menu:
         try:
             with open(self.tty(), 'w') as f: f.write('\033%G')
         except Exception as e: log(f'utf8: {e}')
-        subprocess.run(['setfont', '-C', self.tty(), 'CyrSlav-Terminus32x16'], capture_output=True)
-        with open(self.tty(), 'w') as output:
-            subprocess.run(['setterm', '--cursor', 'off'], stdout=output, capture_output=False)
+        bounded_command(['setfont', '-C', self.tty(), 'CyrSlav-Terminus32x16'], capture_output=True)
+        try:
+            with open(self.tty(), 'w') as output:
+                bounded_command(['setterm', '--cursor', 'off'], stdout=output)
+        except OSError as error:
+            log(f'setterm tty: {error}')
         self.draw()
         if switch_vt(str(MENU_TTY)):
             log('menu open')
@@ -940,11 +1027,28 @@ def run_loop(queue_volume_step, volume_busy):
     scr, menu = Screen(inputs), Menu()
     down_at, long_fired, woke_on_press, last = None, False, False, {}
     chord = ScreenshotChord()
+    power_fd, power_last_event, power_last_check = None, now, float('-inf')
+    wake_attempts, next_wake = 0, now
 
-    def sync_screen(now):
-        if state.on and not scr.on: scr.wake()
+    def sync_screen(now, automatic=False):
+        nonlocal wake_attempts, next_wake
+        if state.on and not scr.on:
+            if now < next_wake:
+                return
+            if scr.wake():
+                wake_attempts = 0
+            else:
+                wake_attempts += 1
+                next_wake = now + WAKE_RETRY_S
+                if wake_attempts >= WAKE_ATTEMPTS:
+                    log('screen wake retries exhausted; waiting for new wake request')
+                    state.off(now)
+                    wake_attempts = 0
         elif not state.on and scr.on:
-            if not scr.off(): state.wake(now)
+            if not scr.off(automatic=automatic): state.wake(now)
+        else:
+            wake_attempts = 0
+            next_wake = now
 
     def slept(): return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
     sleep_mark, ignore_until = slept(), 0
@@ -953,7 +1057,7 @@ def run_loop(queue_volume_step, volume_busy):
         # Called at the top of each iteration and right after select(): systemctl
         # suspend returns before the freeze, so the first select() after resume may
         # already hold queued key events; they must fall into the 2 s ignore window.
-        nonlocal sleep_mark, ignore_until, down_at, long_fired, next_charger_check
+        nonlocal sleep_mark, ignore_until, down_at, long_fired, next_charger_check, power_fd
         s = slept()
         if s - sleep_mark > 1.0:  # щойно прокинулися зі сну
             sleep_mark = s; ignore_until = now + 2.0
@@ -961,6 +1065,7 @@ def run_loop(queue_volume_step, volume_busy):
             next_charger_check = float('-inf')
             down_at, long_fired = None, False
             chord.reset()
+            power_fd = None
             if menu.active: menu.close()
             state.wake(now)
             sync_screen(now)
@@ -982,12 +1087,14 @@ def run_loop(queue_volume_step, volume_busy):
         config.reload(now)
         lid_wake.apply(config.values['LID_WAKE'])
         old_keys = {d['path'] for d in inputs.devices.values() if not d['touch']}
-        if inputs.refresh(now, state.on):
+        if inputs.refresh(now, scr.on):
             state.wake(now)
             sync_screen(now)
         if old_keys - {d['path'] for d in inputs.devices.values() if not d['touch']}:
             chord.reset()
             down_at, long_fired = None, False
+            power_fd = None
+        sync_screen(now)
         scr.update_led()
         timeout = 0.2
         if chord.pending is not None:
@@ -1026,7 +1133,7 @@ def run_loop(queue_volume_step, volume_busy):
                     try:
                         # Always track held contacts, but dark-screen input is
                         # consumed under EVIOCGRAB and never counts as activity.
-                        if tracker.event(typ, code, val) and state.on:
+                        if tracker.event(typ, code, val) and scr.on:
                             state.activity(now)
                             sync_screen(now)
                     except OSError as error:
@@ -1044,16 +1151,17 @@ def run_loop(queue_volume_step, volume_busy):
                         device['key_dropped'] = False
                     continue
                 if typ == 1 and code in (KEY_POWER, KEY_VOLUP, KEY_VOLDOWN):
-                    key_events.append((sec + usec / 1000000, code, val))
+                    key_events.append((sec + usec / 1000000, code, val, fd))
         if lost_keys:
             chord.reset()
             down_at, long_fired = None, False
+            power_fd = None
             key_events.clear()
         # evdev's default clock is realtime. Order separate key devices by
         # their actual events, not by select/read order; map to monotonic for
         # the short chord window. Synthetic zero timestamps use the loop time.
         wall = time.time()
-        for stamp, code, val in sorted(key_events, key=lambda e: e[0]):
+        for stamp, code, val, fd in sorted(key_events, key=lambda e: e[0]):
             if now < ignore_until: continue
             age = wall - stamp
             reliable = stamp == 0 or -0.1 <= age <= 10
@@ -1063,6 +1171,12 @@ def run_loop(queue_volume_step, volume_busy):
                 queue_volume_step(step)
             if at - last.get((code, val), float('-inf')) < 0.08: continue
             last[(code, val)] = at
+            if code == KEY_POWER:
+                power_last_event = now
+                if val == 1:
+                    power_fd, power_last_check = fd, float('-inf')
+                elif val == 0:
+                    power_fd = None
             if (code in ScreenshotChord.VOLUME_KEYS and val == 1 and chord.pending is not None
                     and ScreenshotChord.VOLUME_KEYS[code] != chord.pending_step):
                 # The other volume key: apply the deferred step first, keep order.
@@ -1071,7 +1185,7 @@ def run_loop(queue_volume_step, volume_busy):
                 state.activity(now)
                 sync_screen(now)
                 continue
-            was_on = state.on
+            was_on = scr.on
             state.activity(now)
             sync_screen(now)
             eligible = (val == 1 and was_on and not menu.active and
@@ -1097,10 +1211,10 @@ def run_loop(queue_volume_step, volume_busy):
                 elif val == 0 and down_at is not None:
                     if not long_fired and now - down_at >= LONG:
                         long_fired = True
-                        if not menu.active: menu.open()
+                        if scr.on and not menu.active: menu.open()
                     down_at = None
                     if long_fired: continue
-                    if menu.active: menu.confirm()
+                    if scr.on and menu.active: menu.confirm()
                     elif not woke_on_press: state.off(now)
                     sync_screen(now)
             elif code in (KEY_VOLUP, KEY_VOLDOWN) and val == 1 and was_on and menu.active:
@@ -1127,18 +1241,39 @@ def run_loop(queue_volume_step, volume_busy):
                     log(f'touch resync {device["path"]}: {error}')
                     device['resync_failed'] = True
                 continue
-            if state.on:
+            if scr.on:
                 try: tracker.release_if_idle()
                 except OSError as error:
                     log(f'touch release {device["path"]}: {error}')
                     inputs.remove(fd)
-        if down_at is not None and not long_fired and now - down_at >= LONG:
+        # Query the originating key fd; do not synthesize a release event.
+        # Also validate before firing a long press, when no queued event exists.
+        long_due = down_at is not None and not long_fired and now - down_at >= LONG
+        periodic = now - power_last_event >= TOUCH_QUIET_S and now - power_last_check >= TOUCH_RESYNC_S
+        if power_fd in inputs.devices and (long_due or periodic):
+            if now - power_last_check < TOUCH_RESYNC_S:
+                long_due = False
+            elif not select.select([power_fd], [], [], 0)[0]:
+                power_last_check = now
+                try:
+                    if KEY_POWER not in read_keys(power_fd):
+                        down_at, long_fired, woke_on_press = None, False, False
+                        chord.power_at = None
+                        chord.consumed.discard(KEY_POWER)
+                        power_fd = None
+                        log('power key: lost release reconciled')
+                except OSError as error:
+                    log(f'power key resync: {error}')
+                    long_due = False
+            else:
+                long_due = False
+        if long_due and down_at is not None and scr.on:
             long_fired = True
             state.wake(now)
             sync_screen(now)
             if not menu.active: menu.open()
         if menu.active and time.monotonic() - menu.t0 > 20: menu.close()
-        if now >= next_ask_check:
+        if now >= next_ask_check and state.on == scr.on:
             next_ask_check = now + 1
             handle_charge_request(menu, state, now, down_at, sync_screen)
             handle_charge_request(menu, state, now, down_at, sync_screen, permanent=True)
@@ -1149,13 +1284,13 @@ def run_loop(queue_volume_step, volume_busy):
         reasons = tuple(reason for reason, active in (
             ('contacts', state.on and contacts), ('menu', menu.active),
             ('power key held', down_at is not None), ('chord', chord.pending is not None),
-        ) if active)
+        ) if active and scr.on)
         busy = bool(reasons)
         busy_diagnostic.observe(now, state.on, config.values['SCREEN_OFF_AFTER'], reasons)
         action = None
-        if state.on or busy or (charger_raw is False and not volume_busy()):
+        if state.on == scr.on and (state.on or busy or (charger_raw is False and not volume_busy())):
             action = state.tick(now, config.values, busy=busy)
-        sync_screen(now)
+        sync_screen(now, automatic=action == 'off')
         if action == 'suspend':
             # Re-read power status (no cache) right before sleep.
             state.charger(charging(force=True), now)
@@ -1163,7 +1298,7 @@ def run_loop(queue_volume_step, volume_busy):
             if state.on or state.charging is not False or charger_raw is not False:
                 continue
             log('screen off on battery -> suspend')
-            subprocess.run(['systemctl', 'suspend'])
+            bounded_command(['systemctl', '--no-block', 'suspend'], timeout=3)
 
 def terminate(signum, frame):
     raise SystemExit(0)
