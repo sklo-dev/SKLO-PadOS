@@ -1,0 +1,249 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""047: real QML loading, touch gestures, geometry and timer lifecycle."""
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+SHELL=Path(__file__).resolve().parents[1]
+SCRIPT=r'''
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from PySide6.QtCore import QPointF,QUrl,Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQuick import QQuickView
+from PySide6.QtTest import QTest
+from main import load_config,HERE
+from builtin_programs import TILES
+from programs_model import ProgramsModel
+
+app=QGuiApplication([])
+# Use an injected monotonic clock to prove active elapsed time, not just tick count.
+from games_model import GamesModel
+from games_logic import Mines, Cards
+from unittest.mock import patch
+import random
+with TemporaryDirectory() as h:
+    clock=[10.0]
+    game=GamesModel(home=h,monotonic=lambda:clock[0])
+    game.setPresented(True)
+    game.games["mines"]=Mines(2,random.Random(1))
+    game.select("mines")
+    game.mine(0,False)
+    mines=game.games["mines"]
+    assert mines.status=="playing"
+    clock[0]=11.6;game._step()
+    assert mines.elapsed==1
+    game.setPresented(False);clock[0]=111.6
+    game.setPresented(True);clock[0]=112.1;game._step()
+    assert mines.elapsed==2
+    for i in range(mines.size):
+        if i not in mines.mines and i not in mines.opened:game.mine(i,False)
+    assert mines.status=="won" and game.records["mines"][2]==2
+    assert not game.timerRunning
+    game.back()
+    game.games["cards"]=Cards()
+    cards=game.games["cards"]
+    cards.homes=[list(range(i*13,i*13+12)) for i in range(4)]
+    cards.tableau=[[12],[25],[38],[],[],[],[]]
+    cards.hidden=[0]*7;cards.stock=[];cards.waste=[51]
+    game.select("cards")
+    game.cardHome(0,0)
+    assert cards.won and game.records["cards"]==1
+    game.finishCards();assert game.records["cards"]==1
+    with patch.object(game.store,"save",side_effect=OSError("test")):
+        assert not game.prepare_close() and game.saveFailed
+        game.discardUnsaved()
+        assert game.prepare_close()
+    game.close()
+with TemporaryDirectory() as h:
+    screen=[True]
+    model=ProgramsModel(home=h,sound=False,vault_screen_on=lambda:screen[0])
+    view=QQuickView()
+    view.resize(768,1024)
+    view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+    warnings=[]
+    view.engine().warnings.connect(lambda errors:warnings.extend(e.toString() for e in errors))
+    live={"clock":"12:34","date":"Субота","tone":"night",
+          "today":{"day":"12","month":"Грудень","weekday":"Субота"},
+          "battery":{"state":"battery","percent":84,"severity":"normal"},
+          "wifi":{"state":"up","arcs":3},"bluetooth":"on","volume":11}
+    view.setInitialProperties(dict(settings=load_config(HERE/"config/shell.example.json"),
+        live=live,screenName="apps",programTiles=list(TILES),asyncAssets=False,programModel=model))
+    view.setSource(QUrl.fromLocalFile(str(HERE/"qml/Main.qml")))
+    assert view.status()==QQuickView.Status.Ready,view.errors()
+    root=view.rootObject()
+    view.show();QTest.qWait(80)
+
+    def items(item):
+        yield item
+        for child in item.childItems():
+            yield from items(child)
+
+    def named(name):
+        return [i for i in items(root) if i.objectName()==name and i.isVisible()]
+
+    def click(item,x=None,y=None,hold=0):
+        p=item.mapToScene(QPointF(item.width()/2 if x is None else x,item.height()/2 if y is None else y)).toPoint()
+        QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,p)
+        if hold:QTest.qWait(hold)
+        QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,p)
+        QTest.qWait(30)
+
+    def drag(item,x,y,x2,y2):
+        p=item.mapToScene(QPointF(x,y)).toPoint()
+        q=item.mapToScene(QPointF(x2,y2)).toPoint()
+        QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,p)
+        QTest.mouseMove(view,q,30)
+        QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,q)
+        QTest.qWait(50)
+
+    def field():
+        return named("gamesBoard")[0]
+
+    def buttons():
+        return named("gamesAction")
+
+    def action(label):
+        click(next(i for i in buttons() if i.property("label")==label))
+
+    def menu_back():
+        root.back()
+        QTest.qWait(40)
+        assert model.games.kind==""
+        assert not model.games.timerRunning
+        assert len(named("gamesTile"))==4
+
+    def choose(kind):
+        click(next(i for i in named("gamesTile") if i.property("modelData")==kind))
+        assert model.games.kind==kind,model.games.kind
+        assert all(i.height()>=48 and i.width()>=48 for i in buttons())
+        assert not view.grabWindow().isNull()
+
+    assert model.games is None
+    root.showProgram("sklo-games");QTest.qWait(100)
+    assert model.games is not None
+    assert len(named("gamesTile"))==4
+    assert all(i.height()>=48 and i.width()>=48 for i in named("gamesTile"))
+
+    choose("merge")
+    g=model.games.games["merge"];g.board=[2,2]+[0]*14
+    model.games.changed.emit();QTest.qWait(30)
+    f=field()
+    drag(f,f.width()*.6,f.height()*.5,f.width()*.3,f.height()*.5)
+    assert g.score==4,g.state()
+    action("Скасувати")
+    assert g.board==[2,2]+[0]*14 and g.score==0
+    assert not model.games.timerRunning
+    menu_back()
+
+    choose("mines")
+    model.games.restart(2);QTest.qWait(80)
+    f=field()
+    assert f.property("logicalCells")==240
+    assert len(list(items(f)))<=4,len(list(items(f)))
+    cell=f.property("cell");x=f.property("gridLeft")+cell*.5;y=f.property("gridTop")+cell*.5
+    click(f,x,y,hold=650)
+    g=model.games.games["mines"]
+    assert g.flags=={0} and g.mines is None,g.state()
+    click(f,x,y,hold=650)
+    assert not g.flags
+    click(f,x,y)
+    assert 0 in g.opened and 0 not in g.mines
+    assert model.games.timerRunning
+    portrait=cell
+    view.resize(1024,768);QTest.qWait(120)
+    f=field()
+    assert f.property("transposed"),(f.width(),f.height())
+    landscape=f.property("cell")
+    assert all(i.height()>=48 and i.width()>=48 for i in buttons())
+    action("Збільшити")
+    assert f.property("cell")>=48,f.property("cell")
+    assert not view.grabWindow().isNull()
+    print("Mines 240: board QQuickItems =",len(list(items(f))),"fit portrait =",portrait,"fit landscape =",landscape,"zoom =",f.property("cell"))
+    view.resize(768,1024);QTest.qWait(100)
+    menu_back()
+
+    root.setProperty("live",{**live,"tone":"day"});QTest.qWait(150)
+    choose("cards")
+    g=model.games.games["cards"]
+    g.tableau=[[24,10],[12],[],[],[],[],[]];g.hidden=[0]*7
+    g.stock=[i for i in range(52) if i not in (24,10,12)]
+    g.waste=[];g.homes=[[],[],[],[]]
+    model.games.changed.emit();QTest.qWait(50)
+    f=field();w=f.property("cardW");x=f.property("cardLeft");y=f.property("tableauY")
+    drag(f,x+w*.4,y+6,x+w+6+w*.4,y+25)
+    assert g.tableau[1]==[12,24,10],g.tableau
+    click(f,x+w*.5,2+f.property("cardH")*.5)
+    assert len(g.waste)==1
+    assert not model.games.timerRunning
+    menu_back()
+
+    choose("snake")
+    g=model.games.games["snake"]
+    action("Почати")
+    assert model.games.timerRunning
+    head=g.body[0]
+    QTest.keyClick(view,Qt.Key.Key_Left if field().property("transposed") else Qt.Key.Key_Up)
+    QTest.qWait(340)
+    assert g.body[0]!=head and g.direction=="up",g.state()
+    f=field()
+    # Portrait board may transpose according to available height; swipe in
+    # the displayed coordinates corresponding to the logical right.
+    if f.property("transposed"):
+        drag(f,f.width()*.5,f.height()*.3,f.width()*.5,f.height()*.6)
+    else:
+        drag(f,f.width()*.3,f.height()*.5,f.width()*.6,f.height()*.5)
+    QTest.qWait(220)
+    assert g.direction=="right",g.state()
+    # Hidden workspace and all overlays stop the timer and save.
+    root.setProperty("homeWorkspace",False);QTest.qWait(40)
+    assert not model.games.timerRunning and g.paused
+    body=g.body[:];QTest.qWait(350);assert g.body==body
+    root.setProperty("homeWorkspace",True);QTest.qWait(40)
+    assert not model.games.timerRunning
+    model.games.pauseSnake();assert model.games.timerRunning
+    screen[0]=False;QTest.qWait(350)
+    assert not model.games.timerRunning and g.paused
+    screen[0]=True;model.tick();QTest.qWait(20)
+    model.games.pauseSnake();assert model.games.timerRunning
+    root.setProperty("layered",True)
+    root.setProperty("shadeOpen",True);QTest.qWait(40)
+    assert not model.games.timerRunning
+    root.setProperty("shadeOpen",False);QTest.qWait(40)
+    model.games.pauseSnake();assert model.games.timerRunning
+    root.setProperty("switcherModel",{"opened":True});QTest.qWait(40)
+    assert not model.games.timerRunning
+    root.setProperty("switcherModel",None);root.setProperty("layered",False);QTest.qWait(40)
+    assert not model.games.timerRunning and g.paused
+    menu_back()
+    root.closeProgram("apps");QTest.qWait(80)
+    assert model.games is None
+    assert (Path(h)/".config/sklo-shell/games.json").is_file()
+    root.showProgram("sklo-games");QTest.qWait(80)
+    choose("merge")
+    assert model.games.games["merge"].board==[2,2]+[0]*14
+    assert model.games.records["merge"]==4
+    root.back();QTest.qWait(30);root.closeProgram("apps");QTest.qWait(40)
+    view.close();model.stop()
+    assert not warnings,warnings
+    print("QML smoke passed")
+'''
+
+
+@unittest.skipUnless(importlib.util.find_spec("PySide6"),"PySide6 required")
+class GamesQmlTests(unittest.TestCase):
+    def test_real_main_touch_geometry_and_lifecycle(self):
+        result=subprocess.run([sys.executable,"-B","-c",SCRIPT],cwd=SHELL,
+            env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software"},
+            capture_output=True,text=True,timeout=35)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertNotIn("Context2D:",result.stderr)
+        self.assertNotIn("GamesProgram.qml:",result.stderr)
+        self.assertIn("QML smoke passed",result.stdout)
+
+
+if __name__=="__main__":
+    unittest.main()

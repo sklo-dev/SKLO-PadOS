@@ -26,6 +26,7 @@ TILES = (
     dict(name="Будильник", color="#895247", icon="sklo-alarm", app_id="sklo-alarm"),
     dict(name="Календар", color="#F6F4EF", icon="sklo-calendar", app_id="sklo-calendar"),
     dict(name="Нагадування", color="#F6F4EF", icon="sklo-reminders", app_id="sklo-reminders"),
+    dict(name="Ігри", color="#345663", icon="sklo-games", app_id="sklo-games"),
     dict(name="Файли", color="#327AA7", icon="folder", app_id="sklo-files"),
     dict(name="Термінал", color="#313C48", icon="prompt", app_id="sklo-terminal"),
 )

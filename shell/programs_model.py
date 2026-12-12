@@ -52,6 +52,8 @@ class ProgramsModel(QObject):
         self._files = None
         self._terminal_home = home
         self._terminal = None
+        self._games_home = home
+        self._games = None
         self._vault_home = home
         self._vault_screen_on = vault_screen_on
         self._vault_can_open = vault_can_open
@@ -282,6 +284,9 @@ class ProgramsModel(QObject):
                 self._terminal = TerminalModel(self, home=self._terminal_home)
                 self._terminal.exitReady.connect(self.closeReady.emit)
             self._terminal.activate()
+        elif app_id == "sklo-games":
+            from games_model import GamesModel
+            self._games = GamesModel(self, home=self._games_home, screen_on=self._vault_screen_on)
         self._app = app_id
         if app_id=="sklo-reminders":self._reminders.set_active(True)
         self._error = ""
@@ -292,6 +297,10 @@ class ProgramsModel(QObject):
         self.changed.emit()
         self.opened.emit(app_id)
         return True
+
+    @Property(QObject, notify=changed)
+    def games(self):
+        return self._games
 
     @Property(QObject, notify=changed)
     def files(self):
@@ -336,6 +345,11 @@ class ProgramsModel(QObject):
 
     @Slot(result=bool)
     def prepareClose(self):
+        if self._app == "sklo-games" and self._games is not None:
+            if self._games.prepare_close():
+                return True
+            self.closeReady.emit(False)
+            return False
         if self._app == "sklo-files":
             return True
         if self._app == "sklo-terminal" and self._terminal is not None:
@@ -361,6 +375,10 @@ class ProgramsModel(QObject):
 
     @Slot()
     def close(self):
+        if self._games is not None:
+            self._games.close()
+            self._games.deleteLater()
+            self._games = None
         if self._app=="sklo-reminders":self._reminders.set_active(False)
         if self._app == "sklo-files" and self._files is not None:
             self._files.deactivate()
@@ -1071,6 +1089,8 @@ class ProgramsModel(QObject):
 
     @Slot()
     def tick(self):
+        if self._games is not None:
+            self._games.refresh_screen()
         if self.countdown.tick():
             self._clock_alert("sklo-timer", "Час вичерпано")
         if self.scheduler:
@@ -1105,6 +1125,10 @@ class ProgramsModel(QObject):
         if self.stopped:
             return
         self.stopped = True
+        if self._games is not None:
+            self._games.close()
+            self._games.deleteLater()
+            self._games = None
         self._alarm_audio_timer.stop()
         self._alarm_player.stop()
         self._release_alarm_keys()
