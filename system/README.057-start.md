@@ -1,0 +1,73 @@
+<!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
+# 057 — плавний старт оболонки
+
+## Вихідний стан
+
+12.12.2026 на планшеті: заставка виробника → Plymouth sklo-pad (10,3 с) → звичайний plymouth quit (13,32 с) → getty@tty1 (13,52 с) → sklo-shell (13,53 с; seatd приймає sway близько 15,18 с) → чорний екран із курсором → Qt. Це наданий журнал, а не виміри цієї роботи.
+
+Базовий unit вперше внесено до репозиторію з дослівної копії планшета, наданої керівним чатом. SHA-256 копії до змін: `8d2993bd1f9c5c25c026fad8071ec0d8c1e7f1c7cd1239edd44d3b57855210e6`. Збережено User/Group, video/render, RuntimeDirectory і права, WorkingDirectory, LIBSEAT_BACKEND, HOME, локаль, початковий ExecStart, Restart/RestartSec та WantedBy. Drop-in 025-audio.conf не змінено: фактичний ExecStart надалі dbus-run-session → audio-session.py → sway, KillMode=control-group.
+
+## Передача екрана і VT
+
+- `Conflicts=getty@tty1.service` та `After=getty@tty1.service`: при одночасних запитах запускаємо оболонку, а не login на її VT. Збережено `Wants=getty@tty2.service` (без After для tty2); аварійний вхід на іншій VT не конфліктує. getty@tty1 не маскуємо і не вимикаємо кодом. Важливо: ручний запуск конфліктного getty@tty1 може зупинити оболонку; перевірити також поведінку autovt/logind при поверненні з tty2. seatd, а не новий TTYPath або примусовий chvt, і далі володіє VT. Фізичну tty2 ще не перевірено.
+- Вилучено `After=plymouth-quit-wait.service`: ця служба чекає завершення plymouthd, а оболонка тепер бере участь у завершенні. `After=plymouth-start.service` не запускає Plymouth самостійно; `Before=plymouth-quit.service` впорядковує штатне завершення після обмеженого ExecStartPost. Не конфліктуємо з plymouth-quit, не маскуємо його і не змінюємо vendor unit: якщо оболонка не бере участі у завантаженні, звичайний шлях лишається. Старт getty@tty2 не є передумовою старту оболонки.
+- При активному plymouthd ExecStartPre запускає незалежний одноразовий таймер (без --block, з --job-mode=fail), потім `plymouth deactivate`. Це передає можливість взяти DRM, не викликаючи звичайного приховування заставки перед sway. Якщо deactivate не вдався — звичайний quit. Усі виклики обмежені timeout із kill-after 1s.
+- ExecStartPost після запуску аудіообгортки, лише якщо plymouthd ще живий, перевіряє GET_OUTPUTS через власний sway IPC у /run/sklo-shell: активний DSI-1 і додатні розміри current_mode. Це ознака готовності виходу, не доказ першого фізично намальованого кадру. Помічник запускається під andriy через setpriv (--clear-groups, --no-new-privs), не root; він не відкриває DRM чи evdev. Лише фіксовані системні команди plymouth/systemctl виконуються з підвищеними правами. До 20 с на очікування; після готовності `plymouth quit --retain-splash`. Якщо ознаки немає, помічник/retain не спрацював або бракує setpriv — звичайний quit. Не вбиваємо робочу оболонку через косметичну помилку. Повторний запуск/soft-reboot без активного plymouthd не має 20-секундного очікування.
+- Запобіжник sklo-splash-guard.timer спрацьовує через 35 с від активації під час ExecStartPre (тобто обмежує весь перехід, включно з аудіозапуском, а не відраховує 35 с від першого кадру sway). Служба sklo-splash-guard.service робить звичайний quit, якщо демон відповідає. ExecStopPost робить звичайний quit при невдалому завершенні служби, навіть до вичерпання Restart=on-failure; OnFailure — додаткова страховка (JobMode=fail, не витісняє інші транзакції). Штатний plymouth-quit теж залишається в завантаженні. Таймер/служба конфліктують із shutdown-темами Plymouth і впорядковані перед ними, звичайні залежності shutdown.target збережено. Не змінено GPU release, soft-reboot fixup, seatd, sklo-powerkey.
+- Важливе обмеження: quit --retain-splash завершує демон. Якщо після цього на панелі фізично застряг останній кадр, повторний звичайний quit не може намалювати новий кадр без живого демона. Запобіжник прибирає *незавершений* Plymouth, а не гарантує відновлення завислого DRM/i915. Не перемикаємо VT автоматично, щоб не зламати авто-перезапуск; за потреби аварійний chvt 2 з SSH і відкат. Якщо сам plymouthd не відповідає, обмежені клієнтські команди не є примусовим завершенням демона; штатний quit/wait залежить від фактичного vendor unit. Потрібна жива перевірка.
+
+## Тло й курсор
+
+Перші команди sway.conf — `seat seat0 xcursor_theme sklo-start-transparent 24` і `output * bg #000000 solid_color`. Чорне тло через наявний swaybg; окрему копію заставки не створюємо, бо масштаб/орієнтація та анімація можуть відрізнятися, а зайвий процес/зображення не потрібні. Тема — 120 байтів стандартного Xcursor: по одному повністю прозорому ARGB-пікселю для nominal size 24 і 48 (масштаб 2), left_ptr та відносні symlink default, arrow, top_left_arrow. Inherits=default. Бінарний файл збережено в Git: не потрібно генерувати або встановлювати пакети на планшеті. XCURSOR_PATH додає каталог shell/cursors перед звичайними шляхами тем. При копіюванні shell/ зберігати всі ці файли/посилання.
+
+Прибрано штучний cursor move; старий hide_cursor 1000 лишився (нуль означає вимкнути приховування, не миттєво приховати). startup-display.py у режимі --cursor підписується на sway IPC input/shutdown перед GET_INPUTS. Реальна миша/тачпад (pointer/touchpad з libinput, без вбудованого FTSC1000) уже підключені або з'явились — фіксована команда seat seat0 xcursor_theme default 24; помічник завершується. Без миші він спить на IPC, не опитує evdev і не створює таймерів. Віртуальний вказівник без libinput не відновлює тему. На reload exec_always і lock на конкретний SWAYSOCK не допускають дублювання; при помилці IPC намагаємось повернути звичайну тему (краще курсор, ніж невидима миша). Після від'єднання миші звичайна тема лишається до кінця сеансу, старий hide_cursor ховає курсор при бездіяльності.
+
+sway експортує XCURSOR_THEME/XCURSOR_SIZE від seat0 до XWayland та дочірніх процесів, тому для Squeekboard і Qt (і програм, що стартують з Qt) явно задано XCURSOR_THEME=default XCURSOR_SIZE=24. Не змінено gsettings, Home/Back/Menu, Wayland/Layer Shell, правила fullscreen. Це зберігає звичайні клієнтські курсори при під'єднанні миші; не обіцяємо приховати довільний клієнтський курсор після появи його вікна. Перший кадр compositor і фактичне оновлення XWayland при перемиканні теми треба підтвердити відео/мишкою на планшеті.
+
+## Приймання (лише після окремого дозволу людини)
+
+Перед встановленням: зберегти фактичні sklo-shell.service, 025-audio.conf, sway.conf, стан enable getty@tty1; перевірити, що хеш базового unit відповідає наведеному. Перевірити наявність /usr/bin/plymouth, /usr/bin/timeout, /usr/bin/setpriv, /usr/bin/systemctl, swaybg, системної теми default; точні версії/підтримку CLI і повний граф:
+
+```sh
+systemctl cat sklo-shell.service plymouth-start.service plymouth-quit.service plymouth-quit-wait.service seatd.service getty@tty1.service getty@tty2.service sklo-gpu-release.service
+systemctl get-default
+systemctl is-enabled getty@tty1.service getty@tty2.service
+systemctl show sklo-shell.service -p After -p Before -p Conflicts -p Wants -p OnFailure -p ExecStart -p RuntimeDirectoryPreserve -p KillMode
+```
+
+Перевірити конфіг на планшеті наявним sway --validate з тим самим XCURSOR_PATH, під непривілейованим користувачем і з правильним шляхом конфігу; не запускати другий живий compositor. Перевірити systemd-analyze verify з фактичними unit-файлами перед наступним завантаженням.
+
+Після погодженого встановлення та reboot:
+1. Відео від кнопки живлення до першого кадру оболонки: немає login/тексту на tty1, заставка до передачі DRM, чорний проміжок без курсора. Порівняти тривалість і журнал із 12.12.
+2. Без миші, з мишею до старту, hotplug миші/тачпада після старту, рух і від'єднання. Тест Squeekboard та клієнтів Wayland/XWayland, reload конфігу.
+3. Перевірити tty2 через Ctrl+Alt+F2 або chvt 2 з SSH, login, повернення на tty1. Перевірити, що служба оболонки лишилось активним; з меню живлення/зарядки (tty8) повертається правильна VT, без запуску getty на tty1.
+4. Штатний restart оболонки, soft-reboot (037/053), реальний hardware shutdown/reboot — окремі погоджені перевірки; зберігаються звук, Squeekboard, Back/Home, GPU release. Перевірку навмисної відмови оболонки робити тільки з доступним SSH/tty2 і планом відкату.
+5. Переглянути журнал без втручання:
+
+```sh
+journalctl -b -u sklo-shell -u sklo-splash-guard.timer -u sklo-splash-guard.service -u plymouth-start -u plymouth-quit -u plymouth-quit-wait -u getty@tty1 -u getty@tty2 -u seatd
+systemctl is-active sklo-shell getty@tty1 getty@tty2
+cat /sys/class/tty/tty0/active
+```
+
+## Відкат
+
+Через SSH/tty2, після дозволу: зупинити лише sklo-splash-guard.timer і sklo-splash-guard.service, відновити резервну копію початкового /etc/systemd/system/sklo-shell.service (не просто видалити — до 057 він існував поза Git), старий sway.conf; 025-audio.conf залишити. Видалити два нові unit-файли запобіжника, після чого systemctl daemon-reload. Якщо getty@tty1 був додатково вимкнений під час встановлення, повернути його попередній стан (systemctl enable getty@tty1.service, unmask лише якщо його справді маскували). Нові файли теми/помічника неактивні в старому конфігу; їх можна видалити при поверненні коду. Відновити tty1 за потреби, потім погоджений restart оболонки чи reboot. Не змінювати ядро/cmdline/bootloader/initramfs або Plymouth theme.
+
+## Джерела
+
+- systemd.unit(5), порядок Before/After, Conflicts, Wants, OnFailure/JobMode: https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html
+- systemd.service(5), ExecStartPost у порядку запуску, ExecStopPost при помилці, префікси команд: https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html
+- systemd.exec(5), SERVICE_RESULT: https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html
+- systemd.timer(5), OnActiveSec/AccuracySec/RemainAfterElapse: https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html
+- plymouth(1), deactivate/quit/--retain-splash/--ping/--wait: https://manpages.debian.org/unstable/plymouth/plymouth.1.en.html
+- Plymouth daemon source, deactivate renderer та retain splash: https://cgit.freedesktop.org/plymouth/tree/src/main.c
+- sway-input(5): https://manpages.debian.org/trixie/sway/sway-input.5.en.html ; sway-output(5): https://manpages.debian.org/trixie/sway/sway-output.5.en.html ; sway-ipc(7): https://manpages.debian.org/trixie/sway/sway-ipc.7.en.html
+- Xcursor(3), формат, aliases і XCURSOR_PATH: https://manpages.debian.org/trixie/libxcursor-dev/Xcursor.3.en.html
+
+## Автоматична перевірка
+
+Цільові тести: system/tests/test_057_start.py (8) — розбір unit/порядок та виконання фактичних shell-команд із підробленими plymouth, systemctl, timeout, setpriv; shell/tests/test_057_startup_display.py (10) — байти Xcursor, socket IPC, hotplug, reload, shutdown, один watcher, готовність DSI-1. Окремо libXcursor.so.1 прочитала left_ptr/default/arrow/top_left_arrow у 24 і 48: усі 8 образів 1×1 із прозорим пікселем.
+systemd-analyze 259 verify --man=no --generators=no --recursive-errors=yes із тимчасовим SYSTEMD_UNIT_PATH (нові справжні unit, 025-audio.conf, модель vendor Plymouth/getty/seatd/targets, копії GPU/soft-reboot з /bin/true замість відсутніх виконуваних файлів) — exit 0. У debug-транзакції видалено getty@tty1/start, збережено sklo-shell/start, є getty@tty2/start і plymouth-quit/start, циклів не повідомлено. Це статична перевірка моделі, не фактичних vendor unit планшета; debug містить повідомлення про відсутні необов'язкові mount/socket у моделі. На sharedbrowser sway/plymouth не встановлені, живого DRM/VT/QML під Wayland не було.
+
+Повні набори на sharedbrowser під umask 0002/0022, ізольовані HOME і XDG: `cd system && python3 -B -m unittest discover -s tests` — 315/315 обидва (75,474 / 74,994 с); `cd shell && QT_QPA_PLATFORM=offscreen python -B -m unittest discover -s tests` — PySide6 6.8.2, наявний pyte, 741 тест під кожною маскою (186,316 / 181,549 с): 732 успішні та 9 пропущених за залежностями. Окремо під обома масками виконано 2 D-Bus (системний Python і Gio) та 7 OTP/KDBX (наявні бібліотеки), усі 9/9 успішні. Сумарне покриття 741/741 для кожної маски; падінь/QML-попереджень немає, у D-Bus є відоме PyGIDeprecationWarning GLib.unix_signal_add_full. Наявний тест 053 адаптовано тільки до явного XCURSOR_THEME/SIZE перед Squeekboard; порядок gsettings і запуск клавіатури збережені. Пакети не встановлювалися.

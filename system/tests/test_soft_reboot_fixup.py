@@ -164,7 +164,7 @@ esac
         self.assertEqual(lines.count(key), 1)
         index = lines.index(key)
         self.assertTrue(lines[index-1].startswith("exec gsettings set org.gnome.desktop.input-sources "))
-        self.assertEqual(lines[index+1], "exec squeekboard")
+        self.assertEqual(lines[index+1], "exec env XCURSOR_THEME=default XCURSOR_SIZE=24 squeekboard")
 
 
 if __name__ == "__main__":

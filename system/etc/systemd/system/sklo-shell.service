@@ -1,0 +1,32 @@
+# SKLO Pad OS — оболонка (sway + Qt) на екрані планшета. Автозапуск-проба 05.12.2026.
+# Відкат: systemctl disable --now sklo-shell
+[Unit]
+Description=SKLO Pad OS — оболонка (sway)
+After=systemd-user-sessions.service plymouth-start.service seatd.service getty@tty1.service
+Before=plymouth-quit.service
+Conflicts=getty@tty1.service
+Wants=seatd.service getty@tty2.service
+OnFailure=sklo-splash-guard.service
+OnFailureJobMode=fail
+
+[Service]
+User=andriy
+Group=andriy
+SupplementaryGroups=video render
+RuntimeDirectory=sklo-shell
+RuntimeDirectoryMode=0700
+WorkingDirectory=/opt/sklo-shell
+Environment=LIBSEAT_BACKEND=seatd XDG_RUNTIME_DIR=/run/sklo-shell HOME=/home/andriy LANG=uk_UA.UTF-8 LANGUAGE=uk:en
+Environment=XCURSOR_PATH=/opt/sklo-shell/shell/cursors:/home/andriy/.local/share/icons:/home/andriy/.icons:/usr/local/share/icons:/usr/share/icons:/usr/share/pixmaps
+# Release Plymouth's DRM before sway. Arm an independent guard only if plymouthd is alive.
+ExecStartPre=-+/bin/sh -c 'if /usr/bin/timeout -k 1s 2s /usr/bin/plymouth --ping; then /usr/bin/timeout -k 1s 2s /usr/bin/systemctl --no-block --job-mode=fail start sklo-splash-guard.timer; /usr/bin/timeout -k 1s 3s /usr/bin/plymouth deactivate || /usr/bin/timeout -k 1s 3s /usr/bin/plymouth quit; fi'
+ExecStart=/usr/bin/dbus-run-session -- /usr/bin/sway -c /opt/sklo-shell/sway.conf
+# The audio drop-in starts sway asynchronously. Check its active internal output as andriy, not root.
+ExecStartPost=-+/bin/sh -c 'if /usr/bin/timeout -k 1s 2s /usr/bin/plymouth --ping; then if /usr/bin/timeout -k 1s 20s /usr/bin/setpriv --reuid=andriy --regid=andriy --clear-groups --no-new-privs /usr/bin/python3 -I -B /opt/sklo-shell/shell/bin/startup-display.py --wait-output; then /usr/bin/timeout -k 1s 3s /usr/bin/plymouth quit --retain-splash && exit 0; fi; /usr/bin/timeout -k 1s 3s /usr/bin/plymouth quit; fi'
+# OnFailure can be delayed by Restart=on-failure; clean up on each failed attempt.
+ExecStopPost=-+/bin/sh -c 'if [ "$$SERVICE_RESULT" != success ]; then /usr/bin/timeout -k 1s 3s /usr/bin/plymouth quit; fi'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical.target
