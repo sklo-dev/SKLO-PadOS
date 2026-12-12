@@ -28,6 +28,7 @@ class VaultModel(QObject):
     draftChanged = Signal()
     resetRequested = Signal()
     _done = Signal(object)
+    _conflicts_done = Signal(object)
 
     def __init__(self, parent=None, *, home=None, screen_on=lambda: True, clock=boot_time,
                  monotonic=time.monotonic, clipboard=None, store=None, auth=None, screen_generation=lambda: None):
@@ -36,6 +37,7 @@ class VaultModel(QObject):
         self._screen_on = screen_on
         self._read_generation = screen_generation
         self._screen_gen = None
+        self._generation_missing = False
         self._clock, self._monotonic = clock, monotonic
         self._sleep_offset = clock() - monotonic()
         self._screen_ok = True
@@ -47,6 +49,7 @@ class VaultModel(QObject):
         self._tab, self._query = "password", ""
         self._rows, self._codes, self._draft = [], {}, {}
         self._error = self._notice = ""
+        self._clipboard_warning = ""
         self._idle = 5
         self._last_use = clock()
         self._last_codes = None
@@ -57,13 +60,21 @@ class VaultModel(QObject):
         self._generation = 0
         self._job = None
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vault")
+        self._conflict_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vault-conflicts")
         self._done.connect(self._finish, Qt.ConnectionType.QueuedConnection)
+        self._conflicts_done.connect(self._finish_conflicts,Qt.ConnectionType.QueuedConnection)
+        self._conflict_summary=(0,0)
+        self._conflict_job=None
+        self._conflict_dirty=False
         self._timer = QTimer(self)
         self._timer.setInterval(200)
         self._timer.timeout.connect(self.check)
         self._clipboard = clipboard if clipboard is not None else QGuiApplication.clipboard()
         self._clip_marker = self._clip_digest = b""
         self._clip_deadline = 0.
+        self._clip_retries = 0
+        self._clip_clearing = False
+        self._pending_copy = None
         self._clip_timer = QTimer(self)
         self._clip_timer.setSingleShot(True)
         self._clip_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -84,14 +95,14 @@ class VaultModel(QObject):
     def busy(self): return self._job is not None
 
     @Property(bool, notify=changed)
-    def screenReady(self): return self._screen_ok
+    def screenReady(self): return self._screen_ok and not self._generation_missing
 
     @Property(int, notify=changed)
     def cooldown(self): return self._cooldown
 
     @Property(bool, notify=changed)
     def canUnlock(self):
-        return self._auth.ready and not self._auth.error and self._auth.pending is None and self._cooldown==0
+        return self._auth.ready and self._auth.pending is None and self._cooldown==0 and self.screenReady
 
     @Property(int, notify=changed)
     def idleMinutes(self): return self._idle
@@ -101,6 +112,42 @@ class VaultModel(QObject):
 
     @Property(str, notify=changed)
     def notice(self): return self._notice
+
+    @Property(str, notify=changed)
+    def clipboardWarning(self): return self._clipboard_warning
+
+    @Property(str,notify=changed)
+    def conflicts(self):
+        if self._conflict_summary is None:return "Не вдалося перевірити конфліктні копії"
+        count,size=self._conflict_summary
+        if not count:return ""
+        return f"Конфліктні копії: {count} · {size} байт ({size/1048576:.2f} МіБ). Перевірте окремо; автоматично не видаляються."
+
+    def _refresh_conflicts(self):
+        if self._closed or not hasattr(self.store,"conflict_summary"):return
+        if self._conflict_job is not None:
+            self._conflict_dirty=True
+            return
+        self._conflict_job=self._conflict_worker.submit(self.store.conflict_summary)
+        self._conflict_job.add_done_callback(self._deliver_conflicts)
+
+    def _deliver_conflicts(self,future):
+        if not self._closed:
+            try:self._conflicts_done.emit(future)
+            except RuntimeError:pass
+
+    @Slot(object)
+    def _finish_conflicts(self,future):
+        if self._closed or future is not self._conflict_job:return
+        self._conflict_job=None
+        try:summary=future.result()
+        except Exception:summary=None
+        if summary!=self._conflict_summary:
+            self._conflict_summary=summary
+            self.changed.emit()
+        if self._conflict_dirty:
+            self._conflict_dirty=False
+            self._refresh_conflicts()
 
     @Property(str, notify=changed)
     def tab(self): return self._tab
@@ -129,25 +176,32 @@ class VaultModel(QObject):
     def _generation_value(self):
         try:
             value = self._read_generation()
-            return value if type(value) is int and value >= 0 else None
+            if type(value) is int and value>=0:
+                self._auth.screen_generation_seen=True
+                return value
+            return None
         except Exception:
             return None
 
-    def _generation_changed(self):
-        value = self._generation_value()
-        if value is None:
-            return False  # retain last known value through transient absence
-        changed = value != self._screen_gen
-        self._screen_gen = value
-        return changed
-
     def _screen_transition(self):
-        if not self._generation_changed():
-            return False
-        if self._active:
-            self.lock()
-        self._clear_clipboard()
-        return True
+        value=self._generation_value()
+        missing=value is None and self._auth.screen_generation_seen
+        changed=missing!=self._generation_missing or (value is not None and value!=self._screen_gen)
+        self._generation_missing=missing
+        if value is not None:self._screen_gen=value
+        now=self._clock()
+        offset=now-self._monotonic()
+        woke=offset-self._sleep_offset>.25
+        self._sleep_offset=offset
+        screen=self._read_screen()
+        darkened=self._screen_ok and not screen
+        screen_changed=screen!=self._screen_ok
+        self._screen_ok=screen
+        if changed or woke or darkened:
+            if self._active:self.lock()
+            self._restart_clip_cleanup()
+        if screen_changed or changed:self.changed.emit()
+        return changed or woke or not screen or missing
 
     def activate(self):
         if self._closed:
@@ -155,16 +209,18 @@ class VaultModel(QObject):
         if self._clip_marker:
             self._screen_transition()
         value=self._generation_value()
+        self._generation_missing=value is None and self._auth.screen_generation_seen
         if value is not None:self._screen_gen=value
         self._active, self._visible = True, True
         self._exists = self.store.exists()
         self._screen_ok = self._read_screen()
         self._sleep_offset = self._clock() - self._monotonic()
         self._error = ""
-        if self._notice != CLIP_WARNING:self._notice=""
+        self._notice=""
         self._last_use = self._clock()
         self._cooldown = max(0, math.ceil(self._auth.retry_at-self._clock()))
         self._timer.start()
+        self._refresh_conflicts()
         self.changed.emit()
 
     def deactivate(self):
@@ -214,13 +270,14 @@ class VaultModel(QObject):
         # Invalidate all queued results before clearing GUI state. A running
         # transaction finishes atomically; its result can no longer unlock UI.
         self._generation += 1
+        self._pending_copy = None  # never publish a deferred secret after lock/hide/sleep
         self._last_use = self._clock()
         self._unlocked = False
         self._tab, self._query = "password", ""
         self._rows, self._codes, self._draft = [], {}, {}
         self._last_codes = None
         self._error = ""
-        if self._notice != CLIP_WARNING:self._notice=""
+        self._notice=""
         if self._job is not None:
             self._job[1].cancel()
         if not self._closed:
@@ -236,18 +293,7 @@ class VaultModel(QObject):
         if self._closed:
             return
         now = self._clock()
-        offset = now - self._monotonic()
-        woke = offset - self._sleep_offset > .25
-        self._sleep_offset = offset
-        screen = self._read_screen()
-        changed_generation = self._screen_transition()
-        if not changed_generation and (woke or (self._screen_ok and not screen)):
-            if self._active:
-                self.lock()
-            self._clear_clipboard()
-        if screen != self._screen_ok:
-            self._screen_ok = screen
-            self.changed.emit()
+        self._screen_transition()
         if self._clip_marker and now >= self._clip_deadline:
             self._clear_clipboard()
         cooldown = max(0, math.ceil(self._auth.retry_at - now))
@@ -275,15 +321,24 @@ class VaultModel(QObject):
         generation = self._generation
         token = self._unlock_token if kind=="unlock" else None
         expected = self._screen_gen
+        offset = self._sleep_offset
+        def screen_valid():
+            current=self._generation_value()
+            return (self._read_screen() and current==expected
+                    and (current is not None or not self._auth.screen_generation_seen)
+                    and self._clock()-self._monotonic()-offset<=.25)
         def run():
             status, result, message = "error", None, ""
             if token is not None and not self._auth.reserve(token,self._clock()):
                 return "error",None,AUTH_ERROR,False
             try:
-                current=self._generation_value()
-                if not self._read_screen() or (current is not None and current!=expected):
+                if not screen_valid():
+                    self.store.lock()
                     raise VaultError("Екран змінився; розблокуйте повторно")
                 result = fn(*args)
+                if not screen_valid():
+                    self.store.lock()
+                    raise VaultError("Екран змінився; розблокуйте повторно")
                 status, message = "ok", self.store.warning
             except WrongPassword:
                 status, message = "password", "Невірний пароль або пошкоджений заголовок"
@@ -310,12 +365,9 @@ class VaultModel(QObject):
 
     @Slot(str, str)
     def unlock(self, password, confirm):
-        if (not self._available or not self._active or not self._visible or not self._read_screen()
-                or self._unlocked or self._job is not None or self._clock() < self._auth.retry_at):
-            return
-        if self._auth.error:
-            self._error=self._auth.error;self.changed.emit();return
+        if not self._available or not self._active or not self._visible:return
         if self._screen_transition():return
+        if self._unlocked or self._job is not None or not self.canUnlock:return
         if not password or len(password) > 256 or (not self._exists and password != confirm):
             self._error = "Перевірте головний пароль і його повторення"
             self.changed.emit()
@@ -323,7 +375,7 @@ class VaultModel(QObject):
         self._unlock_token=self._auth.begin(self._clock())
         if self._unlock_token is None:return
         self._error = ""
-        if self._notice != CLIP_WARNING:self._notice=""
+        self._notice=""
         self._last_use=self._clock()
         creating = not self._exists
         def open_db(value):
@@ -439,7 +491,7 @@ class VaultModel(QObject):
             if self._clipboard is None:return None
             data=self._clipboard.mimeData()
             if data is None:return None
-            if not data.hasText():return None
+            if not data.hasText():return False
             marker=bytes(data.data(MIME))
             if marker and marker!=self._clip_marker:return False
             return hmac.compare_digest(
@@ -449,29 +501,54 @@ class VaultModel(QObject):
             return None
 
     def _forget_clip(self):
+        # Called only after confirmed different/empty clipboard.
         self._clip_marker=self._clip_digest=b""
+        self._clip_retries=0
         self._clip_timer.stop()
+        self._clipboard_warning=""
+        if self._notice == "Скопійовано — очиститься за 30 с":
+            self._notice=""
         if not self._active:self._timer.stop()
+        self.changed.emit()
+        pending,self._pending_copy=self._pending_copy,None
+        if pending is not None:
+            text,generation=pending
+            if generation==self._generation and self._guard():
+                self._write_clip(text)
+            elif self._unlocked:
+                self._error="Нове значення не скопійовано; повторіть дію"
+                self.changed.emit()
 
     def _clip_warning(self):
-        self._notice=CLIP_WARNING
-        self.changed.emit()
+        if self._clipboard_warning!=CLIP_WARNING:
+            self._clipboard_warning=CLIP_WARNING
+            self.changed.emit()
 
     def _clipboard_changed(self):
-        if not self._clip_marker:return
+        if not self._clip_marker or self._clip_clearing:return
         mine=self._mine()
-        if mine is None:
-            self._clip_warning()
-        elif not mine:
-            self._forget_clip()
-            if self._notice in ("Скопійовано — очиститься за 30 с",CLIP_WARNING):
-                self._notice=""
-                self.changed.emit()
+        if mine is None:self._clip_warning()
+        elif not mine:self._forget_clip()
 
     def _copy(self,text):
         if not isinstance(text,str) or not text:return
+        if self._clip_marker:
+            # One explicit copy grants one fresh series, not an automatic
+            # retry loop. Retain the requested value only until this series
+            # resolves; lock/hide/sleep invalidates it.
+            self._pending_copy=(text,self._generation)
+            self._notice="Очищення попереднього значення перед копіюванням"
+            self._restart_clip_cleanup()
+            self.changed.emit()
+            return
+        self._write_clip(text)
+
+    def _write_clip(self,text):
         if self._clipboard is None:
-            self._clip_warning();return
+            self._error="Нове значення не скопійовано: буфер недоступний"
+            self.changed.emit()
+            return
+        self._clip_retries=0
         self._clip_marker=secrets.token_bytes(24)
         self._clip_digest=hashlib.sha256(self._clip_marker+text.encode("utf-8")).digest()
         self._clip_deadline=self._clock()+30
@@ -484,24 +561,57 @@ class VaultModel(QObject):
         mine=self._mine()
         if mine is not False and self._clip_marker:
             self._clip_timer.start(30000)
-            self._notice="Скопійовано — очиститься за 30 с" if mine else CLIP_WARNING
+            self._timer.start()
+            if mine:self._notice="Скопійовано — очиститься за 30 с"
+            else:
+                self._notice=""
+                self._clip_warning()
         else:
             self._forget_clip()
-            self._clip_warning()
+            self._error="Нове значення не скопійовано: буфер не підтверджено"
+        self.changed.emit()
+
+    def _restart_clip_cleanup(self):
+        if not self._clip_marker:return
+        self._clip_retries=0
+        self._clip_deadline=self._clock()
+        self._clip_timer.stop()
+        self._clear_clipboard()
 
     def _clear_clipboard(self):
-        if not self._clip_marker:return
+        if not self._clip_marker or self._clip_clearing:return
+        now=self._clock()
+        if self._clip_retries and now<self._clip_deadline:return
         mine=self._mine()
-        self._forget_clip()
         if mine is True:
-            try:self._clipboard.clear()
-            except Exception:
-                self._clip_warning();return
-        elif mine is None:
-            self._clip_warning();return
-        if self._notice in ("Скопійовано — очиститься за 30 с",CLIP_WARNING):
-            self._notice=""
-            self.changed.emit()
+            self._clip_clearing=True
+            try:
+                self._clipboard.clear()
+                mine=self._mine()
+                # Qt may return null MIME data for a successfully emptied
+                # clipboard. Verify with its text API after clear returned.
+                if mine is None and self._clipboard.mimeData() is None and self._clipboard.text()=="":mine=False
+            except Exception:mine=None
+            finally:self._clip_clearing=False
+        if mine is False:
+            self._forget_clip()
+            return
+        self._clip_retries+=1
+        self._clip_warning()
+        if self._clip_retries<=3 and not self._closed:
+            self._clip_deadline=now+3
+            self._clip_timer.start(3000)
+        else:
+            self._clip_deadline=float("inf")
+            self._clip_timer.stop()
+            if self._pending_copy is not None:
+                self._pending_copy=None
+                self._notice=""
+                self._error="Нове значення не скопійовано: попередній секрет у буфері не вдалося очистити"
+                self.changed.emit()
+            # Keep the existing screen poll while ownership is unresolved,
+            # even outside Vault. No automatic clear retries after exhaustion.
+            # A new observed screen/sleep event or explicit Copy starts a series.
 
     @Slot(object)
     def _finish(self, future):
@@ -519,6 +629,8 @@ class VaultModel(QObject):
             self.changed.emit()
             return
         status, value, message, store_open = future.result()
+        if kind in ("unlock","save","trash","restore","delete","idle"):
+            self._refresh_conflicts()
         if kind=="unlock":
             # Count even after hiding the page; Calendar and Vault share this gate.
             self._auth.finish(self._unlock_token,self._clock(),status)
@@ -591,11 +703,21 @@ class VaultModel(QObject):
         self.lock()
         self._closed = True
         self._timer.stop()
-        self._clear_clipboard()
+        # No Qt timer after shutdown. One bounded fresh series; use short
+        # pauses to leave time for KDBX shutdown within systemd's stop budget.
+        for attempt in range(4):
+            if not self._clip_marker:break
+            if attempt:time.sleep(.1)
+            self._clip_retries=0
+            self._clear_clipboard()
+        if self._clip_marker:
+            import sys
+            print(CLIP_WARNING,file=sys.stderr)
         if self._clipboard is not None:
             try:
                 self._clipboard.dataChanged.disconnect(self._clipboard_changed)
             except RuntimeError:
                 pass
         self._worker.shutdown(wait=True, cancel_futures=False)
+        self._conflict_worker.shutdown(wait=False, cancel_futures=True)
         self._job = None

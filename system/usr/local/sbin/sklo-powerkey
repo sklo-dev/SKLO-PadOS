@@ -647,6 +647,11 @@ def publish_screen_generation():
         _screen_gen=seq
         return True
     except (OSError,ValueError):
+        # Never leave the previous generation looking current after a failed
+        # update. Best effort only; the power button must not wait or retry.
+        if directory is not None:
+            try:os.unlink("screen-gen",dir_fd=directory)
+            except OSError:pass
         return False
     finally:
         if directory is not None:

@@ -65,6 +65,7 @@ Column {
             id:master
             width:parent.width;theme:accountsPage.theme;typeface:accountsPage.typeface;host:accountsPage.host
             label:"Головний пароль";secret:true;limit:256;fieldName:"caldavMaster"
+            enabled:!!controller&&controller.screenReady&&!controller.busy
             onKeyboardRequested:function(f,p,e,t){accountsPage.keyboardRequested(f,p,e,t)}
             onAccepted:accountsPage.unlock()
         }

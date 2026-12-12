@@ -29,6 +29,8 @@ class CalDAVModel(QObject):
         self._screen_on=screen_on
         self._read_generation=screen_generation
         self._screen_gen=None
+        self._generation_missing=False
+        self._screen_ok=True
         self._clock=clock
         self._monotonic=monotonic
         self._offset=clock()-monotonic()
@@ -64,7 +66,10 @@ class CalDAVModel(QObject):
 
     @Property(bool,notify=changed)
     def canUnlock(self):
-        return self._auth.ready and not self._auth.error and not self.busy and not self._unlocked and self._auth.pending is None and self.cooldown==0
+        return self._auth.ready and not self.busy and not self._unlocked and self._auth.pending is None and self.cooldown==0 and self.screenReady
+
+    @Property(bool,notify=changed)
+    def screenReady(self):return self._screen_ok and not self._generation_missing
 
     @Property("QVariantList",notify=changed)
     def accounts(self):
@@ -123,12 +128,32 @@ class CalDAVModel(QObject):
     def _generation_value(self):
         try:
             value=self._read_generation()
-            return value if type(value) is int and value>=0 else None
+            if type(value) is int and value>=0:
+                self._auth.screen_generation_seen=True
+                return value
+            return None
         except Exception:return None
 
     def _same_generation(self,expected):
         current=self._generation_value()
-        return current is None or current==expected
+        return current==expected and (current is not None or not self._auth.screen_generation_seen)
+
+    def _screen_transition(self):
+        value=self._generation_value()
+        missing=value is None and self._auth.screen_generation_seen
+        changed=missing!=self._generation_missing or (value is not None and value!=self._screen_gen)
+        self._generation_missing=missing
+        if value is not None:self._screen_gen=value
+        offset=self._clock()-self._monotonic()
+        woke=offset-self._offset>.25
+        self._offset=offset
+        screen=self._screen()
+        darkened=self._screen_ok and not screen
+        screen_changed=screen!=self._screen_ok
+        self._screen_ok=screen
+        if changed or woke or darkened:self.lock()
+        if changed or screen_changed:self.changed.emit()
+        return changed or woke or not screen or missing
 
     def _allowed(self,token,offset,screen_gen):
         return (not token.is_set() and self._screen() and self._same_generation(screen_gen)
@@ -142,7 +167,11 @@ class CalDAVModel(QObject):
         generation=self._generation
         auth_token=self._unlock_token if kind=="unlock" else None
         screen_gen=self._screen_gen
-        def allowed():return self._allowed(token,offset,screen_gen)
+        denied=False
+        def allowed():
+            nonlocal denied
+            if not denied and not self._allowed(token,offset,screen_gen):denied=True
+            return not denied
         def run():
             ok=False
             value=None
@@ -205,7 +234,10 @@ class CalDAVModel(QObject):
             return
         self._cancel=threading.Event()
         self._offset=self._clock()-self._monotonic()
-        self._screen_gen=self._generation_value()
+        value=self._generation_value()
+        self._generation_missing=value is None and self._auth.screen_generation_seen
+        if value is not None:self._screen_gen=value
+        self._screen_ok=self._screen()
         if not self.busy:
             self._submit("view",self.service.view)
         self.changed.emit()
@@ -216,7 +248,7 @@ class CalDAVModel(QObject):
             self._guard(allow_busy=True)
 
     def _guard(self,allow_busy=False):
-        if not self._unlocked:return False
+        if self._screen_transition() or not self._unlocked:return False
         now=self._clock()
         if (not self._active or not self._screen() or not self._same_generation(self._screen_gen) or self._cancel.is_set()
                 or now-self._monotonic()-self._offset>.25 or now-self._last_use>=self._idle*60):
@@ -239,14 +271,12 @@ class CalDAVModel(QObject):
 
     @Slot(str)
     def unlock(self,password):
-        if (not self._active or not self.canUnlock or not self._screen()
-                or not password or len(password)>256):
-            return
-        self._screen_gen=self._generation_value()
+        if not self._active:return
+        if self._screen_transition():return
+        if not self.canUnlock or not password or len(password)>256:return
         self._unlock_token=self._auth.begin(self._clock())
         if self._unlock_token is None:return
         self._cancel=threading.Event()
-        self._offset=self._clock()-self._monotonic()
         self._last_use=self._clock()
         if not self._submit("unlock",self.service.unlock,password,network=True):
             self._auth.finish(self._unlock_token,self._clock(),"error")
@@ -288,13 +318,9 @@ class CalDAVModel(QObject):
             self._last_cooldown=cooldown
             self._last_can_unlock=ready
             self.changed.emit()
-        offset=now-self._monotonic()
-        if not self._screen() or not self._same_generation(self._screen_gen) or offset-self._offset>.25 or (
-                self._unlocked and now-self._last_use>=self._idle*60):
-            if self._unlocked or not self._cancel.is_set():
-                self.lock()
-            self._offset=offset
-            self._screen_gen=self._generation_value()
+        if self._screen_transition():return
+        if self._unlocked and now-self._last_use>=self._idle*60:
+            self.lock()
             return
         if self._unlocked and not self.busy and now-self._last_attempt>=1800:
             # Automatic work must not extend the idle-unlock session.
@@ -319,9 +345,7 @@ class CalDAVModel(QObject):
                 self._submit("view",self.service.view)
             self.changed.emit()
             return
-        if kind!="view" and (not self._screen() or not self._same_generation(self._screen_gen)
-                or self._clock()-self._monotonic()-self._offset>.25):
-            self.lock()
+        if kind!="view" and self._screen_transition():
             return
         if view is not None:
             self._index,self._snapshots=view

@@ -196,6 +196,33 @@ class KdbxTests(unittest.TestCase):
                                              url="https://example.invalid",note="Synthetic note"))
         return next(r for r in self.store.rows("password") if r["title"]==title)["id"]
 
+    def test_conflict_summary_does_not_open_or_delete_files(self):
+        directory=self.store.path.parent
+        one=directory/"vault.sklo-conflict-20261212120000.kdbx"
+        two=directory/"vault.sklo-conflict-20261212120000-001.kdbx"
+        for path,data in ((one,b"fixture"),(two,b"test")):
+            path.write_bytes(data);path.chmod(0o600)
+        (directory/"vault.sklo-conflict-20261212120000-002.kdbx").symlink_to(one)
+        wrong=directory/"vault.sklo-conflict-20261212120000-003.kdbx"
+        wrong.write_bytes(b"fixture wrong mode");wrong.chmod(0o644)
+        hard=directory/"vault.sklo-conflict-20261212120000-004.kdbx"
+        hard.write_bytes(b"fixture hardlink");hard.chmod(0o600)
+        os.link(hard,directory/"fixture-other-name")
+        self.store.lock()
+        real_open=os.open
+        def directories_only(path,flags,*args,**kwargs):
+            self.assertTrue(flags & os.O_DIRECTORY,"conflict file opened")
+            return real_open(path,flags,*args,**kwargs)
+        with patch("builtins.open",side_effect=AssertionError("conflict contents read")), \
+             patch("vault_store.os.open",side_effect=directories_only):
+            self.assertEqual(self.store.conflict_summary(),(2,11))
+        with patch("vault_store.os.scandir",side_effect=OSError("fixture traversal")):
+            with self.assertRaises(OSError):self.store.conflict_summary()
+        self.assertEqual(one.read_bytes(),b"fixture")
+        self.assertEqual(two.read_bytes(),b"test")
+        self.assertEqual(wrong.read_bytes(),b"fixture wrong mode")
+        self.assertEqual(hard.read_bytes(),b"fixture hardlink")
+
     def test_creation_wrong_password_and_roundtrip(self):
         from pykeepass import PyKeePass
         path=self.store.path
@@ -306,7 +333,7 @@ class KdbxTests(unittest.TestCase):
         from pykeepass import PyKeePass
         from pykeepass.kdbx_parsing import kdf_uuids
         key = self.store.db.transformed_key
-        for field, value in (("M", MEMORY+1024), ("I", 7),
+        for field, value in (("M", MEMORY+1024), ("I", 7), ("P", 5),
                              ("$UUID", kdf_uuids["argon2"]),
                              ("$UUID", kdf_uuids["aeskdf"])):
             with self.subTest(field=field, value=value):
@@ -317,11 +344,15 @@ class KdbxTests(unittest.TestCase):
                 # Supply the known test key: build a real header without
                 # executing the untrusted KDF parameters.
                 db.save(stream, transformed_key=key)
-                with patch("pykeepass.PyKeePass", wraps=PyKeePass) as reader:
+                with patch("pykeepass.PyKeePass", wraps=PyKeePass) as reader, \
+                     patch("argon2.low_level.hash_secret_raw", side_effect=AssertionError("KDF must not run")) as kdf, \
+                     patch("vault_limits.open_bounded", side_effect=AssertionError("decrypt must not run")) as decrypt:
                     with self.assertRaisesRegex(VaultError, "Параметри KDF"):
                         VaultStore._open(stream.getvalue(), password=MASTER)
                     self.assertEqual(reader.call_count, 1)
                     self.assertIs(reader.call_args.kwargs["decrypt"], False)
+                    self.assertEqual(reader.call_args.kwargs["transformed_key"], bytes(32))
+                    kdf.assert_not_called();decrypt.assert_not_called()
 
     def test_refuse_hard_links_to_database_and_lock(self):
         self.store.lock()
@@ -460,6 +491,25 @@ class KdbxTests(unittest.TestCase):
         with self.assertRaisesRegex(VaultError, "Вкажіть назву запису або обліковий запис TOTP"):
             self.store.save_entry("totp",dict(title="",account="",secret=secret))
         self.assertEqual(self.store.path.read_bytes(),before)
+
+    def test_totp_create_edit_reopen_search_preserves_standard_fields(self):
+        secret=base64.b32encode(RFC_SHA1).decode()
+        self.store.save_entry("totp",dict(title="Original TOTP",secret=secret,account="old-account"))
+        ident=self.store.rows("totp","old-account")[0]["id"]
+        e=self.store._entry(ident,"totp")
+        e.username="external username";e.password="external password";e.url="https://example.invalid"
+        e.set_custom_property("Unrelated","external custom")
+        self.store._commit()
+        self.store.lock();self.store.unlock(MASTER)
+        self.store.save_entry("totp",dict(id=ident,title="Edited TOTP",secret=secret,account="new-account",note="edited note"))
+        self.store.lock();self.store.unlock(MASTER)
+        e=self.store._entry(ident,"totp")
+        self.assertEqual((e.username,e.password,e.url,e.notes),("external username","external password","https://example.invalid","edited note"))
+        self.assertEqual(e.get_custom_property("Unrelated"),"external custom")
+        self.assertEqual(self.store.detail(ident,"totp")["account"],"new-account")
+        self.assertEqual(self.store.rows("password","new-account")[0]["id"],ident)
+        self.assertFalse(self.store.rows("totp","old-account"))
+        self.assertFalse(self.store.rows("totp","external username"))
 
     def test_backup_atomic_and_no_rotation_after_failure(self):
         before=self.store.path.read_bytes()

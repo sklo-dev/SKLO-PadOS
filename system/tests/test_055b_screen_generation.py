@@ -22,13 +22,14 @@ class ScreenGenerationTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o644)
             self.assertEqual(path.stat().st_uid,os.geteuid())
             self.assertEqual(list(Path(tmp).iterdir()),[path])
-            old=path.read_bytes()
             with patch.object(powerkey.os,"replace",side_effect=OSError), \
                  patch.object(powerkey,"log") as log:
                 self.assertFalse(powerkey.publish_screen_generation())
                 log.assert_not_called()
-            self.assertEqual(path.read_bytes(),old)
-            self.assertEqual(list(Path(tmp).iterdir()),[path])
+            self.assertFalse(path.exists())
+            self.assertEqual(list(Path(tmp).iterdir()),[])
+            self.assertTrue(powerkey.publish_screen_generation())
+            self.assertGreater(int(path.read_text()),initial)
 
     def test_generation_before_darkening_not_on_wake(self):
         values={"brightness":"72","bl_power":"0"}

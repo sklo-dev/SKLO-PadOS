@@ -27,6 +27,7 @@ ITERATIONS, PARALLELISM = 3, 1
 MAX_FILE = 16 * 1024 * 1024
 MAX_ENTRIES = 512
 BACKUP_RE = re.compile(r"vault\.kdbx\.bak-\d{14}(?:-\d{3})?\Z")
+CONFLICT_RE = re.compile(r"vault\.sklo-conflict-\d{14}(?:-\d{3})?\.kdbx\Z")
 TEMP_RE = re.compile(r"\.(?:vault|prefs)-[0-9a-f]{32}\Z")
 NAME = "vault.kdbx"
 
@@ -258,6 +259,22 @@ class VaultStore:
     def exists(self):
         # A symlink/invalid file is treated as existing, never recreated.
         return os.path.lexists(self.path)
+
+    def conflict_summary(self):
+        """Count encrypted conflict copies without reading, opening or deleting them."""
+        count=total=0
+        try:fd=_directory(self.home,create=False)
+        except FileNotFoundError:return count,total
+        try:
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    if not CONFLICT_RE.fullmatch(entry.name):continue
+                    try:s=entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:continue
+                    if stat.S_ISREG(s.st_mode) and s.st_uid==os.getuid() and s.st_nlink==1 and stat.S_IMODE(s.st_mode)==0o600:
+                        count+=1;total+=s.st_size
+            return count,total
+        finally:os.close(fd)
 
     def lock(self):
         self.db = self.raw = self.raw_identity = None

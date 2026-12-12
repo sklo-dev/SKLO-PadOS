@@ -705,6 +705,25 @@ Item {
                 root.shadeOpen=true
             }
         }
+        // Vault owns the warning even when its settings page is unloaded.
+        Rectangle {
+            objectName: "shellClipboardWarning"
+            readonly property var vaultModel: root.programModel && root.programModel.vault !== undefined ? root.programModel.vault : null
+            readonly property string warningText: vaultModel ? vaultModel.clipboardWarning : ""
+            visible: root.homeWorkspace && !root.vaultSectionOpen && warningText !== ""
+            enabled: false
+            x: 16; y: shellTheme.statusHeight + 4; width: scene.width - 32
+            height: clipboardWarningText.implicitHeight + 16
+            z: 12; radius: 8
+            color: shellTheme.colorFor("overlay")
+            border.color: shellTheme.colorFor("criticalFill")
+            SettingText {
+                id: clipboardWarningText
+                anchors.fill: parent; anchors.margins: 8
+                theme: shellTheme; typeface: root.settings.font
+                role: "criticalFill"; text: parent.warningText
+            }
+        }
         Dock {
             id: dock
             objectName: "shellDock"

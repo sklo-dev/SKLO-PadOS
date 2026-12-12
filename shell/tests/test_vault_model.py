@@ -119,23 +119,100 @@ try:
     unlock()
     known=screen_gen[0]
     screen_gen[0]=None
-    m.check()
-    assert m.unlocked
+    m.check();locked()
+    m.unlock(master,master);assert not m.busy
     screen_gen[0]=known
-    m.check()
-    assert m.unlocked
+    m.check();locked()
+    unlock()
     m.copy("password",ident,"secret");ready()
     original_clip=m._clipboard
     class Unavailable:
         def mimeData(self):raise RuntimeError("fixture unavailable")
     m._clipboard=Unavailable()
     m._clipboard_changed()
-    assert m.notice==CLIP_WARNING
+    assert m.clipboardWarning==CLIP_WARNING
     advance(30)
-    assert m.notice==CLIP_WARNING
+    assert m.clipboardWarning==CLIP_WARNING
+    assert m._clip_marker
     m._clipboard=original_clip
     assert original_clip.text()=="synthetic value"
-    original_clip.clear()
+    advance(3)
+    assert not original_clip.text() and not m._clip_marker
+    m.copy("password",ident,"secret");ready()
+    class FailingClear:
+        def mimeData(self):return original_clip.mimeData()
+        def clear(self):raise RuntimeError("fixture clear failure")
+    m._clipboard=FailingClear()
+    advance(30)
+    assert m._clip_marker and original_clip.text()=="synthetic value"
+    advance(3)
+    assert m._clip_marker
+    m._clipboard=original_clip
+    advance(3)
+    assert not original_clip.text() and not m._clip_marker
+    m.setIdleMinutes(5);ready()
+    m.copy("password",ident,"secret");ready()
+    class NoOpClear:
+        calls=0
+        def mimeData(self):return original_clip.mimeData()
+        def clear(self):self.calls+=1
+    noop=NoOpClear();m._clipboard=noop
+    advance(30)
+    for _ in range(3):advance(3)
+    assert noop.calls==4 and m._clip_marker and m.clipboardWarning==CLIP_WARNING
+    advance(30)
+    assert noop.calls==4 and original_clip.text()=="synthetic value"
+    # Warning survives editor operations, successful save and lock.
+    m.newEntry("password")
+    assert m.draft and m.clipboardWarning==CLIP_WARNING
+    m.saveEntry(dict(title="Second synthetic",login="another fixture",secret="second synthetic"))
+    ready()
+    assert m.clipboardWarning==CLIP_WARNING and m.notice=="Збережено"
+    m.cancelEditor()
+    assert m.clipboardWarning==CLIP_WARNING
+    m.lock();locked()
+    assert m.clipboardWarning==CLIP_WARNING
+    unlock()
+    second=next(r["id"] for r in m.rows if r["title"]=="Second synthetic")
+    # Explicit copy gives exactly four new attempts. Failure never replaces
+    # the previous value, and exposes both independent warning and error.
+    m.copy("password",second,"secret");ready()
+    assert noop.calls==5
+    for _ in range(3):advance(3)
+    assert noop.calls==8 and m.clipboardWarning==CLIP_WARNING
+    assert "не скопійовано" in m.error and not m._pending_copy
+    advance(30)
+    assert noop.calls==8 and original_clip.text()=="synthetic value"
+    # A fresh explicit copy can succeed on a later retry.
+    m.copy("password",second,"secret");ready()
+    assert noop.calls==9 and m._pending_copy
+    m._clipboard=original_clip
+    advance(3)
+    assert original_clip.text()=="second synthetic" and not m.clipboardWarning
+    assert not m._pending_copy and m._clip_marker
+    # Exhaust again, then manual exit must preserve the evidence and monitor
+    # future screen events without silently restarting automatic retries.
+    m._clipboard=noop
+    advance(30)
+    for _ in range(3):advance(3)
+    before=noop.calls
+    m.deactivate();locked()
+    assert m.clipboardWarning==CLIP_WARNING and m._timer.isActive()
+    advance(30);assert noop.calls==before
+    screen[0]=False;m.check()
+    assert noop.calls==before+1
+    for _ in range(3):advance(3)
+    assert noop.calls==before+4
+    advance(30);assert noop.calls==before+4
+    # A sleep after exhaustion is another observed event.
+    advance(2,sleep=True)
+    assert noop.calls==before+5
+    for _ in range(3):advance(3)
+    assert noop.calls==before+8
+    m._clipboard=original_clip
+    original_clip.setText("unrelated fixture")
+    assert not m._clip_marker and not m.clipboardWarning and original_clip.text()=="unrelated fixture"
+    screen[0]=True;m.activate();unlock()
     m.setVisible(False);locked()
     m.setVisible(True)
     # A worker completing after lock cannot restore decrypted UI.
@@ -162,6 +239,54 @@ try:
     assert sum(k=="codes" for k,v in store.calls)==before
 finally:
     m.stop()
+
+# Conflict directory traversal must not serialize KDBX operations.
+with TemporaryDirectory() as tmp:
+    entered,release=Event(),Event()
+    store2=VaultFixture()
+    def summary():
+        entered.set()
+        assert release.wait(5)
+        return (2,11)
+    store2.conflict_summary=summary
+    separate=VaultModel(home=Path(tmp),store=store2)
+    try:
+        separate.activate()
+        until(entered.is_set)
+        until(lambda:separate.canUnlock)
+        separate.unlock(master,master)
+        until(lambda:separate.unlocked and not separate.busy)
+        separate.lock()
+        until(lambda:store2.db is None)
+        assert not release.is_set()
+        release.set()
+        until(lambda:"2 · 11 байт" in separate.conflicts)
+        def fail_summary():raise OSError("fixture traversal")
+        store2.conflict_summary=fail_summary
+        separate._refresh_conflicts()
+        until(lambda:separate.conflicts=="Не вдалося перевірити конфліктні копії")
+        store2.conflict_summary=lambda:(0,0)
+        separate._refresh_conflicts()
+        until(lambda:separate.conflicts=="")
+    finally:
+        release.set()
+        separate.stop()
+
+# Closing the shell grants one final bounded series even after exhaustion.
+with TemporaryDirectory() as tmp:
+    closing=VaultModel(home=Path(tmp),store=VaultFixture(),
+                       clock=lambda:clock[0],monotonic=lambda:monotonic[0])
+    closing.activate()
+    closing._write_clip("synthetic closing value")
+    noop=NoOpClear();noop.dataChanged=original_clip.dataChanged;closing._clipboard=noop
+    closing._restart_clip_cleanup()
+    for _ in range(3):
+        clock[0]+=3;monotonic[0]+=3;closing.check()
+    assert noop.calls==4 and closing.clipboardWarning
+    closing.stop()
+    assert noop.calls==8 and closing.clipboardWarning
+    assert original_clip.text()=="synthetic closing value"
+    original_clip.clear()
 
 # Normal UI integration: a fresh model uses the same home after restart.
 with TemporaryDirectory() as tmp:

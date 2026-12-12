@@ -91,6 +91,9 @@ class UnlockThrottle:
         self.boot=boot
         self._state=(0,0.)
         self.pending=None
+        # Shared session evidence: never downgrade either lazy model to legacy
+        # polling after either has observed a valid root generation.
+        self.screen_generation_seen=False
         self._reserved=None
         self._recorded=None
         self.error=""
@@ -157,21 +160,37 @@ class UnlockThrottle:
             self.error=ERROR
         finally:self._ready.set()
 
+    def _write_failed(self,now):
+        self._state=(MAX_FAILURES,now+MAX_DELAY)
+        self.error=ERROR
+
     def begin(self,now):
-        if not self.ready or self.error or self.pending is not None or now<self.retry_at:
+        if not self.ready or self.pending is not None or now<self.retry_at:
             return None
         self.pending=object()
         return self.pending
 
     def reserve(self,token,now):
         """Worker: persist a pessimistic failed attempt before running KDF."""
-        if token is None or token is not self.pending or self.error:return False
+        if token is None or token is not self.pending or now<self.retry_at:return False
+        if self.error:
+            # Recover on the worker, never allow a KDF until the conservative
+            # state and the new pessimistic reservation are both durable.
+            try:
+                self._boot=self.boot()
+                if not isinstance(self._boot,str) or not re.fullmatch(r"[0-9a-f-]{36}",self._boot):
+                    raise ValueError("bad boot id")
+                self._save(self._state,now)
+            except (OSError,ValueError,TypeError,OverflowError,RecursionError):
+                self._write_failed(now)
+                return False
+            self.error=""
         previous=self._state
         count=min(MAX_FAILURES,previous[0]+1)
         state=(count,now+delay(count)) if count>=5 else (count,0.)
         try:self._save(state,now)
         except (OSError,ValueError):
-            self.error=ERROR
+            self._write_failed(now)
             return False
         self._reserved=(token,previous)
         self._state=state
@@ -188,7 +207,7 @@ class UnlockThrottle:
         else:state=previous
         try:self._save(state,now)
         except (OSError,ValueError):
-            self.error=ERROR
+            self._write_failed(now)
             return False
         finally:self._reserved=None
         self._state=state
