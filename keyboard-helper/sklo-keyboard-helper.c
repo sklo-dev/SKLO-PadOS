@@ -33,6 +33,7 @@ struct helper {
     struct zwp_virtual_keyboard_v1 *vk;
     struct xkb_keymap *keymap;
     struct ime_state state;
+    uint64_t activation_ns;
     struct frame frame;
 };
 /* Do not let libwayland/xkb diagnostics accidentally print client payloads. */
@@ -56,18 +57,27 @@ static void state_line(struct helper *h) {
     char line[320];
     int n = snprintf(line, sizeof(line),
         "{\"v\":1,\"type\":\"state\",\"serial\":%u,\"epoch\":%u,\"active\":%s,"
-        "\"purpose\":%u,\"hint\":%u,\"surrounding\":%s,\"length\":%u,\"cursor\":%u,\"anchor\":%u}\n",
+        "\"purpose\":%u,\"hint\":%u,\"surrounding\":%s,\"length\":%u,\"cursor\":%u,\"anchor\":%u,\"activation_ns\":%llu}\n",
         h->state.serial, h->state.epoch, c->active ? "true" : "false",
         c->purpose, c->hint, surrounding ? "true" : "false",
-        surrounding ? c->length : 0, surrounding ? c->cursor : 0, surrounding ? c->anchor : 0);
+        surrounding ? c->length : 0, surrounding ? c->cursor : 0, surrounding ? c->anchor : 0,
+        (unsigned long long)(c->active ? h->activation_ns : 0));
     if (n < 0 || (size_t)n >= sizeof(line)) h->status = 3;
     else (void)send_line(h, line);
 }
 static void activate(void *data, struct zwp_input_method_v2 *im) {
-    (void)im; ime_activate(&((struct helper *)data)->state);
+    (void)im;
+    struct helper *h = data;
+    struct timespec ts;
+    h->activation_ns = clock_gettime(CLOCK_BOOTTIME, &ts) == 0
+        ? (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec : 0;
+    ime_activate(&h->state);
 }
 static void deactivate(void *data, struct zwp_input_method_v2 *im) {
-    (void)im; ime_deactivate(&((struct helper *)data)->state);
+    (void)im;
+    struct helper *h = data;
+    h->activation_ns = 0;
+    ime_deactivate(&h->state);
 }
 static void surrounding(void *data, struct zwp_input_method_v2 *im,
                         const char *text, uint32_t cursor, uint32_t anchor) {
@@ -180,7 +190,13 @@ static bool execute(struct helper *h, const struct command *c) {
     if (c->op == OP_KEY) {
         uint32_t code = sklo_special_code(c->text);
         if (!code || !strcmp(c->text, "Ctrl") || !strcmp(c->text, "Alt")) return false;
-        virtual_key(h, code, c->mods);
+        uint32_t before = ime_backspace_bytes(&h->state, c);
+        if (before) {
+            zwp_input_method_v2_delete_surrounding_text(h->im, before, 0);
+            zwp_input_method_v2_commit(h->im, h->state.serial);
+        } else {
+            virtual_key(h, code, c->mods);
+        }
     } else if (c->op == OP_TEXT && (!h->state.current.active || c->mods ||
                                    h->state.current.purpose == 13)) {
         /* Validate the entire string before sending a single virtual key. */
@@ -201,9 +217,10 @@ static bool execute(struct helper *h, const struct command *c) {
             zwp_input_method_v2_set_preedit_string(h->im, c->text, end, end);
         }
         zwp_input_method_v2_commit(h->im, h->state.serial);
-        /* A pending edit invalidates the old cursor snapshot. */
-        h->state.current.surrounding = false;
     }
+    /* Every edit/key may change cursor/selection. Never reuse byte metadata
+     * for a repeat until the client supplies fresh surrounding_text + done. */
+    ime_invalidate_surrounding(&h->state.current);
     return true;
 }
 static bool receive_commands(struct helper *h) {

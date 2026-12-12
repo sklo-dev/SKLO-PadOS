@@ -61,6 +61,21 @@ int main(void) {
     assert(ime_accept(&state, &c));
     c.after = 1;
     assert(!ime_accept(&state, &c)); /* cannot split the two-byte ї */
+    struct command back = {.op = OP_KEY, .epoch = state.epoch, .text = "Backspace"};
+    assert(ime_backspace_bytes(&state, &back) == 1); /* b before cursor */
+    ime_surrounding(&state.pending, "aї", 3, 3); ime_done(&state);
+    assert(ime_backspace_bytes(&state, &back) == 2);
+    ime_invalidate_surrounding(&state.current);
+    assert(!ime_backspace_bytes(&state, &back));
+    ime_surrounding(&state.pending, "abc", 3, 1); ime_done(&state);
+    assert(!ime_backspace_bytes(&state, &back)); /* selection */
+    ime_surrounding(&state.pending, "á", 3, 3); ime_done(&state);
+    assert(!ime_backspace_bytes(&state, &back)); /* combining mark */
+    ime_surrounding(&state.pending, "a", 1, 1); ime_done(&state);
+    back.mods = 1; assert(!ime_backspace_bytes(&state, &back)); back.mods = 0;
+    state.current.purpose = 13; assert(!ime_backspace_bytes(&state, &back));
+    state.current.purpose = 8; assert(!ime_backspace_bytes(&state, &back));
+    state.current.purpose = 0; back.epoch--; assert(!ime_backspace_bytes(&state, &back));
     struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     assert(ctx);
     struct xkb_keymap *map = sklo_keymap(ctx);

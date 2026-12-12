@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """029b: bounded, private IPC and explicit external-keyboard policy."""
+from dataclasses import dataclass
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import stat
@@ -16,6 +18,69 @@ MAX_LINE = 4096
 MAX_U32 = 2**32 - 1
 SOCKET_NAME = "sklo-keyboard.sock"
 HELPER = "/opt/sklo-shell/keyboard-helper/sklo-keyboard-helper"
+TOUCH_DIR = Path("/run/sklo-powerkey")
+TOUCH_WINDOW_NS = 700_000_000
+
+
+def boot_ns():
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
+
+@dataclass(frozen=True)
+class TouchIntent:
+    stamp: int
+    # Reserved for a future, independently verified logical-coordinate source.
+    # The 029g root publisher deliberately writes only the timestamp.
+    point: tuple | None = None
+
+
+def read_touch(directory=TOUCH_DIR, owner=0):
+    """Read the single root-owned latest event; never follow links or wait."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    try:
+        fd = os.open(directory, flags | os.O_DIRECTORY)
+        try:
+            st = os.fstat(fd)
+            if st.st_uid != owner or stat.S_IMODE(st.st_mode) != 0o755:
+                return None
+            handle = os.open("touch", flags, dir_fd=fd)
+            with os.fdopen(handle, "rb") as stream:
+                st = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner
+                        or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o644):
+                    return None
+                raw = stream.read(32)
+        finally:
+            os.close(fd)
+        if not re.fullmatch(rb"(?:0|[1-9][0-9]{0,18})\n", raw):
+            return None
+        return TouchIntent(int(raw))
+    except (OSError, ValueError):
+        return None
+
+
+def point_in_rect(point, rect):
+    if (not isinstance(point, tuple) or len(point) != 2 or
+            not isinstance(rect, tuple) or len(rect) != 4 or
+            not all(type(v) is int for v in (*point, *rect))):
+        return False
+    x, y = point
+    left, top, width, height = rect
+    return width > 0 and height > 0 and left <= x < left + width and top <= y < top + height
+
+
+def touch_allows_show(touch, expected, observed, activated, now, floor, exclusions=()):
+    """Bound the evidence in the same BOOTTIME domain, including worker delay.
+    expected/observed use the compositor's window identity, not just app_id."""
+    if (not isinstance(touch, TouchIntent) or type(touch.stamp) is not int
+            or expected is None or observed is None or observed[0] != expected
+            or not floor < touch.stamp <= activated <= now
+            or now - touch.stamp > TOUCH_WINDOW_NS):
+        return False
+    if touch.point is not None:
+        return (point_in_rect(touch.point, observed[1]) and
+                not any(point_in_rect(touch.point, r) for r in exclusions))
+    return True
 PURPOSE = {0: "text", 1: "text", 2: "integer", 3: "number", 4: "number",
            5: "url", 6: "email", 7: "text", 8: "password", 9: "pin",
            10: "date", 11: "time", 12: "datetime", 13: "terminal"}
@@ -46,9 +111,10 @@ def decode_message(raw):
     kind = obj.get("type")
     if kind in ("ready", "rejected") and set(obj) == {"v", "type"}:
         return obj
-    if kind != "state" or set(obj) != {
+    fields = {
             "v", "type", "serial", "epoch", "active", "purpose", "hint",
-            "surrounding", "length", "cursor", "anchor"}:
+            "surrounding", "length", "cursor", "anchor"}
+    if kind != "state" or set(obj) not in (fields, fields | {"activation_ns"}):
         raise ValueError("invalid message")
     if (not all(uint32(obj[k]) for k in ("serial", "epoch", "purpose", "hint",
                                         "length", "cursor", "anchor"))
@@ -56,6 +122,9 @@ def decode_message(raw):
             or not 0 <= obj["cursor"] <= obj["length"] <= 4000
             or not 0 <= obj["anchor"] <= obj["length"]):
         raise ValueError("invalid state")
+    activated = obj.get("activation_ns", 0)
+    if type(activated) is not int or not 0 <= activated < 2**63 or (activated and not obj["active"]):
+        raise ValueError("invalid activation time")
     sensitive = obj["purpose"] in (8, 9) or bool(obj["hint"] & 0xc0)
     if (sensitive or not obj["active"] or not obj["surrounding"]) and (
             obj["surrounding"] or any(obj[k] for k in ("length", "cursor", "anchor"))):
@@ -96,15 +165,18 @@ def encode_command(epoch, action, value, ctrl=False, alt=False):
 class ExternalKeyboard(QObject):
     changed = Signal()
     contextChanged = Signal()
+    activationRequested = Signal(object)
 
     def __init__(self, parent=None, *, runtime="/run/sklo-shell", argv=(HELPER,),
-                 log=lambda _msg: None, retry_ms=2000):
+                 log=lambda _msg: None, retry_ms=2000, touch_reader=read_touch, clock=boot_ns):
         super().__init__(parent)
         self.runtime = Path(runtime)
         self.path = self.runtime / SOCKET_NAME
         self.argv = tuple(argv)
         self.log = log
         self.retry_ms = retry_ms
+        self.touch_reader, self._boot_clock = touch_reader, clock
+        self._touch_floor = self._boot_clock()
         self._lock = None
         self._running = False
         self._conflict = False
@@ -216,6 +288,7 @@ class ExternalKeyboard(QObject):
             self.log("Системна клавіатура: безпечний IPC недоступний")
             return False
         self._running = True
+        self.suppress_touch()
         self._conflict = False
         self._failures = 0
         self._spawn()
@@ -297,6 +370,7 @@ class ExternalKeyboard(QObject):
         self._ready_seen = False
         self._state = None
         self._visible = False
+        self.suppress_touch()
         self.contextChanged.emit()
         self.changed.emit()
 
@@ -339,6 +413,7 @@ class ExternalKeyboard(QObject):
         if not self._ready_seen:
             raise ValueError("state before ready")
         if kind == "rejected":
+            self.suppress_touch()
             self.hide()
             return
         old = self._state
@@ -348,9 +423,11 @@ class ExternalKeyboard(QObject):
             raise ValueError("epoch gap")
         self._state = obj
         self._watchdog.stop()
-        if old is None or old["epoch"] != obj["epoch"]:
-            # No external touch intent in sway 1.10. Never open on activate;
-            # never carry a visible keyboard into a different context.
+        new_context = old is None or old["epoch"] != obj["epoch"]
+        if new_context:
+            # Never carry a keyboard into an unverified new IM context.
+            # Old helpers lack the BOOTTIME stamp: manual mode only.
+            activated = obj.get("activation_ns", 0)
             self._visible = False
             self.contextChanged.emit()
         if old is not None and old["active"] and not obj["active"]:
@@ -358,9 +435,29 @@ class ExternalKeyboard(QObject):
         if old is not None and layout_purpose(old["purpose"], old["hint"]) != layout_purpose(obj["purpose"], obj["hint"]):
             self.contextChanged.emit()
         self.changed.emit()
+        if new_context and obj["active"] and activated and self._allowed:
+            self.activationRequested.emit((obj["epoch"], activated))
+
+    def suppress_touch(self):
+        # Menu hide, overlays, helper restart: do not reuse an old tap.
+        self._touch_floor = max(self._touch_floor, self._boot_clock())
+
+    def show_automatic(self, epoch, activated, touch, expected, observed):
+        if (not self._allowed or not self.ready or self._state["epoch"] != epoch
+                or not self._state["active"] or self._visible
+                or not touch_allows_show(touch, expected, observed, activated,
+                                         self._boot_clock(), self._touch_floor)):
+            return False
+        self._touch_floor = touch.stamp  # consume this event only once
+        self._visible = True
+        self.changed.emit()
+        return True
 
     def set_allowed(self, allowed):
-        self._allowed = bool(allowed)
+        allowed = bool(allowed)
+        if allowed != self._allowed:
+            self.suppress_touch()
+        self._allowed = allowed
         if not self._allowed:
             self.hide()
 
@@ -374,8 +471,10 @@ class ExternalKeyboard(QObject):
     @Slot()
     def toggle(self):
         if self._visible:
+            self.suppress_touch()
             self.hide()
         elif self._allowed and self.ready:
+            self.suppress_touch()
             self._visible = True
             self.changed.emit()
 

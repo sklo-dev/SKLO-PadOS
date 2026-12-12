@@ -32,6 +32,8 @@ EMPTY={
     "power":{"available":False,"mode":"","kernel":"","kernels":[],"volume":-1},
     "time":{"available":False,"ntp":False,"synchronized":False,"timezone":"","timezone_mode":"manual","location_current":False,"utc":0},
     "timePrefs":dict(TIME_DEFAULT),
+    "externalKeyboard":"squeekboard", "externalKeyboardActive":"squeekboard",
+    "externalKeyboardAvailable":False, "externalKeyboardError":"",
 }
 MODE_ROWS=[{"id":k,"label":v} for k,v in MODES.items()]
 
@@ -68,7 +70,8 @@ class SettingsModel(QObject):
     saveGesturesRequested=Signal(dict)
     radioChanged=Signal()
 
-    def __init__(self,parent=None,*,fixture=False,radio=None,power=None,bluez=None,nm=None,bus=None,read_volume=volume_level,audio_enabled=None,audio_send=send_audio,time_client=None,time_home=None):
+    def __init__(self,parent=None,*,fixture=False,radio=None,power=None,bluez=None,nm=None,bus=None,read_volume=volume_level,audio_enabled=None,audio_send=send_audio,time_client=None,time_home=None,
+                 external_keyboard_mode="squeekboard",external_keyboard_save=None,external_keyboard_error=""):
         super().__init__(parent)
         self.fixture=fixture
         self.read_volume=read_volume
@@ -121,6 +124,12 @@ class SettingsModel(QObject):
         self.bluez=bluez or BluezModel(self.bus)
         self.nm=nm or NmModel(self.bus,lambda:fallback_network(live=True))
         self._data=fixture_state() if fixture else deepcopy(EMPTY)
+        self._data.update(externalKeyboard=external_keyboard_mode,
+                          externalKeyboardActive=external_keyboard_mode,
+                          externalKeyboardAvailable=fixture or external_keyboard_save is not None,
+                          externalKeyboardError=external_keyboard_error)
+        self._external_keyboard_save=external_keyboard_save
+        self._external_keyboard_job=False
         self.time_client=time_client
         self._applied_timezone=None
         self.time_prefs=TimePrefs(time_home) if time_home is not None else None
@@ -253,6 +262,26 @@ class SettingsModel(QObject):
                 except (OSError,ValueError):return {},"Не вдалося зберегти вигляд годинника"
                 return {"timePrefs":value},""
             self._submit(save)
+
+    @Slot(str)
+    def setExternalKeyboard(self, mode):
+        if (self._closed or self._page != "keyboard" or self.busy or self._dialog
+                or mode not in ("sklo", "squeekboard")
+                or not self._data["externalKeyboardAvailable"]
+                or self._data["externalKeyboard"] == mode):
+            return
+        if self.fixture:
+            self._update_data({"externalKeyboard":mode, "externalKeyboardError":""})
+            return
+        def save():
+            try:
+                self._external_keyboard_save(mode)
+            except (OSError,ValueError,TypeError,RecursionError):
+                return {"externalKeyboardError":"Не вдалося підтвердити запис shell.json. Перевірте права та файл"},""
+            return {"externalKeyboard":mode, "externalKeyboardError":""},""
+        self._external_keyboard_job=True
+        if not self._submit(save):
+            self._external_keyboard_job=False
 
     @Property("QVariantList",constant=True)
     def modes(self):return MODE_ROWS
@@ -598,7 +627,7 @@ class SettingsModel(QObject):
         was_radio=self._page in RADIO_PAGES
         if self._page=="bluetooth" and page!="bluetooth":
             self._stop_scan=True
-        if not self._volume_job:self._queued_action=None
+        if not (self._volume_job or self._external_keyboard_job):self._queued_action=None
         self._cancel_pair()
         self._page=page
         calibration_page = self._calibration is not None and page in (*CHARGE_PAGES, "calibration")
@@ -637,7 +666,7 @@ class SettingsModel(QObject):
             self._calibration.visible(False)
         self._time_timer.stop()
         self._generation+=1
-        if not self._volume_job:self._queued_action=None
+        if not (self._volume_job or self._external_keyboard_job):self._queued_action=None
         self._pending_refresh="background" if self._quick else None
         if not self._quick:self._fallback.stop()
         self._debounce.stop()
@@ -743,6 +772,8 @@ class SettingsModel(QObject):
             error=str(exc)
         except Exception:
             error="Не вдалося виконати дію"
+        if kind=="action" and self._external_keyboard_job:
+            self._external_keyboard_job=False
         if kind=="action" and self._volume_job:
             self._volume_job=False
             if generation==self._generation:

@@ -17,14 +17,16 @@ from window_observer import external_focus_target
 
 
 FAKE = r'''
-import json, socket, sys
+import json, socket, sys, time
 s = socket.socket(socket.AF_UNIX)
 s.connect(sys.argv[-1])
 def send(obj):
     s.sendall(json.dumps(obj,separators=(",",":")).encode()+b"\n")
 def state(serial,epoch,purpose,active=True):
     send(dict(v=1,type="state",serial=serial,epoch=epoch,active=active,purpose=purpose,
-              hint=0,surrounding=False,length=0,cursor=0,anchor=0))
+              hint=0,surrounding=purpose==5,length=3 if purpose==5 else 0,
+              cursor=3 if purpose==5 else 0,anchor=3 if purpose==5 else 0,
+              activation_ns=time.clock_gettime_ns(time.CLOCK_BOOTTIME) if active else 0))
 send(dict(v=1,type="ready"))
 state(1,1,5)
 with s.makefile("rb") as stream:

@@ -321,8 +321,14 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
 
     # Offscreen captures are explicit visual fixtures, not a way to launch
     # programs on the development machine.
-    config = external_settings(config)
     can_launch = screenshot is None and fake_root is None
+    from shell_config_mode import load_external_keyboard, save_external_keyboard
+    mode = config.get("external_keyboard", "squeekboard")
+    keyboard_error = ""
+    if can_launch:
+        mode, keyboard_error = load_external_keyboard(Path.home(), mode)
+        config = dict(config, external_keyboard=mode)
+    config = external_settings(config)
     user_dock = UserDock(installed_settings(config), builtin_tiles=TILES) if can_launch else None
     recent = None
     if can_launch:
@@ -346,7 +352,11 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     view.setTitle("SKLO Pad OS")
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     from time_client import TimeClient
+    save_keyboard = (lambda mode: save_external_keyboard(Path.home(), mode)) if can_launch else None
     settings_model = SettingsModel(view, fixture=not can_launch,
+                                   external_keyboard_mode=config.get("external_keyboard", "squeekboard"),
+                                   external_keyboard_save=save_keyboard,
+                                   external_keyboard_error=keyboard_error,
                                    audio_enabled=None if can_launch else preview_pipewire,
                                    time_client=TimeClient() if can_launch else None,
                                    time_home=Path.home() if can_launch else None)

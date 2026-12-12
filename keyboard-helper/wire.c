@@ -117,39 +117,60 @@ void ime_deactivate(struct ime_state *s) {
 static bool boundary_at(const struct context *c, uint32_t offset) {
     return offset <= 4000 && (c->boundary[offset / 8] & (1u << (offset % 8)));
 }
-void ime_surrounding(struct context *c, const char *text, uint32_t cursor, uint32_t anchor) {
+void ime_invalidate_surrounding(struct context *c) {
     c->surrounding = false;
-    c->length = c->cursor = c->anchor = 0;
+    c->length = c->cursor = c->anchor = c->backspace_bytes = 0;
     memset(c->boundary, 0, sizeof(c->boundary));
+}
+/* Conservative set of single-code-point letters/characters on our layouts.
+ * Leave combining sequences, emoji, controls and other complex scripts
+ * to the application's normal Backspace grapheme/selection semantics. */
+static bool simple_character(uint32_t v) {
+    return (v >= 0x20 && v <= 0x7e) || (v >= 0xc0 && v <= 0xff)
+        || (v >= 0x410 && v <= 0x44f)
+        || v == 0x401 || v == 0x451 || v == 0x404 || v == 0x454
+        || v == 0x406 || v == 0x456 || v == 0x407 || v == 0x457
+        || v == 0x490 || v == 0x491;
+}
+void ime_surrounding(struct context *c, const char *text, uint32_t cursor, uint32_t anchor) {
+    ime_invalidate_surrounding(c);
     if (!text) return;
     size_t n = strlen(text);
     if (n > 4000 || cursor > n || anchor > n) return;
     const char *p = text;
+    uint32_t previous_bytes = 0;
+    bool previous_simple = true, left_simple = false, right_simple = cursor == n;
     c->boundary[0] = 1;
     while (*p) {
+        size_t begin = (size_t)(p - text);
         uint32_t value;
         if (!utf8_next(&p, &value)) return;
         size_t offset = (size_t)(p - text);
+        bool simple = simple_character(value);
+        if (offset == cursor) {
+            previous_bytes = (uint32_t)(offset - begin);
+            left_simple = simple && previous_simple;
+        }
+        if (begin == cursor) right_simple = simple;
+        previous_simple = simple;
         c->boundary[offset / 8] |= (unsigned char)(1u << (offset % 8));
     }
     if (!boundary_at(c, cursor) || !boundary_at(c, anchor)) return;
     c->surrounding = true;
     c->length = (uint32_t)n; c->cursor = cursor; c->anchor = anchor;
+    if (cursor == anchor && left_simple && right_simple)
+        c->backspace_bytes = previous_bytes;
 }
 void ime_done(struct ime_state *s) {
     s->serial++;
     if (s->changed) s->epoch++;
     if (ime_sensitive(&s->pending)) {
-        s->pending.surrounding = false;
-        s->pending.length = s->pending.cursor = s->pending.anchor = 0;
-        memset(s->pending.boundary, 0, sizeof(s->pending.boundary));
+        ime_invalidate_surrounding(&s->pending);
     }
     s->current = s->pending;
     s->changed = false;
     /* The XML defines surrounding_text pending state as reset after done. */
-    s->pending.surrounding = false;
-    s->pending.length = s->pending.cursor = s->pending.anchor = 0;
-    memset(s->pending.boundary, 0, sizeof(s->pending.boundary));
+    ime_invalidate_surrounding(&s->pending);
 }
 bool ime_sensitive(const struct context *c) {
     return c->purpose == 8 || c->purpose == 9 || (c->hint & 0xc0) != 0;
@@ -166,4 +187,17 @@ bool ime_accept(const struct ime_state *s, const struct command *c) {
             && boundary_at(&s->current, s->current.cursor - c->before)
             && boundary_at(&s->current, s->current.cursor + c->after);
     return true;
+}
+
+
+uint32_t ime_backspace_bytes(const struct ime_state *s, const struct command *c) {
+    const struct context *ctx = &s->current;
+    if (c->op != OP_KEY || c->mods || strcmp(c->text, "Backspace")
+            || !ime_accept(s, c) || !ctx->active || ime_sensitive(ctx)
+            || ctx->purpose == 13 || !ctx->surrounding
+            || ctx->anchor != ctx->cursor || !ctx->backspace_bytes
+            || ctx->backspace_bytes > ctx->cursor
+            || !boundary_at(ctx, ctx->cursor - ctx->backspace_bytes))
+        return 0;
+    return ctx->backspace_bytes;
 }

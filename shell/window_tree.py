@@ -37,3 +37,22 @@ def nodes(tree):
                 yield from nodes(child)
 
 
+
+
+def external_node_identity(node):
+    """Only compositor identity; never a window title, text, or other data."""
+    if not isinstance(node, dict) or notification_window(node):
+        return None
+    con_id, app_id = node.get("id"), node.get("app_id")
+    pid, window = node.get("pid"), node.get("window")
+    if type(con_id) is not int or con_id <= 0 or pid == os.getpid():
+        return None
+    if isinstance(app_id, str):
+        if not 0 < len(app_id) <= 256 or app_id in ("python3", "sklo-shell"):
+            return None
+    elif type(window) is int and window > 0:
+        app_id = ""
+    else:
+        return None
+    return (con_id, app_id, pid if type(pid) is int else None,
+            window if type(window) is int else None)

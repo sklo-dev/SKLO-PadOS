@@ -136,6 +136,8 @@ TOOL_KEYS = CONTACT_KEYS - {BTN_TOUCH}
 EV_ABS = 3
 WAKE_ATTEMPTS, WAKE_RETRY_S = 3, 1
 TOUCH_QUIET_S, TOUCH_RESYNC_S = 10, 5
+TOUCH_PUBLISH_NS = 100_000_000
+TOUCH_MAX_AGE_NS = 700_000_000
 
 
 def evread_ioctl(number, size):
@@ -167,6 +169,7 @@ class Touch:
         self.dropped = False
         self.last_event = time.monotonic()
         self.last_snapshot = float('-inf')
+        self.contact_started = False
 
     def touching(self):
         return (bool(self.keys_down) or self.button is True or
@@ -235,6 +238,7 @@ class Touch:
             self.snapshot()
 
     def event(self, typ, code, value):
+        self.contact_started = False
         self.last_event = time.monotonic()
         if typ == 0 and code == 3:  # SYN_DROPPED: discard until next frame, then query state
             self.dropped = True
@@ -246,6 +250,7 @@ class Touch:
                 self.frame_complete = True
                 return self.touching()
             return False
+        was_contact = self.button is True or any(v >= 0 for v in self.slots.values())
         key_press = typ == 1 and code not in CONTACT_KEYS and value == 1
         if typ == 1 and code not in CONTACT_KEYS:
             if value == 1: self.keys_down.add(code)
@@ -260,6 +265,11 @@ class Touch:
         if typ == 3 and code == ABS_MT_TRACKING_ID:
             self.slots[self.slot] = value
             self.has_slots = True
+        # Intent is only a new physical contact, not motion, hover, key
+        # events, a second finger, or a synthetic resynchronization.
+        self.contact_started = (not was_contact and
+            ((typ == 1 and code == BTN_TOUCH and value == 1) or
+             (typ == EV_ABS and code == ABS_MT_TRACKING_ID and value >= 0)))
         touching = self.touching()
         self.frame_complete = typ == 0 and code == 0
         return key_press or (touching and (typ == 3 or (typ == 1 and code == BTN_TOUCH)))
@@ -584,6 +594,84 @@ def power_menu_directory():
         os.close(fd)
         raise OSError('unsafe power-menu directory')
     return fd
+
+
+def touch_stamp(sec, usec, *, wall_ns=None, boot_ns=None):
+    """Map the existing realtime evdev stamp to BOOTTIME without changing
+    EVIOCSCLOCKID/grab semantics. Unknown, stale or future stamps fail closed."""
+    if sec <= 0 or not 0 <= usec < 1_000_000:
+        return None
+    wall_ns = time.time_ns() if wall_ns is None else wall_ns
+    boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if boot_ns is None else boot_ns
+    age = wall_ns - (sec * 1_000_000_000 + usec * 1000)
+    if not 0 <= age <= TOUCH_MAX_AGE_NS or boot_ns < age:
+        return None
+    return boot_ns - age
+
+
+def publish_touch(stamp):
+    """Ephemeral single decimal BOOTTIME nanosecond stamp, no log/fsync.
+    Only called by the worker, never by the evdev/power event loop."""
+    directory = None
+    temporary = None
+    try:
+        directory = power_menu_directory()
+        name = '.touch-' + secrets.token_hex(16)
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=directory)
+        temporary = name
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write((str(stamp) + '\n').encode('ascii'))
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
+        os.replace(temporary, 'touch', src_dir_fd=directory, dst_dir_fd=directory)
+        temporary = None
+        return True
+    except OSError:
+        return False
+    finally:
+        if directory is not None:
+            if temporary is not None:
+                try: os.unlink(temporary, dir_fd=directory)
+                except OSError: pass
+            os.close(directory)
+
+
+class TouchPublisher:
+    """One outstanding write at most, drop on contention; no I/O in offer."""
+    def __init__(self, *, clock=lambda: time.clock_gettime_ns(time.CLOCK_BOOTTIME),
+                 writer=publish_touch, executor=None):
+        self.clock, self.writer = clock, writer
+        self.executor = executor or ThreadPoolExecutor(max_workers=1, thread_name_prefix='touch-intent')
+        self.future = None
+        self.last_attempt = -TOUCH_PUBLISH_NS
+        self.last_stamp = -1
+        self.last_finished = -TOUCH_PUBLISH_NS
+
+    def _write(self, stamp):
+        try:
+            return self.writer(stamp)
+        finally:
+            self.last_finished = self.clock()
+
+    def offer(self, tracker, screen_on, sec, usec):
+        if not screen_on or tracker.grabbed or not tracker.contact_started:
+            return False
+        try:
+            now = self.clock()
+            stamp = touch_stamp(sec, usec, boot_ns=now)
+            if (stamp is None or stamp <= self.last_stamp or
+                    now - max(self.last_attempt, self.last_finished) < TOUCH_PUBLISH_NS or
+                    (self.future is not None and not self.future.done())):
+                return False
+            self.last_attempt, self.last_stamp = now, stamp
+            self.future = self.executor.submit(self._write, stamp)
+            return True
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    def close(self):
+        self.executor.shutdown(wait=False, cancel_futures=True)
 
 
 def publish_power_menu(event):
@@ -989,6 +1077,14 @@ class ScreenshotChord:
 
 
 def run_loop(queue_volume_step, volume_busy):
+    touch_publisher = TouchPublisher()
+    try:
+        return _run_loop(queue_volume_step, volume_busy, touch_publisher)
+    finally:
+        touch_publisher.close()
+
+
+def _run_loop(queue_volume_step, volume_busy, touch_publisher):
     now = time.monotonic()
     config = PowerConfig(log=log)
     config.reload(now)
@@ -1142,6 +1238,10 @@ def run_loop(queue_volume_step, volume_busy):
                         sync_screen(now)
                         inputs.remove(fd)
                         break
+                    # Independent best-effort signal, only for delivered awake
+                    # contacts; publication failures cannot affect power state.
+                    touch_publisher.offer(tracker, scr.on and state.on and
+                                          not menu.active and now >= ignore_until, sec, usec)
                     continue
                 if typ == 0 and code == 3:  # lost key transitions
                     device['key_dropped'] = True

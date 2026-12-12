@@ -22,6 +22,7 @@ struct context {
     /* Only metadata is retained; not the surrounding string. */
     bool surrounding;
     uint32_t length, cursor, anchor;
+    uint32_t backspace_bytes; /* byte count only; no characters retained */
     unsigned char boundary[501];
 };
 struct ime_state {
@@ -38,4 +39,6 @@ void ime_done(struct ime_state *s);
 void ime_surrounding(struct context *c, const char *text, uint32_t cursor, uint32_t anchor);
 bool ime_sensitive(const struct context *c);
 bool ime_accept(const struct ime_state *s, const struct command *c);
+uint32_t ime_backspace_bytes(const struct ime_state *s, const struct command *c);
+void ime_invalidate_surrounding(struct context *c);
 #endif
