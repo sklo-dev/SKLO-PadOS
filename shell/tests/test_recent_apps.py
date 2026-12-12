@@ -16,7 +16,7 @@ def tile(ident):
     return dict(app_id=ident, name=ident, icon="folder", color="#345663")
 
 
-BUILTINS = [tile("sklo-notes"), tile("sklo-calculator"), tile("sklo-vault")]
+BUILTINS = [tile("sklo-notes"), tile("sklo-calculator"), tile("sklo-timer")]
 EXTERNAL = ["pin", "browser", "editor", "files", "other"]
 ALLOWED = EXTERNAL + [t["app_id"] for t in BUILTINS]
 
@@ -43,9 +43,9 @@ class RecentTests(unittest.TestCase):
         m = self.recent
         changes = []
         m.changed = changes.append
-        for ident in ("browser", "sklo-notes", "editor", "pin", "sklo-vault", "browser"):
+        for ident in ("browser", "sklo-notes", "editor", "pin", "sklo-timer", "browser"):
             self.assertTrue(m.note(ident))
-        self.assertEqual(m.ids, ["browser", "sklo-vault", "pin", "editor", "sklo-notes"])
+        self.assertEqual(m.ids, ["browser", "sklo-timer", "pin", "editor", "sklo-notes"])
         self.assertFalse(m.note("browser"))
         self.assertFalse(m.note("missing"))
         self.assertEqual(len(changes), 6)
@@ -55,18 +55,18 @@ class RecentTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.path.parent.stat().st_mode), 0o700)
 
     def test_three_extras_and_running_dots(self):
-        recent = ["sklo-vault", "pin", "browser", "missing", "sklo-notes", "browser", "editor"]
+        recent = ["sklo-timer", "pin", "browser", "missing", "sklo-notes", "browser", "editor"]
         running = ["pin", "sklo-notes", "other"]
         model = dock_entries(config(), running, recent, builtin_tiles=BUILTINS)
         self.assertEqual([x["app_id"] for x in model["items"]],
-                         ["pin", "sklo-vault", "browser", "sklo-notes"])
+                         ["pin", "sklo-timer", "browser", "sklo-notes"])
         self.assertEqual([x["running"] for x in model["items"]], [True, False, False, True])
         self.assertEqual(model["pinnedCount"], 1)
         self.assertTrue(model["hasExtra"])
         self.assertNotIn("other", model["recentIds"])
-        pinned = dock_entries(config(("pin", "sklo-vault")), running, recent, builtin_tiles=BUILTINS)
+        pinned = dock_entries(config(("pin", "sklo-timer")), running, recent, builtin_tiles=BUILTINS)
         self.assertEqual([x["app_id"] for x in pinned["items"]],
-                         ["pin", "sklo-vault", "browser", "sklo-notes", "editor"])
+                         ["pin", "sklo-timer", "browser", "sklo-notes", "editor"])
         self.assertFalse(dock_entries(config(), running, [], builtin_tiles=BUILTINS)["hasExtra"])
 
     def test_menu_for_recent_closed_and_running(self):
@@ -104,9 +104,9 @@ class RecentTests(unittest.TestCase):
         self.assertEqual(order.update(tree("browser", focused="browser")), ["browser"])
         self.assertEqual(m.ids, ["sklo-notes"])
         order.note_focus("browser")
-        m.note("sklo-vault")
+        m.note("sklo-timer")
         order.update(tree("browser", focused="browser"))
-        self.assertEqual(m.ids, ["sklo-vault", "browser", "sklo-notes"])
+        self.assertEqual(m.ids, ["sklo-timer", "browser", "sklo-notes"])
         m.remove("browser")
         order.update(tree("browser", focused="browser"))
         self.assertNotIn("browser", m.ids)
@@ -117,7 +117,7 @@ class RecentTests(unittest.TestCase):
         order.update(tree())
         self.assertEqual(order.ids, [])
         self.assertIn("editor", m.ids)
-        self.assertIn("sklo-vault", m.ids)
+        self.assertIn("sklo-timer", m.ids)
         order.note_focus("browser")
         self.assertEqual(m.ids[0], "browser")
         # A new snapshot is not a second focus event.

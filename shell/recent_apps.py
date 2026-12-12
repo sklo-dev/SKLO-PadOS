@@ -47,7 +47,9 @@ class RecentApps:
                     or len(set(obj["recent"])) != len(obj["recent"])):
                 raise ValueError("bad history")
             ids = [i for i in obj["recent"] if i in self.allowed]
-            self.dirty = ids != obj["recent"]
+            # 055: a retired vault tile disappears in memory without a migration write.
+            # Ordinary removed applications keep the existing pruning behaviour.
+            self.dirty = ids != [i for i in obj["recent"] if i != "sklo-vault" or i in self.allowed]
             return ids
         except FileNotFoundError:
             return []

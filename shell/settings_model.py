@@ -22,7 +22,7 @@ from desktop_state import DEFAULT_ICONS, DEFAULT_GESTURES, PowerMenuState, volum
 RADIO_PAGES=("root","wifi","bluetooth")
 CHARGE_PAGES=("power","battery")
 POWER_PAGES=CHARGE_PAGES+("shutdown","advanced")
-PAGES=RADIO_PAGES+POWER_PAGES+("calibration","volume","status","gestures","programs","datetime","keyboard")
+PAGES=RADIO_PAGES+POWER_PAGES+("calibration","volume","status","gestures","programs","datetime","keyboard","vault")
 RADIO_READ_ERROR="Стан радіомодулів недоступний"
 EMPTY={
     "radio":{"airplane":False,"airplaneAvailable":False,"wifi":False,"wifiAvailable":False,
@@ -614,7 +614,7 @@ class SettingsModel(QObject):
         if self._desktop_error or self._gesture_error:
             self._desktop_error = self._gesture_error = ""
             self.desktopChanged.emit()
-        self._pending_refresh=None if calibration_page else "open"
+        self._pending_refresh=None if calibration_page or page=="vault" else "open"
         self._debounce.stop()
         if not self.fixture:
             if self._quick or page in RADIO_PAGES:

@@ -25,9 +25,9 @@ Item {
     }
     Column {
         id: caption
-        anchors.left: parent.left; anchors.leftMargin: 16
+        anchors.left: parent.left; anchors.leftMargin: row.spec.icon==="lock" ? 60 : 16
         anchors.verticalCenter: parent.verticalCenter
-        width: Math.max(0,mainArea.width-32-((row.spec.chevron || row.spec.selected) ? 22 : 0))
+        width: Math.max(0,mainArea.width-32-(row.spec.icon==="lock" ? 44 : 0)-((row.spec.chevron || row.spec.selected) ? 22 : 0))
         spacing: 4
         opacity: row.actionable && !row.available ? .45 : 1
         SettingText {
@@ -43,6 +43,21 @@ Item {
             width: parent.width
             theme: row.theme; typeface: row.typeface; metric: theme.typeScale.footnote
             text: row.spec.detail || ""; visible: text.length>0; role: "muted"
+        }
+    }
+    Item {
+        objectName:"settingsLockIcon"
+        visible:row.spec.icon==="lock"
+        x:16; anchors.verticalCenter:parent.verticalCenter
+        width:32;height:36
+        Rectangle {
+            x:8;y:2;width:16;height:20;radius:8
+            color:"transparent";border.width:2;border.color:row.theme.colorFor("accent")
+        }
+        Rectangle {
+            x:3;y:16;width:26;height:18;radius:4
+            color:row.theme.colorFor("accent")
+            Rectangle {anchors.centerIn:parent;width:3;height:7;radius:1;color:row.theme.colorFor("card")}
         }
     }
     Item {

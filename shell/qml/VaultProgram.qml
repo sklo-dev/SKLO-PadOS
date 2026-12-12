@@ -40,7 +40,7 @@ FocusScope {
         width:parent.width;height:visible?56:0;spacing:8
         SettingText {
             width:parent.width-220;height:56;theme:vault.theme;typeface:vault.typeface
-            text:"Локальне сховище";role:"muted"
+            text:"Локальна зашифрована база";role:"muted"
         }
         SettingButton {
             objectName:"vaultLock"
@@ -72,7 +72,7 @@ FocusScope {
             spacing:12
             SettingText {
                 width:parent.width;height:96
-                theme:vault.theme;typeface:vault.typeface;text:"Сховище потребує бібліотек pykeepass і pyotp."
+                theme:vault.theme;typeface:vault.typeface;text:"Розділ «Паролі й ключі» потребує бібліотек pykeepass і pyotp."
                 wrapMode:Text.WordWrap
             }
             SettingText {
@@ -102,7 +102,7 @@ FocusScope {
                 SettingText {
                     width:parent.width;height:60;theme:vault.theme;typeface:vault.typeface
                     metric:vault.theme.typeScale.title2
-                    text:vault.controller.exists?"Розблокувати сховище":"Створити зашифровану базу"
+                    text:vault.controller.exists?"Розблокувати базу":"Створити зашифровану базу"
                 }
                 SettingText {
                     width:parent.width;height:96;visible:!vault.controller.exists

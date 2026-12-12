@@ -53,8 +53,8 @@ class CalculatorTests(unittest.TestCase):
     def test_registry(self):
         self.assertEqual(BUILTIN_IDS, {"sklo-notes", "sklo-calculator", "sklo-stopwatch",
                                       "sklo-timer", "sklo-alarm", "sklo-calendar", "sklo-files", "sklo-terminal",
-                                      "sklo-vault", "sklo-reminders"})
-        self.assertEqual(len({t["icon"] for t in TILES}), 10)
+                                      "sklo-reminders"})
+        self.assertEqual(len({t["icon"] for t in TILES}), 9)
         self.assertTrue(all("command" not in t for t in TILES))
 
 

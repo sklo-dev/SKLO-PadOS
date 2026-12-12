@@ -12,7 +12,7 @@ SCRIPT=r'''
 import tempfile,time
 from pathlib import Path
 from PySide6.QtCore import QUrl,Qt,QPoint
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication,QImage
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
 from shiboken6 import delete,isValid
@@ -25,6 +25,7 @@ from keyboard_bridge import attach_keyboard
 from vault_model import VaultModel
 from vault_fixture import VaultFixture
 from screenshot_model import ScreenshotModel
+from layer_surfaces import LayerSurfaces
 
 app=QGuiApplication([])
 def until(predicate,seconds=4):
@@ -43,11 +44,16 @@ with tempfile.TemporaryDirectory() as tmp:
     settings=SettingsModel(view,fixture=True)
     keyboard=attach_keyboard(view)
     store=VaultFixture()
-    vault=VaultModel(programs,store=store)
+    screen=[True]
+    vault=VaultModel(programs,store=store,screen_on=lambda:screen[0])
     programs._vault=vault
     calls=[]
-    shot=ScreenshotModel(view,home=home,take=lambda h:calls.append(h),event=lambda:None,
+    capture=home/"fixture.png"
+    image=QImage(16,16,QImage.Format.Format_RGB32);image.fill(0xff224466)
+    assert image.save(str(capture))
+    shot=ScreenshotModel(view,home=home,take=lambda h:(calls.append(h),capture)[1],event=lambda:None,
                          allowed=lambda:not programs.vault_active())
+    programs._vault_can_open=lambda:not shot.busy
     live={"clock":"12:34","date":"Середа","tone":"night","battery":{"state":"battery","percent":84,"severity":"normal"},"wifi":{"state":"up","arcs":3},"bluetooth":"on","volume":10}
     view.resize(768,1024)
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
@@ -92,16 +98,35 @@ with tempfile.TemporaryDirectory() as tmp:
             button=one("vaultUnlock")
             tap(button)
             until(lambda:vault.unlocked and not vault.busy)
-        # Actual catalog tile opens the built-in; no fake launcher command.
-        tile=None
-        for t in named("appTile"):
-            d=t.property("tileData")
-            if hasattr(d,"toVariant"):d=d.toVariant()
-            if d["app_id"]=="sklo-vault":tile=t;break
-        assert tile is not None
-        tap(tile)
-        one("vaultProgram")
-        assert root.property("programId")=="sklo-vault"
+        def tile_ids():
+            result=[]
+            for t in named("appTile"):
+                d=t.property("tileData")
+                if hasattr(d,"toVariant"):d=d.toVariant()
+                result.append(d["app_id"])
+            return result
+        assert tile_ids() and "sklo-vault" not in tile_ids()
+        one("appsSearch").setProperty("text","Сховище")
+        until(lambda:not tile_ids())
+        assert not programs.open("sklo-vault")
+        opened=[];programs.opened.connect(opened.append)
+        root.showSettings()
+        def open_section():
+            row=one("settingRow-vault")
+            assert row.height()>=48 and named("settingsLockIcon")
+            tap(row)
+            one("vaultProgram")
+            assert root.property("screenName")=="settings"
+            assert one("settingsPanel").property("page")=="vault"
+            assert root.property("vaultSectionOpen") and programs.vault_active()
+            assert root.property("programId")=="" and not opened
+        shot.request()
+        assert shot.busy
+        tap(one("settingRow-vault"))
+        assert not programs.vault_active()
+        until(lambda:not shot.busy and calls)
+        shot.dismiss();calls.clear()
+        open_section()
         master=one("vaultMaster")
         assert master.property("keyboardPurpose")=="password"
         assert not master.property("passwordRevealed")
@@ -158,22 +183,71 @@ with tempfile.TemporaryDirectory() as tmp:
         root.setProperty("shadeOpen",True)
         until(lambda:not vault.unlocked)
         assert not vault.rows and not vault.codes
+        assert not named("shadeScreenshot")
+        root.screenshotFromShade();shot.request()
+        QTest.qWait(200);assert not calls and not shot.busy
         root.setProperty("shadeOpen",False)
+        layers=LayerSurfaces(view,component_path=HERE/"qml/Surface.qml")
+        try:
+            root.setProperty("shadeOpen",True)
+            until(lambda:"modal" in layers.windows)
+            modal=layers.windows["modal"]
+            assert not any(x.objectName()=="shadeScreenshot" and x.isVisible()
+                           for x in items(modal.contentItem()))
+            assert programs.vault_active()
+            root.setProperty("shadeOpen",False)
+            until(lambda:"modal" not in layers.windows)
+        finally:
+            layers.close()
         unlock()
         root.showDockOverlay()
         until(lambda:not vault.unlocked)
         root.closeDockOverlay()
+        unlock()
+        screen[0]=False;vault.check()
+        until(lambda:not vault.unlocked)
+        assert not vault.rows and not vault.codes and not vault.draft
+        screen[0]=True;vault.check();unlock()
+        root.setProperty("homeWorkspace",False)
+        until(lambda:not vault.unlocked)
+        root.setProperty("homeWorkspace",True)
+        unlock()
+        root.back()
+        until(lambda:one("settingsPanel").property("page")=="root")
+        assert not programs.vault_active() and not vault.unlocked and not vault.rows
+        assert not root.property("vaultSectionOpen")
+        root.setProperty("shadeOpen",True)
+        one("shadeScreenshot")
+        root.setProperty("shadeOpen",False)
+        layers=LayerSurfaces(view,component_path=HERE/"qml/Surface.qml")
+        try:
+            root.setProperty("shadeOpen",True)
+            until(lambda:"modal" in layers.windows)
+            modal=layers.windows["modal"]
+            assert any(x.objectName()=="shadeScreenshot" and x.isVisible()
+                       for x in items(modal.contentItem()))
+            root.setProperty("shadeOpen",False)
+            until(lambda:"modal" not in layers.windows)
+        finally:
+            layers.close()
+        shot.request();until(lambda:not shot.busy and len(calls)==1)
+        shot.dismiss()
+        open_section();unlock()
+        tap(one("settingsClose"))
+        until(lambda:root.property("screenName")=="apps")
+        assert not programs.vault_active() and not vault.unlocked and not vault.draft
+        root.showSettings();open_section();unlock()
         root.goHome()
         until(lambda:root.property("screenName")=="home")
-        assert not vault.unlocked and not vault.draft
+        assert not programs.vault_active() and not vault.unlocked and not vault.draft
         assert not warnings,warnings
         # Missing dependency path also renders without importing KDBX/OTP.
         missing=VaultModel(programs,home=home)
         missing._available=False
         vault.stop()
         programs._vault=missing
-        root.setProperty("screenName","apps")
-        root.showProgram("sklo-vault")
+        root.showSettings()
+        open_section()
         until(lambda:named("vaultProgram"))
         assert not named("vaultMaster")
         assert any("python3-pykeepass" in (x.property("text") or "") for x in items(root) if x.isVisible() and isinstance(x.property("text"),str))
@@ -191,6 +265,6 @@ class VaultQmlTests(unittest.TestCase):
             env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software",
                  "QT_SCALE_FACTOR":"1","QML_DISABLE_DISK_CACHE":"1",
                  "PYTHONPATH":str(SHELL/"tests")+os.pathsep+str(SHELL)},
-            capture_output=True,text=True,timeout=60)
+            capture_output=True,text=True,timeout=90)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertNotIn(".qml:",result.stderr)

@@ -12,6 +12,7 @@ FocusScope {
     required property var settings
     required property var theme
     property var controller: null
+    property var programController: null
     property string initialPage: "root"
     property string page: initialPage
     property string wifiDetailId:""
@@ -39,9 +40,14 @@ FocusScope {
     readonly property bool modal: !!dialog.source
     readonly property var calibration: controller ? controller.calibration : null
     readonly property bool chargeLocked: !!calibration && calibration.locked
-    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",calibration:"Калібрування батареї",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести",programs:"Програми",datetime:"Дата й час",keyboard:"Клавіатура",wifiDetail:"Відомості про мережу",wifiProfiles:"Профілі мережі"})
+    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",calibration:"Калібрування батареї",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести",programs:"Програми",datetime:"Дата й час",keyboard:"Клавіатура",vault:"Паролі й ключі",wifiDetail:"Відомості про мережу",wifiProfiles:"Профілі мережі"})
     function navigate(target) {
-        if (!titles[target] || modal) return
+        if (!titles[target] || modal || (target==="vault" && page==="vault")) return
+        if (target==="vault" && (!programController || !programController.openVaultSection())) return
+        if (page==="vault") {
+            keyboardHideRequested()
+            if (programController) programController.closeVaultSection()
+        }
         if (page==="datetime") { keyboardHideRequested() }
         // Explicit deactivation destroys the old page, including delegates.
         pageLoader.active=false
@@ -66,6 +72,7 @@ FocusScope {
         }
         if (secretHold.opened) { secretHold.dismiss(); return }
         if (modal) { answer(false); return }
+        if (page==="vault" && pageLoader.item && pageLoader.item.back()) return
         if (page==="root") closeRequested()
         else navigate(page==="wifiDetail" ? (wifiGroupId?"wifiProfiles":"wifi") : page==="wifiProfiles" ? "wifi" : page==="calibration" ? "battery" : page==="advanced" ? "shutdown" : page==="battery" || page==="shutdown" ? "power" : "root")
     }
@@ -133,6 +140,7 @@ FocusScope {
                    {id:"programs",label:"Програми",action:"page",target:"programs",chevron:true},
                    {id:"datetime",label:"Дата й час",action:"page",target:"datetime",chevron:true},
                     {id:"keyboard",label:"Клавіатура",action:"page",target:"keyboard",chevron:true}]),
+            group([{id:"vault",label:"Паролі й ключі",icon:"lock",action:"page",target:"vault",chevron:true,enabled:!!programController}]),
             group([{id:"volume",label:controller && controller.audioEnabled ? "Звук" : "Гучність",action:"page",target:"volume",chevron:true},
                    {id:"status",label:"Смуга стану",action:"page",target:"status",chevron:true},
                    {id:"gestures",label:"Жести",action:"page",target:"gestures",chevron:true}])]
@@ -261,11 +269,16 @@ FocusScope {
         return []
     }
     Component.onCompleted: {
+        if (page==="vault" && (!programController || !programController.openVaultSection())) page="root"
         if (controller) controller.openPage(page)
         if (manager && page==="programs") {manager.visible(true);if(initialApp)manager.select(initialApp)}
         panel.forceActiveFocus()
     }
-    Component.onDestruction: {if (manager) manager.visible(false);if (controller) controller.closePage()}
+    Component.onDestruction: {
+        if (page==="vault" && programController) programController.closeVaultSection()
+        if (manager) manager.visible(false)
+        if (controller) controller.closePage()
+    }
     Keys.onPressed: function(event) {
         if (event.key===Qt.Key_Back || event.key===Qt.Key_Escape) {
             panel.back();event.accepted=true
@@ -292,6 +305,7 @@ FocusScope {
     }
     SettingText {
         objectName: "settingsError"
+        visible: panel.page!=="vault"
         x: 24; y: 142; width: 680; height: 44
         theme: panel.theme; typeface: panel.typeface
         metric: theme.typeScale.footnote; role: "muted"
@@ -310,14 +324,22 @@ FocusScope {
     }
     Loader {
         x: 712; y: 150; width: 24; height: 24
-        active: panel.busy
+        active: panel.busy && panel.page!=="vault"
         sourceComponent: Component { WaitIndicator { theme: panel.theme } }
     }
     Loader {
         id: pageLoader
         objectName: "settingsPageLoader"
-        x: 24; y: 190; width: 720; height: Math.max(120,panel.height-210)
-        sourceComponent: panel.page==="volume" ? volumeComponent : panel.page==="calibration" ? calibrationComponent : panel.page==="programs" ? appsComponent : panel.page==="datetime" ? timeComponent : listComponent
+        x: 24; y: panel.page==="vault" ? 145 : 190; width: 720; height: Math.max(120,panel.height-y-20)
+        sourceComponent: panel.page==="vault" ? (panel.programController && panel.programController.vaultSectionActive ? vaultComponent : null) : panel.page==="volume" ? volumeComponent : panel.page==="calibration" ? calibrationComponent : panel.page==="programs" ? appsComponent : panel.page==="datetime" ? timeComponent : listComponent
+    }
+    Component {
+        id: vaultComponent
+        VaultProgram {
+            theme:panel.theme;typeface:panel.typeface;controller:panel.programController.vault
+            onKeyboardRequested:function(f,p,e,t){panel.keyboardRequested(f,p,e,t)}
+            onKeyboardHideRequested:panel.keyboardHideRequested()
+        }
     }
     Component {
         id: calibrationComponent

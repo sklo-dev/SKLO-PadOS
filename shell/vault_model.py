@@ -232,7 +232,7 @@ class VaultModel(QObject):
                 return "error", None, str(error), self.store.db is not None
             except Exception:
                 self.store.lock()
-                return "error", None, "Не вдалося виконати операцію зі сховищем", False
+                return "error", None, "Паролі й ключі: не вдалося виконати операцію", False
         future = self._worker.submit(run)
         self._job = (kind, future, generation)
         future.add_done_callback(self._deliver)
