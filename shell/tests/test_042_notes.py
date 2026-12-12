@@ -175,6 +175,44 @@ class TrashTests(unittest.TestCase):
         with patch("builtin_programs.time.time_ns",return_value=now+31*day),patch("builtin_programs.boot_ns",return_value=31*day+100):
             self.notes.purge_expired();self.assertFalse((self.trash/name).exists())
 
+    def test_061_3_same_boot_jump_after_hold_preserves_notes(self):
+        day=TRASH_DAY_NS;now=1800000000000000000
+        boot_id="11111111-1111-1111-1111-111111111111"
+        marker=self.trash/TRASH_PURGE_MARKER
+        with patch("builtin_programs.boot_identity",return_value=boot_id):
+            with patch("builtin_programs.time.time_ns",return_value=now),patch("builtin_programs.boot_ns",return_value=day):
+                _,name=self.put("keep")
+                self.assertIn(" hold ",marker.read_text())
+            # A full real day passes; the initial hold is released.
+            with patch("builtin_programs.time.time_ns",return_value=now+day),patch("builtin_programs.boot_ns",return_value=2*day):
+                self.assertEqual(self.notes.purge_expired(),"")
+                self.assertEqual(marker.read_text(),f"{now+day} {boot_id} {2*day}\n")
+            # UTC now jumps 31 days, but only one further real day passed.
+            # NTP still reports synchronized and the 45-day guard alone
+            # would accept the jump.
+            jumped=now+32*day
+            with patch("builtin_programs.time.time_ns",return_value=jumped),patch("builtin_programs.boot_ns",return_value=3*day):
+                self.assertIn("Перевірте дату",self.notes.purge_expired())
+                self.assertEqual(marker.read_text(),f"{jumped} hold {boot_id} {3*day}\n")
+                self.assertEqual((self.trash/name).read_text(),"keep")
+                restarted=Notes(self.home)
+                row,=restarted.trash_listing()
+                self.assertEqual(row["daysLeft"],-1)
+            # A new hold is persisted across app restarts and cannot expire
+            # before another full day of consistent clocks.
+            with patch("builtin_programs.time.time_ns",return_value=jumped+day-1),patch("builtin_programs.boot_ns",return_value=4*day-1):
+                self.assertIn("Перевірте дату",restarted.purge_expired())
+                self.assertEqual((self.trash/name).read_text(),"keep")
+
+    def test_061_3_small_clock_drift_is_allowed(self):
+        day=TRASH_DAY_NS;now=1800000000000000000
+        with patch("builtin_programs.time.time_ns",return_value=now),patch("builtin_programs.boot_ns",return_value=day):
+            _,name=self.put("keep")
+        with patch("builtin_programs.time.time_ns",return_value=now+day+60*10**9),patch("builtin_programs.boot_ns",return_value=2*day):
+            self.assertEqual(self.notes.purge_expired(),"")
+            self.assertNotIn(" hold ",(self.trash/TRASH_PURGE_MARKER).read_text())
+            self.assertTrue((self.trash/name).exists())
+
     def test_061b_hold_reboot_restarts_period(self):
         now=1800000000000000000;day=TRASH_DAY_NS
         _,name=self.put("keep")

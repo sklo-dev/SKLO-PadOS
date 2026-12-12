@@ -50,6 +50,7 @@ TRASH_DAY_NS = 86400 * 1000000000
 TRASH_RETENTION_NS = 30 * TRASH_DAY_NS
 TRASH_PURGE_MARKER = ".auto-purge"
 TRASH_JUMP_NS = 45 * TRASH_DAY_NS
+TRASH_CLOCK_SKEW_NS = 600 * 1000000000
 TRASH_DATE_WARNING = "Перевірте дату: автоматичне очищення призупинено"
 MAX_ALARMS = 32
 ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -335,9 +336,14 @@ class Notes:
                                  f"{now}{' hold' if wait else ''} {ident} {boot}\n".encode())
                 # A legacy non-hold marker may migrate, but no hold (including
                 # a legacy hold) can be released without same-boot evidence.
+                # Even synchronized UTC can jump within the same boot.
+                # Compare elapsed wall and boot time before releasing a hold
+                # or deleting anything. BOOTTIME includes suspended time.
+                clock_jump=(previous is not None and old_id==ident and old_boot is not None
+                            and abs((now-previous)-(boot-old_boot))>TRASH_CLOCK_SKEW_NS)
                 if (previous is None or now<previous or now-previous>TRASH_JUMP_NS
                         or old_id is not None and (old_id!=ident or boot<old_boot)
-                        or hold and old_id is None):
+                        or hold and old_id is None or clock_jump):
                     mark(True)
                     return TRASH_DATE_WARNING
                 if now-previous<TRASH_DAY_NS or old_boot is not None and boot-old_boot<TRASH_DAY_NS:

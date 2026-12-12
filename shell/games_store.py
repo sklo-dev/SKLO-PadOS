@@ -26,8 +26,8 @@ class GamesStore:
                     raw, _ = read_file(fd, NAME, MAX_BYTES)
             except FileNotFoundError:
                 return records,games
-            except (OSError,ProgramError) as error:
-                if isinstance(error,ProgramError) and str(error)=="Файл завеликий":raise
+            except (OSError,ProgramError):
+                # An oversized existing file is unread, not absent or reset.
                 self.read_failed=True
                 self.warning="Не вдалося прочитати ігри. Запис заблоковано до повторного відкриття"
                 return records,games

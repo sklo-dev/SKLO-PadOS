@@ -313,6 +313,43 @@ with TemporaryDirectory() as h:
 
 @unittest.skipUnless(importlib.util.find_spec("PySide6"),"PySide6 required")
 class GamesQmlTests(unittest.TestCase):
+    def test_061_3_oversized_file_survives_play_and_close(self):
+        script=r"""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from PySide6.QtGui import QGuiApplication
+from games_model import GamesModel
+from games_store import MAX_BYTES
+from unittest.mock import patch
+app=QGuiApplication([])
+with TemporaryDirectory() as h:
+    path=Path(h)/".config/sklo-shell/games.json"
+    path.parent.mkdir(parents=True,mode=0o700)
+    path.parent.chmod(0o700)
+    before=b" "*MAX_BYTES+b"x"
+    path.write_bytes(before);path.chmod(0o600)
+    for _ in range(2):
+        game=GamesModel(home=h)
+        try:
+            assert game.store.read_failed and "заблоковано" in game.warning
+            with patch.object(game.store,"save_snapshot",wraps=game.store.save_snapshot) as writer:
+                game.setPresented(True);game.select("merge")
+                game.games["merge"].board=[2,2]+[0]*14
+                game.direction("left")
+                assert game.games["merge"].score==4
+                game.back()
+                game.setPresented(False)
+                assert game.prepare_close()
+                game.close()
+                writer.assert_not_called()
+            assert path.read_bytes()==before
+        finally:game.close()
+"""
+        result=subprocess.run([sys.executable,"-B","-c",script],cwd=SHELL,
+            env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software"},
+            capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
     def test_real_main_touch_geometry_and_lifecycle(self):
         result=subprocess.run([sys.executable,"-B","-c",SCRIPT],cwd=SHELL,
             env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software"},

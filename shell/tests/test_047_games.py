@@ -244,6 +244,24 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.load()[0],self.records)
         self.assertFalse(self.store.read_failed)
 
+    def test_061_3_oversized_file_blocks_write_on_every_open(self):
+        self.store.save(self.records,self.games)
+        before=b" "*MAX_BYTES+b"x"
+        self.file.write_bytes(before)
+        for store in (self.store,GamesStore(self.home)):
+            self.assertEqual(store.load(),(empty_record(),{}))
+            self.assertTrue(store.read_failed)
+            self.assertIn("Запис заблоковано",store.warning)
+            with self.assertRaises(ValueError):store.save(empty_record(),{})
+            with self.assertRaises(ValueError):store.save_snapshot({"version":1,"records":empty_record(),"games":{}})
+            self.assertEqual(self.file.read_bytes(),before)
+        # Explicitly removing the unreadable file allows a new store.
+        self.file.unlink()
+        self.assertEqual(self.store.load(),(empty_record(),{}))
+        self.assertFalse(self.store.read_failed)
+        self.store.save(self.records,self.games)
+        self.assertEqual(self.store.load()[0],self.records)
+
     def test_symlink_and_unsafe_file_not_overwritten(self):
         self.store.save(self.records,self.games)
         target=self.home/"target";target.write_text("unchanged");target.chmod(0o600)
