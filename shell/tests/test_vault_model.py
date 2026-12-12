@@ -79,6 +79,10 @@ try:
     assert m.unlocked
     advance(1);locked()
     unlock()
+    # Timer not dispatched yet: touch itself must not extend expired session.
+    clock[0]+=60;monotonic[0]+=60
+    m.touch();locked()
+    unlock()
     m.copy("password",ident,"secret");ready()
     assert app.clipboard().text()=="synthetic value"
     advance(1)

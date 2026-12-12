@@ -13,22 +13,50 @@ Item {
     property bool revealed: false
     property string purpose: secret ? "password" : "text"
     property int limit: 256
+    readonly property bool tooLong: overLimit(input.text, limit)
+    property bool clearing: false
+    function overLimit(text, maximum){
+        if(text.length<=maximum)return false
+        let count=0
+        for(let i=0;i<text.length;i++){
+            const unit=text.charCodeAt(i)
+            if(unit>=0xD800&&unit<=0xDBFF&&i+1<text.length){
+                const next=text.charCodeAt(i+1)
+                if(next>=0xDC00&&next<=0xDFFF)i++
+            }
+            if(++count>maximum)return true
+        }
+        return false
+    }
     property string fieldName: ""
     signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal activity()
     signal accepted()
     function paste() { input.paste(); activity() }
-    function clear() { input.clear(); revealed=false }
+    function clear() {
+        clearing=true
+        hold.dismiss()
+        input.focus=false
+        input.text=""
+        input.deselect()
+        revealed=false
+        clearing=false
+    }
     width: parent ? parent.width : 720
-    height: 96
+    height: tooLong ? 132 : 96
     SettingText {
         width: parent.width; height: 34
         theme: vaultField.theme; typeface: vaultField.typeface; text: vaultField.label; role: "muted"
         metric: vaultField.theme.typeScale.callout
     }
+    SettingText {
+        y:96;width:parent.width;height:36;visible:vaultField.tooLong
+        theme:vaultField.theme;typeface:vaultField.typeface;role:"criticalFill"
+        text:"Перевищено межу: "+vaultField.limit+" символів"
+    }
     Rectangle {
         y: 34; width: parent.width; height: 56; radius: 12
-        color: vaultField.theme.colorFor("card"); border.color: vaultField.theme.colorFor("line")
+        color: vaultField.theme.colorFor("card"); border.color: vaultField.theme.colorFor(vaultField.tooLong?"criticalFill":"line")
         TextInput {
             id: input
             objectName: vaultField.fieldName
@@ -39,7 +67,7 @@ Item {
             padding: 12; verticalAlignment: TextInput.AlignVCenter
             color: vaultField.theme.colorFor("primary")
             font.family: vaultField.typeface; font.pixelSize: 22
-            maximumLength: vaultField.limit; clip: true
+            maximumLength: 2147483647; clip: true
             echoMode: vaultField.secret && !vaultField.revealed ? TextInput.Password : TextInput.Normal
             readonly property bool passwordRevealed: echoMode === TextInput.Normal
             inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText | (vaultField.secret ? Qt.ImhHiddenText : 0)
@@ -52,9 +80,10 @@ Item {
                     (shift&&e.key===Qt.Key_Delete))) e.accepted=true
             }
             onEchoModeChanged: if(typeof shellKeyboardBridge!=="undefined"&&shellKeyboardBridge)shellKeyboardBridge.disableIme(input)
-            onTextChanged: vaultField.activity()
+            onTextChanged: if(!vaultField.clearing)vaultField.activity()
             onAccepted: vaultField.accepted()
             TextHold {
+                id:hold
                 field: input; host: vaultField.host; theme: vaultField.theme; typeface: vaultField.typeface
                 sensitive: vaultField.sensitive
                 onKeyboardRequested: function(f,p,e,t) { vaultField.keyboardRequested(f,p,e,t) }

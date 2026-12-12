@@ -117,7 +117,7 @@ FocusScope {
     function group(rows,title) { return {title:title || "",rows:rows} }
     function radioRow(id,label,detail,target) {
         const r=snapshot.radio
-        return {id:id,label:label,detail:detail || "",toggle:!!r[id],
+        return {id:id,label:label,icon:page==="root"?id:"",detail:detail || "",toggle:!!r[id],
                 toggleEnabled:!!r[id+"Available"] && !r[id+"Hard"],
                 action:target?"page":"",target:target || "",chevron:!!target}
     }
@@ -127,14 +127,14 @@ FocusScope {
             group([radioRow("airplane","Авіарежим"),
                    radioRow("wifi","Wi-Fi",snapshot.radio.wifiHard?"Апаратно заблоковано":"","wifi"),
                    radioRow("bluetooth","Bluetooth",snapshot.radio.bluetoothHard?"Апаратно заблоковано":"","bluetooth")]),
-            group([{id:"power",label:"Живлення",action:"page",target:"power",chevron:true},
-                   {id:"programs",label:"Програми",action:"page",target:"programs",chevron:true},
-                   {id:"datetime",label:"Дата й час",action:"page",target:"datetime",chevron:true},
-                    {id:"keyboard",label:"Клавіатура",action:"page",target:"keyboard",chevron:true}]),
+            group([{id:"power",icon:"power",label:"Живлення",action:"page",target:"power",chevron:true},
+                   {id:"programs",icon:"programs",label:"Програми",action:"page",target:"programs",chevron:true},
+                   {id:"datetime",icon:"datetime",label:"Дата й час",action:"page",target:"datetime",chevron:true},
+                    {id:"keyboard",icon:"keyboard",label:"Клавіатура",action:"page",target:"keyboard",chevron:true}]),
             group([{id:"vault",label:"Паролі й ключі",icon:"lock",action:"page",target:"vault",chevron:true,enabled:!!programController}]),
-            group([{id:"volume",label:controller && controller.audioEnabled ? "Звук" : "Гучність",action:"page",target:"volume",chevron:true},
-                   {id:"status",label:"Смуга стану",action:"page",target:"status",chevron:true},
-                   {id:"gestures",label:"Жести",action:"page",target:"gestures",chevron:true}])]
+            group([{id:"volume",icon:"volume",label:controller && controller.audioEnabled ? "Звук" : "Гучність",action:"page",target:"volume",chevron:true},
+                   {id:"status",icon:"status",label:"Смуга стану",action:"page",target:"status",chevron:true},
+                   {id:"gestures",icon:"gestures",label:"Жести",action:"page",target:"gestures",chevron:true}])]
         if (page==="keyboard") {
             const enabled=keyboardBridge?keyboardBridge.enabledLanguages:[]
             return [group([{id:"uk",label:"Українська"},{id:"en",label:"English"},{id:"de",label:"Deutsch"},{id:"ru",label:"Русский"}].map(

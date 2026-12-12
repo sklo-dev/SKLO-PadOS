@@ -121,6 +121,9 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not programs.open("sklo-vault")
         opened=[];programs.opened.connect(opened.append)
         root.showSettings()
+        for row_id in ("airplane","wifi","bluetooth","power","programs","datetime","keyboard","volume","status","gestures"):
+            one("settingsIcon-"+row_id)
+        one("settingsLockIcon")
         def open_section():
             row=one("settingRow-vault")
             assert row.height()>=48 and named("settingsLockIcon")
@@ -146,6 +149,14 @@ with tempfile.TemporaryDirectory() as tmp:
         open_section()
         master=one("vaultMaster")
         assert master.property("keyboardPurpose")=="password"
+        assert named("vaultCreationDescription") and not named("vaultStrength")
+        master.setProperty("text","x"*257)
+        one("vaultConfirm").setProperty("text","x"*257)
+        assert master.property("text")=="x"*257
+        assert named("vaultStrength") and not one("vaultUnlock").isEnabled()
+        master.setProperty("text","")
+        one("vaultConfirm").setProperty("text","")
+        assert not named("vaultStrength")
         assert not master.property("passwordRevealed")
         tap(one("vaultMasterEye"))
         assert master.property("passwordRevealed")
@@ -160,7 +171,12 @@ with tempfile.TemporaryDirectory() as tmp:
         tap(one("vaultNew"))
         one("vaultTitle").setProperty("text","Synthetic account")
         one("vaultLogin").setProperty("text","synthetic")
-        one("vaultPassword").setProperty("text","synthetic value")
+        password=one("vaultPassword")
+        password.setProperty("text","x"*65537)
+        assert password.property("text")=="x"*65537
+        assert not one("vaultSave").isEnabled()
+        password.setProperty("text","synthetic value")
+        assert one("vaultSave").isEnabled()
         tap(one("vaultSave"))
         until(lambda:not vault.busy and len(vault.rows)==1 and named("vaultEntry"))
         hold(one("vaultEntry"));menu("secret")
@@ -170,10 +186,34 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not one("vaultPassword").property("passwordRevealed")
         tap(one("vaultPasswordEye"))
         assert one("vaultPassword").property("passwordRevealed")
-        tap(one("vaultLock"))
+        old_field=one("vaultPassword")
+        tap(old_field)
+        until(lambda:named("shellKeyboard") and one("shellKeyboard").property("field")==old_field)
+        cleared=[]
+        # Observe reset synchronously before Loader disposes of the field.
+        def observe_reset():
+            if isValid(old_field):
+                cleared.append((old_field.property("text"),old_field.property("passwordRevealed")))
+        vault.resetRequested.connect(observe_reset)
+        vault.lock()
+        vault.resetRequested.disconnect(observe_reset)
+        assert cleared==[("",False)],cleared
+        until(lambda:not named("shellKeyboard"))
+        assert not one("settingsPanel").property("keyboardController").property("field")
         until(lambda:not vault.unlocked and named("vaultMaster"))
         assert not named("vaultPassword") and not vault.draft
         unlock()
+        vault.newEntry("key")
+        key=one("vaultKeyEye")
+        tap(key)
+        field=one("vaultKey")
+        field.setProperty("text","x"*65537)
+        assert field.property("text")=="x"*65537
+        assert not one("vaultSave").isEnabled()
+        field.setProperty("text","synthetic key")
+        assert one("vaultSave").isEnabled()
+        vault.cancelEditor()
+        until(lambda:not named("vaultEditor"))
         hold(one("vaultEntry"));menu("trash")
         until(lambda:not vault.rows)
         tap(one("vaultTab-trash"))
