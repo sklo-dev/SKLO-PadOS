@@ -594,6 +594,57 @@ class VaultStore:
             raise VaultError("Запис не знайдено")
         return result[0]
 
+    def _caldav_group(self, create=False):
+        # Dedicated group: not mixed into password/key/TOTP editors, searches
+        # or clipboard actions. Access via the calendar worker only.
+        if self.db is None:
+            raise VaultError("Базу заблоковано")
+        matches=[g for g in self.db.root_group.subgroups if g.name=="Календар CalDAV"]
+        if len(matches)>1:
+            raise VaultError("Неоднозначні групи бази")
+        if matches:return matches[0]
+        if create:return self.db.add_group(self.db.root_group,"Календар CalDAV")
+        return None
+
+    def caldav_accounts(self):
+        group=self._caldav_group()
+        entries=group.entries if group is not None else []
+        if len(entries)>8:
+            raise VaultError("Межа: 8 облікових записів CalDAV")
+        result=[]
+        for e in entries:
+            provider=e.get_custom_property("SkloCalDAVProvider")
+            if provider not in ("icloud","caldav") or e.get_custom_property("SkloKind")!="caldav":
+                raise VaultError("Некоректний запис CalDAV")
+            result.append(dict(id=e.uuid.hex,provider=provider,url=e.url or "",
+                               login=e.username or "",secret=e.password or ""))
+        return result
+
+    def add_caldav_account(self,provider,url,login,secret):
+        from caldav_client import endpoint, Client, Budget
+        if provider not in ("icloud","caldav"):
+            raise VaultError("Невідомий провайдер CalDAV")
+        url=endpoint(url)
+        # Reuse credential validation; constructing Client performs no I/O.
+        Client(url,login,secret,Budget())
+        if len(self.caldav_accounts())>=8 or len(self.db.tree.xpath("//Entry[not(ancestor::History)]"))>=MAX_ENTRIES:
+            raise VaultError("Досягнуто обмеження кількості записів")
+        e=self.db.add_entry(self._caldav_group(True),"Календар CalDAV",login,secret,
+                            url=url,force_creation=True)
+        e.set_custom_property("SkloKind","caldav")
+        e.set_custom_property("SkloCalDAVProvider",provider)
+        ident=e.uuid.hex
+        self._commit()
+        return ident
+
+    def delete_caldav_account(self,ident):
+        group=self._caldav_group()
+        entries=[e for e in group.entries if e.uuid.hex==ident] if group is not None else []
+        if len(entries)!=1 or entries[0].get_custom_property("SkloKind")!="caldav":
+            raise VaultError("Запис CalDAV не знайдено")
+        self.db.delete_entry(entries[0])
+        self._commit()
+
     def load_idle(self):
         try:
             fd = _directory(self.home, create=False)

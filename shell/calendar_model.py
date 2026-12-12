@@ -20,8 +20,11 @@ class CalendarModel(QObject):
     eventsSaved=Signal()
     openRequested=Signal(str,str)
     _done=Signal(object)
-    def __init__(self,parent=None,*,home,zone,wall=time.time,notify=None,on_reminder=None,startup_grace=False,notify_event=None,on_write_warning=None):
+    def __init__(self,parent=None,*,home,zone,wall=time.time,notify=None,on_reminder=None,startup_grace=False,notify_event=None,on_write_warning=None,screen_on=lambda: True,vault_auth=None):
         super().__init__(parent)
+        self._caldav=None
+        self._caldav_screen_on=screen_on
+        self._vault_auth=vault_auth
         self.home=Path(home)
         self._home_root=Path(os.path.realpath(self.home))
         self.store=CalendarStore(self._home_root)
@@ -62,6 +65,20 @@ class CalendarModel(QObject):
         self._page_index=0
         self._cells=[]
         self.refresh()
+
+    @Property(QObject,constant=True)
+    def caldav(self):
+        if self._caldav is None:
+            from caldav_model import CalDAVModel
+            self._caldav=CalDAVModel(self,home=self._home_root,zone=self.zone,screen_on=self._caldav_screen_on,auth=self._vault_auth)
+            self._caldav.viewChanged.connect(self.refresh)
+        return self._caldav
+
+    def _visible_events(self,day,days,zone):
+        rows=visible_events(self._rows,day,days,zone)
+        if self._caldav is not None:
+            rows+=self._caldav.visible_events(day,days,zone)
+        return sorted(rows,key=lambda r:(r["utc"],r["id"]))
 
     @property
     def saved_rows(self):return self._saved_rows
@@ -115,7 +132,7 @@ class CalendarModel(QObject):
         day=date.fromisoformat(self._day)
         zone=self.zone()
         first=day-timedelta(days=day.weekday()) if self._mode=="week" else day
-        self._view=visible_events(self._rows,first,7 if self._mode=="week" else 1,zone)
+        self._view=self._visible_events(first,7 if self._mode=="week" else 1,zone)
         self._page_index=min(self._page_index,max(0,(len(self._view)-1)//40))
         self._cells=[]
         if self._mode=="month":
@@ -123,11 +140,13 @@ class CalendarModel(QObject):
             start-=timedelta(days=start.weekday())
             month_rows=visible_events(self._rows,start,42,zone)
             marks={r["date"] for r in month_rows}
+            if self._caldav is not None:marks.update(self._caldav.marks(start,42,zone))
             for offset in range(42):
                 d=start+timedelta(days=offset)
                 self._cells.append(dict(date=d.isoformat(),day=d.day,inMonth=d.month==day.month,hasEvents=d.isoformat() in marks))
         elif self._mode=="week":
             marks={r["date"] for r in self._view}
+            if self._caldav is not None:marks.update(self._caldav.marks(first,7,zone))
             self._cells=[dict(date=(first+timedelta(days=i)).isoformat(),day=(first+timedelta(days=i)).day,
                               inMonth=True,hasEvents=(first+timedelta(days=i)).isoformat() in marks) for i in range(7)]
         self.viewChanged.emit()
@@ -332,6 +351,7 @@ class CalendarModel(QObject):
         if changed:self.eventsSaved.emit()
 
     def tick(self):
+        if self._caldav is not None:self._caldav.check()
         if self._closed or not self._available:return
         now,boot=self.wall(),boottime()
         if self._alert_until and boot>=self._alert_until:
@@ -429,6 +449,7 @@ class CalendarModel(QObject):
     def stop(self):
         if self._closed:return
         self._closed=True
+        if self._caldav is not None:self._caldav.stop()
         # Drain the single writer before making a final snapshot; callbacks
         # queued in Qt after shutdown must not overwrite it.
         if self._reminder_job is not None:

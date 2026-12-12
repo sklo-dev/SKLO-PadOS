@@ -11,6 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Property, Signal, Slot, Qt, QTimer, QMimeData, QByteArray
 from PySide6.QtGui import QGuiApplication
 from vault_store import VaultStore, VaultError, WrongPassword, GROUPS, KEY_TYPES, generate_password, password_strength
+from vault_auth import UnlockThrottle
 
 MIME = "application/x-sklo-vault-copy"
 
@@ -28,7 +29,7 @@ class VaultModel(QObject):
     _done = Signal(object)
 
     def __init__(self, parent=None, *, home=None, screen_on=lambda: True, clock=boot_time,
-                 monotonic=time.monotonic, clipboard=None, store=None):
+                 monotonic=time.monotonic, clipboard=None, store=None, auth=None):
         super().__init__(parent)
         self.store = store if store is not None else VaultStore(home or Path.home())
         self._screen_on = screen_on
@@ -46,8 +47,8 @@ class VaultModel(QObject):
         self._idle = 5
         self._last_use = clock()
         self._last_codes = None
-        self._failures = 0
-        self._retry_at = 0.
+        self._auth=auth if auth is not None else UnlockThrottle()
+        self._unlock_token=None
         self._cooldown = 0
         self._generation = 0
         self._job = None
@@ -126,7 +127,7 @@ class VaultModel(QObject):
         self._sleep_offset = self._clock() - self._monotonic()
         self._error = self._notice = ""
         self._last_use = self._clock()
-        self._cooldown = max(0, math.ceil(self._retry_at-self._clock()))
+        self._cooldown = max(0, math.ceil(self._auth.retry_at-self._clock()))
         self._timer.start()
         self.changed.emit()
 
@@ -210,7 +211,7 @@ class VaultModel(QObject):
             self.changed.emit()
         if self._clip_marker and now >= self._clip_deadline:
             self._clear_clipboard()
-        cooldown = max(0, math.ceil(self._retry_at - now))
+        cooldown = max(0, math.ceil(self._auth.retry_at - now))
         if cooldown != self._cooldown:
             self._cooldown = cooldown
             self.changed.emit()
@@ -255,12 +256,14 @@ class VaultModel(QObject):
     @Slot(str, str)
     def unlock(self, password, confirm):
         if (not self._available or not self._active or not self._visible or not self._read_screen()
-                or self._unlocked or self._job is not None or self._clock() < self._retry_at):
+                or self._unlocked or self._job is not None or self._clock() < self._auth.retry_at):
             return
         if not password or len(password) > 256 or (not self._exists and password != confirm):
             self._error = "Перевірте головний пароль і його повторення"
             self.changed.emit()
             return
+        self._unlock_token=self._auth.begin(self._clock())
+        if self._unlock_token is None:return
         self._error = self._notice = ""
         self.touch()
         creating = not self._exists
@@ -270,7 +273,9 @@ class VaultModel(QObject):
             else:
                 self.store.unlock(value)
             return self.store.load_idle()
-        self._submit("unlock", open_db, password)
+        if not self._submit("unlock", open_db, password):
+            self._auth.finish(self._unlock_token,self._clock(),"error")
+            self._unlock_token=None
 
     def _guard(self):
         if not (self._unlocked and self._active and self._visible and self._read_screen()
@@ -422,18 +427,18 @@ class VaultModel(QObject):
         if self._closed:
             return
         if future.cancelled():
+            if kind=="unlock":
+                self._auth.finish(self._unlock_token,self._clock(),"error")
+                self._unlock_token=None
             self._exists = self.store.exists()
             self.changed.emit()
             return
         status, value, message, store_open = future.result()
-        if status == "password":
-            # Count failures even if the user hid or closed the app while the
-            # KDF was running; closing the UI cannot reset the throttle.
-            self._failures += 1
-            if self._failures >= 5:
-                delay = min(300, 5*2**min(6,self._failures-5))
-                self._retry_at = self._clock()+delay
-                self._cooldown = delay
+        if kind=="unlock":
+            # Count even after hiding the page; Calendar and Vault share this gate.
+            self._auth.finish(self._unlock_token,self._clock(),status)
+            self._unlock_token=None
+            self._cooldown=max(0,math.ceil(self._auth.retry_at-self._clock()))
         if generation != self._generation:
             self._exists = self.store.exists()
             self.changed.emit()
@@ -458,8 +463,7 @@ class VaultModel(QObject):
             self._notice = message
         if kind == "unlock":
             self._unlocked = self._exists = True
-            self._failures = self._cooldown = 0
-            self._retry_at = 0.
+            self._cooldown = 0
             self._idle = value
             self._last_use = self._clock()
             self._refresh()
