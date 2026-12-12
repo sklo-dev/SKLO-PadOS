@@ -293,6 +293,7 @@ class ProgramsModel(QObject):
                 from print_model import ScanModel
                 self._scanner = ScanModel(self, self._files_home)
                 self._scanner.folderRequested.connect(self.scanFolderRequested.emit)
+                self._scanner.exitReady.connect(self.closeReady.emit)
             self._scanner.activate()
         elif app_id == "sklo-games":
             from games_model import GamesModel
@@ -386,6 +387,8 @@ class ProgramsModel(QObject):
                 return True
             self.closeReady.emit(False)
             return False
+        if self._app == "sklo-scanner":
+            return self._scanner.prepare_close()
         if self._app == "sklo-files":
             return True
         if self._app == "sklo-terminal" and self._terminal is not None:
@@ -401,6 +404,9 @@ class ProgramsModel(QObject):
 
     @Slot()
     def cancelClose(self):
+        if self._app == "sklo-scanner" and self._scanner is not None:
+            self._scanner.returnToScan()
+            return
         if self._app == "sklo-terminal" and self._terminal is not None:
             self._terminal.cancel()
             return

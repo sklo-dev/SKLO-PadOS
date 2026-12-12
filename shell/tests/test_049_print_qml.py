@@ -24,7 +24,7 @@ from programs_model import ProgramsModel
 from keyboard_bridge import attach_keyboard
 
 app=QGuiApplication([])
-def until(predicate, seconds=10):
+def until(predicate, seconds=30):
     end=time.monotonic()+seconds
     while not predicate():
         assert time.monotonic()<end, 'deadline'
@@ -75,20 +75,146 @@ def exercise(tmp):
         assert button('Друк парних').isEnabled(); tap(button('Друк парних'))
         until(lambda:p.stage=='queued' and not p.busy); p.refreshJob(); until(lambda:p.stage=='done' and not p.busy)
         assert len(fixture.calls('lp'))==3; assert p.dismiss()
+        (tmp/'job-state').write_text('pending')
+        model.printNote(); until(prepared); p.printDocument(1,'auto',1,4,True,True,False)
+        until(lambda:p.stage=='queued' and not p.busy)
+        (tmp/'job-slow').touch(); p.refreshJob(); until(lambda:(tmp/'job-started').exists())
+        tap(button('Припинити перевірку стану')); until(lambda:not p.busy)
+        assert p.message=='Перевірку стану припинено. Друк не скасовано' and not fixture.calls('cancel')
+        assert not p.autoPoll
+        p.refreshJob(); until(lambda:p.polling)
+        (tmp/'cancel-pending').touch()
+        tap(button("Скасувати завдання CUPS")); until(lambda:not p.busy and not p.cancelling)
+        assert 'Скасування прийнято, чекаю підтвердження' in p.jobMessage and p.cancelRequested
+        (tmp/'cancel-pending').unlink()
+        assert fixture.calls('cancel')==[['Canon_TS3100_series-42']]
+        (tmp/'job-slow').unlink(); (tmp/'job-state').write_text('completed')
+        p.refreshJob(); until(lambda:p.stage=='done' and not p.busy)
+        assert 'Друк завершився попри скасування' in p.jobMessage and not p.cancelRequested
+        assert len(fixture.calls('lp'))==4 and p.dismiss()
+        model.printNote(); until(prepared); p.printDocument(1,'auto',1,4,True,True,False)
+        until(lambda:p.stage=='queued' and not p.busy)
+        (tmp/'job-reasons').write_text('job-completed-with-errors')
+        p.refreshJob(); until(lambda:p.stage=='done' and not p.busy)
+        assert 'помилками' in p.jobMessage and p.dismiss()
+        (tmp/'job-reasons').unlink()
+        (tmp/'job-state').write_text('pending')
+        model.printNote(); until(prepared); p.printDocument(1,'auto',1,4,True,True,False)
+        until(lambda:p.stage=='queued' and not p.busy)
+        (tmp/'cancel-fail').touch(); p.cancelPrint(); until(lambda:not p.busy and not p.cancelling)
+        assert 'Результат скасування невідомий' in p.jobMessage
+        (tmp/'cancel-fail').unlink(); (tmp/'job-state').write_text('unknown')
+        p.refreshJob(); until(lambda:not p.busy)
+        assert p.cancelRequested and 'Результат скасування невідомий' in p.jobMessage
+        (tmp/'job-state').write_text('completed')
+        p.refreshJob(); until(lambda:p.stage=='done' and not p.busy)
+        assert 'Друк завершився попри скасування' in p.jobMessage and p.dismiss()
+        (tmp/'job-state').write_text('pending')
+        model.printNote(); until(prepared); p.printDocument(1,'auto',1,4,True,True,False)
+        until(lambda:p.stage=='queued' and not p.busy)
+        p.cancelPrint(); until(lambda:not p.busy and not p.cancelling)
+        p.refreshJob(); until(lambda:p.stage=='done' and not p.busy)
+        assert p.jobMessage=='Скасовано' and p.dismiss()
+        (tmp/'job-state').write_text('completed')
+
+        model.printNote(); until(prepared); p.printDocument(1,'auto',1,4,True,True,False)
+        until(lambda:p.stage=='queued' and not p.busy)
+        p.refreshJob(); until(lambda:p.stage=='reload' and not p.busy)
+        (tmp/'uri-Canon_TS3100_series').write_text('ipps://different.local/ipp')
+        before=len(fixture.calls('lp')); p.printBack(True)
+        until(lambda:p.stage=='done' and not p.busy)
+        assert len(fixture.calls('lp'))==before and p.dismiss()
+        (tmp/'uri-Canon_TS3100_series').unlink()
+
         root.closeProgram('apps'); until(lambda:root.property('screenName')=='apps')
         root.showProgram('sklo-scanner'); until(lambda:named('scannerProgram') and model.scanner.scanners and not model.scanner.busy)
         scan=model.scanner; assert named('scannerProgram').property('dpi')==300
         scan.scan(0,300,'Color'); until(lambda:scan.count==1 and not scan.busy)
         scan.scan(0,150,'Gray'); until(lambda:scan.count==2 and not scan.busy)
-        scan.save('PDF'); until(lambda:scan.result and not scan.busy)
+        scan.scan(0,300,'Color'); until(lambda:scan.count==3 and not scan.busy)
+        root.goHome(); until(lambda:named('scanCloseDialog'))
+        tap(button('Повернутися')); until(lambda:not scan.closePending)
+        assert scan.count==3 and scan.unsaved and root.property('programId')=='sklo-scanner'
+        root.goHome(); until(lambda:named('scanCloseDialog'))
+        tap(button('Відкинути')); until(lambda:root.property('screenName')=='home')
+        assert scan.count==0
+        root.setProperty('screenName','apps')
+        root.showProgram('sklo-scanner'); until(lambda:named('scannerProgram') and not scan.busy)
+        scan.scan(0,300,'Color'); until(lambda:scan.count==1 and not scan.busy)
+        scan.scan(0,150,'Gray'); until(lambda:scan.count==2 and not scan.busy)
+        import print_backend as backend
+        from unittest.mock import patch
+        import stat
+        pages=tuple(scan._pages)
+        original=os.fsync
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):raise OSError("fixture")
+            original(fd)
+        with patch.object(backend.os,"fsync",side_effect=fsync):
+            scan.save('PDF');until(lambda:scan.unconfirmed and not scan.busy)
+            published=Path(scan.result);assert published.is_file()
+            root.goHome();until(lambda:named('scanCloseDialog'))
+            assert all(p.is_file() for p in pages) and scan.unsaved
+            tap(button('Перевірити збереження'));until(lambda:not scan.busy)
+            assert scan.closePending and scan.unconfirmed and all(p.is_file() for p in pages)
+            assert list(published.parent.glob("*.pdf"))==[published]
+            tap(button('Повернутися'));until(lambda:not scan.closePending)
+            root.goHome();until(lambda:named('scanCloseDialog'))
+            tap(button('Відкинути'));until(lambda:root.property('screenName')=='home')
+            assert not any(p.exists() for p in pages) and published.is_file()
+        root.setProperty('screenName','apps')
+        root.showProgram('sklo-scanner');until(lambda:named('scannerProgram') and not scan.busy)
+        scan.scan(0,300,'Color');until(lambda:scan.count==1 and not scan.busy)
+        scan.scan(0,150,'Gray');until(lambda:scan.count==2 and not scan.busy)
+        (tmp/'save-slow').touch(); scan.save('PDF'); until(lambda:(tmp/'save-started').exists())
+        root.goHome(); until(lambda:named('scanCloseDialog'))
+        assert scan.count==2 and scan.busy
+        tap(button('Повернутися')); until(lambda:not scan.closePending)
+        until(lambda:scan.result and not scan.busy)
+        (tmp/'save-slow').unlink()
         path=Path(scan.result); assert path.is_file() and path.suffix=='.pdf'
         scan.openResult(); until(lambda:root.property('programId')=='sklo-files' and model.files and not model.files.busy and any(r['name']==path.name for r in model.files.rows))
         model.files.select(path.name); tap(named('filesPrintButton')); until(prepared)
-        assert named('printDialog') and model.printing.pages==5
+        assert named('printDialog') and model.printing.pages==2
         assert model.printing.dismiss()
     finally:
         model.stop();view.close();view.setSource(QUrl());app.processEvents();delete(view)
     assert not warnings,warnings
+def model_save_checks(tmp):
+    import print_backend as backend
+    from print_model import ScanModel
+    from unittest.mock import patch
+    from types import SimpleNamespace
+    import stat
+    tmp=Path(tmp);fixture=Fixture(tmp);os.environ.update(fixture.env())
+    home=tmp/'home';home.mkdir(mode=0o700)
+    scan=ScanModel(None,home);scan.activate()
+    try:
+        until(lambda:scan.scanners and not scan.busy)
+        scan.scan(0,300,'Color');until(lambda:scan.count==1 and not scan.busy)
+        page=scan._pages[0]
+        with patch.object(backend.shutil,'disk_usage',return_value=SimpleNamespace(free=1)):
+            scan.save('PDF');until(lambda:not scan.busy)
+        assert 'Недостатньо місця' in scan.message and scan.unsaved and page.is_file()
+        real=os.fsync
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):raise OSError("fixture")
+            real(fd)
+        with patch.object(backend.os,'fsync',side_effect=fsync):
+            scan.save('JPEG');until(lambda:scan.unconfirmed and not scan.busy)
+        result=Path(scan.result)
+        assert not scan.prepare_close()
+        scan.deactivate()
+        assert page.is_file() and scan.unconfirmed
+        scan.activate()
+        assert not scan.prepare_close()
+        exits=[];scan.exitReady.connect(exits.append)
+        scan.saveAndClose('PDF');until(lambda:exits==[True])
+        assert not scan.unsaved and result.is_file()
+        assert list(result.parent.iterdir())==[result]
+        scan.deactivate();assert not page.exists()
+    finally:scan.stop()
+with tempfile.TemporaryDirectory() as tmp:model_save_checks(tmp)
 with tempfile.TemporaryDirectory() as tmp:exercise(tmp)
 '''
 
@@ -96,7 +222,7 @@ with tempfile.TemporaryDirectory() as tmp:exercise(tmp)
 class PrintQmlTests(unittest.TestCase):
     def test_shared_dialog_and_scanner(self):
         result=subprocess.run([sys.executable,'-B','-X','faulthandler','-c',SCRIPT],cwd=SHELL,
-            env={**os.environ,'QT_QPA_PLATFORM':'offscreen','QT_QUICK_BACKEND':'software','QT_SCALE_FACTOR':'1','QML_DISABLE_DISK_CACHE':'1'},capture_output=True,text=True,timeout=80)
+            env={**os.environ,'QT_QPA_PLATFORM':'offscreen','QT_QUICK_BACKEND':'software','QT_SCALE_FACTOR':'1','QML_DISABLE_DISK_CACHE':'1'},capture_output=True,text=True,timeout=180)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertNotIn('.qml:',result.stderr)
         self.assertNotIn('QBasicTimer',result.stderr)

@@ -7,6 +7,8 @@ import sys
 SETTINGS = {
     "listen": ("Listen /run/cups/cups.sock", "Listen localhost:631"),
     "port": (),
+    "ssllisten": (),
+    "sslport": (),
     "browsing": ("Browsing Off",),
     "webinterface": ("WebInterface No",),
     "idleexittimeout": ("IdleExitTimeout 60",),

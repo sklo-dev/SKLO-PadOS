@@ -179,6 +179,11 @@ FocusScope {
                 }
                 SettingButton {
                     width: parent.width; height: 48; theme: dialog.theme; typeface: dialog.typeface
+                    visible: dialog.controller.polling && !dialog.controller.cancelling
+                    label: "Припинити перевірку стану"; onClicked: dialog.controller.abort()
+                }
+                SettingButton {
+                    width: parent.width; height: 48; theme: dialog.theme; typeface: dialog.typeface
                     visible: dialog.controller.stage==="queued"; enabled: !dialog.controller.busy
                     label: "Закрити, залишивши завдання CUPS"; onClicked: dialog.controller.leaveQueued()
                 }
@@ -188,14 +193,18 @@ FocusScope {
         SettingText {
             x: 20; y: parent.height-142; width: parent.width-40; height: 68
             theme: dialog.theme; typeface: dialog.typeface; role: "muted"
-            text: dialog.controller.busy ? "Виконується…" : dialog.controller.message
+            text: [dialog.controller.jobMessage, dialog.controller.busy ? "Виконується…" : dialog.controller.message].filter(s=>!!s).join("\n")
             maximumLineCount: 3; elide: Text.ElideRight
         }
         Row {
             x: 20; y: parent.height-68; width: parent.width-40; spacing: 8
             SettingButton {
                 width: (parent.width-8)/2; height: 52; theme: dialog.theme; typeface: dialog.typeface
-                label: dialog.controller.busy || dialog.controller.stage==="queued" || dialog.controller.stage==="reload" ? "Скасувати" : "Закрити"
+                label: dialog.controller.cancelRequested ? "Скасування запитано" :
+                       dialog.controller.stage==="queued" ? "Скасувати завдання CUPS" :
+                       dialog.controller.stage==="reload" ? "Відмовитися від 2-го етапу" :
+                       dialog.controller.busy ? "Припинити операцію" : "Закрити"
+                enabled: !dialog.controller.cancelling && !dialog.controller.cancelRequested
                 onClicked: {if(!dialog.controller.dismiss())dialog.controller.cancelPrint()}
             }
             SettingButton {
@@ -213,7 +222,7 @@ FocusScope {
     }
     Timer {
         interval: 3000; repeat: true
-        running: dialog.visible && dialog.presented && dialog.controller.stage==="queued"
+        running: dialog.visible && dialog.presented && dialog.controller.autoPoll && dialog.controller.stage==="queued"
         onTriggered: if(!dialog.controller.busy)dialog.controller.refreshJob()
     }
 }

@@ -41,6 +41,12 @@ class CupsConfigTests(unittest.TestCase):
         for line in ("Browsing Off","WebInterface No","IdleExitTimeout 60","DefaultShared No","PreserveJobFiles No",'PageLogFormat ""'):
             self.assertIn(line,output)
         self.assertEqual(self.transform(output),output)
+    def test_ssl_listeners_removed_case_insensitively(self):
+        text = SAMPLE + "SSLListen 0.0.0.0:631\nsslLISTEN [::]:631\nSsLpOrT 443\n"
+        output = self.transform(text)
+        self.assertNotRegex(output.lower(), r"(?m)^ssl(?:listen|port)\s")
+        self.assertEqual(self.transform(output), output)
+
     def test_ambiguous_remote_or_include_rejected(self):
         for text in ("Include other.conf\n", "<Location />\nAllow @LOCAL\n</Location>\n",
                      "<Policy default>\n", "Port 631\\\n", "x"*1048577):

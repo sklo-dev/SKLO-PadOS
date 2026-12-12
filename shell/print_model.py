@@ -44,13 +44,16 @@ class Worker:
         try:
             callback(future.result())
         except backend.Cancelled:
-            self._message = "Скасовано"
+            self._message = self._cancel_message()
         except backend.PrintError as error:
             self._message = str(error)
         except Exception:
             # File names and private command output must not enter the journal.
             self._message = "Операцію не завершено. Перевірте файл або пристрій"
         self.changed.emit()
+
+    def _cancel_message(self):
+        return "Скасовано"
 
     def _abort_work(self):
         if self._cancel is not None:
@@ -83,6 +86,14 @@ class PrintModel(QObject, Worker):
         self._options = None
         self._pass = 0
         self._closing = False
+        self._route = None
+        self._cancel_intent = False
+        self._operation = ""
+        self._auto_poll = True
+        self._cancel_warning = ""
+        self._job_message = ""
+        self._cancel_sent = False
+        self._finishing_operation = ""
 
     @Property(bool, notify=changed)
     def busy(self): return self._future is not None
@@ -90,13 +101,61 @@ class PrintModel(QObject, Worker):
     @Property(str, notify=changed)
     def message(self): return self._message
 
+    @Property(str, notify=changed)
+    def jobMessage(self):
+        return ". ".join(filter(None, (self._job_message, self._cancel_warning)))
+
+    def _cancel_message(self):
+        if self._finishing_operation == "poll":
+            return "Перевірку стану припинено. Друк не скасовано"
+        if self._finishing_operation == "submit":
+            return "Надсилання припинено. Перевірте чергу CUPS"
+        return super()._cancel_message()
+
     @Slot()
     def abort(self):
-        self._abort_work()
+        if self._operation == "poll":
+            self._auto_poll = False
+        if self._operation != "cancel":
+            self._abort_work()
+            self.changed.emit()
+
+    @Property(bool, notify=changed)
+    def autoPoll(self): return self._auto_poll
+
+    @Property(bool, notify=changed)
+    def cancelRequested(self): return self._cancel_intent
+
+    @Property(bool, notify=changed)
+    def polling(self): return self._operation == "poll" and self.busy
+
+    @Property(bool, notify=changed)
+    def cancelling(self): return self._operation == "cancel" or self._cancel_intent and not self._cancel_sent
 
     @Slot(object)
     def _finish(self, future):
+        if self._future is not future or self._stopped:
+            return
+        operation = self._operation
+        self._operation = ""
+        self._finishing_operation = operation
         self._finish_work(future)
+        self._finishing_operation = ""
+        if operation == "poll" and not self._auto_poll and not self._cancel_intent:
+            self._message = "Перевірку стану припинено. Друк не скасовано"
+            self.changed.emit()
+        if operation == "poll" and self._cancel_intent and not self._cancel_sent:
+            self._send_cancel()
+        elif operation == "cancel" and not self._cancel_sent:
+            self._cancel_sent = True
+            self._cancel_warning = "Результат скасування невідомий"
+            self.changed.emit()
+        elif operation == "poll" and self._cancel_intent and self._message and self._auto_poll:
+            self._cancel_warning = "Результат скасування невідомий"
+            self.changed.emit()
+        elif operation == "submit" and self._stage == "submitting":
+            self._stage = "done"
+            self.changed.emit()
 
     @Property(bool, notify=changed)
     def active(self): return self._active
@@ -135,6 +194,9 @@ class PrintModel(QObject, Worker):
         self._rows, self._index, self._pages = [], -1, 0
         self._stage, self._job, self._options = "", "", None
         self._pass, self._closing = 0, False
+        self._route, self._cancel_intent, self._operation = None, False, ""
+        self._auto_poll, self._cancel_warning = True, ""
+        self._job_message, self._cancel_sent = "", False
 
     def _begin(self):
         if self.busy or self._active or self._stopped:
@@ -183,12 +245,16 @@ class PrintModel(QObject, Worker):
         if self._stage != "options" or self.busy or not self._source:
             return
         previous = self.printer.get("queue")
-        def ready(rows):
+        def work(cancel):
+            warnings = []
+            return backend.discover_printers(cancel, warnings=warnings), warnings
+        def ready(result):
+            rows, warnings = result
             self._rows = rows
             self._index = next((i for i, row in enumerate(rows) if row["queue"] == previous),
                                next((i for i, row in enumerate(rows) if row["verified"]), -1))
-            self._message = "" if rows else "Домашніх принтерів не знайдено"
-        self._submit(backend.discover_printers, ready)
+            self._message = ". ".join(warnings) if warnings else "" if rows else "Домашніх принтерів не знайдено"
+        self._submit(work, ready)
 
     @Slot(int)
     def select(self, index):
@@ -205,14 +271,18 @@ class PrintModel(QObject, Worker):
             self.changed.emit()
             return
         text = self._note
-        path = Path(self._temp.name) / ("note-" + media + ".pdf")
+        import uuid
+        path = Path(self._temp.name) / ("note-" + media + "-" + uuid.uuid4().hex + ".pdf")
         def work(cancel):
             backend.checkpoint(cancel)
             count = backend.note_pdf(text, path, media, cancel)
             backend.checkpoint(cancel)
             return count
         def ready(count):
+            old = self._source
             self._source, self._pages, self._media = path, count, media
+            if old is not None and old != path:
+                old.unlink(missing_ok=True)
         self._submit(work, ready)
 
     @Slot(int, str, int, int, bool, bool, bool)
@@ -235,24 +305,29 @@ class PrintModel(QObject, Worker):
             self.changed.emit()
             return
         self._options = options
+        self._route = row
+        self._cancel_intent = self._cancel_sent = False
+        self._cancel_warning = ""
         self._pass = 1 if duplex else 0
         self._submit_print(row, self._pass)
 
     def _submit_print(self, row, pass_no):
         source, options, pages = self._source, self._options, self._pages
+        self._job, self._stage, self._operation = "", "submitting", "submit"
         def work(cancel):
             # Re-discover rather than using a stale selection or old IP.
             current = next((r for r in backend.discover_printers(cancel)
                             if r["queue"] == row["queue"] and r["uri"] == row["uri"]
+                            and r["queue_uri"] == row["queue_uri"]
                             and r["name"] == row["name"] and r["verified"]), None)
             if not current:
-                raise backend.PrintError("Принтер змінився або недоступний; оновіть список")
+                return "", "Принтер змінився або недоступний; оновіть список"
             if options.media not in current["media"] or (
                     options.color == "color" and not current["color"]) or (
                     options.color == "monochrome" and not current["mono"]):
-                raise backend.PrintError("Можливості принтера змінилися")
+                return "", "Можливості принтера змінилися"
             try:
-                return backend.submit(source, options, pages, pass_no, cancel), ""
+                return backend.submit(source, options, pages, pass_no, cancel, expected_uri=row["queue_uri"]), ""
             except backend.PrintError as error:
                 # lp may already have handed off the document; never repeat
                 # automatically or expose a second-pass retry on this dialog.
@@ -263,25 +338,44 @@ class PrintModel(QObject, Worker):
                 self._stage, self._message = "done", error
             else:
                 self._job, self._stage = job, "queued"
-                self._message = "Завдання прийнято CUPS"
-        self._submit(work, ready)
+                self._job_message = "Завдання прийнято CUPS"
+        def guarded(cancel):
+            try:
+                return work(cancel)
+            except backend.PrintError as error:
+                return "", str(error)
+        self._submit(guarded, ready)
 
     @Slot()
     def refreshJob(self):
-        if self.busy or self._stage != "queued" or not self._job:
+        if self.busy or self.cancelling or self._stage != "queued" or not self._job:
             return
         job = self._job
+        self._operation = "poll"
+        self._auto_poll = True
         def ready(state):
-            self._message = {
+            self._job_message = {
                 "pending": "У черзі", "held": "Призупинено", "processing": "Друкується",
                 "stopped": "Зупинено", "completed": "CUPS завершив завдання",
                 "aborted": "Друк перервано", "canceled": "Скасовано",
+                "completed-errors": "CUPS завершив із помилками або попередженнями; перевірте аркуші",
                 "unknown": "Стан завдання не підтверджено"
             }.get(state, "Стан завдання не підтверджено")
+            if self._cancel_intent and not self._cancel_sent:
+                return
+            if self._cancel_intent:
+                if state == "canceled":
+                    self._cancel_warning = ""
+                elif state in ("completed", "completed-errors"):
+                    self._cancel_warning = "Друк завершився попри скасування"
+                elif state in ("unknown", "aborted"):
+                    self._cancel_warning = "Результат скасування невідомий"
             if state == "completed":
-                self._stage = "reload" if self._pass == 1 else "done"
-            elif state in ("aborted", "canceled"):
+                self._stage = "reload" if self._pass == 1 and not self._cancel_intent else "done"
+            elif state in ("aborted", "canceled", "completed-errors"):
                 self._stage = "done"
+            if self._stage == "done":
+                self._cancel_intent = False
         self._submit(lambda cancel: backend.job_state(job, cancel), ready)
 
     @Property(str, notify=changed)
@@ -301,22 +395,47 @@ class PrintModel(QObject, Worker):
         if not confirmed or self.busy or self._stage != "reload":
             return
         self._pass = 2
-        self._submit_print(dict(self.printer), 2)
+        self._submit_print(dict(self._route), 2)
 
     @Slot()
     def cancelPrint(self):
-        if self.busy:
-            self.abort()
+        if self.cancelling or self._cancel_intent:
             return
         if self._stage == "queued" and self._job:
-            job = self._job
-            def ready(_):
-                self._stage, self._message = "queued", "Запит скасування прийнято; перевірте стан"
-                self._pass = 0
-            self._submit(lambda cancel: backend.cancel_job(job, cancel), ready)
-        else:
-            self._stage, self._message = "done", "Другий етап не надіслано" if self._stage == "reload" else "Скасовано"
+            self._cancel_intent = True
+            self._cancel_sent = False
+            self._pass = 0  # irrevocable: never offer the back pass
+            if self.busy:
+                self._abort_work()
+                self.changed.emit()
+            else:
+                self._send_cancel()
+        elif self._stage == "reload":
+            self._pass = 0
+            self._stage, self._message = "done", "Другий етап не надіслано"
             self.changed.emit()
+        elif self.busy:
+            self.abort()
+        else:
+            self._stage, self._message = "done", "Скасовано"
+            self.changed.emit()
+
+    def _send_cancel(self):
+        job = self._job
+        self._operation = "cancel"
+        self._auto_poll = True
+        def work(cancel):
+            try:
+                backend.cancel_job(job, cancel)
+                return True
+            except backend.PrintError:
+                return False
+        def ready(ok):
+            self._cancel_sent = True
+            self._stage = "queued"
+            self._cancel_warning = ("Скасування прийнято, чекаю підтвердження" if ok
+                                    else "Результат скасування невідомий")
+        self._submit(work, ready)
 
     @Slot()
     def leaveQueued(self):
@@ -343,6 +462,7 @@ class ScanModel(QObject, Worker):
     changed = Signal()
     _done = Signal(object)
     folderRequested = Signal(str)
+    exitReady = Signal(bool)
     def __init__(self, parent, home):
         QObject.__init__(self, parent)
         self._init_worker()
@@ -352,7 +472,9 @@ class ScanModel(QObject, Worker):
         self._pages = []
         self._result = ""
         self._active = False
-        self._discard_pending = False
+        self._close_pending = False
+        self._dirty = False
+        self._unconfirmed = None
 
     @Property(bool, notify=changed)
     def busy(self): return self._future is not None
@@ -376,41 +498,81 @@ class ScanModel(QObject, Worker):
     @Property(str, notify=changed)
     def result(self): return self._result
 
+    @Property(bool, notify=changed)
+    def unsaved(self): return self._dirty or self._unconfirmed is not None
+
+    @Property(bool, notify=changed)
+    def unconfirmed(self): return self._unconfirmed is not None
+
+    @Property(bool, notify=changed)
+    def closePending(self): return self._close_pending
+
     def activate(self):
         self._active = True
-        if self._discard_pending:
-            self.changed.emit()
-            return
-        if self._cache is None:
+        if self._cache is None and not self.busy:
             self.discover()
         self.changed.emit()
 
+    def prepare_close(self):
+        if not self.busy and not self.unsaved:
+            return True
+        self._close_pending = True
+        self.changed.emit()
+        return False
+
+    @Slot()
+    def returnToScan(self):
+        self._close_pending = False
+        self.changed.emit()
+        self.exitReady.emit(False)
+
+    @Slot()
+    def discardAndClose(self):
+        if not self._close_pending or self.busy:
+            return
+        self._close_pending = False
+        self._clear()
+        self.changed.emit()
+        self.exitReady.emit(True)
+
+    @Slot(str)
+    def saveAndClose(self, fmt):
+        if self._close_pending and not self.busy:
+            if self.unsaved:
+                self.save(fmt)
+            else:
+                self._close_pending = False
+                self.exitReady.emit(True)
+
     def deactivate(self):
         self._active = False
-        self._discard_pending = self.busy
-        self.abort()
-        # Running worker owns its workspace until finished. Do not remove
-        # files beneath scanimage or img2pdf. Its completion cleans up.
-        if not self.busy:
+        # Defensive: a bypass of prepare_close cannot destroy the workset.
+        if not self.busy and not self.unsaved:
             self._clear()
+        self._close_pending = False
         self.changed.emit()
 
     def _clear(self):
         self._pages = []
         self._result = ""
+        self._dirty = False
+        self._unconfirmed = None
         if self._temp is not None:
             self._temp.cleanup()
             self._temp = None
 
     @Slot(object)
     def _finish(self, future):
+        if self._future is not future or self._stopped:
+            return
         self._finish_work(future)
-        if self._discard_pending or not self._active:
-            self._discard_pending = False
-            self._clear()
-            if self._active:
-                self.activate()
+        if self._close_pending and not self.unsaved and not self.busy:
+            self._close_pending = False
             self.changed.emit()
+            self.exitReady.emit(True)
+        elif not self._active and not self.unsaved:
+            self._clear()
+        self.changed.emit()
 
     @Slot()
     def discover(self):
@@ -423,7 +585,7 @@ class ScanModel(QObject, Worker):
 
     @Slot(int, int, str)
     def scan(self, index, dpi, mode):
-        if not self._active or self.busy or not 0 <= index < len(self.scanners):
+        if not self._active or self.busy or self.unconfirmed or not 0 <= index < len(self.scanners):
             return
         if len(self._pages) >= backend.MAX_PAGES or sum(p.stat().st_size for p in self._pages) >= backend.MAX_SCAN_TOTAL:
             self._message = "Досягнуто межі сканів"
@@ -447,25 +609,37 @@ class ScanModel(QObject, Worker):
             return path
         def ready(path):
             self._pages.append(path)
+            self._dirty = True
             self._result = ""
             self._message = "Сторінку отримано"
         self._submit(work, ready)
 
     @Slot()
     def removeLast(self):
-        if not self.busy and self._pages:
+        if not self.busy and not self.unconfirmed and self._pages:
             self._pages.pop().unlink(missing_ok=True)
+            self._dirty = bool(self._pages)
             self._result = ""
             self.changed.emit()
 
     @Slot(str)
     def save(self, fmt):
-        if not self._active or self.busy or not self._pages:
+        if not self._active or self.busy or not self._pages or not self.unsaved:
+            return
+        def ready(result):
+            self._result = str(result)
+            if isinstance(result, backend.UnconfirmedSave):
+                self._unconfirmed = result
+                self._message = "Збережено, але не підтверджено — перевірте теку Скани"
+            else:
+                self._unconfirmed = None
+                self._dirty = False
+                self._message = "Збережено"
+        if self._unconfirmed is not None:
+            result = self._unconfirmed
+            self._submit(lambda cancel: backend.confirm_save(self.store, result, cancel), ready)
             return
         paths, workspace = tuple(self._pages), Path(self._temp.name)
-        def ready(result):
-            self._result = result
-            self._message = "Збережено"
         self._submit(lambda cancel: backend.save_scans(self.store, paths, fmt, workspace, cancel), ready)
 
     @Slot()

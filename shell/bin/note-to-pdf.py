@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from PySide6.QtGui import QGuiApplication, QPdfWriter, QPageSize, QPageLayout, QTextDocument, QFont
-from PySide6.QtCore import QMarginsF
+from PySide6.QtCore import QMarginsF, QFile, QIODevice
 
 def main():
     if len(sys.argv) != 4 or sys.argv[3] not in ("A4", "Letter"):
@@ -18,7 +18,12 @@ def main():
         return 2
     text = raw.decode("utf-8")
     app = QGuiApplication([])
-    writer = QPdfWriter(target)
+    if target != "-":
+        return 2
+    output = QFile()
+    if not output.open(1, QIODevice.OpenModeFlag.WriteOnly):
+        return 2
+    writer = QPdfWriter(output)
     writer.setResolution(96)
     writer.setTitle("SKLO")
     writer.setPageLayout(QPageLayout(QPageSize(QPageSize.PageSizeId.A4 if media == "A4" else
@@ -29,7 +34,9 @@ def main():
     document.setPlainText(text)
     document.print_(writer)
     del writer, document
-    os.chmod(target, 0o600)
+    if not output.flush():
+        return 1
+    output.close()
     return 0
 
 if __name__ == "__main__":
