@@ -27,6 +27,7 @@ ITERATIONS, PARALLELISM = 3, 1
 MAX_FILE = 16 * 1024 * 1024
 MAX_ENTRIES = 512
 BACKUP_RE = re.compile(r"vault\.kdbx\.bak-\d{14}(?:-\d{3})?\Z")
+TEMP_RE = re.compile(r"\.(?:vault|prefs)-[0-9a-f]{32}\Z")
 NAME = "vault.kdbx"
 
 
@@ -224,12 +225,31 @@ class VaultStore:
                     stat.S_IMODE(s.st_mode) != 0o600 or s.st_nlink != 1):
                 raise VaultError("Небезпечний файл блокування")
             fcntl.flock(self.lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._cleanup_orphans()
         except BlockingIOError:
             self.lock()
             raise VaultError("База вже відкрита іншим процесом") from None
         except BaseException:
             self.lock()
             raise
+
+    def _cleanup_orphans(self):
+        # Called only after taking .lock. Match our generated names exactly;
+        # unrelated files, symlinks, directories and hard links are not ours.
+        removed = False
+        for name in os.listdir(self.fd):
+            if not TEMP_RE.fullmatch(name):
+                continue
+            try:
+                s = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+                if (stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid()
+                        and stat.S_IMODE(s.st_mode) == 0o600 and s.st_nlink == 1):
+                    os.unlink(name, dir_fd=self.fd)
+                    removed = True
+            except FileNotFoundError:
+                continue
+        if removed:
+            os.fsync(self.fd)
 
     @staticmethod
     def _params(db):
@@ -331,7 +351,7 @@ class VaultStore:
         return raw
 
     def _backup(self, data):
-        stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
         for i in range(1000):
             name = NAME + ".bak-" + stamp + (f"-{i:03d}" if i else "")
             try:
@@ -342,15 +362,22 @@ class VaultStore:
                 continue
         raise VaultError("Не вдалося створити резервну копію")
 
-    def _rotate(self):
+    def _rotate(self, keep=None):
         names = []
         for name in os.listdir(self.fd):
             if BACKUP_RE.fullmatch(name):
                 s = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
                 if (stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid()
                         and stat.S_IMODE(s.st_mode) == 0o600 and s.st_nlink == 1):
-                    names.append((s.st_mtime_ns, name))
-        for _, name in sorted(names, reverse=True)[10:]:
+                    names.append(name)
+        # Existing local-time names have the same format as UTC names.
+        # Do not migrate or reinterpret them; use their literal name order.
+        # A backwards clock must not evict this transaction's backup.
+        limit = 10
+        if keep in names:
+            names.remove(keep)
+            limit -= 1
+        for name in sorted(names, reverse=True)[limit:]:
             os.unlink(name, dir_fd=self.fd)
         os.fsync(self.fd)
 
@@ -396,6 +423,7 @@ class VaultStore:
         except Exception as failure:
             # Do not echo third-party exceptions (may include XML/secret data).
             conflict = not published and old is not None and isinstance(failure, VaultError) and str(failure).startswith("Файл змінено")
+            recovered = False
             try:
                 if published:
                     current = os.stat(NAME, dir_fd=self.fd, follow_symlinks=False)
@@ -422,24 +450,34 @@ class VaultStore:
                             pass
                     self.db = self._open(_read(self.fd, NAME), key=old_key)
                     self.raw = old
+                    recovered = True
                 elif published:
                     os.unlink(NAME, dir_fd=self.fd)
                     os.fsync(self.fd)
                     self.lock()
+                    recovered = True
                 elif old is not None and not conflict and _read(self.fd, NAME) == old:
                     self.db = self._open(old, key=old_key)
+                    recovered = True
                 else:
                     self.lock()
+                    recovered = old is None
             except BaseException:
                 self.lock()
                 raise VaultError("Запис не вдався. Перевірте резервні копії перед наступним відкриттям") from None
             if self.fd is not None:
                 try:
-                    self._rotate()
+                    self._rotate(backup)
                 except OSError:
                     pass
             if conflict:
                 raise VaultError("Файл змінено іншою програмою; відкрийте базу повторно") from None
+            if not recovered:
+                raise VaultError("Файл змінено іншою програмою; відкрийте базу повторно") from None
+            if isinstance(failure, VaultError):
+                # VaultError messages originate from our reviewed storage code.
+                # Never expose messages from third-party exceptions.
+                raise VaultError(str(failure)) from None
             raise VaultError("Запис не вдався; попередній стан збережено") from None
         finally:
             if staged:
@@ -449,7 +487,7 @@ class VaultStore:
                     pass
             os.close(cleanup_fd)
         try:
-            self._rotate()
+            self._rotate(backup)
         except OSError:
             self.warning = "Записано, але не вдалося очистити старі резервні копії"
 
@@ -561,9 +599,16 @@ class VaultStore:
             raise VaultError("Невідомий тип ключа")
         otp = None
         if kind == "totp":
-            otp = (parse_totp(fields["uri"])["uri"] if fields.get("uri") else
-                   totp_uri(fields.get("secret", ""), fields.get("issuer", ""), fields.get("account", ""),
-                            fields.get("digits", 6), fields.get("period", 30), fields.get("algorithm", "SHA1")))
+            if fields.get("uri"):
+                otp = parse_totp(fields["uri"])["uri"]
+            else:
+                account = _text(fields.get("account", ""), 256)
+                if not account.strip():
+                    account = title
+                if not account.strip():
+                    raise VaultError("Вкажіть назву запису або обліковий запис TOTP")
+                otp = totp_uri(fields.get("secret", ""), fields.get("issuer", ""), account,
+                               fields.get("digits", 6), fields.get("period", 30), fields.get("algorithm", "SHA1"))
             info = parse_totp(otp)
             login = info["account"]
             if not title.strip():

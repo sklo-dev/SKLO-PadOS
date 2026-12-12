@@ -10,6 +10,7 @@ import unittest
 SHELL=Path(__file__).resolve().parents[1]
 SCRIPT=r'''
 import tempfile,time
+from threading import Event
 from pathlib import Path
 from PySide6.QtCore import QUrl,Qt,QPoint
 from PySide6.QtGui import QGuiApplication,QImage
@@ -51,7 +52,16 @@ with tempfile.TemporaryDirectory() as tmp:
     capture=home/"fixture.png"
     image=QImage(16,16,QImage.Format.Format_RGB32);image.fill(0xff224466)
     assert image.save(str(capture))
-    shot=ScreenshotModel(view,home=home,take=lambda h:(calls.append(h),capture)[1],event=lambda:None,
+    capture_started=Event()
+    capture_release=Event()
+    capture_release.set()
+    def take(h):
+        calls.append(h)
+        capture_started.set()
+        if not capture_release.wait(5):
+            raise RuntimeError("fixture capture deadline")
+        return capture
+    shot=ScreenshotModel(view,home=home,take=take,event=lambda:None,
                          allowed=lambda:not programs.vault_active())
     programs._vault_can_open=lambda:not shot.busy
     live={"clock":"12:34","date":"Середа","tone":"night","battery":{"state":"battery","percent":84,"severity":"normal"},"wifi":{"state":"up","arcs":3},"bluetooth":"on","volume":10}
@@ -120,10 +130,17 @@ with tempfile.TemporaryDirectory() as tmp:
             assert one("settingsPanel").property("page")=="vault"
             assert root.property("vaultSectionOpen") and programs.vault_active()
             assert root.property("programId")=="" and not opened
+        capture_release.clear()
         shot.request()
-        assert shot.busy
+        assert shot.busy and shot.delay.isActive()
         tap(one("settingRow-vault"))
         assert not programs.vault_active()
+        until(lambda:shot.job is not None and capture_started.is_set())
+        assert shot.busy and not shot.delay.isActive()
+        tap(one("settingRow-vault"))
+        assert not programs.vault_active()
+        assert one("settingsPanel").property("page")=="root" and not named("vaultProgram")
+        capture_release.set()
         until(lambda:not shot.busy and calls)
         shot.dismiss();calls.clear()
         open_section()
@@ -254,6 +271,7 @@ with tempfile.TemporaryDirectory() as tmp:
         root.goHome()
         assert not warnings,warnings
     finally:
+        capture_release.set()
         shot.stop();programs.stop();settings.stop()
         view.close();view.setSource(QUrl());app.processEvents();delete(view)
     assert not warnings,warnings

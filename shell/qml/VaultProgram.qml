@@ -23,6 +23,7 @@ FocusScope {
     onVisibleChanged:syncVisible()
     onEnabledChanged:syncVisible()
     Component.onCompleted:syncVisible()
+    Component.onDestruction: if (controller) controller.lock()
     Connections {
         target:vault.controller
         function onResetRequested(){

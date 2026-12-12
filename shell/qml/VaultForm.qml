@@ -145,7 +145,7 @@ Item {
                 onActivity:form.controller.touch()
             }
             VaultField {
-                id:accountField;visible:form.kind==="totp"&&!form.uriMode;fieldName:"vaultAccount";label:"Обліковий запис"
+                id:accountField;visible:form.kind==="totp"&&!form.uriMode;fieldName:"vaultAccount";label:"Обліковий запис (або назва)"
                 value:form.record.account||"";theme:form.theme;typeface:form.typeface;host:form.host
                 onKeyboardRequested:function(f,p,e,t){form.forward(f,p,e,t)}
                 onActivity:form.controller.touch()
