@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Exercise the installed shell scripts with a synthetic configfs; no real network/root."""
 import fcntl
-import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 SYSTEM = Path(__file__).resolve().parents[1]
@@ -19,66 +19,86 @@ ATTRS = {"enabled": "0", "dev_name": "eth0", "local_ip": "0.0.0.0",
          "local_port": "6665", "remote_ip": "0.0.0.0", "remote_port": "6666",
          "remote_mac": "ff:ff:ff:ff:ff:ff"}
 MAC = "02:11:22:33:44:55"
-TOOLS = r'''#!/usr/bin/python3 -S
-import json, os, sys
-from pathlib import Path
-import subprocess
-root=Path(os.environ['SKLO_NETCONSOLE_ROOT'])
-fs=root/'sys/kernel/config'
-target=fs/'netconsole/sklo'
-name=Path(sys.argv[0]).name
-args=sys.argv[1:]
-def record(*items):
-    with (root/'calls').open('a') as f: f.write(json.dumps(items)+'\n')
-def put(p,v): p.write_text(str(v)+'\n')
-if name=='timeout':
-    # Model attribute writes and enforce the real configfs disabled rule.
-    if '/bin/sh' in args and args[args.index('/bin/sh')+1]=='-c':
-        value,path=args[-2:]; p=Path(path)
-        assert p.parent==target and p.is_file()
-        record('write',p.name,value)
-        if p.name!='enabled' and (target/'enabled').read_text().strip()=='1':sys.exit(1)
-        if (root/'fail-write').exists() and (root/'fail-write').read_text().strip()==p.name:sys.exit(1)
-        put(p,value);sys.exit(0)
-    os.execv(os.environ['REAL_TIMEOUT'],['timeout',*args])
-elif name=='findmnt':
-    assert args==['-rn','-M',str(fs),'-o','FSTYPE']
-    if not (root/'mounted').exists():sys.exit(1)
-    print((root/'mounted').read_text().strip())
-elif name=='mount':
-    assert args==['-t','configfs','configfs',str(fs)]
-    record('mount',*args);put(root/'mounted','configfs')
-elif name=='modprobe':
-    assert args==['netconsole']
-    record('modprobe',*args);(fs/'netconsole').mkdir(exist_ok=True)
-elif name=='mkdir':
-    if args==[str(target)]:
-        target.mkdir()
-        for k,v in json.loads(os.environ['ATTRS']).items():put(target/k,v)
-        record('mkdir',str(target))
-    else:os.execv(os.environ['REAL_MKDIR'],['mkdir',*args])
-elif name=='rmdir':
-    assert args==[str(target)]
-    assert (target/'enabled').read_text().strip()=='0'
-    for p in target.iterdir():p.unlink()
-    target.rmdir();record('rmdir',str(target))
-elif name=='ip':
-    record('ip',*args)
-    if args==['-4','route','show','default']: file='default'
-    elif args[:3]==['-4','route','get']:file='route'
-    elif args[:4]==['-4','neigh','show','to']:file='neighbor'
-    else:sys.exit(2)
-    print((root/file).read_text(),end='')
-elif name=='ping':
-    record('ping',*args)
-    sys.exit(1) # an ICMP reply is not necessary for a resolved ARP entry
-elif name=='dmesg':
-    assert args[0]=='-n'
-    record('dmesg',*args);put(root/'proc/sys/kernel/printk',args[1]+' 4 1 7')
-elif name=='logger':
-    assert args[:3]==['-t','sklo-netconsole','--']
-    record('log',args[3])
-else:sys.exit(2)
+TOOLS = r'''#!/bin/sh
+# Cheap subprocess fixtures: keep real GNU timeout/flock, no live tools.
+set -eu
+root=$SKLO_NETCONSOLE_ROOT
+fs=$root/sys/kernel/config
+target=$fs/netconsole/sklo
+name=${0##*/}
+tab=$(printf '\t')
+record() {
+    line=$1; shift
+    for field in "$@"; do line="$line$tab$field"; done
+    printf '%s\n' "$line" >> "$root/calls"
+}
+put() { printf '%s\n' "$2" > "$1"; }
+delay() {
+    f=$root/delay-$1
+    if [ -f "$f" ]; then
+        read -r seconds < "$f" || :
+        sleep "$seconds" & sleeper=$!
+        trap 'kill "$sleeper" 2>/dev/null || :; wait "$sleeper" 2>/dev/null || :; exit 143' TERM
+        wait "$sleeper"
+        trap - TERM
+    fi
+}
+case "$name" in
+    write-attr)
+        [ "$#" = 2 ]; value=$1; path=$2
+        [ "${path%/*}" = "$target" ] && [ -f "$path" ]
+        attr=${path##*/}
+        record write "$attr" "$value"
+        delay "write-$attr-$value"
+        if [ "$attr" != enabled ] && [ "$(cat "$target/enabled")" = 1 ]; then exit 1; fi
+        if [ -f "$root/fail-write" ] && [ "$(cat "$root/fail-write")" = "$attr" ]; then exit 1; fi
+        put "$path" "$value";;
+    findmnt)
+        [ "$*" = "-rn -M $fs -o FSTYPE" ]
+        delay findmnt
+        [ -f "$root/mounted" ] && cat "$root/mounted";;
+    mount)
+        [ "$*" = "-t configfs configfs $fs" ]
+        record mount "$@"; put "$root/mounted" configfs;;
+    modprobe)
+        [ "$*" = netconsole ]
+        record modprobe "$@"; "$REAL_MKDIR" -p "$fs/netconsole";;
+    mkdir)
+        if [ "$#" = 1 ] && [ "$1" = "$target" ]; then
+            "$REAL_MKDIR" "$target"
+            put "$target/enabled" 0; put "$target/dev_name" eth0
+            put "$target/local_ip" 0.0.0.0; put "$target/local_port" 6665
+            put "$target/remote_ip" 0.0.0.0; put "$target/remote_port" 6666
+            put "$target/remote_mac" ff:ff:ff:ff:ff:ff
+            record mkdir "$target"
+        else exec "$REAL_MKDIR" "$@"; fi;;
+    rmdir)
+        [ "$#" = 1 ] && [ "$1" = "$target" ]
+        [ "$(cat "$target/enabled")" = 0 ]
+        rm -f -- "$target"/*
+        "$REAL_RMDIR" "$target"; record rmdir "$target";;
+    ip)
+        record ip "$@"
+        if [ "$*" = "-4 route show default" ]; then file=default
+        elif [ "$1 $2 $3" = "-4 route get" ]; then file=route
+        elif [ "$1 $2 $3 $4" = "-4 neigh show to" ]; then file=neighbor
+        else exit 2; fi
+        delay "$file"; cat "$root/$file";;
+    nmcli)
+        record nmcli "$@"
+        [ "$#" = 7 ] && [ "$1 $2 $3 $4 $5 $6" = "--escape no -g GENERAL.CON-UUID,GENERAL.CONNECTION,GENERAL.STATE device show" ]
+        delay nmcli
+        [ -f "$root/connection-$7" ] || exit 10
+        cat "$root/connection-$7";;
+    ping) record ping "$@"; delay ping; exit 1;;
+    dmesg)
+        [ "$1" = -n ]
+        record dmesg "$@"; put "$root/proc/sys/kernel/printk" "$2 4 1 7";;
+    logger)
+        [ "$1 $2 $3" = "-t sklo-netconsole --" ]
+        record log "$4"; delay logger;;
+    *) exit 2;;
+esac
 '''
 
 
@@ -106,16 +126,31 @@ class NetconsoleTests(unittest.TestCase):
         self.env = dict(os.environ, SKLO_NETCONSOLE_ROOT=str(self.root),
                         PATH=str(self.bin)+os.pathsep+os.environ["PATH"],
                         REAL_TIMEOUT=shutil.which("timeout"), REAL_MKDIR=shutil.which("mkdir"),
-                        ATTRS=json.dumps(ATTRS))
-        for name in ("timeout", "findmnt", "mount", "modprobe", "mkdir", "rmdir", "ip", "ping", "dmesg", "logger"):
+                        REAL_RMDIR=shutil.which("rmdir"))
+        for name in ("write-attr", "findmnt", "mount", "modprobe", "mkdir", "rmdir", "ip", "ping", "nmcli", "dmesg", "logger"):
             path = self.bin / name
             path.write_text(TOOLS)
             path.chmod(0o755)
 
+        # Keep the real process-group timeout, including actual delayed
+        # attribute writes. Only redirect the synthetic configfs write.
+        timeout = self.bin/"timeout"
+        timeout.write_text("""#!/bin/sh
+if [ "$1" = --foreground ] && [ "${5:-}" = /bin/sh ] && [ "${6:-}" = -c ]; then
+    exec "$REAL_TIMEOUT" "$1" "$2" "$3" "$4" "$SKLO_NETCONSOLE_ROOT/bin/write-attr" "$9" "${10}"
+fi
+exec "$REAL_TIMEOUT" "$@"
+""")
+        timeout.chmod(0o755)
+        self.set_connection()
+
+    def set_connection(self, name="Sklo_M5", uuid="12345678-1234-4321-8765-123456789abc", state="100 (connected)", iface="wlp1s0"):
+        (self.root/("connection-"+iface)).write_text(f"{uuid}\n{name}\n{state}\n")
+
     def configure(self, **changes):
         values = dict(ENABLED="1", TARGET_IP="192.168.2.186", TARGET_PORT="6666",
                       LOCAL_PORT="6665", IFACE="", TARGET_MAC="", CONSOLE_LOGLEVEL="7",
-                      SLEEP_POLICY="pause")
+                      SLEEP_POLICY="pause", ALLOWED_CONNECTIONS="")
         values.update(changes)
         self.config.write_text("# fixture\n"+"\n".join(f"{k}={v}" for k,v in values.items())+"\n")
         self.config.chmod(0o644)
@@ -135,7 +170,7 @@ class NetconsoleTests(unittest.TestCase):
 
     def calls(self, kind):
         path=self.root/"calls"
-        return [v[1:] for line in path.read_text().splitlines() if (v:=json.loads(line))[0]==kind] if path.exists() else []
+        return [v[1:] for line in path.read_text().splitlines() if (v:=line.split("\t"))[0]==kind] if path.exists() else []
 
     def clear(self): (self.root/"calls").write_text("")
     def enabled(self): return self.target.exists() and (self.target/"enabled").read_text().strip()=="1"
@@ -243,9 +278,216 @@ class NetconsoleTests(unittest.TestCase):
         self.assertTrue(self.enabled());self.assertFalse(self.calls("write"))
         self.configure();self.call(SLEEP,"pre","suspend")
         (self.root/"default").write_text("")
-        self.call(SLEEP,"post","suspend");self.assertFalse(self.enabled())
+        self.call(SLEEP,"post","suspend",success=False);self.assertFalse(self.enabled())
+        self.assertEqual((self.root/"run/sklo-netconsole/paused").read_text().strip(),"resume")
         self.set_route();self.call(DISPATCH,"wlp1s0","up");self.assertTrue(self.enabled())
-        self.configure(SLEEP_POLICY="invalid");self.call(SLEEP,"pre","suspend")
+        self.assertFalse((self.root/"run/sklo-netconsole/paused").exists())
+        self.configure(SLEEP_POLICY="invalid");self.call(SLEEP,"pre","suspend");self.assertFalse(self.enabled())
+
+    def test_052b_invalid_config_never_blocks_off(self):
+        for action in ("down","event-down","pre"):
+            with self.subTest(action=action):
+                self.configure();self.call(HELPER,"up");self.assertTrue(self.enabled())
+                self.configure(SLEEP_POLICY="invalid",TARGET_IP="bad")
+                self.clear()
+                args=("wlp1s0",) if action=="event-down" else ()
+                self.call(HELPER,action,*args)
+                self.assertFalse(self.enabled())
+                self.assertFalse(self.calls("ip"));self.assertFalse(self.calls("ping"))
+                self.assertFalse(self.calls("modprobe"))
+                self.configure()
+                if action=="pre":
+                    self.call(HELPER,"post");self.assertTrue(self.enabled())
+                self.call(HELPER,"down")
+
+    def test_052b_bad_keep_config_defaults_to_pause(self):
+        self.call(HELPER,"up")
+        self.configure(SLEEP_POLICY="keep",TARGET_IP="bad")
+        self.call(SLEEP,"pre","suspend")
+        self.assertFalse(self.enabled())
+        self.call(SLEEP,"post","suspend",success=False)
+        self.assertEqual((self.root/"run/sklo-netconsole/paused").read_text().strip(),"resume")
+        self.configure()
+        self.call(DISPATCH,"wlp1s0","up");self.assertTrue(self.enabled())
+
+    def test_052b_no_default_route_disables_even_with_interface_event(self):
+        self.call(HELPER,"up");self.clear()
+        self.call(DISPATCH,"spare0","dhcp4-change");self.assertTrue(self.enabled())
+        self.assertFalse(self.calls("write"))
+        (self.root/"default").write_text("")
+        self.call(DISPATCH,"wlp1s0","dhcp4-change")
+        self.assertFalse(self.enabled())
+        self.assertEqual(self.calls("write"),[["enabled","0"]])
+
+    def test_052b_profile_names_uuid_and_stale_event_env(self):
+        self.configure(ALLOWED_CONNECTIONS="Sklo_M5,Sklo_M5 5 ГГц")
+        self.call(HELPER,"up");self.assertTrue(self.enabled())
+        self.set_connection("Sklo_M5 5 ГГц")
+        self.call(DISPATCH,"wlp1s0","dhcp4-change");self.assertTrue(self.enabled())
+        self.set_connection("Guest")
+        self.env.update(CONNECTION_ID="Sklo_M5",CONNECTION_UUID="12345678-1234-4321-8765-123456789abc")
+        self.call(DISPATCH,"wlp1s0","up");self.assertFalse(self.enabled())
+        self.configure(ALLOWED_CONNECTIONS="12345678-1234-4321-8765-123456789abc")
+        self.call(HELPER,"up");self.assertTrue(self.enabled())
+        self.set_connection("Guest",uuid="abcdefab-1234-4321-8765-123456789abc")
+        self.call(HELPER,"up",success=False);self.assertFalse(self.enabled())
+        self.set_connection("Sklo_M5",state="30 (disconnected)")
+        self.call(HELPER,"up",success=False);self.assertFalse(self.enabled())
+        self.configure(ALLOWED_CONNECTIONS="")
+        self.clear();self.call(HELPER,"up");self.assertTrue(self.enabled())
+        self.assertFalse(self.calls("nmcli"))
+
+    def test_052b_multiline_profile_cannot_spoof_allowed_name(self):
+        self.configure(ALLOWED_CONNECTIONS="Sklo_M5")
+        self.call(HELPER,"up");self.assertTrue(self.enabled())
+        self.set_connection("Sklo_M5\n100 (fake)")
+        self.call(HELPER,"up",success=False)
+        self.assertFalse(self.enabled())
+
+    def test_052b_post_rechecks_profile_and_preserves_pending(self):
+        self.configure(ALLOWED_CONNECTIONS="Sklo_M5,Sklo_M5 5 ГГц")
+        self.call(HELPER,"up");self.call(SLEEP,"pre","suspend")
+        self.set_connection("Guest")
+        self.call(SLEEP,"post","suspend",success=False)
+        self.assertFalse(self.enabled())
+        paused=self.root/"run/sklo-netconsole/paused"
+        self.assertEqual(paused.read_text().strip(),"resume")
+        self.assertFalse((paused.parent/"sleeping").exists())
+        self.set_connection("Sklo_M5 5 ГГц")
+        self.call(DISPATCH,"spare0","up");self.assertFalse(self.enabled())
+        self.assertTrue(paused.exists())
+        self.call(DISPATCH,"wlp1s0","up");self.assertTrue(self.enabled())
+        self.assertFalse(paused.exists())
+
+    def test_052b_failed_nmcli_disables_and_respects_budget(self):
+        self.configure(ALLOWED_CONNECTIONS="Sklo_M5")
+        self.call(HELPER,"up")
+        (self.root/"delay-nmcli").write_text("20")
+        start=time.monotonic()
+        self.call(DISPATCH,"wlp1s0","dhcp4-change")
+        self.assertLess(time.monotonic()-start,5)
+        self.assertFalse(self.enabled())
+
+    def test_052b_failed_status_is_unknown_and_nonzero(self):
+        self.call(HELPER,"up")
+        self.configure(TARGET_IP="invalid")
+        self.assertIn("enabled=1",self.call(HELPER,"status"))
+        (self.target/"remote_ip").unlink()
+        self.assertIn("невідомо",self.call(HELPER,"status",success=False))
+        (self.target/"enabled").write_text("garbage")
+        self.assertIn("невідомо",self.call(HELPER,"status",success=False))
+
+    def test_052b_pre_with_main_lock_busy_is_fast_and_fails_closed(self):
+        self.call(HELPER,"up");self.clear()
+        fd=os.open(self.root/"run/sklo-netconsole",os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            start=time.monotonic()
+            self.call(SLEEP,"pre","suspend")
+            self.assertLess(time.monotonic()-start,3)
+            self.assertFalse(self.enabled())
+            self.assertTrue(any("lock busy" in row[0] for row in self.calls("log")))
+            self.assertFalse(self.calls("ip"));self.assertFalse(self.calls("ping"))
+            self.assertFalse(self.calls("modprobe"))
+        finally:os.close(fd)
+        self.call(DISPATCH,"wlp1s0","up");self.assertFalse(self.enabled())
+        self.call(SLEEP,"post","suspend");self.assertTrue(self.enabled())
+
+    def test_052b_pre_with_both_locks_busy_uses_emergency_zero(self):
+        self.call(HELPER,"up");self.clear()
+        state=self.root/"run/sklo-netconsole"
+        fds=[os.open(p,os.O_RDONLY|os.O_DIRECTORY) for p in (state,state/"activation")]
+        try:
+            for fd in fds:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            start=time.monotonic()
+            self.call(SLEEP,"pre","suspend")
+            self.assertLess(time.monotonic()-start,3)
+            self.assertFalse(self.enabled())
+            self.assertTrue(any("activation gate busy" in row[0] for row in self.calls("log")))
+        finally:
+            for fd in fds:os.close(fd)
+
+    def test_052b_pre_reports_failure_if_zero_write_fails(self):
+        self.call(HELPER,"up")
+        (self.root/"fail-write").write_text("enabled")
+        self.call(SLEEP,"pre","suspend",success=False)
+        self.assertTrue(self.enabled())
+        self.assertTrue((self.root/"run/sklo-netconsole/sleeping").exists())
+
+    def test_052b_post_lock_busy_clears_barrier_but_preserves_intent(self):
+        self.call(HELPER,"up");self.call(SLEEP,"pre","suspend")
+        state=self.root/"run/sklo-netconsole"
+        fd=os.open(state,os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            self.call(SLEEP,"post","suspend",success=False)
+            self.assertFalse((state/"sleeping").exists())
+            self.assertTrue((state/"paused").exists())
+        finally:os.close(fd)
+        self.call(DISPATCH,"wlp1s0","up")
+        self.assertTrue(self.enabled());self.assertFalse((state/"paused").exists())
+
+    def test_052b_inflight_update_cannot_reenable_after_pre(self):
+        self.call(HELPER,"up")
+        self.set_route(source="192.168.2.234")
+        (self.root/"delay-route").write_text(".6")
+        self.clear()
+        proc=subprocess.Popen([str(self.root/HELPER),"up"],env=self.env,
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:
+            deadline=time.monotonic()+2
+            while not any(row[:3]==["-4","route","get"] for row in self.calls("ip")):
+                self.assertLess(time.monotonic(),deadline);time.sleep(.01)
+            self.call(SLEEP,"pre","suspend")
+            self.assertFalse(self.enabled())
+            proc.wait(timeout=5)
+            self.assertFalse(self.enabled())
+            self.assertFalse(any(row==["enabled","1"] for row in self.calls("write")))
+        finally:
+            if proc.poll() is None:proc.kill();proc.wait()
+        (self.root/"delay-route").unlink()
+        self.call(SLEEP,"post","suspend");self.assertTrue(self.enabled())
+        self.assertEqual(self.attr("local_ip"),"192.168.2.234")
+
+    def test_052b_pre_waits_for_inflight_final_enable_then_disables(self):
+        self.call(HELPER,"up")
+        self.set_route(source="192.168.2.234")
+        (self.root/"delay-write-enabled-1").write_text(".4")
+        self.clear()
+        proc=subprocess.Popen([str(self.root/HELPER),"up"],env=self.env,
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:
+            deadline=time.monotonic()+3
+            while ["enabled","1"] not in self.calls("write"):
+                self.assertLess(time.monotonic(),deadline);time.sleep(.01)
+            start=time.monotonic()
+            self.call(SLEEP,"pre","suspend")
+            self.assertLess(time.monotonic()-start,3)
+            self.assertFalse(self.enabled())
+            proc.wait(timeout=5)
+            self.assertFalse(self.enabled())
+            writes=self.calls("write")
+            self.assertEqual(writes[-1],["enabled","0"])
+            self.assertTrue((self.root/"run/sklo-netconsole/sleeping").exists())
+            self.call(DISPATCH,"wlp1s0","up")
+            self.assertFalse(self.enabled())
+        finally:
+            if proc.poll() is None:proc.kill();proc.wait()
+
+    def test_052b_total_dispatch_and_pre_down_budgets_include_slow_commands(self):
+        self.call(HELPER,"up")
+        (self.root/"delay-default").write_text("20")
+        (self.root/"delay-logger").write_text("20")
+        start=time.monotonic()
+        self.call(DISPATCH,"wlp1s0","dhcp4-change")
+        self.assertLess(time.monotonic()-start,5)
+        self.assertFalse(self.enabled())
+        (self.root/"delay-default").unlink();(self.root/"delay-logger").unlink()
+        self.call(HELPER,"up")
+        (self.root/"delay-write-enabled-0").write_text("20")
+        start=time.monotonic()
+        self.call(PRE_DOWN,"wlp1s0","pre-down")
+        self.assertLess(time.monotonic()-start,3)
 
     def test_lock_excludes_parallel_writes(self):
         self.call(HELPER,"up");self.clear()

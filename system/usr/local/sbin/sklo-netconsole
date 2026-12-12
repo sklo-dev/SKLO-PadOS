@@ -14,10 +14,30 @@ fs="$root/sys/kernel/config"
 target="$fs/netconsole/sklo"
 state="$root/run/sklo-netconsole"
 paused="$state/paused"
+sleeping="$state/sleeping"
 
-log() { timeout --foreground -k 1s 1s logger -t sklo-netconsole -- "$*" 9<&- 2>/dev/null || :; }
+log() { timeout --foreground -k .05s .15s logger -t sklo-netconsole -- "$*" 9<&- 8<&- 2>/dev/null || printf "%s\n" "$*" >&2; }
 fail() { log "$*"; exit 1; }
-bounded() { timeout --foreground -k 1s 2s "$@" 9<&-; }
+# One outer process-group deadline. Reserve the tail of the budget for
+# disabling a stale target if route or setup work runs out of time.
+clock_cs() {
+    IFS=' ' read -r uptime _ < /proc/uptime || return 1
+    whole=${uptime%.*}; fraction=${uptime#*.}
+    tick=$((whole * 100 + 1$fraction - 100))
+}
+work_command() {
+    limit=$1; shift
+    clock_cs || return 1
+    remain=$((work_end - tick))
+    [ "$remain" -gt 5 ] || return 1
+    [ "$remain" -ge "$limit" ] || limit=$remain
+    duration=$(printf '%d.%02d' "$((limit / 100))" "$((limit % 100))")
+    timeout --foreground -k .05s "$duration" "$@" 9<&- 8<&-
+}
+bounded() { work_command 80 "$@"; }
+probe() { work_command 110 "$@"; }
+quick() { timeout --foreground -k .05s .25s "$@" 9<&- 8<&-; }
+fast_write() { timeout --foreground -k .05s .65s "$@" 9<&- 8<&-; }
 valid_ip() {
     printf '%s\n' "$1" | awk -F. 'NF==4 { for(i=1;i<=4;i++) if($i !~ /^(0|[1-9][0-9]?[0-9]?)$/ || $i>255) exit 1; ok=1 } END { if(!ok) exit 1 }'
 }
@@ -36,7 +56,7 @@ valid_mac() {
     printf '%s\n' "$1" | grep -Eq '^[0-9a-fA-F][02468aAcCeE](:[0-9a-fA-F]{2}){5}$' && [ "$1" != 00:00:00:00:00:00 ]
 }
 load_config() {
-    ENABLED=0 TARGET_IP= TARGET_PORT=6666 LOCAL_PORT=6665 IFACE= TARGET_MAC= CONSOLE_LOGLEVEL=7 SLEEP_POLICY=pause
+    ENABLED=0 TARGET_IP= TARGET_PORT=6666 LOCAL_PORT=6665 IFACE= TARGET_MAC= CONSOLE_LOGLEVEL=7 SLEEP_POLICY=pause ALLOWED_CONNECTIONS=
     seen=' '
     if [ -e "$config" ] || [ -L "$config" ]; then
         [ -f "$config" ] && [ ! -L "$config" ] && [ -r "$config" ] || return 1
@@ -52,6 +72,7 @@ load_config() {
                 TARGET_PORT) TARGET_PORT=$value;; LOCAL_PORT) LOCAL_PORT=$value;;
                 IFACE) IFACE=$value;; TARGET_MAC) TARGET_MAC=$value;;
                 CONSOLE_LOGLEVEL) CONSOLE_LOGLEVEL=$value;; SLEEP_POLICY) SLEEP_POLICY=$value;;
+                ALLOWED_CONNECTIONS) ALLOWED_CONNECTIONS=$value;;
                 *) return 1;;
             esac
             seen="$seen$key "
@@ -64,20 +85,47 @@ load_config() {
     [ -z "$TARGET_MAC" ] || valid_mac "$TARGET_MAC" || return 1
     case "$CONSOLE_LOGLEVEL" in [1-8]) ;; *) return 1;; esac
     case "$SLEEP_POLICY" in pause|keep) ;; *) return 1;; esac
+    # Commas are separators, names are literal (including internal spaces).
+    # Empty tokens and control characters are ambiguous, reject the config.
+    case "$ALLOWED_CONNECTIONS" in ,*|*,|*,,*) return 1;; esac
+    if [ -n "$ALLOWED_CONNECTIONS" ]; then
+        printf '%s\n' "$ALLOWED_CONNECTIONS" | grep -q '[[:cntrl:]]' && return 1
+        :
+    fi
+    return 0
 }
-read_attr() { bounded cat "$target/$1" 2>/dev/null; }
+read_attr() { [ -f "$target/$1" ] && [ ! -L "$target/$1" ] && bounded cat "$target/$1" 2>/dev/null; }
 write_attr() {
     # Redirection happens in the timed child, not in this parent.
-    [ -f "$target/$1" ] && bounded /bin/sh -c 'printf "%s\n" "$1" > "$2"' sh "$2" "$target/$1"
+    [ -f "$target/$1" ] && [ ! -L "$target/$1" ] && bounded /bin/sh -c 'printf "%s\n" "$1" > "$2"' sh "$2" "$target/$1"
 }
 fs_type() { bounded findmnt -rn -M "$fs" -o FSTYPE 2>/dev/null; }
-owned() { [ -d "$target" ] && [ "$(fs_type)" = configfs ]; }
+owned() { [ -d "$target" ] && [ ! -L "$target" ] && [ "$(fs_type)" = configfs ]; }
 disable() {
     [ -d "$target" ] || return 0
     owned || return 1
     case $(read_attr enabled) in
         0) return 0;; 1) write_attr enabled 0 && [ "$(read_attr enabled)" = 0 ];; *) return 1;;
     esac
+}
+# Short shutdown path: do not read route, MAC, configfs fields or load modules.
+# Always attempt an idempotent zero even if a concurrent operation owns flock.
+fast_owned() {
+    [ -d "$target" ] && [ ! -L "$target" ] &&
+        [ "$(quick findmnt -rn -M "$fs" -o FSTYPE 2>/dev/null)" = configfs ]
+}
+fast_read_enabled() {
+    [ -f "$target/enabled" ] && [ ! -L "$target/enabled" ] &&
+        quick cat "$target/enabled" 2>/dev/null
+}
+fast_zero() {
+    [ -f "$target/enabled" ] && [ ! -L "$target/enabled" ] &&
+        fast_write /bin/sh -c 'printf "%s\n" "$1" > "$2"' sh 0 "$target/enabled" &&
+        [ "$(fast_read_enabled)" = 0 ]
+}
+disable_fast() {
+    [ -d "$target" ] || return 0
+    fast_owned && fast_zero
 }
 remove_target() {
     [ -d "$target" ] || return 0
@@ -118,12 +166,43 @@ resolve_route() {
     mac=$TARGET_MAC
     if [ -z "$mac" ]; then
         # Ping only the configured destination on-link, or its next-hop router.
-        bounded ping -n -I "$selected" -c 1 -W 1 "$next_hop" >/dev/null 2>&1 || :
+        probe ping -n -I "$selected" -c 1 -W 1 "$next_hop" >/dev/null 2>&1 || :
         neighbor=$(bounded ip -4 neigh show to "$next_hop" dev "$selected" 2>/dev/null) || return 1
         mac=$(printf '%s\n' "$neighbor" | awk -v t="$next_hop" '$1==t && $NF~/^(REACHABLE|STALE|DELAY|PROBE|PERMANENT)$/ {for(i=2;i<NF;i++) if($i=="lladdr"){print $(i+1);exit}}')
     fi
     valid_mac "$mac" || return 1
     mac=$(printf '%s' "$mac" | tr A-F a-f)
+}
+allowed_connection() {
+    [ -n "$ALLOWED_CONNECTIONS" ] || return 0
+    # Ask NM for the CURRENT profile, even on a dispatcher event. Environment
+    # IDs describe the triggering event, which may have queued before a roam.
+    active=$(LC_ALL=C.UTF-8 bounded nmcli --escape no -g GENERAL.CON-UUID,GENERAL.CONNECTION,GENERAL.STATE device show "$selected" 2>/dev/null) || return 1
+    # Exactly three lines, a valid UUID and activated state. No shell eval.
+    uuid=${active%%'
+'*}
+    rest=${active#*'
+'}
+    [ "$rest" != "$active" ] || return 1
+    name=${rest%%'
+'*}
+    nmstate=${rest#*'
+'}
+    [ "$nmstate" != "$rest" ] || return 1
+    case "$nmstate" in
+        *'
+'*) return 1;;  # do not accept a multiline profile as an allowed prefix
+        100|100\ \(*\)) ;;
+        *) return 1;;
+    esac
+    printf '%s\n' "$uuid" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' || return 1
+    [ -n "$name" ] && [ "$name" != -- ] || return 1
+    old_ifs=$IFS; IFS=,
+    for entry in $ALLOWED_CONNECTIONS; do
+        if [ "$entry" = "$uuid" ] || [ "$entry" = "$name" ]; then IFS=$old_ifs; return 0; fi
+    done
+    IFS=$old_ifs
+    return 1
 }
 level() {
     # printk is global, not specific to this target. Avoid a redundant write.
@@ -131,100 +210,213 @@ level() {
     [ "$current" = "$CONSOLE_LOGLEVEL" ] || bounded dmesg -n "$CONSOLE_LOGLEVEL"
 }
 up() {
-    if [ -f "$paused" ]; then log 'up deferred during sleep'; return 0; fi
-    if [ "$ENABLED" = 0 ]; then remove_target || fail 'disabled: removal failed'; log 'disabled by configuration'; return 0; fi
+    if [ -e "$sleeping" ] || [ -L "$sleeping" ]; then log 'up deferred during sleep'; return 2; fi
+    if [ "$ENABLED" = 0 ]; then remove_target || { disable_fast || :; fail 'disabled: removal failed'; }; log 'disabled by configuration'; return 0; fi
     if ! select_iface; then
-        disable || fail 'default route unavailable; disable failed'
+        disable_fast || fail 'default route unavailable; disable failed'
         log 'default route unavailable; target disabled'; return 1
     fi
     if [ "$action" = event-up ] && [ -n "$iface" ] && [ "$selected" != "$iface" ]; then
-        log 'event ignored: route changed'; return 0
+        log 'event ignored: other interface'; return 2
+    fi
+    if ! allowed_connection; then
+        disable_fast || fail 'connection not allowed or unknown; disable failed'
+        log 'connection not allowed or unknown; target disabled'
+        return 1
     fi
     if ! resolve_route; then
-        disable || fail 'network unavailable; disable failed'
+        disable_fast || fail 'network unavailable; disable failed'
         log 'network or neighbor unavailable; target disabled; retry on next event'; return 1
     fi
-    prepare_fs || fail 'configfs or dynamic netconsole unavailable'
+    prepare_fs || { disable_fast || :; fail 'configfs or dynamic netconsole unavailable'; }
     if [ ! -d "$target" ]; then bounded mkdir "$target" || fail 'target creation failed'; fi
     if [ "$(read_attr enabled)" = 1 ] && [ "$(read_attr dev_name)" = "$selected" ] &&
        [ "$(read_attr local_ip)" = "$local_ip" ] && [ "$(read_attr local_port)" = "$LOCAL_PORT" ] &&
        [ "$(read_attr remote_ip)" = "$TARGET_IP" ] && [ "$(read_attr remote_port)" = "$TARGET_PORT" ] &&
        [ "$(read_attr remote_mac)" = "$mac" ]; then
-        level || { disable || :; fail 'loglevel failed'; }
+        if [ -e "$sleeping" ] || [ -L "$sleeping" ]; then
+            disable_fast || fail 'sleep barrier disable failed'
+            return 1
+        fi
+        allowed_connection || { disable_fast || :; fail 'connection changed during verification'; }
+        level || { disable_fast || :; fail 'loglevel failed'; }
         log "unchanged: $selected -> $TARGET_IP:$TARGET_PORT"; return 0
     fi
-    disable || fail 'cannot disable existing target'
+    disable || { disable_fast || :; fail 'cannot disable existing target'; }
     if ! write_attr dev_name "$selected" || ! write_attr local_ip "$local_ip" ||
        ! write_attr local_port "$LOCAL_PORT" || ! write_attr remote_ip "$TARGET_IP" ||
-       ! write_attr remote_port "$TARGET_PORT" || ! write_attr remote_mac "$mac" ||
-       ! write_attr enabled 1 || [ "$(read_attr enabled)" != 1 ] || ! level; then
-        disable || :; fail 'target setup failed; attempted disable'
+       ! write_attr remote_port "$TARGET_PORT" || ! write_attr remote_mac "$mac"; then
+        disable_fast || :; fail 'target setup failed; attempted disable'
     fi
+    # Short separate gate for the final enable. pre publishes sleeping first,
+    # then waits on this gate (not on route/neighbor resolution).
+    # Revalidate the live profile immediately before transmitting, but do
+    # not hold the activation gate during NM IPC.
+    allowed_connection || { disable_fast || :; fail 'connection changed before activation'; }
+    (
+        flock -w .2 8 || exit 1
+        [ ! -e "$sleeping" ] && [ ! -L "$sleeping" ] || exit 1
+        [ -f "$target/enabled" ] && [ ! -L "$target/enabled" ] &&
+            work_command 55 /bin/sh -c 'printf "%s\n" "$1" > "$2"' sh 1 "$target/enabled"
+    ) 8< "$gate" || { disable_fast || :; fail 'activation failed or deferred; attempted disable'; }
+    if [ -e "$sleeping" ] || [ -L "$sleeping" ] || [ "$(read_attr enabled)" != 1 ]; then
+        disable_fast || :; fail 'activation interrupted; attempted disable'
+    fi
+    if ! level; then disable_fast || :; fail 'loglevel failed'; fi
     log "enabled: $selected $local_ip -> $TARGET_IP:$TARGET_PORT"
 }
-remember() { printf '%s\n' "$1" > "$state/.paused" && mv -fT -- "$state/.paused" "$paused"; }
-pre() {
-    [ "$SLEEP_POLICY" = pause ] || { log 'sleep keep: unchanged'; return 0; }
-    if [ ! -f "$paused" ]; then
-        prior=idle
-        if [ -d "$target" ]; then
-            owned || fail 'cannot verify configfs before sleep'
-            case $(read_attr enabled) in 1) prior=resume;; 0) ;; *) fail 'cannot read target before sleep';; esac
-        fi
-        remember "$prior" || fail 'cannot record sleep state'
+remember() {
+    # Under the main lock except for the sleep fallback. Use a unique file
+    # rather than competing over one temporary filename.
+    tmp=$(mktemp "$state/.paused.XXXXXX") || return 1
+    printf '%s\n' "$1" > "$tmp" && mv -fT -- "$tmp" "$paused" && return 0
+    rm -f -- "$tmp"; return 1
+}
+pause_target() {
+    # Verify the filesystem once. Fast reads leave time for the zero write.
+    prior=idle
+    if [ -d "$target" ]; then
+        fast_owned || fail 'cannot verify configfs before sleep'
+        case $(fast_read_enabled) in 1) prior=resume;; 0) ;; *) prior=resume;; esac
     fi
-    disable || fail 'sleep pause failed; target may still be active'
+    recorded=1
+    if [ ! -f "$paused" ]; then
+        # Publish only if absent: a concurrent explicit down may have
+        # already recorded idle. Atomic link avoids overwriting that choice.
+        tmp=$(mktemp "$state/.paused.XXXXXX") || recorded=0
+        if [ "$recorded" = 1 ]; then
+            printf '%s\n' "$prior" > "$tmp" &&
+                { ln -- "$tmp" "$paused" 2>/dev/null || [ -f "$paused" ]; } || recorded=0
+            rm -f -- "$tmp"
+        fi
+    fi
+    if [ -d "$target" ]; then fast_zero || fail 'sleep pause failed; target may still be active'; fi
+    [ "$recorded" = 1 ] || fail 'target disabled but cannot record sleep state'
     log 'sleep pause: target disabled'
+}
+pre() {
+    # A slow/corrupt config must not consume the pause budget. Only a
+    # successful, fully validated keep check opts out of pausing.
+    if [ ! -e "$sleeping" ] && [ ! -f "$paused" ] &&
+       timeout --foreground -k .05s .25s "$0" --check-keep 9<&- 8<&-; then
+        log 'sleep keep: unchanged'; return 0
+    fi
+    : > "$sleeping" || { disable_fast || :; fail 'cannot publish sleep barrier'; }
+    (
+        if flock -w .12 9; then
+            pause_target
+        else
+            # The barrier is already visible. Prefer the narrow activation
+            # gate; if a kernel write stalls, still attempt an idempotent zero.
+            log 'sleep: lock busy; disabling without main lock'
+            (
+                if ! flock -w .65 8; then log 'sleep: activation gate busy; emergency disable'; fi
+                pause_target
+            ) 8< "$gate"
+        fi
+    ) 9< "$state"
+}
+finish_restore() {
+    up
+    result=$?
+    case "$result" in
+        0) if [ -f "$paused" ] && [ ! -e "$sleeping" ]; then rm -f -- "$paused" || return 1; fi;;
+        2) return 0;; # ignored/deferred: preserve restoration intent
+        *) return "$result";;
+    esac
 }
 post() {
     if [ ! -f "$paused" ]; then log 'sleep post: no pause state'; return 0; fi
     prior=$(cat "$paused") || fail 'cannot read sleep state'
-    case "$prior" in resume|idle) ;; *) fail 'invalid sleep state';; esac
-    rm -f -- "$paused" || fail 'cannot release sleep state'
-    if [ "$prior" = resume ] && [ "$ENABLED" = 1 ]; then up; else log 'sleep post: not previously enabled or now disabled'; fi
+    case "$prior" in
+        idle) rm -f -- "$paused" || fail 'cannot release sleep state'; return 0;;
+        resume) ;;
+        *) fail 'invalid sleep state';;
+    esac
+    load_config || fail 'invalid configuration; restoration pending'
+    finish_restore
+}
+status() {
+    if [ ! -d "$target" ] && [ ! -L "$target" ]; then printf 'enabled=0\n'; return 0; fi
+    if ! owned; then printf 'enabled=невідомо\n'; return 1; fi
+    enabled=$(read_attr enabled) && dev=$(read_attr dev_name) &&
+        ip=$(read_attr remote_ip) && port=$(read_attr remote_port) &&
+        { [ "$enabled" = 0 ] || [ "$enabled" = 1 ]; } &&
+        [ -n "$dev" ] && [ -n "$ip" ] && [ -n "$port" ] ||
+        { printf 'enabled=невідомо\n'; return 1; }
+    printf 'enabled=%s\ndev_name=%s\nremote_ip=%s\nremote_port=%s\n' "$enabled" "$dev" "$ip" "$port"
 }
 locked() {
     case "$action" in
-        up) up;;
+        up|event-up)
+            load_config || fail 'invalid configuration; no changes made'
+            finish_restore;;
         down)
-            if [ -f "$paused" ]; then remember idle || fail 'cannot cancel sleep restoration'; fi
-            remove_target || fail 'down failed'; log 'down: target removed';;
-        status)
+            if [ -f "$paused" ] || [ -e "$sleeping" ]; then remember idle || { disable_fast || :; fail 'cannot cancel sleep restoration'; }; fi
+            if ! remove_target; then disable_fast || fail 'down failed'; fail 'down: disabled but removal failed'; fi
+            log 'down: target removed';;
+        status) status;;
+        event-down)
+            # Ignore a proven foreign interface; an unreadable target is
+            # unsafe, so disable it instead of relying on broken config.
             if [ -d "$target" ]; then
                 owned || fail 'cannot verify configfs'
-                printf 'enabled=%s\ndev_name=%s\nremote_ip=%s\nremote_port=%s\n' "$(read_attr enabled)" "$(read_attr dev_name)" "$(read_attr remote_ip)" "$(read_attr remote_port)"
-            else printf 'enabled=0\n'; fi
-            log 'status';;
-        event-up)
-            if [ -n "$iface" ]; then select_iface && [ "$selected" = "$iface" ] || { log 'event ignored: other interface'; return 0; }; fi
-            up;;
-        event-down)
-            # The default route is often already gone on down. Match the
-            # actual owned target, not a new default or stale config value.
-            if owned && [ "$(read_attr dev_name)" = "$iface" ]; then
-                remove_target || fail 'event down failed'; log "event down: $iface"
-            else log 'event ignored: no matching target'; fi;;
-        pre) pre;; post) post;;
+                dev=$(read_attr dev_name) || dev=
+                if [ -z "$dev" ] || [ "$dev" = "$iface" ]; then
+                    if ! remove_target; then disable_fast || fail 'event down failed'; fail 'event down: disabled but removal failed'; fi
+                    log "event down: $iface"
+                else log 'event ignored: no matching target'; fi
+            fi;;
+        post) post;;
     esac
 }
 set -f
+# One outer process-group deadline. Internal invocation is not a public API.
+if [ "${1:-}" = --check-keep ]; then
+    load_config && [ "$SLEEP_POLICY" = keep ]
+    exit $?
+fi
+if [ "${1:-}" != --internal ]; then
+    case "${1:-}" in
+        pre|event-down) budget=2.7s;;
+        *) budget=4.7s;;
+    esac
+    timeout -k .2s "$budget" "$0" --internal "$@"
+    rc=$?
+    [ "$rc" = 0 ] || printf 'sklo-netconsole %s: failed (exit %s)\n' "${1:-}" "$rc" >&2
+    exit "$rc"
+fi
+shift
 action=${1:-}; iface=${2:-}
+clock_cs || exit 1
+case "$action" in
+    pre|event-down) work_end=$((tick + 150));;
+    *) work_end=$((tick + 320));;
+esac
 case "$action" in
     up|down|status|pre|post) [ "$#" = 1 ] || fail 'unexpected argument';;
     event-up) [ "$#" = 2 ] && { [ -z "$iface" ] || valid_iface "$iface"; } || fail 'invalid event interface';;
     event-down) [ "$#" = 2 ] && valid_iface "$iface" || fail 'invalid event interface';;
     *) fail 'usage: up|down|status';;
 esac
-load_config || fail 'invalid configuration; no changes made'
 # No following runtime-directory symlinks. Production runs as root, tests
 # use a synthetic root owned by the unprivileged caller.
 [ ! -L "$state" ] || fail 'unsafe runtime directory'
 mkdir -m 700 -- "$state" 2>/dev/null || [ -d "$state" ] || fail 'runtime directory unavailable'
 [ ! -L "$state" ] && [ "$(stat -c '%u:%a' -- "$state")" = "$(id -u):700" ] || fail 'unsafe runtime directory'
-wait=3
-[ "$action" != pre ] || wait=10
+gate="$state/activation"
+[ ! -L "$gate" ] || fail 'unsafe activation gate'
+mkdir -m 700 -- "$gate" 2>/dev/null || [ -d "$gate" ] || fail 'activation gate unavailable'
+[ ! -L "$gate" ] && [ "$(stat -c '%u:%a' -- "$gate")" = "$(id -u):700" ] || fail 'unsafe activation gate'
+[ ! -L "$paused" ] && [ ! -L "$sleeping" ] || fail 'unsafe sleep state'
+if [ "$action" = pre ]; then pre; exit $?; fi
+# post follows systemd's completed sleep phase. If flock is busy, the next
+# event can retry restoration instead of leaving a permanent sleep barrier.
+if [ "$action" = post ]; then rm -f -- "$sleeping" || fail 'cannot release sleep barrier'; fi
 (
-    flock -w "$wait" 9 || fail 'lock busy; skipped'
-    [ ! -L "$paused" ] && [ ! -L "$state/.paused" ] || fail 'unsafe sleep state'
+    if ! flock -w .4 9; then
+        log 'lock busy; skipped'
+        exit 1
+    fi
     locked
 ) 9< "$state"

@@ -10,5 +10,8 @@ IFACE=
 # Empty: resolve the destination or next-hop router with one bounded ping/ARP.
 TARGET_MAC=
 CONSOLE_LOGLEVEL=7
+# Comma-separated literal NM profile names or UUIDs; empty allows any.
+# Prefer UUIDs; example: Sklo_M5,Sklo_M5 5 ГГц
+ALLOWED_CONNECTIONS=
 # pause disables transmission around system sleep; keep is experimental.
 SLEEP_POLICY=pause
