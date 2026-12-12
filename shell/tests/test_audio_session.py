@@ -115,6 +115,18 @@ class SessionTests(unittest.TestCase):
         self.assertFalse((self.root/CONTROL).exists())
         self.assertFalse((self.root/'audio.json').exists())
 
+    def test_057_clean_unexpected_sway_exit_is_propagated_to_service(self):
+        # The unit now has Restart=always: even a clean compositor exit
+        # after retain-splash must not leave the display without a shell.
+        child = Child()
+        child.code = 0
+        with (patch.object(self.session, 'start_audio'),
+              patch.object(self.session, 'wait_for_desktop_audio'),
+              patch.object(self.session, 'popen', return_value=child),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(self.session.run(['/test/sway']), 0)
+        self.assertTrue(child.waited)
+
     def test_signal_wakeup_pipe_restores_handlers(self):
         session = self.session
         before = {sig: signal.getsignal(sig) for sig in (signal.SIGCHLD, signal.SIGTERM)}

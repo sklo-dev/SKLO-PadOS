@@ -34,12 +34,16 @@ class StartupUnits(unittest.TestCase):
         self.assertIn("getty@tty2.service", section["Wants"].split())
         self.assertNotIn("getty@tty2.service", section["After"].split())
         self.assertIn("seatd.service", section["Wants"].split())
-        self.assertEqual(section["OnFailure"], "sklo-splash-guard.service")
+        self.assertEqual(section["OnFailure"], "sklo-shell-recovery.service")
+        self.assertEqual(section["StartLimitBurst"], "3")
+        self.assertEqual(section["StartLimitIntervalSec"], "180s")
+        self.assertEqual(conf["Service"]["RestartMode"], "direct")
+        self.assertEqual(conf["Service"]["TimeoutStartSec"], "40s")
         self.assertEqual(section["OnFailureJobMode"], "fail")
         self.assertEqual(conf["Install"]["WantedBy"], "graphical.target")
         timer = unit("sklo-splash-guard.timer")
         self.assertEqual(timer["Timer"]["OnActiveSec"], "35s")
-        self.assertEqual(timer["Timer"]["Unit"], section["OnFailure"])
+        self.assertEqual(timer["Timer"]["Unit"], "sklo-splash-guard.service")
         self.assertEqual(timer["Timer"]["RemainAfterElapse"], "no")
         for name in ("sklo-splash-guard.timer", "sklo-splash-guard.service"):
             guard = unit(name)["Unit"]
@@ -56,7 +60,7 @@ class StartupUnits(unittest.TestCase):
             "RuntimeDirectory": "sklo-shell", "RuntimeDirectoryMode": "0700",
             "WorkingDirectory": "/opt/sklo-shell",
             "ExecStart": "/usr/bin/dbus-run-session -- /usr/bin/sway -c /opt/sklo-shell/sway.conf",
-            "Restart": "on-failure", "RestartSec": "5",
+            "Restart": "always", "RestartSec": "5",
         }.items():
             self.assertEqual(service[key], value)
         text = (UNITS / "sklo-shell.service").read_text()
@@ -101,8 +105,14 @@ esac
 ''',
             "systemctl": '''#!/bin/sh
 printf 'systemctl %s\\n' "$*" >> "$CALLS"
-[ "$*" = '--no-block --job-mode=fail start sklo-splash-guard.timer' ]
+case "$*" in
+    '--job-mode=fail start sklo-splash-guard.timer') exit "${GUARD:-0}";;
+    'show -p ActiveState --value sklo-shell.service') printf '%s\n' "${STATE:-failed}";;
+    '--job-mode=fail start getty@tty1.service') exit "${GETTY:-0}";;
+    *) exit 99;;
+esac
 ''',
+            "chvt": '#!/bin/sh\nprintf "chvt %s\\n" "$*" >> "$CALLS"\n',
             "setpriv": '''#!/bin/sh
 printf 'setpriv %s\\n' "$*" >> "$CALLS"
 exit "${READY:-0}"
@@ -113,7 +123,7 @@ exit "${READY:-0}"
             path.write_text(script)
             path.chmod(0o700)
 
-    def execute(self, name, key, **values):
+    def execute(self, name, key, success=True, **values):
         # Parse the actual service command; redirect every system command
         # to a fixture before executing the shell. Never invoke live units.
         lines = (UNITS / name).read_text().splitlines()
@@ -122,14 +132,16 @@ exit "${READY:-0}"
         self.assertEqual(args[0].lstrip("-+"), "/bin/sh")
         self.assertEqual(args[1], "-c")
         self.assertEqual(len(args), 3)
-        body = args[2].replace("$$SERVICE_RESULT", "$SERVICE_RESULT")
-        for tool in ("timeout", "plymouth", "systemctl", "setpriv"):
+        body = args[2].replace("$$", "$").replace("%%", "%")
+        body = body.replace("/run/sklo-powerkey", str(self.root / "powerkey"))
+        for tool in ("timeout", "plymouth", "systemctl", "setpriv", "chvt"):
             body = body.replace("/usr/bin/" + tool, str(self.root / tool))
         self.log.write_text("")
         result = subprocess.run(["/bin/sh", "-c", body],
                                 env=dict(os.environ, CALLS=str(self.log), **values),
                                 capture_output=True, text=True, timeout=5)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        if success: self.assertEqual(result.returncode, 0, result.stderr)
+        else: self.assertNotEqual(result.returncode, 0)
         return self.log.read_text().splitlines()
 
     def test_pre_no_daemon_skips_guard_and_deactivate(self):
@@ -137,24 +149,52 @@ exit "${READY:-0}"
                          ["plymouth --ping"])
 
     def test_pre_deactivate_and_fallback(self):
-        expected = ["plymouth --ping", "systemctl --no-block --job-mode=fail start sklo-splash-guard.timer",
+        expected = ["plymouth --ping", "systemctl --job-mode=fail start sklo-splash-guard.timer",
                     "plymouth deactivate"]
         self.assertEqual(self.execute("sklo-shell.service", "ExecStartPre"), expected)
         self.assertEqual(self.execute("sklo-shell.service", "ExecStartPre", DEACTIVATE="1"),
                          expected + ["plymouth quit"])
 
-    def test_post_no_daemon_skips_readiness_on_restart(self):
+    def test_guard_failure_never_deactivates(self):
+        self.assertEqual(self.execute("sklo-shell.service", "ExecStartPre", GUARD="1"),
+                         ["plymouth --ping", "systemctl --job-mode=fail start sklo-splash-guard.timer", "plymouth quit"])
+
+    READY = "setpriv --reuid=andriy --regid=andriy --clear-groups --no-new-privs /usr/bin/python3 -I -B /opt/sklo-shell/shell/bin/startup-display.py --wait-output"
+
+    def test_post_no_daemon_requires_readiness_on_restart(self):
         self.assertEqual(self.execute("sklo-shell.service", "ExecStartPost", PING="1"),
-                         ["plymouth --ping"])
+                         [self.READY, "plymouth --ping"])
+        for code in ("1", "124"):
+            self.assertEqual(self.execute("sklo-shell.service", "ExecStartPost", PING="1",
+                                          READY=code, success=False), [self.READY, "plymouth quit"])
 
     def test_post_success_and_fallbacks(self):
-        expected = ["plymouth --ping", "setpriv --reuid=andriy --regid=andriy --clear-groups --no-new-privs /usr/bin/python3 -I -B /opt/sklo-shell/shell/bin/startup-display.py --wait-output"]
+        expected = [self.READY, "plymouth --ping"]
         self.assertEqual(self.execute("sklo-shell.service", "ExecStartPost"),
                          expected + ["plymouth quit --retain-splash"])
         self.assertEqual(self.execute("sklo-shell.service", "ExecStartPost", RETAIN="1"),
                          expected + ["plymouth quit --retain-splash", "plymouth quit"])
-        self.assertEqual(self.execute("sklo-shell.service", "ExecStartPost", READY="124"),
-                         expected + ["plymouth quit"])
+        self.assertEqual(self.execute("sklo-shell.service", "ExecStartPost", READY="124", success=False),
+                         [self.READY, "plymouth quit"])
+
+    def test_terminal_failure_restores_getty_after_plymouth(self):
+        show = "systemctl show -p ActiveState --value sklo-shell.service"
+        expected = [show, "plymouth quit", show, "systemctl --job-mode=fail start getty@tty1.service"]
+        self.assertEqual(self.execute("sklo-shell-recovery.service", "ExecStart"), expected + ["chvt 1"])
+        self.assertEqual(self.execute("sklo-shell-recovery.service", "ExecStart", STATE="activating"), [show])
+        self.assertEqual(self.execute("sklo-shell-recovery.service", "ExecStart", GETTY="1", success=False), expected)
+
+    def test_recovery_requests_backlight_only_after_successful_vt_switch(self):
+        directory = self.root / "powerkey"
+        directory.mkdir(mode=0o755)
+        directory.chmod(0o755)
+        self.execute("sklo-shell-recovery.service", "ExecStart", STATE="activating")
+        self.assertFalse((directory/"wake").exists())
+        self.execute("sklo-shell-recovery.service", "ExecStart", GETTY="1", success=False)
+        self.assertFalse((directory/"wake").exists())
+        self.execute("sklo-shell-recovery.service", "ExecStart")
+        self.assertTrue((directory/"wake").is_file())
+        self.assertFalse((directory/"wake").is_symlink())
 
     def test_stop_failure_and_independent_guard(self):
         self.assertEqual(self.execute("sklo-shell.service", "ExecStopPost",

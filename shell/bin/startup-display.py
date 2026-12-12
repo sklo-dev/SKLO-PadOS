@@ -84,13 +84,41 @@ def restore():
         raise ValueError("sway rejected default cursor theme")
 
 
+def remember_visible():
+    path = session_path("startup-cursor-visible")
+    if path is not None:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+        except OSError as error:
+            print(f"057: cannot remember visible cursor: {error}", file=sys.stderr)
+
+
+def restore_visible():
+    # Keep the intent even if every IPC attempt fails. Reload retries it.
+    remember_visible()
+    for attempt in range(3):
+        try:
+            restore()
+            return True
+        except IPC_ERRORS:
+            if attempt < 2:
+                time.sleep((.2, .5)[attempt])
+    print("057: cannot restore default cursor via sway IPC after 3 attempts", file=sys.stderr)
+    return False
+
+
 def watch():
+    marker = session_path("startup-cursor-visible")
+    if marker is not None and marker.is_file():
+        restore_visible()
+        return
     # Subscribe before the snapshot: a pointer attached during the initial
     # query cannot slip into a gap between enumeration and subscription.
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         subscribe(sock, '["input","shutdown"]')
         if physical_pointer(request(GET_INPUTS)):
-            restore()
+            restore_visible()
             return
         while True:
             select.select([sock], [], [])
@@ -101,7 +129,7 @@ def watch():
             # Re-enumerate; an added and already removed device must not
             # be mistaken for an attached physical pointer.
             if isinstance(event, dict) and physical_pointer(request(GET_INPUTS)):
-                restore()
+                restore_visible()
                 return
 
 
@@ -109,10 +137,7 @@ def cursor_fallback():
     # Favour a usable cursor if IPC or the watcher malfunctions.
     # No permanent retry loop or evdev access.
     print("057: cursor watcher unavailable; restoring default", file=sys.stderr)
-    try:
-        restore()
-    except IPC_ERRORS:
-        print("057: cannot restore default cursor via sway IPC", file=sys.stderr)
+    restore_visible()
 
 
 def cursor():
@@ -123,7 +148,10 @@ def cursor():
     try:
         lock = acquire_lock(path)
     except BlockingIOError:
-        return  # exec_always on reload; an existing watcher owns this session
+        marker = session_path("startup-cursor-visible")
+        if marker is not None and marker.is_file():
+            restore_visible()  # reload may reset theme during earlier restoration
+        return  # otherwise existing watcher still awaits physical input
     except OSError:
         cursor_fallback()
         return
