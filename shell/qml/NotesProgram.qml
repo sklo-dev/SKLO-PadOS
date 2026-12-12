@@ -172,9 +172,15 @@ Item {
             theme:notes.theme;typeface:notes.typeface;label:"Очистити все";role:"criticalFill"
             onClicked:notes.confirmation="clear"
         }
+        SettingText {
+            x:0;y:52;width:parent.width;height:56
+            visible:!!notes.controller.error
+            theme:notes.theme;typeface:notes.typeface;role:"muted"
+            text:notes.controller.error
+        }
         ListView{
             id:trashList;objectName:"notesTrashList"
-            x:0;y:60;width:parent.width;height:Math.max(0,parent.height-y)
+            x:0;y:notes.controller.error ? 112 : 60;width:parent.width;height:Math.max(0,parent.height-y)
             clip:true;spacing:8;model:notes.controller.trashRows
             delegate:Rectangle{
                 id:deletedRow;objectName:"deletedNoteRow"

@@ -192,14 +192,16 @@ class NotesTests(TempHome):
         with patch("builtin_programs.read_file", side_effect=AssertionError("repeated search read")):
             self.assertEqual([r["id"] for r in self.notes.list("змінений")], [a])
 
-    def test_trash_evicts_oldest_and_clears(self):
+    def test_trash_full_refuses_without_implicit_delete_and_clears(self):
         self.notes.clear_trash()
         trash = self.path/".Trash"
         with patch("builtin_programs.MAX_TRASH", 2):
             ids = [self.notes.create() for _ in range(3)]
-            for ident in ids:
+            for ident in ids[:2]:
                 self.notes.trash(ident)
-            self.assertEqual({p.name.split("-")[0] for p in trash.iterdir()}, set(ids[1:]))
+            with self.assertRaises(ProgramError):self.notes.trash(ids[2])
+            self.assertEqual({p.name.split("-")[0] for p in trash.iterdir()},set(ids[:2]))
+            self.assertTrue((self.path/(ids[2]+'.txt')).exists())
         self.notes.clear_trash()
         self.assertEqual(list(trash.iterdir()), [])
 
@@ -399,17 +401,18 @@ class AlarmTests(TempHome):
         self.assertEqual(s.tick(), [])
         self.store.save(s.rows)
         restart = AlarmScheduler(self.store, lambda:self.zone, wall, monotonic=wall)
-        wall.advance(86400)
+        wall.advance(86400+121)
         self.assertEqual(restart.tick(), [])
 
-    def test_short_suspend_skips_due_alarm(self):
+    def test_short_discontinuity_catches_due_alarm(self):
         due = self.stamp(2026,12,7,7,0)
         wall, mono = FakeClock(due-2), FakeClock(10)
         self.store.save([alarm()])
         scheduler = AlarmScheduler(self.store,lambda:self.zone,wall,monotonic=mono)
         wall.advance(10)
         mono.advance(1)
-        self.assertEqual(scheduler.tick(), [])
+        self.assertEqual(len(scheduler.tick()),1)
+        self.assertEqual(scheduler.tick(),[])
         self.assertEqual(self.store.load()[0]["last"], "")
 
     def test_adapter_multiple_occurrences_contract(self):

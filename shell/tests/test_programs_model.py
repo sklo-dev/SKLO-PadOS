@@ -513,7 +513,7 @@ class ModelTests(unittest.TestCase):
         local = self.alarm_due_next_minute()
         attempts = []
 
-        def fail_save(rows):
+        def fail_save(rows,**session):
             attempts.append(get_ident())
             raise OSError("injected")
 
@@ -551,12 +551,12 @@ class ModelTests(unittest.TestCase):
         original_save = m.store.save
         snapshots = []
 
-        def save(rows):
+        def save(rows,**session):
             snapshots.append(rows)
             started.set()
             if not release.wait(3):
                 raise OSError("test deadline")
-            original_save(rows)
+            original_save(rows,**session)
 
         with patch.object(m.store, "save", save):
             m.alarmToggle(ident)
@@ -564,11 +564,12 @@ class ModelTests(unittest.TestCase):
                 self.assertTrue(started.wait(2))
                 self.advance_alarm(1)
                 self.assertTrue(m.alarmSaving)
-                self.assertEqual(self.notifications, [("Будильник", f"{local:%H:%M}")])
+                self.assertEqual(self.notifications, []) # no signal before durable commit
             finally:
                 release.set()
             self.until(lambda: not m.alarmSaving)
         self.assertEqual(len(snapshots), 2)
+        self.assertEqual(self.notifications,[("Будильник",f"{local:%H:%M}")])
         self.assertEqual(snapshots[0][0]["last"], "")
         self.assertEqual(m.alarms[0]["last"], local.date().isoformat())
         self.assertFalse(m.alarms[0]["enabled"])
@@ -638,6 +639,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(m.ringingAlarm["snooze_count"],1)
         self.assertEqual(m.store.load()[0]["snooze_until"],0)
         m.dismissAlarm()
+        self.until(lambda:not m.alarmSaving and not m.dismissPending)
         self.assertFalse(m.ringing)
 
     def test_snooze_storage_failure_keeps_ring_actionable(self):
@@ -652,7 +654,58 @@ class ModelTests(unittest.TestCase):
         self.assertFalse(m.snoozePending)
         self.assertIn("Не вдалося зберегти відкладення",m.ringAudioError)
         m.dismissAlarm()
+        self.until(lambda:not m.alarmSaving and not m.dismissPending)
         self.assertFalse(m.ringing)
+
+    def test_061_ring_survives_restart_at_10s_then_dismissed_once(self):
+        m=self.model
+        m._ring.clock=lambda:self.mono
+        self.alarm_due_next_minute();self.advance_alarm(1)
+        self.until(lambda:not m.alarmSaving)
+        saved=m.store.load_session()
+        self.assertEqual(len(saved[1]),1)
+        ident=saved[1][0]["occurrence"]
+        self.assertIn(ident,saved[2])
+        self.assertTrue(m.ringing)
+        # Discard the model without calling dismissal. The persistent file
+        # alone is the restart input; stop must leave the active ring intact.
+        m.stop()
+        self.wall+=10;self.mono+=10
+        cls=load_model()
+        restarted=cls(home=Path(self.tmp.name),sound=False,notify=self.notify,
+                      monotonic=lambda:self.mono,wall=lambda:self.wall,countdown_clock=lambda:self.boot,
+                      zone=lambda:ZoneInfo("Europe/Berlin"),alarm_clock=lambda:self.mono)
+        self.addCleanup(restarted.stop)
+        self.assertTrue(restarted.ringing)
+        self.assertEqual(restarted.ringingAlarm["occurrence"],ident)
+        self.assertEqual(restarted._ring.clock()-restarted._ring.started,10)
+        self.assertEqual(len(self.notifications),1)
+        restarted.dismissAlarm()
+        self.until(lambda:not restarted.alarmSaving and not restarted.dismissPending)
+        self.assertFalse(restarted.ringing)
+        self.assertEqual(restarted.store.load_session()[1],[])
+        restarted.stop()
+        again=cls(home=Path(self.tmp.name),sound=False,wall=lambda:self.wall,
+                  monotonic=lambda:self.mono,zone=lambda:ZoneInfo("Europe/Berlin"),countdown_clock=lambda:self.boot)
+        self.addCleanup(again.stop)
+        self.assertFalse(again.ringing)
+        again.tick();self.assertFalse(again.ringing)
+
+    def test_061_restart_after_700s_only_missed_notice(self):
+        m=self.model
+        self.alarm_due_next_minute();self.advance_alarm(1)
+        self.until(lambda:not m.alarmSaving)
+        self.assertTrue(m.ringing)
+        m.stop()
+        self.wall+=700;self.mono+=700
+        restarted=load_model()(home=Path(self.tmp.name),sound=False,notify=self.notify,
+             wall=lambda:self.wall,monotonic=lambda:self.mono,zone=lambda:ZoneInfo("Europe/Berlin"),countdown_clock=lambda:self.boot)
+        self.addCleanup(restarted.stop)
+        self.assertFalse(restarted.ringing)
+        self.until(lambda:not restarted.alarmSaving)
+        self.assertTrue(self.notifications[-1][1].startswith("Пропущений будильник"))
+        self.assertEqual(restarted.store.load_session()[1],[])
+        self.assertEqual(len(self.notifications),2)
 
     def test_ringing_deadline_sends_missed_notice(self):
         m=self.model
@@ -664,4 +717,5 @@ class ModelTests(unittest.TestCase):
         m._alarm_audio_tick()
         self.assertFalse(m.ringing)
         self.assertFalse(m._alarm_audio_timer.running)
-        self.assertTrue(self.notifications[-1][1].startswith("Пропущено:"))
+        self.until(lambda:not m.alarmSaving)
+        self.assertTrue(self.notifications[-1][1].startswith("Пропущений будильник"))

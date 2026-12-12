@@ -56,7 +56,7 @@ FocusScope {
         SettingText {
             width:parent.width;height:80;theme:card.theme;typeface:card.typeface
             role:"muted";horizontalAlignment:Text.AlignHCenter
-            text:card.controller.snoozePending?"Збереження відкладення та налаштування пробудження…":
+            text:card.controller.dismissPending?"Збереження вимкнення…":card.controller.snoozePending?"Збереження відкладення та налаштування пробудження…":
                  card.controller.ringAudioError || (card.controller.ringMuted?"Звук вимкнено":"")
             maximumLineCount:3;elide:Text.ElideRight
         }
@@ -65,14 +65,14 @@ FocusScope {
             width:parent.width;height:88;theme:card.theme;typeface:card.typeface
             metric:theme.typeScale.title2;filled:true
             label:"Відкласти "+(card.record.snooze_minutes||9)+" хв"
-            enabled:!card.controller.alarmSaving&&!card.controller.snoozePending
+            enabled:!card.controller.alarmSaving&&!card.controller.snoozePending&&!card.controller.dismissPending
             onClicked:card.controller.snoozeAlarm()
         }
         SettingButton {
             objectName:"alarmDismiss"
             width:parent.width;height:88;theme:card.theme;typeface:card.typeface
             metric:theme.typeScale.title2;filled:true;role:"criticalFill"
-            label:"Вимкнути";enabled:!card.controller.snoozePending
+            label:"Вимкнути";enabled:!card.controller.snoozePending&&!card.controller.dismissPending
             onClicked:card.controller.dismissAlarm()
         }
     }

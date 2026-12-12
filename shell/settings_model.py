@@ -820,6 +820,13 @@ class SettingsModel(QObject):
     def _wifi_connect(self,ident,password):
         self._submit(lambda:({"wifi":self.nm.connect(ident,password)},""))
 
+    @Slot(str,bool)
+    def wifiAuto(self,ident,enabled):
+        if self._page!="wifi" or self.busy or self._dialog:return
+        row=next((v for v in self._data["wifi"]["saved"] if v["id"]==ident),None)
+        if row and row.get("canAuto") and type(row.get("autoconnect")) is bool:
+            self._submit(lambda:({"wifi":self.nm.set_autoconnect(ident,enabled)},""))
+
     @Slot(str)
     def wifiForget(self,ident):
         if self._page!="wifi" or self.busy or self._dialog:return

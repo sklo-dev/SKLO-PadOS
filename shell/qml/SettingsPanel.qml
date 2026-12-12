@@ -111,6 +111,7 @@ FocusScope {
         if (panel.page==="status") controller.setIcon(entry.id,value)
         else if (panel.page==="gestures") controller.setGesture(entry.id,value)
         else if (entry.id==="perm") controller.charge(value?"perm":"default")
+        else if (entry.id==="networkAuto") controller.wifiAuto(entry.profileId,value)
         else if (entry.id==="adapter") controller.bluetoothPower(value)
         else controller.radioToggle(entry.id,value)
     }
@@ -200,7 +201,10 @@ FocusScope {
                 {id:"networkDNS",label:"DNS",detail:known(n.dns)},
                 {id:"networkMAC",label:"MAC пристрою",detail:known(n.mac)},
                 {id:"networkBSSID",label:"MAC точки доступу",detail:known(n.bssid)},
-                {id:"networkAuto",label:"Підключатися автоматично",detail:n.autoconnect===undefined?"Невідомо":(n.autoconnect?"Так":"Ні")+" · лише перегляд"}]),
+                {id:"networkAuto",label:"Підключатися автоматично",profileId:saved?saved.id:"",
+                 detail:saved&&saved.canAuto?"":n.autoconnect===undefined?"Невідомо":"Лише перегляд",
+                 toggle:saved&&saved.autoconnect!==undefined?saved.autoconnect:undefined,
+                 toggleEnabled:!!saved&&!!saved.canAuto}]),
                 ...(saved?[group([{id:saved.id,label:"Забути цю мережу",action:"wifiForget",danger:true}])]:[])]
         }
         if (page==="bluetooth") {

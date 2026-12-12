@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Alarm playback, secure persistence and sleep-aware scheduling without Qt."""
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import fcntl
 import os
 from pathlib import Path
@@ -215,6 +215,36 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(s.tick(),[])
         restarted = AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono,resume_clock=boot)
         self.assertEqual(restarted.tick(),[])
+
+    def test_061_clock_jump_history_persists_across_restart(self):
+        wall,mono=Clock(self.when-2),Clock(0)
+        self.store.save([self.row])
+        s=AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono)
+        wall.value+=8;mono.value+=1
+        self.assertEqual(len(s.tick()),1)
+        first=s.delivered[0]
+        self.store.save(s.rows,rings=[],delivered=s.delivered)
+        wall.value+=86400;mono.value+=1
+        s=AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono)
+        wall.value-=86400;mono.value+=1
+        self.assertEqual(s.tick(),[])
+        wall.value+=86400;mono.value+=1
+        self.assertEqual(len(s.tick()),1)
+        self.assertEqual(len(s.delivered),2)
+        wall.value-=86400;mono.value+=1
+        self.assertEqual(s.tick(),[])
+        wall.value+=86400;mono.value+=1
+        self.assertEqual(s.tick(),[])
+        self.assertIn(first,s.delivered)
+
+    def test_061_timezone_change_rechecks_nearby_occurrence(self):
+        wall,mono=Clock(self.when+6),Clock(0)
+        self.store.save([self.row])
+        zones=[timezone(timedelta(hours=1))]
+        s=AlarmScheduler(self.store,lambda:zones[0],wall=wall,monotonic=mono)
+        zones[0]=timezone.utc
+        self.assertEqual(len(s.tick()),1)
+        self.assertEqual(s.tick(),[])
 
     def test_regular_resets_snooze_count(self):
         self.store.save([dict(self.row,last='2026-12-11',snooze_count=4,snooze_until=0)])

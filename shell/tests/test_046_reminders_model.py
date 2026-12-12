@@ -124,6 +124,18 @@ class ReminderModelTests(unittest.TestCase):
         self.assertEqual(self.store.load()["date_time"],"10:30")
         self.assertEqual(self.store.load()["rows"][0]["list"],INBOX)
 
+    def test_061_forward_backward_jump_bounded_and_no_repeat(self):
+        self.wall=NOW+3598
+        m=self.model([self.row(),self.row("Old","08:00")])
+        m.tick()
+        self.wall+=8;self.boot+=1
+        m.tick()
+        self.assertEqual([n[0] for n in self.notices],["Task"])
+        self.receipts[0].set_result(True);m.tick();self.settle(m)
+        self.wall-=86400;self.boot+=1;m.tick()
+        self.wall+=86400;self.boot+=1;m.tick()
+        self.assertEqual([n[0] for n in self.notices],["Task"])
+
     def test_resume_early_action_and_stale_tap(self):
         m=self.model([self.row(),self.row("Old","08:57")])
         self.advance(3600)

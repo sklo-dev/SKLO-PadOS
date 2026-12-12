@@ -53,10 +53,46 @@ with TemporaryDirectory() as h:
     game.cardHome(0,0)
     assert cards.won and game.records["cards"]==1
     game.finishCards();assert game.records["cards"]==1
-    with patch.object(game.store,"save",side_effect=OSError("test")):
-        assert not game.prepare_close() and game.saveFailed
+    with patch.object(game.store,"save_snapshot",side_effect=OSError("test")):
+        assert not game.prepare_close()
+        for _ in range(150):
+            if game.saveFailed:break
+            QTest.qWait(20)
+        assert game.saveFailed
         game.discardUnsaved()
         assert game.prepare_close()
+    game.close()
+with TemporaryDirectory() as h:
+    from threading import Event,get_ident
+    from time import monotonic
+    game=GamesModel(home=h);game.setPresented(True);game.select("merge")
+    g=game.games["merge"];g.board=[2,2]+[0]*14
+    entered=Event();release=Event();snapshots=[];thread_ids=[]
+    original=game.store.save_snapshot
+    def slow(snapshot):
+        snapshots.append(snapshot);thread_ids.append(get_ident());entered.set()
+        assert release.wait(5)
+        original(snapshot)
+    results=[];game.closeReady.connect(results.append)
+    with patch.object(game.store,"save_snapshot",side_effect=slow):
+        assert not game.save()
+        assert entered.wait(1)
+        assert thread_ids[0]!=get_ident()
+        game.direction("left")
+        assert snapshots[0]["games"]["merge"]["score"]==0 and g.score==4
+        assert not game.prepare_close()
+        # Simulate the deadline without waiting 3s; do not allow discard
+        # while the original writer can still replace the file.
+        game._close_timeout()
+        assert results==[False] and not game.saveFailed
+        game.discardUnsaved();assert not game._discard
+        assert not game.prepare_close()
+        release.set()
+        deadline=monotonic()+3
+        while results!=[False,True] and monotonic()<deadline:QTest.qWait(20)
+        assert results==[False,True],results
+        assert [x["games"]["merge"]["score"] for x in snapshots]==[0,4]
+        assert game.store.load()[1]["merge"].score==4
     game.close()
 with TemporaryDirectory() as h:
     screen=[True]

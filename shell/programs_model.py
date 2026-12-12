@@ -22,7 +22,7 @@ from reminders_model import RemindersModel
 from reminders_store import wake_entries as reminder_wake_entries
 from local_calendar import reminders
 from converter_model import ConverterModel
-from alarm_ring import AlarmSound, RingQueue, DEFAULT_MELODY, melody_choices, key_fd
+from alarm_ring import AlarmSound, RingQueue, DEFAULT_MELODY, melody_choices, key_fd, RING_SECONDS
 from audio_backend import read_keys
 import fcntl
 
@@ -100,11 +100,17 @@ class ProgramsModel(QObject):
         self._alarm_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="alarms")
         self._alarm_done.connect(self._complete_alarm_write, Qt.ConnectionType.QueuedConnection)
         self._alarm_saved = self.scheduler.rows if self.scheduler else []
+        self._alarm_saved_rings = self.scheduler.saved_rings[:] if self.scheduler else []
+        self._alarm_saved_delivered = self.scheduler.delivered[:] if self.scheduler else []
         self._alarm_job = None
         self._alarm_retry_at, self._alarm_delay = 0.0, 1
         self.notify = notify
         self.sound_enabled = sound
         self._ring=RingQueue(alarm_clock)
+        self._ring_announcements={}
+        self._missed_pending=[]
+        self._dismiss_pending=None
+        self._playing_occurrence=None
         self._alarm_player=alarm_player or AlarmSound(alarm_clock)
         self._capture_alarm_keys=capture_alarm_keys
         self._alarm_key_fd=None
@@ -165,6 +171,8 @@ class ProgramsModel(QObject):
         self._display.timeout.connect(self.clockChanged.emit)
         self._zone_available = self.alarmsAvailable
         self._timer.start()
+        if self.scheduler:
+            self._restore_rings()
         if self._wake is not None:
             self._sync_wake(force=True)
 
@@ -208,7 +216,7 @@ class ProgramsModel(QObject):
         # Never publish unsaved edits; last-fired records are retried separately.
         earliest = math.ceil(now + WAKE_LEAD)
         latest = int(now + WAKE_HORIZON - 60)
-        entries=alarm_occurrences(self._alarm_saved,earliest-1,zone)
+        entries=alarm_occurrences(self._alarm_saved,earliest-1,zone,delivered=set(self._alarm_saved_delivered))
         entries += [(occurrence_id("c",row["id"],due),due) for row,due in
                     reminders(self._calendar.saved_rows,earliest-1,latest,zone)]
         entries += reminder_wake_entries(self._reminders.saved_state,earliest-1,latest,zone)
@@ -289,6 +297,7 @@ class ProgramsModel(QObject):
         elif app_id == "sklo-games":
             from games_model import GamesModel
             self._games = GamesModel(self, home=self._games_home, screen_on=self._vault_screen_on)
+            self._games.closeReady.connect(self.closeReady.emit)
         self._app = app_id
         if app_id=="sklo-reminders":self._reminders.set_active(True)
         self._error = ""
@@ -348,10 +357,7 @@ class ProgramsModel(QObject):
     @Slot(result=bool)
     def prepareClose(self):
         if self._app == "sklo-games" and self._games is not None:
-            if self._games.prepare_close():
-                return True
-            self.closeReady.emit(False)
-            return False
+            return self._games.prepare_close()
         if self._app == "sklo-files":
             return True
         if self._app == "sklo-terminal" and self._terminal is not None:
@@ -367,6 +373,9 @@ class ProgramsModel(QObject):
 
     @Slot()
     def cancelClose(self):
+        if self._app == 'sklo-games' and self._games is not None:
+            self._games.cancel_close()
+            return
         if self._app == "sklo-terminal" and self._terminal is not None:
             self._terminal.cancel()
             return
@@ -531,7 +540,7 @@ class ProgramsModel(QObject):
             self._submit_note("save", self.notes.save, self._selected, self._text)
         elif action in ("trash", "clear","restore","delete-trash","trash-list"):
             if action=="trash-list":
-                self._submit_note(action,self.notes.trash_listing)
+                self._submit_note(action,self._trash_listing)
             else:
                 job,operation={
                     "trash":(self.notes.trash,"перемістити нотатку до кошика"),
@@ -548,6 +557,10 @@ class ProgramsModel(QObject):
         elif self._list_requested:
             self._list_requested = False
             self._submit_note("list", self.notes.listing, self._query)
+
+    def _trash_listing(self):
+        rows=self.notes.trash_listing()
+        return rows,self.notes._purge_warning
 
     def _change_trash(self, job, operation, *args):
         # Also report failures when the panel or shell closes during the job.
@@ -597,7 +610,7 @@ class ProgramsModel(QObject):
                 self._error = (result or "") if action in ("trash","restore","delete-trash") else ""
             if action == "save":
                 self._saved_text = args[1]
-            elif action=="trash-list":self._trash_rows=result
+            elif action=="trash-list":self._trash_rows,self._notes_warning=result
             elif action in ("restore","delete-trash","clear"):
                 self._trash_rows=[]
                 if not self._closing:self._note_request=("trash-list",())
@@ -806,27 +819,100 @@ class ProgramsModel(QObject):
         self.changed.emit()
         return True
 
+    def _ring_records(self):
+        result=[]
+        for row,_ in self._ring.queue:
+            if (row["occurrence"]==self._dismiss_pending or
+                    self._snooze_pending and self._snooze_pending[0]==row["id"]):
+                continue
+            result.append(dict(row={k:v for k,v in row.items()
+                                   if k not in ("occurrence","utc","started_utc","ring_time")},
+                               occurrence=row["occurrence"],utc=row["utc"],
+                               started_utc=row["started_utc"],ring_time=row["ring_time"]))
+        return result
+
+    def _restore_rings(self):
+        now=self.scheduler.wall()
+        for item in self._alarm_saved_rings:
+            row=dict(item["row"],**{k:v for k,v in item.items() if k!="row"})
+            age=now-item["started_utc"]
+            if 0<=age<RING_SECONDS:
+                self._ring.add([row],started=self._ring.clock()-age)
+            else:
+                self._missed_pending.append(row)
+        if self.ringing:self._start_ring()
+        self._retry_alarm_write()
+
     def _write_alarms(self, rows, *, replace=False, reset_form=False):
-        future = self._alarm_worker.submit(self.store.save, rows)
-        self._alarm_job = future, rows, replace, reset_form
+        rings=self._ring_records()
+        delivered=self.scheduler.delivered[:]
+        # Pin IDs of still-active rings even if the bounded ledger rotates.
+        for item in rings:
+            if item["occurrence"] not in delivered:delivered.append(item["occurrence"])
+        delivered=delivered[-4096:]
+        self.scheduler.delivered=delivered[:]
+        future = self._alarm_worker.submit(self.store.save, rows, rings=rings, delivered=delivered)
+        self._alarm_job = future, rows, replace, reset_form, rings, delivered
         future.add_done_callback(self._alarm_done.emit)
         self.alarmSavingChanged.emit()
 
     def _retry_alarm_write(self):
-        if (not self.stopped and not self.alarmSaving and self.scheduler.rows != self._alarm_saved
+        if (not self.stopped and self.scheduler and not self.alarmSaving
+                and (self.scheduler.rows!=self._alarm_saved or self._ring_records()!=self._alarm_saved_rings
+                     or self.scheduler.delivered!=self._alarm_saved_delivered)
                 and self.scheduler.monotonic() >= self._alarm_retry_at):
             self._write_alarms(self.scheduler.rows)
+
+    def _announce_rings(self,rings):
+        keys={r["occurrence"] for r in rings}
+        announced=[row for key,row in self._ring_announcements.items() if key in keys]
+        for row in announced:self._ring_announcements.pop(row["occurrence"],None)
+        current=self._ring.current
+        if current and current["occurrence"] in keys and self._playing_occurrence!=current["occurrence"]:
+            self._start_ring()
+        if announced:
+            self._clock_alert("sklo-alarm",", ".join(f"{r['hour']:02d}:{r['minute']:02d}" for r in announced))
+
+    def _announce_missed(self,rings):
+        keys={r["occurrence"] for r in rings}
+        for row in list(self._missed_pending):
+            if row["occurrence"] in keys:continue
+            self._missed_pending.remove(row)
+            body="Пропущений будильник "+row.get("ring_time","")
+            sent=bool(self.notify and self.notify("Будильник",body))
+            self._clock_alerts["sklo-alarm"]=body+("" if sent else " · сервер сповіщень недоступний")
+        self.changed.emit()
+
+    def _merge_alarm_edit(self,rows,pending):
+        current={row["id"]:row for row in self.scheduler.rows}
+        merged=[]
+        for row in rows:
+            old=current.get(row["id"])
+            if old and all(row[k]==old[k] for k in ("hour","minute","days")):
+                row=dict(row,last=old["last"])
+                if (pending is None or pending[0]!=row["id"]) and row["enabled"]:
+                    for key in ("snooze_until","snooze_count"):
+                        if key in old:row[key]=old[key]
+                        else:row.pop(key,None)
+            merged.append(row)
+        return merged
 
     @Slot(object)
     def _complete_alarm_write(self, future):
         if self.stopped:
             return
-        _, rows, replace, reset_form = self._alarm_job
+        if self._alarm_job is None or self._alarm_job[0] is not future:return
+        _, rows, replace, reset_form, rings, delivered = self._alarm_job
         self._alarm_job = None
         pending=self._snooze_pending if not self._snooze_committed else None
+        ring_keys={r['occurrence'] for r in rings}
+        clearing=self._dismiss_pending if self._dismiss_pending and self._dismiss_pending not in ring_keys else None
         try:
             future.result()
         except (OSError, ValueError) as error:
+            if clearing:
+                self._dismiss_pending=None
+                self._ring_action_error="Не вдалося зберегти вимкнення; повторіть"
             if pending is not None:
                 self._snooze_pending=None
                 self._ring_action_error="Не вдалося зберегти відкладення; повторіть або вимкніть"
@@ -837,28 +923,24 @@ class ProgramsModel(QObject):
                 self.alarm_error = "Не вдалося зберегти стан будильника"
                 self._alarm_retry_at = self.scheduler.monotonic() + self._alarm_delay
                 self._alarm_delay = min(60, self._alarm_delay * 2)
+            # Alarm is more important than a failed disk write. Ring once
+            # in this process, report persistence failure and retry.
+            self._announce_rings(rings)
         else:
             self._alarm_saved = rows
+            self._alarm_saved_rings=rings
+            self._alarm_saved_delivered=delivered
+            self._announce_rings(rings)
+            self._announce_missed(rings)
+            if clearing:
+                self._dismiss_pending=None
+                if self.ringing and self._ring.current["occurrence"]==clearing:self._dismiss_ring()
             if pending is not None:self._snooze_committed=True
             self._alarm_retry_at, self._alarm_delay = 0.0, 1
             self.alarm_error = ""
             if replace:
-                # The old schedule can fire during a write. Keep its last
-                # date for alarms whose time and days survived the edit.
-                current = {row["id"]: row for row in self.scheduler.rows}
-                merged = []
-                for row in rows:
-                    old = current.get(row["id"])
-                    if old and all(row[k] == old[k] for k in ("hour", "minute", "days")):
-                        row = dict(row, last=old["last"])
-                        # Preserve a snooze consumed during a queued edit, but
-                        # never override a newly requested snooze or disable.
-                        if (pending is None or pending[0]!=row["id"]) and row["enabled"]:
-                            for key in ("snooze_until","snooze_count"):
-                                if key in old:row[key]=old[key]
-                                else:row.pop(key,None)
-                    merged.append(row)
-                self.scheduler.replace(merged)
+                # Preserve an occurrence detected while the edit was in flight.
+                self.scheduler.replace(self._merge_alarm_edit(rows,pending))
                 self.alarmsChanged.emit()
                 if reset_form:
                     self.alarmFormSaved.emit()
@@ -925,6 +1007,9 @@ class ProgramsModel(QObject):
     @Property(bool,notify=ringingChanged)
     def snoozePending(self):return self._snooze_pending is not None
 
+    @Property(bool,notify=ringingChanged)
+    def dismissPending(self):return self._dismiss_pending is not None
+
     @Property("QVariantList",constant=True)
     def alarmMelodies(self):return melody_choices()
 
@@ -952,6 +1037,7 @@ class ProgramsModel(QObject):
         self._alarm_player.stop()
         self._ring_action_error=""
         row=self._ring.current
+        self._playing_occurrence=row['occurrence'] if row else None
         if row is None:
             self._release_alarm_keys()
             if self._alarm_player.child is None:self._alarm_audio_timer.stop()
@@ -970,6 +1056,7 @@ class ProgramsModel(QObject):
                     print("Будильник: не вдалося перехопити кнопки гучності",file=sys.stderr)
             if self.sound_enabled:
                 self._alarm_player.begin(row.get("melody",DEFAULT_MELODY),row.get("alarm_volume",80),started=self._ring.started)
+                if self._ring.muted:self._alarm_player.silence()
             self._alarm_audio_timer.start()
         self.ringingChanged.emit()
 
@@ -979,8 +1066,12 @@ class ProgramsModel(QObject):
 
     @Slot()
     def dismissAlarm(self):
-        if self.ringing and not self.snoozePending:
-            self._dismiss_ring()
+        if self.ringing and not self.snoozePending and not self.dismissPending:
+            self._dismiss_pending=self._ring.current['occurrence']
+            self.silenceAlarm()
+            self._alarm_retry_at=0
+            self._retry_alarm_write()
+            self.ringingChanged.emit()
 
     @Slot()
     def silenceAlarm(self):
@@ -992,20 +1083,21 @@ class ProgramsModel(QObject):
     @Slot()
     def snoozeAlarm(self):
         current=self._ring.current
-        if not current or not self.scheduler or self.alarmSaving or self.snoozePending:return
+        if not current or not self.scheduler or self.alarmSaving or self.snoozePending or self.dismissPending:return
         row=next((r for r in self.scheduler.rows if r["id"]==current["id"] and r["enabled"]),None)
         if row is None:
-            self._dismiss_ring()
+            self.dismissAlarm()
             return
         until=math.ceil(self.scheduler.wall()+60*current.get("snooze_minutes",9))
         count=min(999,current.get("snooze_count",0)+1)
         rows=[dict(r,snooze_until=until,snooze_count=count) if r["id"]==row["id"] else r for r in self.scheduler.rows]
+        self._snooze_pending=(row['id'],until)
+        self._snooze_committed=False
         if self.save_alarms(rows):
-            self._snooze_pending=(row["id"],until)
-            self._snooze_committed=False
             self._ring_action_error=""
             self.silenceAlarm()
             self.ringingChanged.emit()
+        else:self._snooze_pending=None
 
     def _complete_snooze(self,verified):
         if not self._snooze_committed or self._snooze_pending is None:return
@@ -1026,12 +1118,13 @@ class ProgramsModel(QObject):
         missed=self._ring.expire()
         if missed:
             for row in missed:
+                self._ring_announcements.pop(row["occurrence"],None)
                 if self._snooze_pending and self._snooze_pending[0]==row["id"]:continue
-                body="Пропущено: "+row.get("title","Будильник")+" · "+row.get("ring_time","")
-                sent=bool(self.notify and self.notify("Будильник",body))
-                self._clock_alerts["sklo-alarm"]=body+("" if sent else " · сервер сповіщень недоступний")
-            self.changed.emit()
+                if row["occurrence"]==self._dismiss_pending:continue
+                self._missed_pending.append(row)
             if previous is not self._ring.current:self._start_ring()
+            self._retry_alarm_write()
+            self.changed.emit()
         if self.ringing and self._alarm_key_fd is not None:
             self._alarm_key_cursor,batch=read_keys(self._alarm_key_cursor,time.clock_gettime_ns(time.CLOCK_BOOTTIME))
             if batch:self.silenceAlarm()
@@ -1102,11 +1195,18 @@ class ProgramsModel(QObject):
             if due:
                 self._wake_dirty = True
                 self.alarmsChanged.emit()
-                was_ringing=self.ringing
-                shown=datetime.fromtimestamp(self.scheduler.wall(),self.scheduler.zone()).strftime("%H:%M")
-                self._ring.add([dict(r,ring_time=shown) for r in due])
-                if not was_ringing:self._start_ring()
-                self._clock_alert("sklo-alarm", ", ".join(f"{r['hour']:02d}:{r['minute']:02d}" for r in due))
+                now=self.scheduler.wall()
+                for r in due:
+                    stamp=self.scheduler.fired[r["id"]]
+                    row=dict(r,utc=stamp,occurrence=occurrence_id("a",r["id"],stamp),
+                             started_utc=now,ring_time=datetime.fromtimestamp(stamp,self.scheduler.zone()).strftime("%H:%M"))
+                    if not any(old["id"]==r["id"] for old,_ in self._ring.queue):
+                        self._ring.add([row])
+                        self._ring_announcements[row["occurrence"]]=row
+            if (self._ring.current and self._ring_announcements
+                    and self._ring.clock()-self._ring.started>=2):
+                self.alarm_error="Не підтверджено запис активного дзвінка"
+                self._announce_rings(self._ring_records())
             self._retry_alarm_write()
         self._calendar.tick()
         self._reminders.tick()
@@ -1123,6 +1223,34 @@ class ProgramsModel(QObject):
             trash.result()
         except (OSError, ValueError):
             self.notes.save(ident, text)
+
+    def _finish_alarm_shutdown(self):
+        # The same serial writer owns the final durable snapshot. Do not
+        # announce a new signal while the process is terminating.
+        if self._alarm_job is not None:
+            future,rows,replace,_,rings,delivered=self._alarm_job
+            try:
+                future.result()
+            except (OSError,ValueError):
+                if self._snooze_pending and not self._snooze_committed:
+                    self._snooze_pending=None
+                print("Будильники: не вдалося завершити запис",file=sys.stderr)
+            else:
+                self._alarm_saved=rows
+                self._alarm_saved_rings=rings
+                self._alarm_saved_delivered=delivered
+                if replace:
+                    self.scheduler.rows=self._merge_alarm_edit(rows,self._snooze_pending)
+            self._alarm_job=None
+        rings=self._ring_records()
+        delivered=self.scheduler.delivered[:]
+        if (self.scheduler.rows!=self._alarm_saved or rings!=self._alarm_saved_rings
+                or delivered!=self._alarm_saved_delivered):
+            try:
+                self._alarm_worker.submit(self.store.save,self.scheduler.rows,
+                                          rings=rings,delivered=delivered).result()
+            except (OSError,ValueError):
+                print("Будильники: стан дзвінка не підтверджено перед завершенням",file=sys.stderr)
 
     @Slot()
     def stop(self):
@@ -1165,12 +1293,9 @@ class ProgramsModel(QObject):
         self._reminders.stop()
         if self._wake_worker is not None:
             self._wake_worker.shutdown(wait=False,cancel_futures=True)
+        if self.scheduler:
+            self._finish_alarm_shutdown()
         self._alarm_worker.shutdown(wait=True)
-        if self._alarm_job is not None:
-            try:
-                self._alarm_job[0].result()
-            except (OSError, ValueError):
-                print("Будильники: не вдалося завершити запис", file=sys.stderr)
         self.sound_limit.stop()
         self._sound_retry.stop()
         self._sound_command=None

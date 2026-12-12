@@ -3,6 +3,7 @@
 from contextlib import contextmanager, ExitStack
 from datetime import datetime
 import ctypes
+import errno
 import configparser
 import hashlib
 import heapq
@@ -30,6 +31,7 @@ class Cancelled(FilesError):
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 LIMIT = 4096
+BULK_TREE_LIMIT = 10000
 TRASH_PLACE = 'trash:'
 CHUNK = 256 * 1024
 IMAGE_SUFFIXES = frozenset(('.png', '.jpg', '.jpeg', '.webp', '.bmp'))
@@ -399,15 +401,55 @@ class FileStore:
         except (OSError,ValueError,KeyError,configparser.Error):
             return '', '', ''
 
+    @staticmethod
+    def _record_identity(meta, name):
+        if meta is not None:
+            try: return identity(info(meta,name+'.trashinfo'))
+            except FileNotFoundError: pass
+        return None
+
+    @staticmethod
+    def _directory_identity(fd):
+        st=os.fstat(fd)
+        return st.st_dev,st.st_ino,mount_id(fd)
+
+    def _confirmed_tree(self,parent,name,old,cancel,budget,device,mount,depth=0):
+        """Bounded identity tree; no new child can join an empty-trash pass."""
+        checkpoint(cancel)
+        budget[0]-=1
+        if budget[0]<0 or depth>32 or old.st_dev!=device or old.st_uid!=os.getuid():
+            raise FilesError('Межа підтвердженого дерева або чужі дані')
+        children=None
+        if folder(old):
+            fd=os.open(name,DIR,dir_fd=parent)
+            try:
+                checked_dir(fd,True)
+                if identity(os.fstat(fd))!=identity(old) or mount_id(fd)!=mount:
+                    raise FilesError('Тека змінилася або є точкою монтування')
+                children={}
+                with os.scandir(fd) as entries:
+                    for e in entries:
+                        name_ok(e.name,existing=True)
+                        children[e.name]=self._confirmed_tree(fd,e.name,e.stat(follow_symlinks=False),
+                            cancel,budget,device,mount,depth+1)
+                same(parent,name,old)
+            finally:os.close(fd)
+        elif not (regular(old) or stat.S_ISLNK(old.st_mode)):
+            raise FilesError('Спеціальний файл у кошику')
+        return identity(old),children
+
     def trash_listing(self, sort='name', cancel=lambda:False, query=''):
         query=name_filter(query)
         key=sort_key(sort)
         total=all_count=0
         try:
             with self.trash_dirs(False) as (data,meta), os.scandir(data) as entries:
-                snapshot=identity(os.fstat(data))
+                start=identity(os.fstat(data))
+                confirmed={}
+                budget=[BULK_TREE_LIMIT]
+                safe=True
                 def candidates():
-                    nonlocal total,all_count
+                    nonlocal total,all_count,safe
                     for e in entries:
                         checkpoint(cancel)
                         try:
@@ -416,6 +458,13 @@ class FileStore:
                         except (OSError,ValueError): continue
                         all_count+=1
                         origin,date,token=self._trash_record(meta,e.name)
+                        if safe and all_count<=LIMIT:
+                            try:
+                                tree=self._confirmed_tree(data,e.name,st,cancel,budget,st.st_dev,mount_id(data))
+                                confirmed[e.name]=(tree,self._record_identity(meta,e.name),token)
+                            except Cancelled:raise
+                            except (OSError,ValueError):
+                                safe=False;confirmed.clear()
                         label=Path(origin).name if origin else e.name
                         if query not in label.casefold() and query not in e.name.casefold(): continue
                         total+=1
@@ -426,9 +475,9 @@ class FileStore:
                             row['mtime']=datetime.strptime(date,'%d.%m.%Y %H:%M:%S').timestamp()
                         yield row
                 result=FileListing(heapq.nsmallest(LIMIT,candidates(),key=key),total)
-                if identity(os.fstat(data))!=snapshot:
+                if identity(os.fstat(data))!=start:
                     raise FilesError('Кошик змінився; оновіть список')
-                result.snapshot=snapshot
+                result.snapshot=(self._directory_identity(data),confirmed) if safe and all_count<=LIMIT else None
         except FileNotFoundError:
             result=FileListing([],0)
             result.snapshot=None
@@ -522,23 +571,29 @@ class FileStore:
                 self._remove_record(meta,n,record)
                 return True
 
-    def _delete_tree(self,parent,name,old,cancel,device,mount,depth=0,count=None):
+    def _delete_tree(self,parent,name,old,cancel,device,mount,depth=0,count=None,confirmed=None):
         """No symlink traversal, no crossing nested/bind mounts."""
         if count is None: count=[0]
         checkpoint(cancel);count[0]+=1
         if depth>32 or count[0]>10000 or old.st_uid!=os.getuid() or old.st_dev!=device:
             raise FilesError('Межа дерева, чужі дані або вкладений носій')
         same(parent,name,old)
+        if confirmed is not None and identity(old)!=confirmed[0]:
+            raise FilesError('Запис змінився після підтвердження')
         if folder(old):
             fd=os.open(name,DIR,dir_fd=parent)
             try:
                 checked_dir(fd,True)
                 if identity(os.fstat(fd))!=identity(old) or mount_id(fd)!=mount:
                     raise FilesError('Тека змінилася або є точкою монтування')
-                with os.scandir(fd) as children:
-                    for child in children:
-                        self._delete_tree(fd,child.name,child.stat(follow_symlinks=False),
-                                          cancel,device,mount,depth+1,count)
+                if confirmed is None:
+                    with os.scandir(fd) as children:
+                        for child in children:
+                            self._delete_tree(fd,child.name,child.stat(follow_symlinks=False),
+                                              cancel,device,mount,depth+1,count)
+                else:
+                    for child,tree in confirmed[1].items():
+                        self._delete_tree(fd,child,info(fd,child),cancel,device,mount,depth+1,count,tree)
                 os.fsync(fd)
                 current=info(parent,name)
                 if (current.st_dev,current.st_ino,current.st_mode)!=(old.st_dev,old.st_ino,old.st_mode):
@@ -571,29 +626,55 @@ class FileStore:
             n,s=self._trash_selected(data,row)
             self._delete_trash_at(data,meta,n,s,cancel)
 
-    def empty_trash(self,expected,snapshot,cancel=lambda:False):
-        # Count on the open directory, then stream; no unbounded snapshot.
-        # Refuse a changed count/directory before deleting anything.
+    def empty_trash(self,expected,snapshot,cancel=lambda:False,*,report=False):
+        # The bounded listing captures the confirmed names, not merely a count.
+        if snapshot is None or not 0<expected<=LIMIT:
+            raise FilesError('Забагато записів; видаляйте частинами')
+        root, confirmed=snapshot
+        if expected!=len(confirmed):
+            raise FilesError('Кошик змінився; підтвердьте знову')
         with self.trash_dirs(False) as (data,meta):
-            start=identity(os.fstat(data))
-            if start!=snapshot: raise FilesError('Кошик змінився; підтвердьте знову')
-            count=0
-            with os.scandir(data) as entries:
-                for e in entries:
-                    checkpoint(cancel)
-                    name_ok(e.name,existing=True)
-                    count+=1
-            if count!=expected or identity(os.fstat(data))!=start:
-                raise FilesError('Кошик змінився; оновіть список і підтвердьте знову')
+            if self._directory_identity(data)!=root:
+                raise FilesError('Кошик змінився; підтвердьте знову')
             done=0
+            for name,(tree,record_id,token) in confirmed.items():
+                checkpoint(cancel)
+                try:
+                    current=info(data,name)
+                    if identity(current)!=tree[0] or self._record_identity(meta,name)!=record_id:
+                        continue
+                    if self._trash_record(meta,name)[2]!=token:
+                        continue
+                    record=info(meta,name+'.trashinfo') if record_id is not None else None
+                    if record is not None and identity(record)!=record_id:
+                        continue
+                    if self._confirmed_tree(data,name,current,cancel,[BULK_TREE_LIMIT],current.st_dev,mount_id(data))!=tree:
+                        continue
+                    self._validate_move(data,name,current,cancel)
+                    same(data,name,current)
+                    if self._record_identity(meta,name)!=record_id or self._trash_record(meta,name)[2]!=token:
+                        continue
+                except Cancelled:raise
+                except (FileNotFoundError,FilesError):
+                    continue
+                try:
+                    self._delete_tree(data,name,current,cancel,current.st_dev,mount_id(data),confirmed=tree)
+                except Cancelled:raise
+                except (FileNotFoundError,FilesError):
+                    continue
+                except OSError as error:
+                    if error.errno==errno.ENOTEMPTY:continue
+                    raise
+                os.fsync(data)
+                self._remove_record(meta,name,record)
+                done+=1
+            # Only count after deletion; never delete entries from this scan.
             with os.scandir(data) as entries:
-                for e in entries:
+                remaining=0
+                for entry in entries:
                     checkpoint(cancel)
-                    if done>=expected: raise FilesError('Кошик змінився під час очищення')
-                    self._delete_trash_at(data,meta,e.name,e.stat(follow_symlinks=False),cancel)
-                    done+=1
-            if done!=expected: raise FilesError('Кошик змінився під час очищення')
-            return done
+                    remaining+=1
+            return (done,remaining) if report else done
 
     def target(self,d,n,policy,s):
         try: old=info(d,n)

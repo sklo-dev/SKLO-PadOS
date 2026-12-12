@@ -353,7 +353,7 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
                 assert expected in values["label"]+" "+values["detail"],values
             assert one("settingRow-networkGateway").property("spec").toVariant()["detail"]=="192.0.2.1"
             assert one("settingRow-networkDNS").property("spec").toVariant()["detail"]=="192.0.2.53"
-            assert not named("settingToggle-networkAuto")
+            assert named("settingToggle-networkAuto") and not one("settingToggle-networkAuto").isEnabled()
             assert one("settingLabel-/fixture/saved1").property("text")=="Забути цю мережу"
             back();page("wifi")
         assert len([c for c in calls if c[0]=="wifi"])==before_wifi

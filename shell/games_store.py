@@ -41,9 +41,12 @@ class GamesStore:
         return records, games
 
     def save(self, records, games):
-        raw = json.dumps({"version":1,"records":records,
-                          "games":{k:v.state() for k,v in games.items()}},
-                         ensure_ascii=False, separators=(",",":"), allow_nan=False).encode("utf-8")
+        self.save_snapshot({"version":1,"records":records,
+                            "games":{k:v.state() for k,v in games.items()}})
+
+    def save_snapshot(self, snapshot):
+        raw = json.dumps(snapshot, ensure_ascii=False, separators=(",",":"),
+                         allow_nan=False).encode("utf-8")
         if len(raw) > MAX_BYTES:
             raise ProgramError("Файл ігор завеликий")
         with directory(self.home, PARTS, create=True) as fd:

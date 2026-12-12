@@ -206,16 +206,51 @@ class TrashTests(FileFixture):
         rows=self.trash_rows()
         self.assertEqual(rows.all_count,3)
         (trash/'files'/'new').write_bytes(b'new')
-        with self.assertRaises(FilesError):
-            self.store.empty_trash(rows.all_count,rows.snapshot)
-        self.assertEqual(len(list((trash/'files').iterdir())),4)
+        self.assertEqual(self.store.empty_trash(rows.all_count,rows.snapshot,report=True),(3,1))
+        self.assertEqual([p.name for p in (trash/'files').iterdir()],['new'])
         rows=self.store.listing(TRASH_PLACE,query='file')
-        self.assertEqual(rows.total,1)
-        self.assertEqual(rows.all_count,4)
-        self.assertEqual(self.store.empty_trash(rows.all_count,rows.snapshot),4)
+        self.assertEqual(rows.total,0)
+        self.assertEqual(rows.all_count,1)
+        self.assertEqual(self.store.empty_trash(rows.all_count,rows.snapshot),1)
         self.assertEqual(keep.read_bytes(),b'keep')
         self.assertFalse(list((trash/'files').iterdir()))
         self.assertFalse(list((trash/'info').iterdir()))
+
+    def test_061_empty_keeps_new_and_replaced_entries_and_metadata(self):
+        from unittest.mock import patch
+        a=self.trash_file('a.txt'); b=self.trash_file('b.txt'); c=self.trash_file('c.txt')
+        trash=self.store.trash_root; data=trash/'files'; meta=trash/'info'
+        rows=self.trash_rows()
+        original=self.store._delete_tree
+        first=[True]
+        def interleave(*args,**kwargs):
+            result=original(*args,**kwargs)
+            if first[0]:
+                first[0]=False
+                (data/'arrived').write_text('new')
+                # Replace a different confirmed entry and its metadata.
+                remaining=[n for n in (a['name'],b['name'],c['name']) if (data/n).exists()]
+                (data/remaining[0]).unlink()
+                (data/remaining[0]).write_text('replacement')
+                record=meta/(remaining[1]+'.trashinfo')
+                record.write_text(record.read_text()+'\n# changed')
+            return result
+        with patch.object(self.store,'_delete_tree',side_effect=interleave):
+            self.assertEqual(self.store.empty_trash(rows.all_count,rows.snapshot,report=True),(1,3))
+        self.assertEqual((data/'arrived').read_text(),'new')
+        self.assertIn('replacement',[p.read_text() for p in data.iterdir()])
+        self.assertEqual(len(list(data.iterdir())),3)
+
+    def test_061_new_nested_child_not_deleted(self):
+        row=self.trash_file('one.txt')
+        data=self.store.trash_root/'files'
+        deep=data/'tree'/'inner';deep.mkdir(parents=True,mode=0o700);(data/'tree').chmod(0o700)
+        (deep/'old').write_text('old')
+        rows=self.trash_rows()
+        (deep/'new').write_text('keep')
+        self.assertEqual(self.store.empty_trash(rows.all_count,rows.snapshot,report=True),(1,1))
+        self.assertEqual((deep/'new').read_text(),'keep')
+        self.assertEqual((deep/'old').read_text(),'old')
 
     def test_restore_refuses_unsafe_destination_and_changed_metadata(self):
         row=self.trash_file('file.txt')

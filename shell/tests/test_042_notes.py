@@ -104,21 +104,54 @@ class TrashTests(unittest.TestCase):
         (self.trash/legacy).write_text("legacy");(self.trash/legacy).chmod(0o600)
         # Match the private directory requirements under either umask.
         self.path.chmod(0o700)
-        with patch("builtin_programs.time.time_ns",return_value=now):
+        marker=self.trash/TRASH_PURGE_MARKER
+        marker.write_text(str(now-TRASH_DAY_NS)+"\n");marker.chmod(0o600)
+        with patch("builtin_programs.ntp_synchronized",return_value=True), patch("builtin_programs.time.time_ns",return_value=now):
             self.notes.listing("")
             self.assertFalse((self.trash/old).exists())
             rows={r["id"]:r["daysLeft"] for r in self.notes.trash_listing()}
             self.assertEqual(rows,{boundary:0,recent:1,future:-1,legacy:-1})
             self.assertEqual((self.trash/TRASH_PURGE_MARKER).stat().st_mode&0o777,0o600)
-        with patch("builtin_programs.time.time_ns",return_value=now+1):
+        with patch("builtin_programs.ntp_synchronized",return_value=True), patch("builtin_programs.time.time_ns",return_value=now+1):
             restarted=Notes(self.home)
             restarted.trash_listing()
             self.assertTrue((self.trash/boundary).exists())
-        with patch("builtin_programs.time.time_ns",return_value=now+TRASH_DAY_NS):
+        with patch("builtin_programs.ntp_synchronized",return_value=True), patch("builtin_programs.time.time_ns",return_value=now+TRASH_DAY_NS):
             restarted.trash_listing()
             self.assertFalse((self.trash/boundary).exists())
             self.assertTrue((self.trash/recent).exists())
             self.assertTrue((self.trash/legacy).exists())
+
+    def test_061_unverified_and_two_month_jump_preserve_notes(self):
+        now=1800000000000000000
+        self.trash.mkdir(parents=True,mode=0o700);self.path.chmod(0o700)
+        name="a"*32+"-"+str(now-31*TRASH_DAY_NS)+"-"+"b"*32+".txt"
+        old=self.trash/name;old.write_text("keep");old.chmod(0o600)
+        marker=self.trash/TRASH_PURGE_MARKER
+        marker.write_text(str(now-TRASH_DAY_NS)+"\n");marker.chmod(0o600)
+        with patch("builtin_programs.ntp_synchronized",return_value=False),patch("builtin_programs.time.time_ns",return_value=now):
+            rows=self.notes.trash_listing()
+            self.assertIn("Перевірте дату",self.notes._purge_warning)
+            self.assertEqual(rows[0]["daysLeft"],-1)
+            self.assertTrue(old.exists())
+        self.assertEqual(marker.read_text(),str(now-TRASH_DAY_NS)+"\n")
+        jump=now+60*TRASH_DAY_NS
+        with patch("builtin_programs.ntp_synchronized",return_value=True),patch("builtin_programs.time.time_ns",return_value=jump):
+            self.assertIn("Перевірте дату",self.notes.purge_expired())
+            self.assertTrue(old.exists())
+            restarted=Notes(self.home)
+            self.assertIn("Перевірте дату",restarted.purge_expired())
+            self.assertTrue(old.exists())
+        self.assertEqual(marker.read_text(),str(jump)+" hold\n")
+
+    def test_061_missing_baseline_only_records_time(self):
+        now=1800000000000000000
+        self.trash.mkdir(parents=True,mode=0o700);self.path.chmod(0o700)
+        old=self.trash/("a"*32+"-1-"+"b"*32+".txt")
+        old.write_text("keep");old.chmod(0o600)
+        with patch("builtin_programs.ntp_synchronized",return_value=True),patch("builtin_programs.time.time_ns",return_value=now):
+            self.assertIn("Перевірте дату",self.notes.purge_expired())
+        self.assertTrue(old.exists())
 
     def test_054_invalid_marker_is_fail_closed(self):
         ident,name=self.put("safe")

@@ -193,7 +193,7 @@ class Tests(unittest.TestCase):
         store.save(sched.rows)
         self.assertEqual(AlarmScheduler(store,lambda:BERLIN,wall=lambda:wall[0],
                          monotonic=lambda:mono[0],resume_clock=lambda:boot[0]).tick(),[])
-    def test_clock_jump_not_replayed(self):
+    def test_clock_jump_catches_recent_alarm_once(self):
         row=dict(id="a"*32,hour=7,minute=0,days=list(range(7)),enabled=True,last="")
         due=datetime(2026,12,10,7,tzinfo=BERLIN).timestamp()
         store=AlarmStore(self.home);store.save([row])
@@ -201,6 +201,7 @@ class Tests(unittest.TestCase):
         sched=AlarmScheduler(store,lambda:BERLIN,wall=lambda:wall[0],monotonic=lambda:mono[0],resume_clock=lambda:mono[0])
         self.assertEqual(sched.tick(),[])
         wall[0]+=20;mono[0]+=1
+        self.assertEqual(len(sched.tick()),1)
         self.assertEqual(sched.tick(),[])
     def test_calendar_store_permissions(self):
         row=event("Зустріч","2026-12-10T09:00",30,"weekly",10)

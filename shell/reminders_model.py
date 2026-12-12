@@ -246,11 +246,19 @@ class RemindersModel(QObject):
             self.status("Дію сповіщення не збережено; перевірте нагадування")
 
     def _collect(self,now,boot,zone):
+        jumped=now<self._previous or abs((now-self._previous)-(boot-self._previous_boot))>5
+        zone_changed=zone is not self._scan_zone
         window=scan_window(self._previous,self._previous_boot,now,boot)
         self._previous,self._previous_boot=now,boot
-        if zone is not self._scan_zone:
+        if zone_changed:
+            # First tick uses the startup policy; later changes re-scan.
+            if self._scan_zone is not None or self._next_check is not None:
+                window=(now-120,now)
+                jumped=True
             self._scan_zone=zone
+        if jumped:
             self._next_check=None
+            self._due.clear()  # do not deliver stale queued occurrences
         if window is None:
             self._next_check=None
             return
@@ -319,7 +327,7 @@ class RemindersModel(QObject):
             row,utc=self._due.popleft()
             current=self.find(row["id"])
             if (current is not None and current["rev"]==row["rev"] and not current["done"]
-                    and not current["last"] and due_stamp(current,zone,self._state["date_time"])==utc):
+                    and not current["last"] and now-120<utc<=now and due_stamp(current,zone,self._state["date_time"])==utc):
                 self._send(current,utc)
                 break
 

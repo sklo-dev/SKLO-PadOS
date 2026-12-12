@@ -16,6 +16,7 @@ Item {
     property string menuName: ""
     property string restoreMode: ""
     property int emptyCount: 0
+    property int emptyRevision: 0
     readonly property bool inTrash: !!controller && controller.inTrash
     readonly property bool canRestore: inTrash && count===1 &&
         controller.rows.some(row=>row.name===controller.selected[0] && row.restorable)
@@ -64,7 +65,7 @@ Item {
         choosing = false
         if (mode === "trash") controller.trash()
         else if (mode === "deleteTrash") controller.deleteTrash()
-        else if (mode === "emptyTrash") controller.emptyTrash(emptyCount)
+        else if (mode === "emptyTrash") controller.emptyTrash(emptyCount,emptyRevision)
         else if (mode === "mkdir") controller.mkdir(value)
         else if (mode === "rename") controller.rename(value)
     }
@@ -101,7 +102,7 @@ Item {
         return "file-generic.svg"
     }
     function beginDialog(kind) {
-        if (kind==="emptyTrash") emptyCount=controller.trashCount
+        if (kind==="emptyTrash") { emptyCount=controller.trashCount; emptyRevision=controller.trashRevision }
         dialog = kind
         if (kind === "rename" && hasSelection) nameField.text = controller.selected[0]
         else nameField.text = ""
@@ -233,7 +234,7 @@ Item {
             x:0;y:page.height-154;spacing:8;visible:page.inTrash
             SettingButton {objectName:"filesRestore";width:200;height:50;theme:page.theme;typeface:page.typeface;label:"Відновити";enabled:page.ready&&page.canRestore;onClicked:page.controller.prepareRestore()}
             SettingButton {objectName:"filesDeleteForever";width:244;height:50;theme:page.theme;typeface:page.typeface;label:"Видалити остаточно";role:"criticalFill";enabled:page.ready&&page.hasSelection;onClicked:page.beginDialog("deleteTrash")}
-            SettingButton {objectName:"filesEmptyTrash";width:240;height:50;theme:page.theme;typeface:page.typeface;label:"Очистити кошик";role:"criticalFill";enabled:page.ready&&page.controller.trashCount>0;onClicked:page.beginDialog("emptyTrash")}
+            SettingButton {objectName:"filesEmptyTrash";width:240;height:50;theme:page.theme;typeface:page.typeface;label:"Очистити кошик";role:"criticalFill";enabled:page.ready&&page.controller.canEmptyTrash;onClicked:page.beginDialog("emptyTrash")}
         }
         Row {
             x: 0; y: page.height-100; spacing: 8
@@ -459,7 +460,7 @@ Item {
                 x: 20; y: 78; width: parent.width-40; height: 100; theme: page.theme; typeface: page.typeface
                 text: page.dialog === "trash" ? "Вибрано: "+page.count+". Відновити можна в розділі Кошик." :
                       page.dialog === "deleteTrash" ? "Вибрано: "+page.count+". Повернути ці дані з кошика буде неможливо." :
-                      page.dialog === "emptyTrash" ? "Усього: "+page.emptyCount+". Будуть остаточно видалені всі записи, включно з непоказаними пошуком." :
+                      page.dialog === "emptyTrash" ? "Усього: "+page.emptyCount+". Будуть остаточно видалені лише підтверджені записи (включно з непоказаними пошуком). Нові або змінені записи залишаться." :
                       "Для всіх конфліктів цієї операції. При заміні звичайного файла попередня версія йде до кошика. Теки не замінюються."
                 visible: ["trash","paste","deleteTrash","emptyTrash"].includes(page.dialog)
             }
