@@ -810,7 +810,10 @@ class DiscoveryTests(unittest.TestCase):
                      patch.object(powerkey, 'KEYS_LED', str(backlight / 'absent-led')), \
                      patch.object(powerkey, 'log'):
                     screen = powerkey.Screen(None)
-                self.assertTrue(screen.on)
+                if state == ('', ''):
+                    self.assertIsNone(screen.on)
+                else:
+                    self.assertIs(screen.on, True)
                 if expected is not None:
                     self.assertEqual([path.read_text() for path in paths], ['0', expected])
                 elif state != ('', ''):
@@ -849,8 +852,9 @@ class DiscoveryTests(unittest.TestCase):
                  patch.object(powerkey,'wr') as write, patch.object(powerkey.os.path,'exists',return_value=False), \
                  patch.object(powerkey,'log') as log:
                 screen = powerkey.Screen(inputs)
+                self.assertIsNone(screen.on)
                 self.assertFalse(screen.off(automatic=True))
-                self.assertTrue(screen.on)
+                self.assertIsNone(screen.on)
                 inputs.grab_touch.assert_not_called()
                 write.assert_not_called()
                 log.assert_any_call('screen off cancelled: cannot read previous backlight state')
@@ -867,10 +871,10 @@ class DiscoveryTests(unittest.TestCase):
         with patch.object(powerkey,'rd',side_effect=lambda p,*a:values.get(p.split('/')[-1],'')),              patch.object(powerkey,'wr',side_effect=write),              patch.object(powerkey.os.path,'exists',return_value=False), patch.object(powerkey,'log'):
             screen=powerkey.Screen(inputs)
             self.assertFalse(screen.off())
-            self.assertFalse(screen.on)
+            self.assertIsNone(screen.on)
             inputs.rollback_grabs.assert_not_called()
             self.assertFalse(screen.wake())
-            self.assertFalse(screen.on)
+            self.assertIsNone(screen.on)
             self.assertEqual(values,{'brightness':'0','bl_power':'4'})
             failed=False
             self.assertTrue(screen.wake())
@@ -879,7 +883,7 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_late_led_logs_missing_once_and_initializes(self):
         with patch.object(powerkey.os.path, 'exists', return_value=False) as exists, \
-             patch.object(powerkey, 'rd', return_value=''), \
+             patch.object(powerkey, 'rd', side_effect=lambda path,*a: '72' if path.endswith('/brightness') else '0'), \
              patch.object(powerkey, 'wr') as write, \
              patch.object(powerkey, 'log') as log, \
              patch.object(powerkey, 'keys_level', return_value=45), \
@@ -1008,19 +1012,46 @@ class BoundedCommandTests(unittest.TestCase):
         with patch.object(powerkey,'current_vt',return_value='4'),              patch.object(powerkey,'graphical_session',return_value=False),              patch.object(powerkey,'open',unittest.mock.mock_open(),create=True) as op,              patch.object(powerkey,'rd',return_value='0'),              patch.object(powerkey,'airplane_state',return_value=False),              patch.object(powerkey.subprocess,'run',side_effect=subprocess.TimeoutExpired('fixture',2)) as run,              patch.object(powerkey,'switch_vt',return_value=True) as switch, patch.object(powerkey,'log'):
             menu.open()
             self.assertTrue(menu.active)
-            switch.assert_called_once_with('8')
+            self.assertEqual(switch.call_args.args, ('8',))
+            self.assertLessEqual(switch.call_args.kwargs['timeout'], 1.0)
             self.assertEqual([c.args[0][0] for c in run.call_args_list],
                              ['setfont','setterm','/usr/local/bin/sklo-battery'])
-            self.assertTrue(all(c.kwargs['timeout']==2 for c in run.call_args_list))
+            self.assertTrue(all(0 < c.kwargs['timeout'] <= .6 for c in run.call_args_list))
             self.assertTrue(any('Стан батареї недоступний' in c.args[0]
                                 for c in op().write.call_args_list))
+
+
+    def test_056v_menu_commands_share_budget_including_vt_rollback(self):
+        from types import SimpleNamespace
+        clock=SimpleNamespace(now=0.)
+        calls=[]
+        def slow(argv,timeout,**kwargs):
+            calls.append((argv[0],timeout))
+            clock.now += timeout
+            raise subprocess.TimeoutExpired(argv,timeout)
+        menu=powerkey.Menu()
+        with patch.object(powerkey,'current_vt',return_value='4'), \
+             patch.object(powerkey,'graphical_session',return_value=False), \
+             patch.object(powerkey,'open',unittest.mock.mock_open(),create=True), \
+             patch.object(powerkey,'rd',return_value='0'), \
+             patch.object(powerkey,'airplane_state',return_value=False), \
+             patch.object(powerkey.os.path,'exists',return_value=True), \
+             patch.object(powerkey.time,'monotonic',side_effect=lambda:clock.now), \
+             patch.object(powerkey.subprocess,'run',side_effect=slow), patch.object(powerkey,'log'):
+            menu.open()
+        self.assertFalse(menu.active)
+        self.assertEqual([c[0] for c in calls],['setfont','setterm','/usr/local/bin/sklo-battery','chvt','chvt'])
+        self.assertLessEqual(clock.now,powerkey.MENU_COMMAND_BUDGET)
+        self.assertLessEqual(sum(c[1] for c in calls),powerkey.MENU_COMMAND_BUDGET)
+
 
 
 class MainLoopTests(unittest.TestCase):
     def run_loop(self, frames, real_inputs=False, discovery=None, open_failure=None, grab_failure=None,
                  config_override=None, wake_at=None, snapshot_failure=None, graphical_menu=False,
                  background_volume=False, volume_events=None, screenshot=False,
-                 tablet_inputs=False, race=None, wake_failure=None, suspend_failure=None):
+                 tablet_inputs=False, race=None, wake_failure=None, suspend_failure=None,
+                 unknown_wake=False):
         """Frames: (time, events, charger, slept[, snapshot contact]).
 
         Events are (key, value) or (fd, type, code, value). Real Inputs and
@@ -1049,7 +1080,9 @@ class MainLoopTests(unittest.TestCase):
 
         def wake():
             self.wake_attempt_times.append(clock.now)
-            if wake_failure and wake_failure(clock.now): return False
+            if wake_failure and wake_failure(clock.now):
+                if unknown_wake: screen.on = None
+                return False
             screen.on = True
             history.append(('wake', clock.now))
             return True
@@ -1067,7 +1100,12 @@ class MainLoopTests(unittest.TestCase):
         frames = iter(frames)
 
         def enqueue(event):
-            fd, typ, code, value = event if len(event) == 4 else (123, 1, *event)
+            stamp = 0
+            if len(event) == 5:
+                fd, typ, code, value, stamp = event
+                stamp += 1700000000
+            else:
+                fd, typ, code, value = event if len(event) == 4 else (123, 1, *event)
             if typ == 1:
                 keys = clock.keys.setdefault(fd, set())
                 if value: keys.add(code)
@@ -1076,7 +1114,7 @@ class MainLoopTests(unittest.TestCase):
                 if code == powerkey.ABS_MT_SLOT: clock.current_slot[fd] = value
                 elif code == powerkey.ABS_MT_TRACKING_ID:
                     clock.slots.setdefault(fd, {})[clock.current_slot.get(fd, 1)] = value
-            clock.data[fd] = clock.data.get(fd, b'') + powerkey.EV.pack(0, 0, typ, code, value)
+            clock.data[fd] = clock.data.get(fd, b'') + powerkey.EV.pack(int(stamp), round((stamp-int(stamp))*1000000), typ, code, value)
         clock.enqueue = enqueue
 
         def select_frame(*args):
@@ -1092,6 +1130,8 @@ class MainLoopTests(unittest.TestCase):
                     keys = set(contact.get('keys', ()))
                     button = contact.get('button', False)
                     active = contact.get('slot', False)
+                    if 'physical_keys' in contact:
+                        clock.keys[123] = set(contact['physical_keys'])
                     if 'power' in contact:
                         if contact['power']: clock.keys.setdefault(123, set()).add(powerkey.KEY_POWER)
                         else: clock.keys.setdefault(123, set()).discard(powerkey.KEY_POWER)
@@ -1111,7 +1151,7 @@ class MainLoopTests(unittest.TestCase):
         if real_inputs:
             inputs = powerkey.Inputs(0)
         else:
-            inputs = SimpleNamespace(devices={123: {'path': 'fake-key', 'touch': None}}, refresh=lambda *args: None)
+            inputs = SimpleNamespace(devices={123: {'path': 'fake-key', 'touch': None}}, refresh=lambda *args: None, touch_unavailable=False)
         self.loop_inputs = inputs
         original_refresh = inputs.refresh
         def refresh(now, on):
@@ -1231,7 +1271,7 @@ class MainLoopTests(unittest.TestCase):
                 stack.enter_context(patch.object(powerkey.os, 'close'))
             stack.enter_context(patch.object(powerkey.fcntl, 'ioctl', side_effect=ioctl))
             stack.enter_context(patch.object(powerkey.time, 'monotonic', side_effect=lambda: clock.now))
-            stack.enter_context(patch.object(powerkey.time, 'time', return_value=0))
+            stack.enter_context(patch.object(powerkey.time, 'time', side_effect=lambda:1700000000+clock.now))
             stack.enter_context(patch.object(powerkey.time, 'clock_gettime', side_effect=lambda kind:
                 clock.now + (clock.slept if kind == powerkey.time.CLOCK_BOOTTIME else 0)))
             stack.enter_context(patch.object(powerkey.select, 'select', side_effect=select_frame))
@@ -1390,12 +1430,98 @@ class MainLoopTests(unittest.TestCase):
             (120, [], '0', 0), (420, [], '0', 0),
             (421, [], '0', 0), (719.9, [], '0', 0), (720, [], '0', 0),
             (721, [(116,1)], '0', 0), (721.1, [(116,0)], '0', 0),
+            (735, [], '0', 0),
         ],suspend_failure=subprocess.TimeoutExpired('systemctl',3))
-        self.assertEqual(history,[('off',120),('wake',721)])
+        self.assertEqual(history,[('off',120),('wake',735)])
         self.assertEqual(self.suspend_times,[420,720])
         for call in calls:
             self.assertEqual(call.args[0],['systemctl','--no-block','suspend'])
             self.assertEqual(call.kwargs['timeout'],3)
+
+    def test_056v_pending_suspend_latches_power_until_resume(self):
+        history,calls=self.run_loop([
+            (120, [], '0', 0), (420, [], '0', 0),
+            (421, [(116,1)], '0', 0), (421.2, [(116,0)], '0', 0),
+            (422, [], '0', 0), (423, [(116,1)], '0', .25),
+            (423.1, [(116,0)], '0', .25), (425.1, [], '0', .25),
+        ])
+        self.assertEqual(history,[('off',120),('wake',423)])
+        self.assertEqual(self.suspend_times,[420])
+        self.assertEqual([c.args[0] for c in calls],[['systemctl','--no-block','suspend']])
+
+    def test_056v_pending_suspend_confirmed_charger_wakes_on_resume(self):
+        history,calls=self.run_loop([
+            (120, [], '0', 0), (420, [], '0', 0),
+            (421, [], '1', 0), (422, [], '1', 0), (423, [], '1', 0),
+            (424, [], '1', 0), (425, [], '1', 3), (426, [], '1', 3),
+        ])
+        self.assertEqual(history,[('off',120),('wake',425)])
+        self.assertEqual(self.suspend_times,[420])
+        self.assertEqual(len(calls),1)
+
+    def test_056v_pending_without_resume_releases_latched_wake_after_deadline(self):
+        history,calls=self.run_loop([
+            (120, [], '0', 0), (420, [], '0', 0),
+            (421, [(116,1)], '0', 0), (421.1, [(116,0)], '0', 0),
+            (434.99, [], '0', 0), (435, [], '0', 0),
+        ])
+        self.assertEqual(history,[('off',120),('wake',435)])
+        self.assertEqual(self.suspend_times,[420])
+        self.assertIn('suspend request: no resume observed within pending interval',self.loop_logs)
+        self.assertEqual(len(calls),1)
+
+    def test_056v_lost_volume_release_after_screenshot_both_signs(self):
+        for key,level in ((114,10),(115,12)):
+            with self.subTest(key=key):
+                history,_=self.run_loop([
+                    (1, [(116,1),(key,1)], '0', 0),
+                    (1.1, [(116,0)], '0', 0),
+                    (10.99, [], '0', 0, {'physical_keys':[]}),
+                    (11, [], '0', 0), (12, [(key,1)], '0', 0),
+                    (12.1, [(key,0)], '0', 0),
+                ],graphical_menu=True,screenshot=True)
+                self.assertEqual(history,[('screenshot',1),('volume',level)])
+                self.assertEqual(self.power_snapshots,[(11,123)])
+                self.assertIn(f'volume key {key}: lost release reconciled',self.loop_logs)
+
+    def test_056v_other_volume_key_not_swallowed_by_active_chord(self):
+        history,_=self.run_loop([
+            (1, [(116,1),(115,1)], '0', 0),
+            (1.1, [(114,1)], '0', 0), (1.2, [(114,0)], '0', 0),
+            (1.3, [(115,0),(116,0)], '0', 0),
+        ],graphical_menu=True,screenshot=True)
+        self.assertEqual(history,[('screenshot',1),('volume',10)])
+
+    def test_056v_known_unavailable_sensor_defers_auto_off_until_recovered(self):
+        history,_=self.run_loop([
+            (120, [], '0', 0), (121, [], '0', 0),
+            (240, [], '0', 0), (241, [], '0', 0),
+            (359.99, [], '0', 0), (360, [], '0', 0),
+        ],real_inputs=True,open_failure=lambda now:now<200)
+        self.assertEqual(history,[('off',360)])
+        self.assertFalse(any('waking screen' in line for line in self.loop_logs))
+        self.assertFalse(self.loop_inputs.touch_unavailable)
+
+    def test_056v_accumulated_real_timestamps_distinguish_short_and_long(self):
+        for duration,expected in ((.1,[('off',5)]),(1.8,[('menu',5)])):
+            with self.subTest(duration=duration):
+                history,_=self.run_loop([
+                    (5, [(123,1,116,1,2.0),(123,1,116,0,2.0+duration)], '0', 0),
+                    (5.1, [], '0', 0),
+                ])
+                self.assertEqual(history,expected)
+
+    def test_056v_unknown_backlight_never_auto_suspends(self):
+        history,calls=self.run_loop([
+            (120, [], '0', 0), (121, [(116,1)], '0', 0),
+            (121.1, [(116,0)], '0', 0),
+            (122, [], '0', 0), (123, [], '0', 0),
+            (500, [], '0', 0), (900, [], '0', 0),
+            (901, [(116,1)], '0', 0), (901.1, [(116,0)], '0', 0),
+        ],wake_failure=lambda now:now<901,unknown_wake=True)
+        self.assertEqual(history,[('off',120),('wake',901)])
+        self.assertEqual(self.wake_attempt_times,[121,122,123,901])
+        self.assertFalse(calls)
 
     def test_dark_sensor_key_is_consumed_without_wake_or_sleep_delay(self):
         for key in (139, 158, 172, 30):
