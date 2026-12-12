@@ -208,7 +208,7 @@ exec "$REAL_TIMEOUT" "$@"
         self.clear();self.call(HELPER,"up")
         self.assertFalse(self.calls("ping"));self.assertEqual(self.attr("remote_mac"),"02:ab:cd:ef:12:34")
 
-    def test_invalid_config_and_injection_do_not_change_target(self):
+    def test_invalid_config_and_injection_disable_target(self):
         self.call(HELPER,"up")
         marker=self.root/"injected"
         bads=[dict(ENABLED="yes"),dict(TARGET_IP="192.168.2.256"),dict(TARGET_IP="8.8.8.8"),
@@ -219,12 +219,13 @@ exec "$REAL_TIMEOUT" "$@"
               dict(TARGET_IP=f"$(touch {marker})"),dict(TARGET_IP=f"192.168.2.186;touch {marker}")]
         for bad in bads:
             with self.subTest(bad=bad):
+                self.configure();self.call(HELPER,"up");self.assertTrue(self.enabled())
                 self.configure(**bad);self.clear();self.call(HELPER,"up",success=False)
-                self.assertTrue(self.enabled());self.assertFalse(self.calls("write"));self.assertFalse(self.calls("ip"))
+                self.assertFalse(self.enabled());self.assertEqual(self.calls("write"),[["enabled","0"]]);self.assertFalse(self.calls("ip"))
                 self.assertIn("invalid configuration",self.calls("log")[0][0])
-        self.configure();self.config.write_text(self.config.read_text()+"ENABLED=0\n")
+        self.configure();self.call(HELPER,"up");self.config.write_text(self.config.read_text()+"ENABLED=0\n")
         self.call(HELPER,"up",success=False)
-        self.assertFalse(marker.exists());self.assertTrue(self.enabled())
+        self.assertFalse(marker.exists());self.assertFalse(self.enabled())
 
     def test_disabled_and_missing_configuration(self):
         self.configure(ENABLED="0",TARGET_IP="")
@@ -489,15 +490,115 @@ exec "$REAL_TIMEOUT" "$@"
         self.call(PRE_DOWN,"wlp1s0","pre-down")
         self.assertLess(time.monotonic()-start,3)
 
-    def test_lock_excludes_parallel_writes(self):
+    def test_052v_down_prioritized_when_lock_busy(self):
+        for action,args in (("down",()),("event-down",("wlp1s0",))):
+            with self.subTest(action=action):
+                self.call(HELPER,"up");self.clear()
+                fd=os.open(self.root/"run/sklo-netconsole",os.O_RDONLY|os.O_DIRECTORY)
+                try:
+                    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    start=time.monotonic()
+                    self.call(HELPER,action,*args)
+                    self.assertLess(time.monotonic()-start,3)
+                    self.assertFalse(self.enabled())
+                    self.assertEqual(self.calls("write"),[["enabled","0"]])
+                    self.assertTrue(any("lock busy" in row[0] for row in self.calls("log")))
+                finally:os.close(fd)
+
+    def test_052v_foreign_down_busy_preserves_target(self):
         self.call(HELPER,"up");self.clear()
         fd=os.open(self.root/"run/sklo-netconsole",os.O_RDONLY|os.O_DIRECTORY)
         try:
             fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            self.call(HELPER,"down",success=False)
+            self.call(HELPER,"event-down","spare0")
             self.assertTrue(self.enabled());self.assertFalse(self.calls("write"))
-            self.assertTrue(any("lock busy" in row[0] for row in self.calls("log")))
         finally:os.close(fd)
+
+    def test_052v_event_down_blocks_inflight_up_and_later_up_can_reconnect(self):
+        self.call(HELPER,"up");self.set_route(source="192.168.2.234")
+        (self.root/"delay-write-enabled-1").write_text(".4")
+        self.clear()
+        proc=subprocess.Popen([str(self.root/HELPER),"up"],env=self.env,
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:
+            deadline=time.monotonic()+3
+            while ["enabled","1"] not in self.calls("write"):
+                self.assertLess(time.monotonic(),deadline);time.sleep(.01)
+            self.call(PRE_DOWN,"wlp1s0","pre-down")
+            self.assertFalse(self.enabled())
+            proc.wait(timeout=5)
+            self.assertFalse(self.enabled())
+            self.assertEqual(self.calls("write")[-1],["enabled","0"])
+        finally:
+            if proc.poll() is None:proc.kill();proc.wait()
+        (self.root/"delay-write-enabled-1").unlink()
+        time.sleep(.02)
+        self.call(DISPATCH,"wlp1s0","up");self.assertTrue(self.enabled())
+
+    def test_052v_event_up_with_invalid_config_disables(self):
+        self.call(HELPER,"up")
+        self.configure(TARGET_IP="invalid")
+        self.call(DISPATCH,"wlp1s0","dhcp4-change")
+        self.assertFalse(self.enabled())
+
+    def test_052v_oversized_config_fails_closed(self):
+        self.call(HELPER,"up")
+        self.config.write_text("#" + "x"*17000)
+        self.call(HELPER,"up",success=False)
+        self.assertFalse(self.enabled())
+
+    def test_052v_invalid_up_with_busy_lock_disables_existing_target(self):
+        self.call(HELPER,"up")
+        self.configure(TARGET_IP="invalid")
+        fd=os.open(self.root/"run/sklo-netconsole",os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            self.call(HELPER,"event-up","wlp1s0",success=False)
+            self.assertFalse(self.enabled())
+            self.assertTrue(self.target.exists())
+        finally:os.close(fd)
+
+    def test_052v_missing_post_recovers_only_after_kernel_resume(self):
+        counter=self.root/"sys/power/suspend_stats/success"
+        counter.parent.mkdir(parents=True)
+        counter.write_text("4\n")
+        self.call(HELPER,"up");self.call(SLEEP,"pre","suspend")
+        sleeping=self.root/"run/sklo-netconsole/sleeping"
+        self.assertEqual(sleeping.read_text().strip(),"4")
+        self.call(DISPATCH,"wlp1s0","up");self.assertFalse(self.enabled())
+        counter.write_text("5\n")
+        self.call(DISPATCH,"wlp1s0","up");self.assertTrue(self.enabled())
+        self.assertFalse((sleeping.parent/"paused").exists())
+        self.call(SLEEP,"pre","suspend")
+        self.assertEqual(sleeping.read_text().strip(),"5")
+        self.assertFalse(self.enabled())
+        self.call(SLEEP,"post","suspend");self.assertTrue(self.enabled())
+
+    def test_052v_keep_disabled_still_pauses(self):
+        self.call(HELPER,"up");self.configure(ENABLED="0",SLEEP_POLICY="keep")
+        self.call(SLEEP,"pre","suspend");self.assertFalse(self.enabled())
+        self.call(SLEEP,"post","suspend");self.assertFalse(self.enabled())
+
+    def test_052v_intermediate_disabled_up_gets_bounded_post_retry(self):
+        self.call(HELPER,"up")
+        self.set_route(source="192.168.2.234")
+        (self.root/("delay-write-remote_mac-"+MAC)).write_text(".6")
+        self.clear()
+        proc=subprocess.Popen([str(self.root/HELPER),"up"],env=self.env,
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:
+            deadline=time.monotonic()+3
+            while ["remote_mac",MAC] not in self.calls("write"):
+                self.assertLess(time.monotonic(),deadline);time.sleep(.01)
+            self.assertFalse(self.enabled())
+            self.call(SLEEP,"pre","suspend")
+            self.assertEqual((self.root/"run/sklo-netconsole/paused").read_text().strip(),"retry")
+            proc.wait(timeout=5)
+            self.assertFalse(self.enabled())
+        finally:
+            if proc.poll() is None:proc.kill();proc.wait()
+        (self.root/("delay-write-remote_mac-"+MAC)).unlink()
+        self.call(SLEEP,"post","suspend");self.assertTrue(self.enabled())
 
 
 if __name__ == "__main__":
