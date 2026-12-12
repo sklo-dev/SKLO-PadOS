@@ -6,6 +6,8 @@ Description=SKLO hourly cold zram writeback
 OnBootSec=1h
 OnUnitInactiveSec=1h
 AccuracySec=1min
+# Do not wake the tablet; elapsed sleep does not advance this timer.
+WakeSystem=no
 
 [Install]
 WantedBy=timers.target

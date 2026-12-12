@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """SKLO 020a. Only explicit idle writeback; reserve durable quota before I/O."""
 import argparse
+import ctypes
+import errno
 from contextlib import contextmanager
 import fcntl
 import json
@@ -19,8 +21,12 @@ BACKING = "/dev/mmcblk0p3"
 ALIAS = "/dev/disk/by-uuid/" + UUID
 ZRAM = "/dev/zram0"
 QUOTA = 150 * 1024 * 1024 // 4096
+MAX_COUNTER = 2**64-1
 DAY = 86400 * 10**9
 IDLE_SECONDS = 3600
+PRIMARY_SECONDS = 100
+FALLBACK_SECONDS = 50
+EMERGENCY_SECONDS = 20
 BOOT_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\Z")
 SAFE_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 SAFE_FILE = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -28,6 +34,18 @@ SAFE_FILE = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 
 class Unsafe(ValueError):
     """Fixed diagnostic only; never incorporate paths or external output."""
+
+
+class LockBusy(Exception):
+    pass
+
+
+class CorruptState(Unsafe):
+    pass
+
+
+class ExistingMismatch(Unsafe):
+    pass
 
 
 def number(value):
@@ -44,18 +62,23 @@ class Host:
     """Production root is fixed. Tests supply a synthetic tree and commands."""
     def __init__(self, root=Path("/")):
         self.root = Path(root)
+        self.deadline = None
 
     def path(self, name):
         return self.root / name.lstrip("/")
 
     def read(self, name, limit=1024*1024):
+        self.budget(1)
         with self.path(name).open("rb") as stream:
             raw = stream.read(limit+1)
         if len(raw) > limit:
             raise Unsafe("oversized-system-attribute")
+        if name in ("/etc/fstab","/proc/self/mountinfo","/proc/swaps"):
+            return os.fsdecode(raw).strip(" \t\r\n")
         return raw.decode("ascii").strip()
 
     def write(self, name, value):
+        self.budget(1)
         raw = (str(value)+"\n").encode("ascii")
         # sysfs expects one write, not buffered/repeated writes.
         fd = os.open(self.path(name), os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -71,7 +94,14 @@ class Host:
     def put(self, key, value):
         self.write("/sys/block/zram0/"+key, value)
 
+    def budget(self, requested):
+        if self.deadline is None:return requested
+        remaining=self.deadline-time.monotonic()
+        if remaining<=0:raise Unsafe('startup-budget-exhausted')
+        return min(requested,remaining)
+
     def cmd(self, *argv, timeout=30):
+        timeout=self.budget(timeout)
         result = subprocess.run(argv, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
             env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL":"C"}, check=False)
@@ -95,30 +125,33 @@ class Host:
         return "/" + str(self.path(name).resolve(strict=True).relative_to(self.root.resolve()))
 
     def swaps(self):
-        lines = self.read("/proc/swaps").splitlines()
+        lines = self.read("/proc/swaps").split("\n")
         if not lines or lines[0].split() != ["Filename","Type","Size","Used","Priority"]:
             raise Unsafe("invalid-swaps-list")
         result = []
         for line in lines[1:]:
-            fields = line.split()
-            if len(fields)!=5 or not fields[0].startswith("/"):
+            fields = re.split(r"[ \t]+",line.strip(" \t"))
+            if (len(fields)!=5 or not fields[0].startswith("/")
+                    or fields[1] not in ("file","partition")
+                    or not re.fullmatch(r"-?[0-9]+",fields[4])):
                 raise Unsafe("invalid-swaps-list")
-            result.append(fields[0])
+            path=os.fsdecode(re.sub(rb"\\([0-3][0-7]{2})",lambda m:bytes([int(m[1],8)]),os.fsencode(fields[0])))
+            result.append((path,fields[1],int(fields[4])))
         return result
 
+    def priority(self, name):
+        dev = None
+        for path,kind,priority in self.swaps():
+            if kind!="partition":continue
+            if path==name:return priority
+            if dev is None:
+                try:dev=self.device(name)
+                except FileNotFoundError:continue
+            if self.device(path)==dev:return priority
+        return None
+
     def active(self, name):
-        dev = self.device(name)
-        for path in self.swaps():
-            # /proc/swaps may contain ordinary swap files; only block devices
-            # can alias the target. Failure to inspect a partition is unsafe.
-            if path == name:
-                return True
-            try:
-                if self.device(path) == dev:
-                    return True
-            except Unsafe:
-                continue
-        return False
+        return self.priority(name) is not None
 
     def unused_block(self, name, partition=None):
         dev = self.device(name)
@@ -130,8 +163,8 @@ class Host:
         if any(self.path(sysdev+"/holders").iterdir()):
             raise Unsafe("block-has-holders")
         # Match major:minor, not a possibly misleading mount source alias.
-        for line in self.read("/proc/self/mountinfo").splitlines():
-            fields = line.split()
+        for line in self.read("/proc/self/mountinfo").split("\n"):
+            fields = re.split(r"[ \t]+",line.strip(" \t"))
             if len(fields)<10 or "-" not in fields:
                 raise Unsafe("invalid-mount-table")
             if fields[2] == dev:
@@ -142,8 +175,8 @@ class Host:
         # The approved install removes the independent swap entry manually.
         # Fail closed even for alternative LABEL/PARTUUID spellings. This
         # dedicated device should have no separate fstab swap units.
-        for line in self.read("/etc/fstab").splitlines():
-            fields = line.split("#",1)[0].split()
+        for line in self.read("/etc/fstab").split("\n"):
+            fields = re.findall(r"[^ \t]+",line.split("#",1)[0])
             if fields and len(fields)<3:
                 raise Unsafe("invalid-fstab")
             if len(fields)>=3 and fields[2]=="swap":
@@ -154,11 +187,12 @@ class Host:
         # later. Missing link is a bounded delay, never a guess at a device.
         for _ in range(50):
             if self.path(ALIAS).exists():return
-            time.sleep(.1)
+            time.sleep(self.budget(.1))
 
-    def check_backing(self):
-        if os.sysconf("SC_PAGE_SIZE")!=4096:raise Unsafe("unexpected-page-size")
-        self.no_fstab_swap()
+    def check_backing(self, *, emergency=False):
+        if not emergency:
+            if os.sysconf("SC_PAGE_SIZE")!=4096:raise Unsafe("unexpected-page-size")
+            self.no_fstab_swap()
         if self.resolve(ALIAS)!=BACKING:
             raise Unsafe("unexpected-uuid-target")
         if self.device(ALIAS)!=self.unused_block(BACKING,3):
@@ -174,7 +208,8 @@ class Host:
             raise Unsafe("backing-not-expected-swap")
 
     def backing_active(self):
-        current=self.attr("backing_dev")
+        try:current=self.attr("backing_dev")
+        except FileNotFoundError:return False
         if current == "none":
             return False
         if current not in (BACKING, ALIAS):
@@ -182,7 +217,7 @@ class Host:
         if self.resolve(ALIAS)!=BACKING or self.device(ALIAS)!=self.unused_block(BACKING,3):
             raise Unsafe("backing-identity-mismatch")
         if self.active(BACKING):
-            raise Unsafe("backing-also-active-swap")
+            raise ExistingMismatch("backing-also-active-swap")
         return True
 
     def ensure_zram(self):
@@ -192,7 +227,7 @@ class Host:
         for _ in range(50):
             if self.path(ZRAM).exists():
                 break
-            time.sleep(.1)
+            time.sleep(self.budget(.1))
         self.unused_block(ZRAM)
 
     def size(self, percent):
@@ -229,7 +264,9 @@ class Host:
         fields=self.attr("bd_stat").split()
         if len(fields)!=3:
             raise Unsafe("invalid-bd-stat")
-        return number(fields[2])
+        count=number(fields[2])
+        if count>MAX_COUNTER:raise Unsafe("invalid-write-counter")
+        return count
 
 
 class State:
@@ -267,7 +304,8 @@ class State:
             self.fd=fd
             lock=os.open("lock",os.O_RDWR|os.O_CREAT|SAFE_FILE,0o600,dir_fd=fd)
             self.check_file(lock)
-            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:raise LockBusy from None
             yield self
         finally:
             self.fd=None
@@ -282,20 +320,46 @@ class State:
         with os.fdopen(fd,"rb") as stream:
             self.check_file(stream.fileno())
             raw=stream.read(2049)
-        if len(raw)>2048:
-            raise Unsafe("invalid-quota-state")
-        def pairs(items):
-            data=dict(items)
-            if len(data)!=len(items):raise Unsafe("invalid-quota-state")
+        try:
+            if len(raw)>2048:raise CorruptState("invalid-quota-state")
+            def pairs(items):
+                data=dict(items)
+                if len(data)!=len(items):raise CorruptState("invalid-quota-state")
+                return data
+            data=json.loads(raw,object_pairs_hook=pairs)
+            fields={"version","boot_id","last_ns","elapsed_ns","remaining","utc_day"}
+            v2=fields|{"bd_writes"}
+            if (type(data) is not dict or set(data) not in (fields,v2,v2|{"debt","reserved"})
+                    or type(data["boot_id"]) is not str or not BOOT_ID.fullmatch(data["boot_id"])
+                    or any(type(data[k]) is not int for k in ("version","last_ns","elapsed_ns","remaining","utc_day"))
+                    or data["version"] not in (1,2) or (data["version"]==2)!=("bd_writes" in data)
+                    or "bd_writes" in data and (type(data["bd_writes"]) is not int or not 0<=data["bd_writes"]<=MAX_COUNTER)
+                    or "debt" in data and (type(data["debt"]) is not int or not 0<=data["debt"]<=MAX_COUNTER
+                                          or type(data["reserved"]) is not int or not 0<=data["reserved"]<=QUOTA
+                                          or (data["debt"] or data["reserved"]) and data["remaining"]!=0
+                                          or data["debt"] and data["reserved"])
+                    or not 0<=data["last_ns"]<=2**63-1
+                    or not 0<=data["elapsed_ns"]<DAY or not 0<=data["remaining"]<=QUOTA):
+                raise CorruptState("invalid-quota-state")
             return data
-        data=json.loads(raw,object_pairs_hook=pairs)
-        if (type(data) is not dict or set(data)!={"version","boot_id","last_ns","elapsed_ns","remaining","utc_day"}
-                or type(data["boot_id"]) is not str or not BOOT_ID.fullmatch(data["boot_id"])
-                or any(type(data[k]) is not int for k in ("version","last_ns","elapsed_ns","remaining","utc_day"))
-                or data["version"]!=1 or not 0<=data["last_ns"]<=2**63-1
-                or not 0<=data["elapsed_ns"]<DAY or not 0<=data["remaining"]<=QUOTA):
-            raise Unsafe("invalid-quota-state")
-        return data
+        except (ValueError,RecursionError):
+            raise CorruptState("invalid-quota-state") from None
+
+    def quarantine(self,boot,now):
+        # Linux renameat2(RENAME_NOREPLACE) preserves the bad file even if
+        # a diagnostic name already exists. Never follow or replace it.
+        try:rename=ctypes.CDLL(None,use_errno=True).renameat2
+        except AttributeError:raise Unsafe("quota-quarantine-unavailable") from None
+        rename.argtypes=(ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint)
+        rename.restype=ctypes.c_int
+        for offset in range(100):
+            name=f"quota.json.bad-{boot}-{now+offset}".encode("ascii")
+            if rename(self.fd,b"quota.json",self.fd,name,1)==0:
+                os.fsync(self.fd)
+                return
+            error=ctypes.get_errno()
+            if error!=errno.EEXIST:raise OSError(error,"quota-quarantine-failed")
+        raise Unsafe("quota-quarantine-name-exhausted")
 
     def save(self,data):
         name=".quota-"+secrets.token_hex(16)
@@ -311,31 +375,57 @@ class State:
             try:os.unlink(name,dir_fd=self.fd)
             except FileNotFoundError:pass
 
-    def advance(self,clocks,*,initial=False):
+    @staticmethod
+    def add_debt(state,extra):
+        debt=state["debt"]+extra
+        if not 0<=debt<=MAX_COUNTER:raise Unsafe("invalid-write-debt")
+        state["debt"]=debt
+
+    def advance(self,clocks,count,*,logger=log):
         boot,now,day=clocks
         if not BOOT_ID.fullmatch(boot) or not 0<=now<=2**63-1:
             raise Unsafe("invalid-boot-clock")
-        state=self.load()
-        refill=False
+        if not 0<=count<=MAX_COUNTER:raise Unsafe("invalid-write-counter")
+        recovered=False
+        try:state=self.load()
+        except CorruptState:
+            self.quarantine(boot,now)
+            logger("quota-state-corrupt; quarantined; zero budget")
+            state=None
+            recovered=True
         if state is None:
-            if not initial:raise Unsafe("quota-state-missing")
-            state=dict(version=1,boot_id=boot,last_ns=now,elapsed_ns=0,remaining=QUOTA,utc_day=day)
-            refill=True
+            state=dict(version=2,boot_id=boot,last_ns=now,elapsed_ns=0,remaining=0,utc_day=day,bd_writes=count,debt=0,reserved=0)
+            logger("quota-window-created; remaining_4k=0")
         else:
-            if state["boot_id"]==boot:
-                delta=now-state["last_ns"]
-                if delta<0:raise Unsafe("boottime-regressed")
-            else:
-                # The prior checkpoint is before this boot. Credit only
-                # elapsed time we can prove, never unobserved powered-off time.
-                delta=now
+            same=state["boot_id"]==boot
+            delta=now-state["last_ns"] if same else now
+            if delta<0:raise Unsafe("boottime-regressed")
             state["elapsed_ns"]+=delta
-            state.update(boot_id=boot,last_ns=now,utc_day=day)
+            state.setdefault("debt",0)
+            reserved=state.pop("reserved",0)
+            state["reserved"]=0
+            # A reserved grant was already debited before I/O. If the
+            # process died, don't refund it, but count any observed excess
+            # above that grant. A reboot loses the previous kernel counter.
+            if same and "bd_writes" in state:
+                writes=count-state["bd_writes"]
+                if writes<0:raise Unsafe("write-counter-regressed")
+                writes=max(0,writes-reserved)
+            elif not same:
+                writes=count
+            else:
+                writes=0  # legacy v1 has no counter checkpoint
+            extra=max(0,writes-state["remaining"])
+            state["remaining"]=max(0,state["remaining"]-writes)
+            if extra:
+                self.add_debt(state,extra)
+                logger(f"overrun_4k={extra} debt_4k={state['debt']}")
             if state["elapsed_ns"]>=DAY:
-                state.update(elapsed_ns=0,remaining=QUOTA)
-                refill=True
+                paid=min(QUOTA,state["debt"])
+                state.update(elapsed_ns=0,remaining=QUOTA-paid,debt=state["debt"]-paid)
+            state.update(version=2,boot_id=boot,last_ns=now,utc_day=day,bd_writes=count)
         self.save(state)
-        return state,refill
+        return state,recovered
 
 
 class Controller:
@@ -350,19 +440,25 @@ class Controller:
             raise Unsafe("quota-not-confirmed")
 
     def tune(self,backing):
-        try:self.h.tune(backing)
+        try:
+            self.h.tune(backing)
+            return True
         except (OSError,ValueError):
             self.log("sysctl-not-confirmed")
             # Best effort restore conservative mode.
             try:self.h.tune(False)
             except (OSError,ValueError):pass
+            return False
 
-    def initialize(self,size,backed,quota=0):
+    def initialize(self,size,backed,state=None):
         h=self.h
         h.unused_block(ZRAM)
         if h.active(ZRAM):raise Unsafe("zram-already-active")
+        h.budget(1)
         h.put("reset",1)
         if backed:
+            state["bd_writes"]=h.write_count()
+            self.state.save(state)
             # Repeat identity immediately before kernel exclusive open.
             h.check_backing()
             if h.active(BACKING):raise Unsafe("backing-still-active-swap")
@@ -380,90 +476,113 @@ class Controller:
             self.log("plain-zram; using kernel compressor")
         h.put("disksize",size)
         if number(h.attr("disksize"))!=size:raise Unsafe("size-not-confirmed")
-        if backed:self.limit(quota)
+        if backed:self.limit(state["remaining"])
         h.unused_block(ZRAM)
         if h.active(ZRAM):raise Unsafe("zram-already-active")
         h.cmd("/usr/sbin/mkswap",ZRAM,timeout=15)
         h.cmd("/usr/sbin/swapon","-p","100",ZRAM,timeout=15)
-        if not h.active(ZRAM):raise Unsafe("zram-not-active")
-        self.tune(backed)
+        if h.priority(ZRAM)!=100:raise Unsafe("zram-not-active-or-priority-mismatch")
+        if not self.tune(backed):raise Unsafe("sysctl-not-confirmed")
         self.log("mode=writeback" if backed else "mode=plain")
 
-    def existing(self):
-        # Never swapoff a live zram from a service restart. Kernel may be
-        # unable to move its pages back into RAM on this 2 GiB tablet.
+    def existing(self,size):
+        # Verify live configuration without resetting or deactivating it.
         h=self.h
         try:
-            if not h.path("/sys/block/zram0/backing_dev").exists() or not h.backing_active():
-                self.tune(False)
+            backed=h.backing_active()
+            algorithms=[v for v in h.attr("comp_algorithm").split() if re.fullmatch(r"\[[a-z0-9_-]+\]",v)]
+            if (len(algorithms)!=1 or backed and algorithms!=["[zstd]"]
+                    or abs(number(h.attr("disksize"))-size)>4096 or h.priority(ZRAM)!=100):
+                raise ExistingMismatch("live-zram-configuration")
+            if not backed:
+                if not self.tune(False):raise Unsafe("sysctl-not-confirmed")
                 self.log("mode=existing-plain; not reset")
-                return
+                return True
             h.no_fstab_swap()
             with self.state.locked():
-                state,refilled=self.state.advance(h.clocks())
+                state,_=self.state.advance(h.clocks(),h.write_count(),logger=self.log)
                 if h.attr("writeback_limit_enable")!="1":
                     raise Unsafe("quota-disabled")
-                if not refilled:
-                    state["remaining"]=min(state["remaining"],number(h.attr("writeback_limit")))
-                    self.state.save(state)
                 self.limit(state["remaining"])
-                self.tune(True)
+                if not self.tune(True):raise Unsafe("sysctl-not-confirmed")
                 self.log(f"mode=existing-writeback remaining_4k={state['remaining']}")
-        except BlockingIOError:
-            self.log("mode=existing; writer busy; not reset")
+                return True
+        except LockBusy:
+            self.log("mode=existing-unconfirmed; writer busy; not reset")
+            return False
+        except ExistingMismatch as error:
+            self.failure("mode=existing-mismatch",error)
+            self.tune(False)
+            return False
         except (OSError,ValueError,subprocess.SubprocessError) as error:
-            self.failure("mode=existing; writeback unconfirmed",error)
+            self.failure("mode=existing-unconfirmed",error)
             self.disable_writeback()
             self.tune(False)
+            return False
 
     def disable_writeback(self):
-        # Try to clamp the kernel even if state itself is unsafe. The lock
-        # is normally shared with the writer; no timer write can start
-        # without valid state. If lock ownership is unknown, do not race.
         try:
             with self.state.locked():
                 if self.h.active(ZRAM) and self.h.attr("backing_dev")!="none":
                     self.limit(0)
-        except (OSError,ValueError):
+        except (LockBusy,OSError,ValueError):
             self.log("quota-zero-not-confirmed")
+
+    def emergency(self):
+        h=self.h
+        try:
+            if h.active(ZRAM):raise Unsafe("zram-still-active")
+            if h.path("/sys/block/zram0").exists() and h.attr("backing_dev")!="none":
+                raise Unsafe("backing-still-held")
+            h.check_backing(emergency=True)
+            if not h.active(BACKING):
+                h.cmd("/usr/sbin/swapon","-p","-2",BACKING,timeout=15)
+            if h.priority(BACKING)!=-2:raise Unsafe("emergency-swap-not-confirmed")
+            self.log("mode=emergency-emmc")
+        except (OSError,ValueError,subprocess.SubprocessError) as error:
+            self.failure("emergency-emmc-unavailable",error)
+        return False
 
     def start(self,percent):
         h=self.h
-        self.tune(False)
+        started=time.monotonic()
+        h.deadline=started+PRIMARY_SECONDS
         try:
-            h.ensure_zram()
-            size=h.size(percent)
-            if h.active(ZRAM):
-                self.existing()
-                return True
-        except (OSError,ValueError,subprocess.SubprocessError) as error:
-            self.failure("zram-unavailable",error)
-            return False
-        try:
-            h.wait_backing()
-            h.check_backing()
-            with self.state.locked():
-                state,_=self.state.advance(h.clocks(),initial=True)
-                if h.active(BACKING):
-                    h.cmd("/usr/sbin/swapoff",BACKING,timeout=60)
-                    if h.active(BACKING):raise Unsafe("backing-still-active-swap")
-                self.initialize(size,True,state["remaining"])
-            return True
-        except BlockingIOError:
-            self.log("setup-busy; not reset")
-            return h.active(ZRAM)
-        except (OSError,ValueError,subprocess.SubprocessError) as error:
-            self.failure("writeback-unavailable; fallback",error)
-        try:
-            if h.active(ZRAM):
-                self.existing()
-                return True
-            self.initialize(size,False)
-            return True
-        except (OSError,ValueError,subprocess.SubprocessError) as error:
-            self.failure("plain-zram-failed",error)
             self.tune(False)
-            return False
+            try:
+                h.ensure_zram()
+                size=h.size(percent)
+                if h.active(ZRAM):return self.existing(size)
+                h.wait_backing()
+                h.check_backing()
+                with self.state.locked():
+                    # Existing counter is read before reset, then checkpointed
+                    # again after reset. Only our own reset permits rebasing.
+                    state,_=self.state.advance(h.clocks(),h.write_count(),logger=self.log)
+                    if h.active(BACKING):
+                        h.cmd("/usr/sbin/swapoff",BACKING,timeout=h.budget(60))
+                        if h.active(BACKING):raise Unsafe("backing-still-active-swap")
+                    self.initialize(size,True,state)
+                return True
+            except LockBusy:
+                self.log("setup-busy; not reset")
+                return False
+            except (OSError,ValueError,subprocess.SubprocessError) as error:
+                self.failure("writeback-unavailable; fallback",error)
+            h.deadline=started+PRIMARY_SECONDS+FALLBACK_SECONDS
+            try:
+                h.ensure_zram()
+                size=h.size(percent)
+                if h.active(ZRAM):return self.existing(size)
+                self.initialize(size,False)
+                return True
+            except (OSError,ValueError,subprocess.SubprocessError) as error:
+                self.failure("plain-zram-failed",error)
+                self.tune(False)
+            h.deadline=started+PRIMARY_SECONDS+FALLBACK_SECONDS+EMERGENCY_SECONDS
+            return self.emergency()
+        finally:
+            h.deadline=None
 
     def failure(self,prefix,error):
         # Only diagnostics generated by this module; no command stderr,
@@ -474,59 +593,74 @@ class Controller:
         h=self.h
         try:
             if not h.active(ZRAM) or not h.backing_active():
-                self.tune(False)
-                return
+                return self.tune(False)
             h.no_fstab_swap()
             with self.state.locked():
-                state,refilled=self.state.advance(h.clocks())
+                state,recovered=self.state.advance(h.clocks(),h.write_count(),logger=self.log)
                 if h.attr("writeback_limit_enable")!="1":
                     raise Unsafe("quota-disabled")
-                live=number(h.attr("writeback_limit"))
-                if not refilled:
-                    state["remaining"]=min(state["remaining"],live)
-                    self.state.save(state)
                 self.limit(state["remaining"])
-                self.tune(True)
+                if not self.tune(True):raise Unsafe("sysctl-not-confirmed")
+                if recovered:return False
                 if not h.battery_ok() or not state["remaining"]:
                     self.log(f"written_4k=0 remaining_4k={state['remaining']}")
-                    return
+                    return True
                 h.put("idle",IDLE_SECONDS)
                 before=h.write_count()
                 grant=state["remaining"]
-                # Persist the debit before requesting any I/O. If killed
-                # before the refund, at worst lose unused budget, never gain.
+                if before!=state["bd_writes"]:
+                    # No other writer is expected while we hold the lock.
+                    # Do not silently discard writes or a counter reset
+                    # between reconciliation and the durable reservation.
+                    raise Unsafe("write-counter-changed-before-reservation")
                 state["remaining"]=0
+                state["reserved"]=grant
+                state["bd_writes"]=before
                 self.state.save(state)
                 try:
-                    # Marking idle and fsync can take time. Recheck power
-                    # immediately before issuing the synchronous kernel I/O.
                     if not h.battery_ok():
-                        state["remaining"]=grant  # no I/O was requested
+                        state["remaining"]=grant
+                        state["reserved"]=0
                         self.state.save(state)
                         self.log(f"written_4k=0 remaining_4k={grant}")
-                        return
-                    h.put("writeback","idle")
+                        return True
+                    exhausted=False
+                    try:h.put("writeback","idle")
+                    except OSError as error:
+                        if error.errno!=errno.EIO:raise
+                        exhausted=True
                     left=number(h.attr("writeback_limit"))
-                    written=h.write_count()-before
-                    if not 0<=left<=grant or not 0<=written<=grant:
+                    after=h.write_count()
+                    written=after-before
+                    # Linux 6.12 increments bd_writes after successful I/O,
+                    # before checking that the slot is still idle. Races
+                    # can reuse a backing block without decrementing the
+                    # kernel limit. Charge actual writes, not retained slots.
+                    if (not 0<=left<=grant or written<grant-left
+                            or exhausted and not (left==0 and written>=grant)):
                         raise Unsafe("inconsistent-writeback-count")
-                    state["remaining"]=min(left,grant-written)
+                    state["remaining"]=max(0,grant-written)
+                    extra=max(0,written-grant)
+                    self.state.add_debt(state,extra)
+                    state["reserved"]=0
+                    state["bd_writes"]=after
                     self.limit(state["remaining"])
                     self.state.save(state)
+                    if extra:self.log(f"overrun_4k={extra} debt_4k={state['debt']}")
                     self.log(f"written_4k={written} remaining_4k={state['remaining']}")
+                    return True
                 except (OSError,ValueError):
-                    # An unsuccessful writeback may already have written
-                    # pages. Do not refund any uncertain reservation.
                     self.limit(0)
                     self.log("writeback-incomplete; remaining_4k=0")
-        except BlockingIOError:
+                    return False
+        except LockBusy:
             self.log("busy; skipped")
+            return True
         except (OSError,ValueError,subprocess.SubprocessError) as error:
             self.failure("writeback-skipped",error)
-            # No additional I/O; no unbounded budget if bookkeeping fails.
-            # Do not race another legitimate writer: acquire the same lock.
             self.disable_writeback()
             self.tune(False)
+            return False
 
 
 def main():
@@ -543,8 +677,7 @@ def main():
     controller=Controller(host,State(host.root,0))
     if args.action=="start":
         return 0 if controller.start(args.percent) else 1
-    controller.writeback()
-    return 0
+    return 0 if controller.writeback() else 1
 
 
 if __name__=="__main__":

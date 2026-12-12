@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """020a: no actual block devices, swap, sysctl, privileged calls or network."""
+import errno
 import importlib.machinery
 import importlib.util
 import json
@@ -23,7 +24,8 @@ class Fake(z.Host):
         super().__init__(root)
         self.calls=[]
         self.boot=A;self.now=100;self.day=20000
-        self.fail=None;self.spend=100
+        self.fail=None;self.spend=100;self.eio=False;self.timeouts=[]
+        self.raced=0
         self.set("/proc/swaps","Filename Type Size Used Priority\n")
         self.set("/proc/self/mountinfo","1 0 8:1 / / rw - ext4 /dev/root rw\n")
         self.set("/proc/meminfo","MemTotal:       1950720 kB\n")
@@ -73,16 +75,18 @@ class Fake(z.Host):
             quota=int(self.attr("writeback_limit"))
             # A write may only occur after durable debit.
             data=json.loads(self.path("/var/lib/sklo-zram/quota.json").read_text())
-            assert data["remaining"]==0
+            assert data["remaining"]==0 and data["reserved"]==quota
             used=min(quota,self.spend)
             self.set(prefix+"writeback_limit",quota-used)
-            self.set(prefix+"bd_stat",f"0 0 {self.write_count()+used}")
+            self.set(prefix+"bd_stat",f"0 0 {self.write_count()+used+self.raced}")
+            if self.eio:raise OSError(errno.EIO,SECRET)
 
-    def activate(self,name):
-        self.set("/proc/swaps",self.read("/proc/swaps")+"\n"+name+" partition 1024 0 100")
+    def activate(self,name,priority=100):
+        self.set("/proc/swaps",self.read("/proc/swaps")+"\n"+name+f" partition 1024 0 {priority}")
 
     def cmd(self,*argv,timeout=30):
         self.calls.append(("cmd",*argv))
+        self.timeouts.append((argv[0],self.budget(timeout)))
         if self.fail==argv[0]:raise z.Unsafe("command-failed:"+Path(argv[0]).name)
         if argv[0].endswith("blkid"):
             return getattr(self,"signature",f"UUID={z.UUID}\nTYPE=swap")
@@ -91,8 +95,8 @@ class Fake(z.Host):
         if argv[0].endswith("mkswap"):
             assert argv[-1]==z.ZRAM
         if argv[0].endswith("swapon"):
-            assert argv[-1]==z.ZRAM
-            self.activate(z.ZRAM)
+            assert argv[-1] in (z.ZRAM,z.BACKING)
+            self.activate(argv[-1],int(argv[-2]))
         return ""
 
 
@@ -112,11 +116,19 @@ class Tests(unittest.TestCase):
     def attr_calls(self,key):
         return [v for op,k,v in (c for c in self.h.calls if c[0]=="write") if k=="/sys/block/zram0/"+key]
 
+    def fund(self):
+        self.assertTrue(self.c.start(50))
+        self.h.now+=z.DAY
+        with patch.object(self.h,"battery_ok",return_value=False):
+            self.assertTrue(self.c.writeback())
+        self.assertEqual(self.data()["remaining"],z.QUOTA)
+        self.h.calls.clear()
+
     def test_setup_order_and_active_partition_swapoff(self):
         self.h.activate(z.BACKING)
         self.assertTrue(self.c.start(50))
         self.assertEqual(self.h.attr("backing_dev"),z.BACKING)
-        self.assertEqual(self.h.attr("writeback_limit"),"38400")
+        self.assertEqual(self.h.attr("writeback_limit"),"0")
         self.assertEqual(self.h.read("/proc/sys/vm/swappiness"),"180")
         self.assertEqual(self.h.read("/proc/sys/vm/page-cluster"),"0")
         self.assertEqual(self.h.attr("disksize"),str(1950720*512))
@@ -126,14 +138,14 @@ class Tests(unittest.TestCase):
             ("write","/sys/block/zram0/comp_algorithm","zstd"),
             ("write","/sys/block/zram0/disksize",str(1950720*512)),
             ("write","/sys/block/zram0/writeback_limit_enable","1"),
-            ("write","/sys/block/zram0/writeback_limit","38400"),
+            ("write","/sys/block/zram0/writeback_limit","0"),
             ("cmd","/usr/sbin/mkswap",z.ZRAM),
             ("cmd","/usr/sbin/swapon","-p","100",z.ZRAM)]
         indices=[self.h.calls.index(x) for x in expected]
         self.assertEqual(indices,sorted(indices))
         self.assertTrue(self.h.active(z.ZRAM))
         self.assertFalse(self.h.active(z.BACKING))
-        self.assertEqual(self.data()["remaining"],z.QUOTA)
+        self.assertEqual(self.data()["remaining"],0)
 
     def test_invalid_backing_falls_back_without_touching_partition(self):
         for reason in ("signature","uuid","mount","holders","fstab","partition","dev"):
@@ -172,7 +184,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.h.attr("backing_dev"),"none")
 
     def test_daily_refill_restart_reboot_and_wall_clock(self):
-        self.assertTrue(self.c.start(50))
+        self.fund()
         self.h.spend=z.QUOTA
         self.c.writeback()
         self.assertEqual(self.data()["remaining"],0)
@@ -187,6 +199,7 @@ class Tests(unittest.TestCase):
         # Reboot resets the kernel counters; half-day checkpoint is durable.
         self.h.boot=B;self.h.now=20;self.h.day-=200
         self.h.set("/proc/swaps","Filename Type Size Used Priority\n")
+        self.h.set("/sys/block/zram0/bd_stat","0 0 0")
         self.assertTrue(self.c.start(50))
         self.assertEqual(self.h.attr("writeback_limit"),"0")
         self.h.now=z.DAY//2
@@ -201,7 +214,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.data()["remaining"],z.QUOTA-246)
 
     def test_low_battery_and_unknown_battery_skip(self):
-        self.assertTrue(self.c.start(50))
+        self.fund()
         for value in (14,"unknown",101):
             self.h.set("/sys/class/power_supply/bq27520-0/capacity",value)
             self.c.writeback()
@@ -213,7 +226,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.data()["remaining"],z.QUOTA-100)
 
     def test_uncertain_writeback_debits_and_no_content_logged(self):
-        self.assertTrue(self.c.start(50))
+        self.fund()
         self.h.fail="/sys/block/zram0/writeback"
         self.c.writeback()
         self.assertEqual(self.data()["remaining"],0)
@@ -224,7 +237,7 @@ class Tests(unittest.TestCase):
         self.assertNotIn(SECRET,"\n".join(self.logs))
 
     def test_crash_after_reservation_never_grants_again(self):
-        self.assertTrue(self.c.start(50))
+        self.fund()
         with self.state.locked():
             data=self.state.load();data["remaining"]=0;self.state.save(data)
         # Kernel budget may still be positive if a process died before
@@ -235,7 +248,7 @@ class Tests(unittest.TestCase):
         self.assertFalse(self.attr_calls("writeback"))
 
     def test_invalid_state_and_symlink_are_fail_closed(self):
-        self.assertTrue(self.c.start(50))
+        self.fund()
         state=self.root/"var/lib/sklo-zram/quota.json"
         target=self.root/"private"
         target.write_text(SECRET)
@@ -260,7 +273,7 @@ class Tests(unittest.TestCase):
         self.assertFalse((target/"external").exists())
 
     def test_bad_state_and_backwards_boottime_do_not_refill(self):
-        self.assertTrue(self.c.start(50))
+        self.fund()
         self.h.now-=1
         self.c.writeback()
         self.assertFalse(self.attr_calls("writeback"))
@@ -268,11 +281,13 @@ class Tests(unittest.TestCase):
         with self.state.locked():
             data=self.state.load();data["remaining"]=z.QUOTA+1
             self.state.save(data)
-        self.c.writeback()
+        self.assertFalse(self.c.writeback())
         self.assertFalse(self.attr_calls("writeback"))
+        self.assertEqual(self.data()["remaining"],0)
+        self.assertEqual(len(list((self.root/"var/lib/sklo-zram").glob("quota.json.bad-*"))),1)
 
     def test_busy_lock_does_not_change_live_budget(self):
-        self.assertTrue(self.c.start(50))
+        self.fund()
         with self.state.locked():
             # Separate instance simulates the other oneshot holding lock.
             other=z.Controller(self.h,z.State(self.root,os.getuid()),self.logs.append)
@@ -285,12 +300,13 @@ class Tests(unittest.TestCase):
         self.assertTrue(self.c.start(25))
         self.assertEqual(self.h.attr("disksize"),str(1950720*256))
         self.h.calls.clear()
-        self.assertTrue(self.c.start(50))
+        self.assertFalse(self.c.start(50))
+        self.assertIn("mode=existing-mismatch","\n".join(self.logs))
         self.assertFalse(self.attr_calls("reset"))
         self.assertTrue(self.h.active(z.ZRAM))
 
     def test_restart_preserves_partly_used_quota_without_reset(self):
-        self.assertTrue(self.c.start(50))
+        self.fund()
         self.h.spend=1234;self.c.writeback()
         self.h.calls.clear()
         self.assertTrue(self.c.start(50))
@@ -300,13 +316,13 @@ class Tests(unittest.TestCase):
         self.assertFalse(any(c[:2]==("cmd","/usr/sbin/swapoff") for c in self.h.calls))
 
     def test_missing_state_while_active_never_grants_new_budget(self):
-        self.assertTrue(self.c.start(50))
+        self.fund()
         (self.root/"var/lib/sklo-zram/quota.json").unlink()
         self.assertTrue(self.c.start(50))
         self.assertEqual(self.h.attr("writeback_limit"),"0")
         self.c.writeback()
         self.assertFalse(self.attr_calls("writeback"))
-        self.assertIsNone(self.data())
+        self.assertEqual(self.data()["remaining"],0)
 
     def test_state_directory_hardlink_and_group_writable_refused(self):
         state=self.root/"var/lib/sklo-zram"
@@ -315,7 +331,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.h.attr("backing_dev"),"none")
         state.chmod(0o700)
         with self.state.locked():
-            self.state.advance(self.h.clocks(),initial=True)
+            self.state.advance(self.h.clocks(),0)
         data=state/"quota.json"
         outside=self.root/"hardlink"
         os.link(data,outside)
@@ -325,7 +341,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(outside.read_bytes(),before)
 
     def test_battery_exact_threshold_and_missing_charger(self):
-        self.assertTrue(self.c.start(50))
+        self.fund()
         self.h.set("/sys/class/power_supply/bq27520-0/capacity",15)
         self.c.writeback()
         self.assertEqual(self.attr_calls("writeback"),["idle"])
@@ -341,14 +357,14 @@ class Tests(unittest.TestCase):
         self.assertTrue(self.h.active(z.ZRAM))
 
     def test_no_kernel_writeback_when_quota_disabled(self):
-        self.assertTrue(self.c.start(50))
+        self.fund()
         self.h.set("/sys/block/zram0/writeback_limit_enable",0)
         self.c.writeback()
         self.assertFalse(self.attr_calls("writeback"))
         self.assertEqual(self.h.attr("writeback_limit"),"0")
 
     def test_power_changes_after_idle_does_not_write(self):
-        self.assertTrue(self.c.start(50))
+        self.fund()
         with patch.object(self.h,"battery_ok",side_effect=[True,False]):
             self.c.writeback()
         self.assertEqual(self.attr_calls("idle"),["3600"])
@@ -357,7 +373,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.h.attr("writeback_limit"),str(z.QUOTA))
 
     def test_failed_durable_debit_never_requests_io(self):
-        self.assertTrue(self.c.start(50))
+        self.fund()
         original=self.state.save
         def fail_debit(data):
             if data["remaining"]==0:raise OSError(SECRET)
@@ -367,6 +383,296 @@ class Tests(unittest.TestCase):
         self.assertFalse(self.attr_calls("writeback"))
         self.assertEqual(self.h.attr("writeback_limit"),"0")
         self.assertNotIn(SECRET,"\n".join(self.logs))
+
+    def test_utf8_and_non_utf8_system_paths(self):
+        self.h.set("/etc/fstab","# український коментар\n/dev/root / ext4 defaults 0 1")
+        self.h.set("/proc/self/mountinfo","1 0 8:1 / /медіа rw - ext4 /dev/root rw")
+        self.h.set("/proc/swaps","Filename Type Size Used Priority\n/дані/підкачка file 100 0 -3")
+        with self.h.path("/etc/fstab").open("ab") as f:f.write(b"# \\xff\n".replace(b"\\xff",b"\xff"))
+        self.assertTrue(self.c.start(50))
+        self.assertEqual(self.h.attr("backing_dev"),z.BACKING)
+        self.assertEqual(self.h.swaps()[0][0],"/дані/підкачка")
+        self.h.set("/proc/self/mountinfo","1 0 179:3 / /медіа rw - ext4 /dev/alias rw")
+        with self.assertRaises(z.Unsafe):self.h.unused_block(z.BACKING,3)
+
+    def test_deleted_quota_new_boot_waits_full_day(self):
+        self.fund();self.h.spend=z.QUOTA
+        self.assertTrue(self.c.writeback())
+        self.assertEqual(self.data()["remaining"],0)
+        (self.root/"var/lib/sklo-zram/quota.json").unlink()
+        self.h.boot=B;self.h.now=500
+        self.h.set("/proc/swaps","Filename Type Size Used Priority\n")
+        self.h.set("/sys/block/zram0/bd_stat","0 0 0")
+        self.assertTrue(self.c.start(50))
+        self.assertEqual(self.h.attr("writeback_limit"),"0")
+        self.h.now+=z.DAY-1
+        self.assertTrue(self.c.writeback())
+        self.assertEqual(self.data()["remaining"],0)
+        self.h.now+=1
+        with patch.object(self.h,"battery_ok",return_value=False):
+            self.assertTrue(self.c.writeback())
+        self.assertEqual(self.data()["remaining"],z.QUOTA)
+
+    def test_corrupt_content_quarantined_without_overwrite(self):
+        self.fund()
+        folder=self.root/"var/lib/sklo-zram"
+        state=folder/"quota.json"
+        existing=folder/f"quota.json.bad-{A}-{self.h.now}"
+        existing.write_bytes(b"old")
+        for raw in (b"{bad",b"[]",b'{"version":1,"version":2}',b"\xff",b"x"*2049):
+            with self.subTest(raw=raw[:12]):
+                state.write_bytes(raw)
+                self.assertFalse(self.c.writeback())
+                self.assertEqual(self.data()["remaining"],0)
+                self.assertEqual(self.h.attr("writeback_limit"),"0")
+                self.assertEqual(existing.read_bytes(),b"old")
+                self.assertTrue(any(f.read_bytes()==raw for f in folder.glob("quota.json.bad-*")))
+        self.h.now+=z.DAY
+        with patch.object(self.h,"battery_ok",return_value=False):
+            self.assertTrue(self.c.writeback())
+        self.assertEqual(self.data()["remaining"],z.QUOTA)
+
+    def test_unsafe_quota_file_not_quarantined(self):
+        self.fund();folder=self.root/"var/lib/sklo-zram";state=folder/"quota.json"
+        state.chmod(0o644)
+        self.assertFalse(self.c.writeback())
+        self.assertTrue(state.exists())
+        self.assertFalse(list(folder.glob("quota.json.bad-*")))
+        state.unlink();state.mkdir()
+        self.assertFalse(self.c.writeback())
+        self.assertTrue(state.is_dir())
+        self.assertFalse(list(folder.glob("quota.json.bad-*")))
+
+    def test_refill_committed_before_sysfs_restored_after_crash(self):
+        self.assertTrue(self.c.start(50))
+        self.h.now+=z.DAY
+        with self.state.locked():
+            self.state.advance(self.h.clocks(),self.h.write_count())
+        self.assertEqual(self.h.attr("writeback_limit"),"0")
+        self.assertEqual(self.data()["remaining"],z.QUOTA)
+        self.assertTrue(self.c.start(50))
+        self.assertEqual(self.h.attr("writeback_limit"),str(z.QUOTA))
+        # A lower limit alone is not evidence of writes; only bd_stat is.
+        self.h.set("/sys/block/zram0/writeback_limit",z.QUOTA-900)
+        self.h.set("/sys/block/zram0/bd_stat","0 0 123")
+        with patch.object(self.h,"battery_ok",return_value=False):
+            self.assertTrue(self.c.writeback())
+        self.assertEqual(self.data()["remaining"],z.QUOTA-123)
+        self.assertEqual(self.h.attr("writeback_limit"),str(z.QUOTA-123))
+
+    def test_eio_at_quota_exhaustion_and_partial_error(self):
+        self.fund();self.h.spend=z.QUOTA;self.h.eio=True
+        self.assertTrue(self.c.writeback())
+        self.assertIn(f"written_4k={z.QUOTA} remaining_4k=0",self.logs)
+        self.h.now+=z.DAY;self.h.spend=12
+        self.assertFalse(self.c.writeback())
+        self.assertIn("writeback-incomplete; remaining_4k=0",self.logs)
+        self.assertEqual(self.data()["remaining"],0)
+
+    def test_020a2_raced_slots_charge_actual_writes(self):
+        self.fund()
+        self.h.spend=3;self.h.raced=2
+        self.assertTrue(self.c.writeback())
+        self.assertEqual(self.data()["remaining"],z.QUOTA-5)
+        self.assertEqual(self.data()["bd_writes"],5)
+        self.assertEqual(self.data()["debt"],0)
+        self.assertEqual(self.data()["reserved"],0)
+        self.assertEqual(self.h.attr("writeback_limit"),str(z.QUOTA-5))
+        self.assertIn(f"written_4k=5 remaining_4k={z.QUOTA-5}",self.logs)
+        self.assertTrue(self.c.start(50))
+        self.assertEqual(self.data()["remaining"],z.QUOTA-5)
+
+    def test_020a2_eio_overrun_debt_survives_restart_and_refill(self):
+        self.fund()
+        self.h.spend=z.QUOTA;self.h.raced=2;self.h.eio=True
+        self.assertTrue(self.c.writeback())
+        self.assertEqual(self.data()["remaining"],0)
+        self.assertEqual(self.data()["debt"],2)
+        self.assertEqual(self.data()["bd_writes"],z.QUOTA+2)
+        self.assertIn("overrun_4k=2 debt_4k=2",self.logs)
+        self.assertIn(f"written_4k={z.QUOTA+2} remaining_4k=0",self.logs)
+        self.assertEqual(self.h.attr("writeback_limit"),"0")
+        self.c=z.Controller(self.h,z.State(self.root,os.getuid()),self.logs.append)
+        self.assertTrue(self.c.start(50))
+        self.assertEqual(self.data()["debt"],2)
+        self.h.now+=z.DAY
+        with patch.object(self.h,"battery_ok",return_value=False):
+            self.assertTrue(self.c.writeback())
+        self.assertEqual(self.data()["remaining"],z.QUOTA-2)
+        self.assertEqual(self.data()["debt"],0)
+        self.assertEqual(self.h.attr("writeback_limit"),str(z.QUOTA-2))
+
+    def test_020a2_inconsistent_stats_fail_closed(self):
+        for left,written in ((z.QUOTA-3,2),(z.QUOTA+1,0),(z.QUOTA,-1)):
+            with self.subTest(left=left,written=written),tempfile.TemporaryDirectory() as h:
+                host=Fake(h);state=z.State(Path(h),os.getuid())
+                controller=z.Controller(host,state,self.logs.append)
+                self.assertTrue(controller.start(50))
+                host.now+=z.DAY
+                with patch.object(host,"battery_ok",return_value=False):
+                    self.assertTrue(controller.writeback())
+                # Nonzero counter baseline permits simulating a regression.
+                host.set("/sys/block/zram0/bd_stat","0 0 10")
+                with state.locked():
+                    data=state.load();data["bd_writes"]=10;state.save(data)
+                original=host.write
+                def bad(name,value):
+                    if name.endswith("/writeback"):
+                        host.set("/sys/block/zram0/writeback_limit",left)
+                        host.set("/sys/block/zram0/bd_stat",f"0 0 {10+written}")
+                    else:original(name,value)
+                with patch.object(host,"write",side_effect=bad):
+                    self.assertFalse(controller.writeback())
+                self.assertEqual(host.attr("writeback_limit"),"0")
+                with state.locked():self.assertEqual(state.load()["remaining"],0)
+                self.assertIn("writeback-incomplete; remaining_4k=0",self.logs)
+
+    def test_020a2_unreadable_stats_after_io_do_not_refund(self):
+        self.fund()
+        original=self.h.write
+        def fail_stats(name,value):
+            original(name,value)
+            if name.endswith("/writeback"):
+                self.h.path("/sys/block/zram0/bd_stat").unlink()
+        with patch.object(self.h,"write",side_effect=fail_stats):
+            self.assertFalse(self.c.writeback())
+        self.assertEqual(self.data()["remaining"],0)
+        self.assertEqual(self.data()["reserved"],z.QUOTA)
+        self.assertEqual(self.h.attr("writeback_limit"),"0")
+        self.assertIn("writeback-incomplete; remaining_4k=0",self.logs)
+
+    def test_020a2_pending_reservation_recovers_only_excess(self):
+        self.fund()
+        grant=z.QUOTA
+        with self.state.locked():
+            data=self.state.load();data.update(remaining=0,reserved=grant);self.state.save(data)
+        # Simulate interruption after I/O, before the final durable record.
+        self.h.set("/sys/block/zram0/bd_stat",f"0 0 {grant+7}")
+        self.h.set("/sys/block/zram0/writeback_limit",0)
+        self.assertTrue(self.c.start(50))
+        self.assertEqual(self.data()["debt"],7)
+        self.assertEqual(self.data()["reserved"],0)
+        self.assertTrue(self.c.start(50))
+        self.assertEqual(self.data()["debt"],7)
+        self.h.now+=z.DAY
+        with patch.object(self.h,"battery_ok",return_value=False):
+            self.assertTrue(self.c.writeback())
+        self.assertEqual(self.data()["remaining"],grant-7)
+
+    def test_020a2_debt_larger_than_one_window_survives_reboot(self):
+        self.fund()
+        self.h.spend=z.QUOTA;self.h.raced=z.QUOTA+9
+        self.assertTrue(self.c.writeback())
+        self.assertEqual(self.data()["debt"],z.QUOTA+9)
+        self.h.boot=B;self.h.now=500
+        self.h.set("/proc/swaps","Filename Type Size Used Priority\n")
+        self.h.set("/sys/block/zram0/bd_stat","0 0 0")
+        self.assertTrue(self.c.start(50))
+        self.assertEqual(self.data()["debt"],z.QUOTA+9)
+        self.h.now+=z.DAY
+        self.assertTrue(self.c.writeback())
+        self.assertEqual(self.data()["remaining"],0)
+        self.assertEqual(self.data()["debt"],9)
+        self.h.now+=z.DAY
+        with patch.object(self.h,"battery_ok",return_value=False):
+            self.assertTrue(self.c.writeback())
+        self.assertEqual(self.data()["remaining"],z.QUOTA-9)
+        self.assertEqual(self.data()["debt"],0)
+
+    def test_020a2_legacy_state_and_debt_bounds(self):
+        self.fund()
+        for version in (1,2):
+            with self.state.locked():
+                data=self.state.load()
+                data.pop("debt");data.pop("reserved")
+                data["version"]=version
+                if version==1:data.pop("bd_writes")
+                self.state.save(data)
+            self.assertTrue(self.c.start(50))
+            self.assertEqual(self.data()["remaining"],z.QUOTA)
+            self.assertEqual(self.data()["debt"],0)
+        for key,value in (("debt",-1),("debt",True),("debt",z.MAX_COUNTER+1),("reserved",z.QUOTA+1)):
+            with self.state.locked():
+                data=self.state.load();data[key]=value;self.state.save(data)
+                with self.assertRaises(z.CorruptState):self.state.load()
+                data[key]=0;self.state.save(data)
+
+    def test_eagain_after_swapoff_falls_back(self):
+        self.h.activate(z.BACKING,-2)
+        original=self.h.write
+        def fail(name,value):
+            if name.endswith("/backing_dev"):raise BlockingIOError(errno.EAGAIN,SECRET)
+            return original(name,value)
+        with patch.object(self.h,"write",side_effect=fail):
+            self.assertTrue(self.c.start(50))
+        self.assertTrue(self.h.active(z.ZRAM))
+        self.assertFalse(self.h.active(z.BACKING))
+        self.assertEqual(self.h.attr("backing_dev"),"none")
+
+    def test_deadline_reserves_fallback_and_emergency(self):
+        self.h.activate(z.BACKING,-2)
+        clock=[0.]
+        original=self.h.cmd
+        def cmd(*args,timeout=30):
+            if args[0].endswith("swapoff"):
+                self.assertEqual(timeout,10)
+                clock[0]+=10
+                raise z.Unsafe("fixture-timeout")
+            return original(*args,timeout=timeout)
+        original_check=self.h.check_backing
+        def check(**kw):
+            original_check(**kw)
+            clock[0]=90
+        with patch.object(z.time,"monotonic",side_effect=lambda:clock[0]),patch.object(self.h,"cmd",side_effect=cmd),patch.object(self.h,"check_backing",side_effect=check):
+            self.assertTrue(self.c.start(50))
+        self.assertTrue(self.h.active(z.ZRAM))
+        self.assertEqual(self.h.attr("backing_dev"),"none")
+        self.assertGreaterEqual(z.FALLBACK_SECONDS,45)
+
+    def test_emergency_emmc_without_mkswap_and_no_success_claim(self):
+        with patch.object(self.h,"ensure_zram",side_effect=z.Unsafe("zram-unavailable")):
+            self.assertFalse(self.c.start(50))
+        self.assertEqual(self.h.priority(z.BACKING),-2)
+        self.assertIn("mode=emergency-emmc",self.logs)
+        self.assertIn(("cmd","/usr/sbin/swapon","-p","-2",z.BACKING),self.h.calls)
+        self.assertFalse(any(c[:2]==("cmd","/usr/sbin/mkswap") for c in self.h.calls))
+
+    def test_emergency_refuses_held_or_invalid_backing(self):
+        for reason in ("held","signature","mount"):
+            with self.subTest(reason=reason):
+                self.h.set("/sys/block/zram0/backing_dev",z.BACKING if reason=="held" else "none")
+                self.h.signature="TYPE=ext4" if reason=="signature" else f"UUID={z.UUID}\nTYPE=swap"
+                self.h.set("/proc/self/mountinfo",f"1 0 {'179:3' if reason=='mount' else '8:1'} / /mnt rw - ext4 /dev/root rw")
+                with patch.object(self.h,"ensure_zram",side_effect=z.Unsafe("zram-unavailable")):
+                    self.assertFalse(self.c.start(50))
+                self.assertFalse(self.h.active(z.BACKING))
+
+    def test_existing_mismatch_or_unconfirmed_never_resets(self):
+        self.fund()
+        for attr,value in (("comp_algorithm","[lzo] zstd"),("disksize",4096)):
+            old=self.h.attr(attr);self.h.set("/sys/block/zram0/"+attr,value)
+            self.assertFalse(self.c.start(50));self.h.set("/sys/block/zram0/"+attr,old)
+        self.h.set("/proc/swaps","Filename Type Size Used Priority\n/dev/zram0 partition 100 0 -2")
+        self.assertFalse(self.c.start(50))
+        self.h.set("/proc/swaps","Filename Type Size Used Priority\n/dev/zram0 partition 100 0 100")
+        self.h.set("/sys/block/zram0/writeback_limit_enable",0)
+        self.assertFalse(self.c.start(50))
+        self.assertIn("mode=existing-unconfirmed","\n".join(self.logs))
+        self.assertFalse(self.attr_calls("reset"))
+        self.assertTrue(self.h.active(z.ZRAM))
+
+    def test_writeback_return_codes(self):
+        self.assertTrue(self.c.writeback()) # no active zram
+        self.fund()
+        with patch.object(self.h,"battery_ok",return_value=False):
+            self.assertTrue(self.c.writeback())
+        with self.state.locked():
+            self.assertTrue(z.Controller(self.h,z.State(self.root,os.getuid()),self.logs.append).writeback())
+        self.h.fail="/sys/block/zram0/idle"
+        self.assertFalse(self.c.writeback())
+        self.h.fail=None
+        self.h.set("/sys/block/zram0/writeback_limit_enable",0)
+        self.assertFalse(self.c.writeback())
 
     def test_no_swap_is_not_reported_as_success(self):
         self.h.fail="/usr/sbin/swapon"
