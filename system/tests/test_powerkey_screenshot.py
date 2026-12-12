@@ -63,9 +63,12 @@ class ScreenshotChordTests(unittest.TestCase):
         self.assertFalse(c.flush(1.3))
         self.assertEqual(c.feed(P,1,1.3,True), "screenshot")
         self.assertEqual(c.feed(P,0,1.4,True), "swallow")
-        self.assertEqual(c.feed(P,1,1.5,True), "swallow")
+        # A fresh press after release is not a participant of the old chord.
+        self.assertEqual(c.feed(P,1,1.5,True), "normal")
+        self.assertEqual(c.consumed, {V})
         self.assertEqual(c.feed(V,0,1.6,True), "swallow")
-        self.assertEqual(c.feed(P,0,1.7,True), "swallow")
+        self.assertEqual(c.feed(P,0,1.7,True), "normal")
+        self.assertFalse(c.consumed)
         self.assertEqual(c.feed(P,1,2,True), "normal")
 
     def test_non_graphical_candidate_replays_volume_before_power(self):
