@@ -1,5 +1,6 @@
 {
   "renderer": "software",
+  "external_keyboard": "squeekboard",
   "chrome_popups": true,
   "font": "Liberation Sans",
   "tone": "auto",

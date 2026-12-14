@@ -151,6 +151,16 @@ try:
     until(lambda:named("settingsPanel"))
     tap(find("settingRow-keyboard"))
     until(lambda:find("settingsPanel").property("page")=="keyboard")
+    for name in ("external-sklo","external-squeekboard"):
+        row=find("settingRow-"+name)
+        assert row.width()>=48 and row.height()>=48
+    assert settings.data["externalKeyboard"]=="squeekboard"
+    tap(find("settingRow-external-sklo"))
+    until(lambda:settings.data["externalKeyboard"]=="sklo")
+    assert settings.data["externalKeyboardActive"]=="squeekboard"
+    tap(find("settingRow-external-squeekboard"))
+    until(lambda:settings.data["externalKeyboard"]=="squeekboard")
+    assert not opened()
     assert bridge.enabledLanguages==["uk","en"]
     tap(find("settingToggle-de"));tap(find("settingToggle-ru"))
     assert bridge.enabledLanguages==["uk","en","de","ru"]

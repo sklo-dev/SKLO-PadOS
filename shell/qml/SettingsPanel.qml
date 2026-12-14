@@ -94,6 +94,7 @@ FocusScope {
         if(entry.action==="wifiProfiles"){wifiGroupId=entry.detailId||entry.id;navigate("wifiProfiles");return}
         if (!controller) return
         switch (entry.action) {
+        case "externalKeyboard": controller.setExternalKeyboard(entry.mode); break
         case "charge": controller.charge(entry.id); break
         case "power": controller.preparePower(entry.id,""); break
         case "kernel": controller.preparePower("kernel",entry.id); break
@@ -146,7 +147,16 @@ FocusScope {
                    {id:"gestures",icon:"gestures",label:"Жести",action:"page",target:"gestures",chevron:true}])]
         if (page==="keyboard") {
             const enabled=keyboardBridge?keyboardBridge.enabledLanguages:[]
-            return [group([{id:"uk",label:"Українська"},{id:"en",label:"English"},{id:"de",label:"Deutsch"},{id:"ru",label:"Русский"}].map(
+            const selected=snapshot.externalKeyboard||"squeekboard"
+            const active=snapshot.externalKeyboardActive||"squeekboard"
+            const choices=[{id:"external-sklo",label:"SKLO",mode:"sklo"},
+                           {id:"external-squeekboard",label:"Squeekboard",mode:"squeekboard"}]
+            return [group(choices.map(n=>({id:n.id,label:n.label,mode:n.mode,action:"externalKeyboard",
+                       selected:selected===n.mode,enabled:!!snapshot.externalKeyboardAvailable,
+                       detail:active===n.mode?"Поточний сеанс":selected===n.mode?"Після перезапуску оболонки":""})).concat([
+                       {id:"external-keyboard-restart",label:"Діє після перезапуску оболонки (усього сеансу sway)"}]),
+                       "Клавіатура для програм"),
+                group([{id:"uk",label:"Українська"},{id:"en",label:"English"},{id:"de",label:"Deutsch"},{id:"ru",label:"Русский"}].map(
                 n=>({id:n.id,label:n.label,toggle:enabled.includes(n.id),toggleEnabled:!!keyboardBridge&&(!enabled.includes(n.id)||enabled.length>1)})),
                 "Мови клавіатури · щонайменше одна")]
         }
@@ -310,7 +320,7 @@ FocusScope {
         theme: panel.theme; typeface: panel.typeface
         metric: theme.typeScale.footnote; role: "muted"
         text: {
-            if(panel.page==="keyboard")return panel.keyboardBridge?panel.keyboardBridge.error:""
+            if(panel.page==="keyboard")return [panel.snapshot.externalKeyboardError||"",panel.keyboardBridge?panel.keyboardBridge.error:""].filter(Boolean).join("\n")
             if (!panel.controller) return ""
             if (panel.page==="calibration") return ""
             if ((panel.page==="battery" || panel.page==="power") && panel.calibration)

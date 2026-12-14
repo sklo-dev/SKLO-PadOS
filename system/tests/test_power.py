@@ -34,6 +34,114 @@ powerkey = importlib.util.module_from_spec(spec)
 loader.exec_module(powerkey)
 
 
+class TouchPublicationTests(unittest.TestCase):
+    def test_clock_mapping(self):
+        self.assertEqual(powerkey.touch_stamp(10, 0, wall_ns=10_200_000_000,
+                                              boot_ns=2_000_000_000), 1_800_000_000)
+        for sec, usec in ((0, 0), (11, 0), (9, 0), (10, 1_000_000)):
+            self.assertIsNone(powerkey.touch_stamp(sec, usec, wall_ns=10_200_000_000,
+                                                   boot_ns=2_000_000_000))
+
+    def test_atomic_private_directory_and_failure(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(powerkey, 'REQUEST_DIR', tmp):
+            os.chmod(tmp, 0o755)
+            path = Path(tmp) / 'touch'
+            self.assertTrue(powerkey.publish_touch(123))
+            self.assertEqual(path.read_bytes(), b'123\n')
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+            with path.open('rb') as previous:
+                self.assertTrue(powerkey.publish_touch(456))
+                self.assertEqual(previous.read(), b'123\n')
+            self.assertEqual(path.read_bytes(), b'456\n')
+            with patch.object(powerkey.os, 'replace', side_effect=OSError('failure')):
+                self.assertFalse(powerkey.publish_touch(789))
+            self.assertEqual(path.read_bytes(), b'456\n')
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
+            os.chmod(tmp, 0o777)
+            self.assertFalse(powerkey.publish_touch(999))
+
+    def test_rate_dark_grab_and_pending(self):
+        from types import SimpleNamespace
+        clock = [1_000_000_000]
+        writes = []
+        entered, release = Event(), Event()
+        def writer(stamp):
+            writes.append(stamp)
+            entered.set()
+            release.wait(2)
+        publisher = powerkey.TouchPublisher(clock=lambda: clock[0], writer=writer)
+        tracker = SimpleNamespace(grabbed=False, contact_started=True)
+        def finish():
+            release.set()
+            end = perf_counter() + 2
+            while publisher.busy and perf_counter() < end:
+                powerkey.time.sleep(.001)
+            self.assertFalse(publisher.busy)
+            entered.clear()
+            release.clear()
+        try:
+            with patch.object(powerkey.time, 'time_ns', side_effect=lambda: 10_000_000_000+clock[0]):
+                self.assertFalse(publisher.offer(tracker, False, 11, 0))
+                tracker.grabbed = True
+                self.assertFalse(publisher.offer(tracker, True, 11, 0))
+                tracker.grabbed = False
+                tracker.contact_started = False
+                self.assertFalse(publisher.offer(tracker, True, 11, 0))
+                tracker.contact_started = True
+                self.assertTrue(publisher.offer(tracker, True, 11, 0))
+                self.assertTrue(entered.wait(2))
+                clock[0] += 200_000_000
+                self.assertFalse(publisher.offer(tracker, True, 11, 200000))
+                finish()
+                clock[0] += 99_000_000
+                self.assertFalse(publisher.offer(tracker, True, 11, 299000))
+                clock[0] += 1_000_000
+                self.assertTrue(publisher.offer(tracker, True, 11, 300000))
+                self.assertTrue(entered.wait(2))
+                finish()
+            self.assertEqual(writes, [1_000_000_000, 1_300_000_000])
+        finally:
+            release.set()
+            publisher.close()
+
+    def test_touch_worker_start_failure_disables_only_publication(self):
+        from types import SimpleNamespace
+        with patch.object(powerkey.Thread, 'start', side_effect=RuntimeError('no worker')):
+            pub = powerkey.TouchPublisher()
+        self.assertTrue(pub.closed)
+        self.assertFalse(pub.offer(SimpleNamespace(grabbed=False, contact_started=True), True, 1, 0))
+        pub.close()
+
+    def test_stalled_touch_worker_does_not_hold_interpreter(self):
+        # A real child interpreter must exit despite a writer blocked forever.
+        script = """
+import importlib.machinery, importlib.util, sys, threading, time
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, sys.argv[2])
+loader = importlib.machinery.SourceFileLoader('powerkey', sys.argv[1]+'/sklo-powerkey')
+spec = importlib.util.spec_from_loader(loader.name, loader)
+p = importlib.util.module_from_spec(spec)
+loader.exec_module(p)
+entered = threading.Event()
+def writer(stamp):
+    entered.set()
+    threading.Event().wait()
+pub = p.TouchPublisher(writer=writer)
+stamp = time.time_ns()
+assert pub.offer(SimpleNamespace(grabbed=False, contact_started=True), True,
+                 stamp//1000000000, stamp%1000000000//1000)
+assert entered.wait(1)
+pub.close()
+print('closed', flush=True)
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script, SBIN,
+                                 str(Path(SBIN).parent / 'lib/sklo')],
+                                capture_output=True, text=True, timeout=3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "closed")
+
+
 class BusyDiagnosticTests(unittest.TestCase):
     def test_duration_reasons_and_global_rate_limit(self):
         logs = []
@@ -1673,6 +1781,21 @@ class MainLoopTests(unittest.TestCase):
         ], real_inputs=True)
         self.assertEqual(history, [])
         self.assertEqual(self.grab_calls, [])
+
+    def test_touch_intent_awake_first_contact_only(self):
+        offers = []
+        def offer(publisher, tracker, screen, sec, usec):
+            if tracker.contact_started:
+                offers.append((screen, tracker.grabbed))
+        with patch.object(powerkey.TouchPublisher, 'offer', autospec=True, side_effect=offer):
+            history, _ = self.run_loop([
+                (100, [(124, 3, 57, 42), (124, 1, 330, 1), (124, 0, 0, 0)], '0', 0),
+                (101, [(124, 3, 53, 200), (124, 3, 57, -1), (124, 1, 330, 0), (124, 0, 0, 0)], '0', 0),
+                (221, [], '0', 0),
+                (222, [(124, 3, 57, 43), (124, 1, 330, 1), (124, 0, 0, 0)], '0', 0),
+            ], real_inputs=True)
+        self.assertEqual(history, [('off', 221)])
+        self.assertEqual(offers, [(True, False), (False, True)])
 
     def test_wake_request_wakes_and_is_removed(self):
         history, _ = self.run_loop([

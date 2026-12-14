@@ -11,6 +11,7 @@ Item {
     required property var live
     property bool asyncAssets: true
     property var keyboardBridge:typeof shellKeyboardBridge!=="undefined"?shellKeyboardBridge:null
+    property var externalKeyboard: null
     readonly property real keyboardAvailableHeight: Math.max(240,Math.min(1024,root.height/Math.max(.01,root.designScale))-(keyboard?keyboard.reservedHeight:0))
     Theme { id: shellTheme; day: root.live.tone === "day"; asyncAssets: root.asyncAssets; sceneRoot: scene }
     // Test/standalone QML callers may omit dockModel; production supplies

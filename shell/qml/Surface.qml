@@ -10,6 +10,7 @@ Window {
     required property string kind
     property bool armed: false
     readonly property bool statusSurface: kind === "status"
+    readonly property bool keyboardSurface: kind === "keyboard"
     readonly property bool popupSurface: kind === "volume"
     readonly property bool modalSurface: kind === "modal"
     readonly property bool bannerSurface: kind === "banner"
@@ -18,19 +19,20 @@ Window {
     readonly property bool flashSurface: kind === "flash"
     readonly property int bannerTop: Math.round((surfaceTheme.statusHeight + 8) * unit)
     readonly property real unit: screen ? screen.width / 768 : 1
-    readonly property int reservedHeight: statusSurface ? Math.round(surfaceTheme.statusHeight * unit) : -1
+    readonly property int reservedHeight: keyboardSurface ? (keyboardLoader.item ? Math.round(keyboardLoader.item.panelHeight * unit) : 0) : statusSurface ? Math.round(surfaceTheme.statusHeight * unit) : -1
     readonly property bool alarmOpen: host.alarmWanted === true
     readonly property bool powerOpen: !alarmOpen && !!host.settingsModel && host.settingsModel.menuOpen
     readonly property bool switcherOpen: !alarmOpen && host.switcherOpen && !powerOpen
     readonly property bool shadeOpen: !alarmOpen && host.shadeOpen && !powerOpen && !switcherOpen
     readonly property bool dockOpen: !alarmOpen && host.dockOverlayOpen && !powerOpen && !switcherOpen && !shadeOpen
-    readonly property bool wanted: statusSurface ? !host.homeWorkspace :
+    readonly property bool wanted: keyboardSurface ? !!host.externalKeyboard && host.externalKeyboard.visible && !host.homeWorkspace && !host.oskBlocked :
+                                    statusSurface ? !host.homeWorkspace :
                                     popupSurface ? !alarmOpen && !!host.settingsModel && host.settingsModel.popup && !powerOpen && !switcherOpen :
                                     bannerSurface ? host.bannerWanted :
                                     screenshotSurface ? host.screenshotThumbWanted :
                                     flashSurface ? host.screenshotFlashWanted : alarmOpen || powerOpen || shadeOpen || switcherOpen || dockOpen
     width: screenshotSurface ? Math.round(184 * unit) : bannerSurface ? Math.round(672 * unit) : popupSurface ? Math.round(94 * unit) : screen.width
-    height: screenshotSurface ? Math.round(248 * unit) : bannerSurface ? Math.round(bannerHeight * unit) : statusSurface ? reservedHeight : popupSurface ? Math.round((surfaceTheme.statusHeight + 236) * unit) : screen.height
+    height: keyboardSurface ? Math.max(1, reservedHeight) : screenshotSurface ? Math.round(248 * unit) : bannerSurface ? Math.round(bannerHeight * unit) : statusSurface ? reservedHeight : popupSurface ? Math.round((surfaceTheme.statusHeight + 236) * unit) : screen.height
     color: "transparent"
     flags: Qt.FramelessWindowHint | (modalSurface ? 0 : Qt.WindowDoesNotAcceptFocus) |
            ((popupSurface || flashSurface) ? Qt.WindowTransparentForInput : 0)
@@ -47,9 +49,23 @@ Window {
     Item {
         id: scene
         width: surface.screenshotSurface ? 184 : surface.bannerSurface ? 672 : surface.popupSurface ? 94 : 768
-        height: surface.screenshotSurface ? 248 : surface.bannerSurface ? surface.bannerHeight : surface.statusSurface ? surfaceTheme.statusHeight : surface.popupSurface ? surfaceTheme.statusHeight + 236 : 1024
+        height: surface.keyboardSurface ? (keyboardLoader.item ? keyboardLoader.item.panelHeight : 1) : surface.screenshotSurface ? 248 : surface.bannerSurface ? surface.bannerHeight : surface.statusSurface ? surfaceTheme.statusHeight : surface.popupSurface ? surfaceTheme.statusHeight + 236 : 1024
         scale: surface.unit
         transformOrigin: Item.TopLeft
+        Loader {
+            id: keyboardLoader
+            active: surface.keyboardSurface && !!surface.host.externalKeyboard
+            sourceComponent: KeyboardPanel {
+                width: 768
+                theme: surfaceTheme
+                typeface: surface.host.settings.font
+                bridge: surface.host.keyboardBridge
+                externalController: surface.host.externalKeyboard
+                purpose: externalController ? externalController.purpose : "text"
+                enterLabel: bridge ? (bridge.layouts.purposes[purpose] || bridge.layouts.purposes.text).enter : "Готово"
+                blocked: !surface.wanted
+            }
+        }
         Rectangle { anchors.fill: parent; color: "white"; enabled: false; visible: surface.flashSurface }
         Loader {
             active: surface.screenshotSurface && surface.armed && surface.wanted

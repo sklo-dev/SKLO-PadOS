@@ -104,7 +104,7 @@ def validate_config(value):
         "font", "search", "apps", "dock",
     ), ("clock", "date", "batteryPercent", "tone", "day_lux", "night_lux", "hold_s",
         "status", "renderer", "weather", "today", "home", "projects", "chrome_popups",
-        "files_in_dock", "terminal_in_dock")))
+        "files_in_dock", "terminal_in_dock", "external_keyboard")))
     for key in ("font", "search"):
         _text(config[key], key)
     # Accept old configurations, but never use their time or charge data.
@@ -126,6 +126,8 @@ def validate_config(value):
     for key in ("files_in_dock", "terminal_in_dock"):
         if key in config and type(config[key]) is not bool:
             raise ConfigError(f"{key}: потрібне true/false")
+    if config.get("external_keyboard", "squeekboard") not in ("squeekboard", "sklo"):
+        raise ConfigError("external_keyboard: очікується squeekboard або sklo")
     if type(config["chrome_popups"]) is not bool:
         raise ConfigError("chrome_popups: потрібне true/false")
     if config["tone"] not in ("auto", "day", "night"):
@@ -350,8 +352,14 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
 
     # Offscreen captures are explicit visual fixtures, not a way to launch
     # programs on the development machine.
-    config = migrate_file_apps(external_settings(config))
     can_launch = screenshot is None and fake_root is None
+    from shell_config_mode import load_external_keyboard, save_external_keyboard
+    mode = config.get("external_keyboard", "squeekboard")
+    keyboard_error = ""
+    if can_launch:
+        mode, keyboard_error = load_external_keyboard(Path.home(), mode)
+        config = dict(config, external_keyboard=mode)
+    config = migrate_file_apps(external_settings(config))
     user_dock = UserDock(installed_settings(config), builtin_tiles=TILES) if can_launch else None
     recent = None
     if can_launch:
@@ -375,7 +383,11 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     view.setTitle("SKLO Pad OS")
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     from time_client import TimeClient
+    save_keyboard = (lambda mode: save_external_keyboard(Path.home(), mode)) if can_launch else None
     settings_model = SettingsModel(view, fixture=not can_launch,
+                                   external_keyboard_mode=config.get("external_keyboard", "squeekboard"),
+                                   external_keyboard_save=save_keyboard,
+                                   external_keyboard_error=keyboard_error,
                                    audio_enabled=None if can_launch else preview_pipewire,
                                    time_client=TimeClient() if can_launch else None,
                                    time_home=Path.home() if can_launch else None)
@@ -437,8 +449,14 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             allowed=lambda: program_model is None or (not program_model.vault_active() and not program_model.ringing))
         app.aboutToQuit.connect(screenshot_model.stop)
     keyboard_bridge = attach_keyboard(view, home=Path.home() if can_launch else None)
+    external_keyboard = None
+    sklo_osk = config.get("external_keyboard", "squeekboard") == "sklo"
+    if sklo_osk and can_launch and app.platformName().startswith("wayland"):
+        from external_keyboard import ExternalKeyboard
+        external_keyboard = ExternalKeyboard(view, log=lambda msg: print(msg, file=sys.stderr))
+        app.aboutToQuit.connect(external_keyboard.stop)
     view.setInitialProperties({"settings": config, "screenName": screen, "live": live,
-                               "keyboardBridge": keyboard_bridge,
+                               "keyboardBridge": keyboard_bridge, "externalKeyboard": external_keyboard,
                                "screenshotModel": screenshot_model,
                                "appManager": manager,
                                "programModel": program_model, "programTiles": list(TILES),
@@ -484,6 +502,22 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         except Exception as error:
             print(f"Layer-shell: помилка запуску ({type(error).__name__}); звичайна оболонка",
                   file=sys.stderr)
+    if external_keyboard is not None:
+        if layers is None or not root.property("layered"):
+            print("Системна клавіатура: layer-shell недоступний; поверніть Squeekboard у конфігурації",
+                  file=sys.stderr)
+        else:
+            external_keyboard.start()
+        def external_allowed():
+            external_keyboard.set_allowed(bool(root.property("layered")) and
+                                          not root.property("homeWorkspace") and
+                                          not root.property("oskBlocked"))
+            if not root.property("layered"):
+                external_keyboard.stop()
+        root.homeWorkspaceChanged.connect(external_allowed)
+        root.oskBlockedChanged.connect(external_allowed)
+        root.layeredChanged.connect(external_allowed)
+        external_allowed()
     readers = {"battery": sources.battery, "wifi": sources.wifi}
     if not can_launch:
         readers["bluetooth"] = sources.bluetooth
@@ -529,7 +563,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             from concurrent.futures import ThreadPoolExecutor
             from osk_block import OskBlock
             launcher = Launcher(layered=layers is not None, suppress_osk=True,
-                                chrome_popups=config["chrome_popups"])
+                                chrome_popups=config["chrome_popups"], system_osk=sklo_osk)
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sklo-launch")
             programs = {entry["app_id"]: entry for entry in config["apps"] + config["dock"]["apps"]
                         if entry["app_id"] not in BUILTIN_IDS}
@@ -605,8 +639,14 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                 if notifications is None or not notifications.bus.submit(("back-notify", summary, body)):
                     print("Назад:", summary, body, file=sys.stderr)
 
+            if external_keyboard is not None:
+                from functools import partial
+                workspace_watch = partial(watch_workspace_focus, external_focus=True)
+            else:
+                workspace_watch = watch_workspace_focus
             observer = WindowObserver(launcher, executor, requests, order, view,
-                                      workspace_watch=watch_workspace_focus, back_notice=back_notice)
+                                      workspace_watch=workspace_watch, back_notice=back_notice,
+                                      external_keyboard=external_keyboard)
             from switcher_controller import SwitcherController
             switcher = SwitcherController(root, settings_model, launcher, executor, programs, view)
             root.setProperty("switcherModel", switcher)
@@ -615,6 +655,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
             def publish_osk_block():
                 blocked = root.property("oskBlocked")
                 observer.osk_blocked = blocked
+                if blocked:
+                    observer.invalidate_external()
                 try:
                     osk_block.set(blocked)
                 except BlockingIOError:
@@ -709,6 +751,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         try:
             return app.exec()
         finally:
+            if external_keyboard is not None:
+                external_keyboard.stop()
             if files_server is not None: files_server.stop()
             if layers is not None:
                 root.layeredChanged.disconnect(layer_mode_changed)
