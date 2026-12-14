@@ -63,8 +63,9 @@ class Wifi:
         return state["wifi"]
     def connect(self,ident,password):
         calls.append(("wifi",ident,password));return self.refresh()
-    def forget(self,ident):
-        calls.append(("forget",ident))
+    def forget(self,ident,uuid):
+        assert uuid=="11111111-1111-4111-8111-111111111111"
+        calls.append(("forget",ident,uuid))
         if ident=="/fixture/saved1":
             state["wifi"]["saved"]=[]
             state["wifi"]["networks"][0].update(saved=False,connected=False)
@@ -363,14 +364,15 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         QTest.qWait(20)
         tap("settingRow-/fixture/saved1")
         assert controller.dialog["source"]=="wifi-forget" and not keyboard_open()
+        assert controller.dialog["uuid"]=="11111111-1111-4111-8111-111111111111"
         assert "пароль" in controller.dialog["message"]
-        assert ("forget","/fixture/saved1") not in calls
+        assert ("forget","/fixture/saved1","11111111-1111-4111-8111-111111111111") not in calls
         tap("settingsCancel")
-        assert ("forget","/fixture/saved1") not in calls
+        assert ("forget","/fixture/saved1","11111111-1111-4111-8111-111111111111") not in calls
         tap("settingRow-/fixture/saved1")
         tap("settingsConfirm")
         ready()
-        assert ("forget","/fixture/saved1") in calls
+        assert ("forget","/fixture/saved1","11111111-1111-4111-8111-111111111111") in calls
         wait(lambda:named("settingRow-missingNetwork"))
         back();page("wifi")
         assert not named("settingRow-/fixture/saved1")

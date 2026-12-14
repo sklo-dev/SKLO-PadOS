@@ -116,7 +116,9 @@ class GamesModel(QObject):
         g = self.games.get("snake")
         if g is not None:
             g.paused, g.pending = True, None
-        self.save()
+        # A failed write is a decision point, not permission to retry
+        # implicitly while the user is deciding whether to discard.
+        if not self._save_failed:self.save()
 
     def refresh_screen(self):
         if not self._presented or self._closed:

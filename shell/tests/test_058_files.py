@@ -255,6 +255,68 @@ class TrashTests(FileFixture):
             self.store.empty_trash(rows.all_count,rows.snapshot)
         self.assertTrue(os.path.exists(raw))
 
+    def test_061b1_unsafe_metadata_disables_bulk_before_any_deletion(self):
+        a=self.trash_file("a.txt")
+        b=self.trash_file("b.txt")
+        root=self.store.trash_root
+        record=root/"info"/(a["name"]+".trashinfo")
+        record.unlink()
+        record.mkdir()
+        (record/"keep").write_text("keep")
+        rows=self.trash_rows()
+        self.assertEqual(rows.all_count,2)
+        self.assertIsNone(rows.snapshot)
+        with self.assertRaises(FilesError):
+            self.store.empty_trash(rows.all_count,rows.snapshot)
+        self.assertTrue((root/"files"/a["name"]).exists())
+        self.assertTrue((root/"files"/b["name"]).exists())
+        self.assertEqual((record/"keep").read_text(),"keep")
+
+    def test_061b1_metadata_changes_after_payload_removal_continue(self):
+        from unittest.mock import patch
+        a=self.trash_file("a.txt");b=self.trash_file("b.txt")
+        rows=self.trash_rows()
+        meta=self.store.trash_root/"info"
+        original=self.store._remove_record
+        changed=[]
+        def race(fd,name,old):
+            if not changed:
+                record=meta/(name+".trashinfo")
+                record.write_text("changed")
+                changed.append(record)
+            return original(fd,name,old)
+        with patch.object(self.store,"_remove_record",side_effect=race):
+            self.assertEqual(self.store.empty_trash(rows.all_count,rows.snapshot,report=True),(2,0))
+        self.assertEqual(changed[0].read_text(),"changed")
+        self.assertEqual(list(meta.iterdir()),changed)
+
+    def test_061b1_confirm_tree_uses_parent_device(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from contextlib import contextmanager
+        row=self.trash_file("mount.txt")
+        data=self.store.trash_root/"files"
+        original=os.scandir
+        target=data.stat()
+        @contextmanager
+        def scan(path):
+            with original(path) as entries:
+                if isinstance(path,int) and os.fstat(path).st_ino==target.st_ino and os.fstat(path).st_dev==target.st_dev:
+                    class Entry:
+                        def __init__(self,e):self.e=e;self.name=e.name
+                        def stat(self,**kw):
+                            st=self.e.stat(**kw)
+                            fields={k:getattr(st,k) for k in dir(st) if k.startswith("st_")}
+                            fields["st_dev"]=target.st_dev+1
+                            return SimpleNamespace(**fields)
+                    yield iter(Entry(e) for e in entries)
+                else:yield entries
+        with patch("files_backend.os.scandir",side_effect=scan):
+            rows=self.trash_rows()
+            self.assertEqual(rows.all_count,1)
+            self.assertIsNone(rows.snapshot)
+        self.assertTrue((data/row["name"]).exists())
+
     def test_061_new_nested_child_not_deleted(self):
         row=self.trash_file('one.txt')
         data=self.store.trash_root/'files'

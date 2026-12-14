@@ -350,6 +350,74 @@ with TemporaryDirectory() as h:
             capture_output=True,text=True,timeout=15)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
+    def test_061b1_discard_prompt_does_not_retry_write(self):
+        script=r"""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQuick import QQuickView
+from PySide6.QtTest import QTest
+from games_model import GamesModel
+from unittest.mock import patch
+from time import monotonic
+app=QGuiApplication([])
+with TemporaryDirectory() as h:
+    game=GamesModel(home=h)
+    game.setPresented(True);game.select("merge")
+    g=game.games["merge"];g.board=[2,2]+[0]*14
+    def until(check):
+        end=monotonic()+3
+        while not check():
+            assert monotonic()<end
+            QTest.qWait(20)
+    game.save();until(lambda:game._job is None)
+    path=Path(h)/".config/sklo-shell/games.json"
+    before=path.read_bytes()
+    game.direction("left")
+    with patch.object(game.store,"save_snapshot",side_effect=OSError("fixture")) as failure:
+        assert not game.prepare_close()
+        until(lambda:game.saveFailed)
+        failure.assert_called_once()
+    # QML's gameVisible becomes false when requestDiscard opens the dialog.
+    # This test exercises the actual QML functions as well as the model.
+    from main import HERE
+    from PySide6.QtQml import QQmlComponent
+    view=QQuickView()
+    view.resize(768,1024)
+    component=QQmlComponent(view.engine(),QUrl.fromLocalFile(str(HERE/"qml/Theme.qml")))
+    theme=component.create()
+    assert theme is not None,component.errors()
+    view.setInitialProperties({"theme":theme,"typeface":"sans-serif","controller":game})
+    view.setSource(QUrl.fromLocalFile(str(HERE/"qml/GamesProgram.qml")))
+    assert view.rootObject() is not None,view.errors()
+    page=view.rootObject()
+    view.show();QTest.qWait(30)
+    assert game.saveFailed
+    closed=[]
+    def close():
+        closed.append(True)
+        assert game.prepare_close()
+        game.close()
+    page.closeRequested.connect(close)
+    with patch.object(game.store,"save_snapshot",wraps=game.store.save_snapshot) as writer:
+        page.requestDiscard()
+        QTest.qWait(100)
+        assert page.property("confirming") and game.saveFailed
+        assert game._job is None and path.read_bytes()==before
+        writer.assert_not_called()
+        page.restart()
+        QTest.qWait(30)
+        assert closed==[True] and game._discard
+        assert path.read_bytes()==before
+        writer.assert_not_called()
+    view.close()
+"""
+        result=subprocess.run([sys.executable,"-B","-c",script],cwd=SHELL,
+            env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software"},
+            capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
     def test_real_main_touch_geometry_and_lifecycle(self):
         result=subprocess.run([sys.executable,"-B","-c",SCRIPT],cwd=SHELL,
             env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software"},

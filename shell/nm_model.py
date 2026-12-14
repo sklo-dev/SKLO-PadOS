@@ -343,7 +343,15 @@ class NmModel:
             self._control(ROOT,NAME,"AddAndActivateConnection","a{sa{sv}}oo",(cfg,self.device,path),timeout=20000)
         return self.refresh()
 
-    def connect_saved(self,path,ap_path):
+    def _confirm_saved(self,path,uuid):
+        if not isinstance(uuid,str) or not UUID.fullmatch(uuid):
+            raise BusError("Збережений профіль Wi-Fi більше не підтверджено")
+        self.refresh()
+        if path not in self.saved or self.uuids.get(path)!=uuid:
+            raise BusError("Збережений профіль Wi-Fi більше не підтверджено")
+
+    def connect_saved(self,path,uuid,ap_path):
+        self._confirm_saved(path,uuid)
         if self.device is None or path not in self.saved or ap_path not in self.aps:
             raise BusError("Збережена мережа більше не доступна")
         raw,_=self.aps[ap_path]
@@ -379,9 +387,8 @@ class NmModel:
             raise BusError("Зміну не підтверджено; оновіть стан Wi-Fi")
         return state
 
-    def forget(self,path):
-        if path not in self.saved:
-            raise BusError("Збережена мережа не знайдена")
+    def forget(self,path,uuid):
+        self._confirm_saved(path,uuid)
         self.bus.begin(5)
         self._control(path,CONNECTION,"Delete")
         return self.refresh()

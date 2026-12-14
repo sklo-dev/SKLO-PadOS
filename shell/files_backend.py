@@ -409,6 +409,13 @@ class FileStore:
         return None
 
     @staticmethod
+    def _bulk_record_safe(meta,name):
+        if meta is None:return True
+        try:record=info(meta,name+'.trashinfo')
+        except FileNotFoundError:return True
+        return regular(record) and record.st_uid==os.getuid() and record.st_nlink==1
+
+    @staticmethod
     def _directory_identity(fd):
         st=os.fstat(fd)
         return st.st_dev,st.st_ino,mount_id(fd)
@@ -462,7 +469,9 @@ class FileStore:
                         origin,date,token=self._trash_record(meta,e.name)
                         if safe and all_count<=LIMIT:
                             try:
-                                tree=self._confirmed_tree(data,e.name,st,cancel,budget,st.st_dev,mount_id(data))
+                                if not self._bulk_record_safe(meta,e.name):
+                                    raise FilesError('Небезпечний запис походження')
+                                tree=self._confirmed_tree(data,e.name,st,cancel,budget,start[0],mount_id(data))
                                 confirmed[e.name]=(tree,self._record_identity(meta,e.name),token)
                             except Cancelled:raise
                             except (OSError,ValueError):
@@ -648,9 +657,10 @@ class FileStore:
                     if self._trash_record(meta,name)[2]!=token:
                         continue
                     record=info(meta,name+'.trashinfo') if record_id is not None else None
+                    if not self._bulk_record_safe(meta,name):continue
                     if record is not None and identity(record)!=record_id:
                         continue
-                    if self._confirmed_tree(data,name,current,cancel,[BULK_TREE_LIMIT],current.st_dev,mount_id(data))!=tree:
+                    if self._confirmed_tree(data,name,current,cancel,[BULK_TREE_LIMIT],root[0],mount_id(data))!=tree:
                         continue
                     self._validate_move(data,name,current,cancel)
                     same(data,name,current)
@@ -660,7 +670,7 @@ class FileStore:
                 except (FileNotFoundError,FilesError):
                     continue
                 try:
-                    self._delete_tree(data,name,current,cancel,current.st_dev,mount_id(data),confirmed=tree)
+                    self._delete_tree(data,name,current,cancel,root[0],mount_id(data),confirmed=tree)
                 except Cancelled:raise
                 except (FileNotFoundError,FilesError):
                     continue
@@ -668,7 +678,10 @@ class FileStore:
                     if error.errno==errno.ENOTEMPTY:continue
                     raise
                 os.fsync(data)
-                self._remove_record(meta,name,record)
+                # Data was removed. If metadata changed in the meantime,
+                # leave it untouched and continue with other confirmed items.
+                try:self._remove_record(meta,name,record)
+                except FilesError:pass
                 done+=1
             # Only count after deletion; never delete entries from this scan.
             with os.scandir(data) as entries:

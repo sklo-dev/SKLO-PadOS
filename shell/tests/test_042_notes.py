@@ -27,7 +27,8 @@ class TrashTests(unittest.TestCase):
         ident,name=self.put("Назва\nТекст")
         row,=self.notes.trash_listing()
         self.assertEqual((row["id"],row["title"],row["preview"]),(name,"Назва","Назва\nТекст"))
-        self.assertGreater(row["deletedAt"],0)
+        self.assertEqual(row["deletedAt"],0)
+        self.assertEqual(row["daysLeft"],-1)
         self.assertEqual(self.notes.restore_trash(name),"")
         self.assertEqual(self.notes.load(ident),"Назва\nТекст")
         self.assertEqual(self.notes.trash_listing(),[])
@@ -98,8 +99,8 @@ class TrashTests(unittest.TestCase):
             path.write_text("fixture");path.chmod(0o600)
             return name
         old=note(now-TRASH_RETENTION_NS-1,"a")
-        boundary=note(now-TRASH_RETENTION_NS,"b")
-        recent=note(now-29*TRASH_DAY_NS,"c")
+        boundary=note(now-29*TRASH_DAY_NS,"b")
+        recent=note(now-28*TRASH_DAY_NS,"c")
         future=note(now+1,"d")
         legacy="e"*32+"-"+"f"*32+".txt"
         (self.trash/legacy).write_text("legacy");(self.trash/legacy).chmod(0o600)
@@ -109,19 +110,66 @@ class TrashTests(unittest.TestCase):
         marker.write_text(str(now-TRASH_DAY_NS)+"\n");marker.chmod(0o600)
         with patch("builtin_programs.boot_ns",return_value=TRASH_DAY_NS), patch("builtin_programs.time.time_ns",return_value=now):
             self.notes.listing("")
-            self.assertFalse((self.trash/old).exists())
-            rows={r["id"]:r["daysLeft"] for r in self.notes.trash_listing()}
-            self.assertEqual(rows,{boundary:0,recent:1,future:-1,legacy:-1})
-            self.assertEqual((self.trash/TRASH_PURGE_MARKER).stat().st_mode&0o777,0o600)
+            self.assertTrue((self.trash/old).exists())
+            self.assertIn(" hold ",marker.read_text())
+            self.assertEqual({r["daysLeft"] for r in self.notes.trash_listing()},{-1})
+            self.assertEqual(marker.stat().st_mode&0o777,0o600)
         with patch("builtin_programs.boot_ns",return_value=TRASH_DAY_NS+1), patch("builtin_programs.time.time_ns",return_value=now+1):
             restarted=Notes(self.home)
             restarted.trash_listing()
-            self.assertTrue((self.trash/boundary).exists())
+            self.assertTrue((self.trash/old).exists())
         with patch("builtin_programs.boot_ns",return_value=2*TRASH_DAY_NS), patch("builtin_programs.time.time_ns",return_value=now+TRASH_DAY_NS):
+            restarted.trash_listing()
+            self.assertFalse((self.trash/old).exists())
+            self.assertTrue((self.trash/boundary).exists())
+            self.assertEqual({r["id"]:r["daysLeft"] for r in restarted.trash_listing()},
+                             {boundary:0,recent:1,future:30,legacy:-1})
+        with patch("builtin_programs.boot_ns",return_value=3*TRASH_DAY_NS), patch("builtin_programs.time.time_ns",return_value=now+2*TRASH_DAY_NS):
             restarted.trash_listing()
             self.assertFalse((self.trash/boundary).exists())
             self.assertTrue((self.trash/recent).exists())
             self.assertTrue((self.trash/legacy).exists())
+
+    def test_061b1_legacy_baseline_35_day_jump_holds_all(self):
+        day=TRASH_DAY_NS;start=1800000000000000000
+        self.trash.mkdir(parents=True,mode=0o700);self.path.chmod(0o700)
+        names=[]
+        for i in range(1,6):
+            name=f"{i:032x}-{start-i*day}-"+"a"*32+".txt"
+            path=self.trash/name;path.write_text("keep");path.chmod(0o600)
+            names.append(name)
+        marker=self.trash/TRASH_PURGE_MARKER
+        marker.write_text(f"{start}\n");marker.chmod(0o600)
+        with patch("builtin_programs.time.time_ns",return_value=start+35*day),patch("builtin_programs.boot_ns",return_value=day):
+            self.assertIn("Перевірте дату",self.notes.purge_expired())
+            self.assertTrue(all((self.trash/n).exists() for n in names))
+            self.assertTrue(marker.read_text().startswith(f"{start+35*day} hold "))
+
+    def test_061b1_bad_clock_and_hold_leave_unknown_dates(self):
+        day=TRASH_DAY_NS;now=1800000000000000000
+        bid="11111111-1111-1111-1111-111111111111"
+        with patch("builtin_programs.boot_identity",return_value=bid):
+            with patch("builtin_programs.time.time_ns",return_value=now),patch("builtin_programs.boot_ns",return_value=day):
+                ident,name=self.put("original")
+                self.assertIn("-0-",name)
+            marker=self.trash/TRASH_PURGE_MARKER
+            marker.write_text(f"{now} {bid} {day}\n")
+            with patch("builtin_programs.time.time_ns",return_value=now-60*day),patch("builtin_programs.boot_ns",return_value=day+1):
+                self.assertIn("Перевірте дату",self.notes.purge_expired())
+                self.assertTrue((self.trash/name).exists())
+                _,other=self.put("during hold")
+                self.assertIn("-0-",other)
+                self.assertTrue((self.trash/name).exists())
+                self.assertIn(" hold ",marker.read_text())
+            # Verified non-hold baseline permits a new deletion timestamp.
+            marker.write_text(f"{now} {bid} {day}\n")
+            with patch("builtin_programs.time.time_ns",return_value=now+10**9),patch("builtin_programs.boot_ns",return_value=day+10**9):
+                _,trusted=self.put("trusted")
+                self.assertIn(f"-{now+10**9}-",trusted)
+            # NTP alone is not sufficient after a forward discontinuity.
+            with patch("builtin_programs.time.time_ns",return_value=now+2*day),patch("builtin_programs.boot_ns",return_value=day+2*10**9):
+                _,bad=self.put("untrusted")
+                self.assertIn("-0-",bad)
 
     def test_061_unverified_and_two_month_jump_preserve_notes(self):
         now=1800000000000000000
@@ -163,16 +211,21 @@ class TrashTests(unittest.TestCase):
             self.assertIn("-0-",row["id"]);self.assertEqual(row["daysLeft"],-1)
         with patch("builtin_programs.time.time_ns",return_value=now),patch("builtin_programs.boot_ns",return_value=100):
             row,=self.notes.trash_listing()
-            self.assertIn("-"+str(now)+"-",row["id"])
+            self.assertIn("-0-",row["id"])
             self.assertEqual(row["daysLeft"],-1)
             name=row["id"]
         # Forward wall-clock jump cannot release a monotonic hold.
         with patch("builtin_programs.time.time_ns",return_value=now+2*day),patch("builtin_programs.boot_ns",return_value=200):
             self.assertIn("Перевірте дату",self.notes.purge_expired())
             self.assertTrue((self.trash/name).exists())
-        with patch("builtin_programs.time.time_ns",return_value=now+29*day),patch("builtin_programs.boot_ns",return_value=29*day+100):
+        with patch("builtin_programs.time.time_ns",return_value=now+3*day),patch("builtin_programs.boot_ns",return_value=day+200):
+            row,=self.notes.trash_listing()
+            self.assertIn("-"+str(now+3*day)+"-",row["id"])
+            self.assertEqual(row["daysLeft"],30)
+            name=row["id"]
+        with patch("builtin_programs.time.time_ns",return_value=now+32*day),patch("builtin_programs.boot_ns",return_value=30*day+200):
             self.notes.purge_expired();self.assertTrue((self.trash/name).exists())
-        with patch("builtin_programs.time.time_ns",return_value=now+31*day),patch("builtin_programs.boot_ns",return_value=31*day+100):
+        with patch("builtin_programs.time.time_ns",return_value=now+34*day),patch("builtin_programs.boot_ns",return_value=32*day+200):
             self.notes.purge_expired();self.assertFalse((self.trash/name).exists())
 
     def test_061_3_same_boot_jump_after_hold_preserves_notes(self):
@@ -187,6 +240,7 @@ class TrashTests(unittest.TestCase):
             with patch("builtin_programs.time.time_ns",return_value=now+day),patch("builtin_programs.boot_ns",return_value=2*day):
                 self.assertEqual(self.notes.purge_expired(),"")
                 self.assertEqual(marker.read_text(),f"{now+day} {boot_id} {2*day}\n")
+                name=self.notes.trash_listing()[0]["id"]
             # UTC now jumps 31 days, but only one further real day passed.
             # NTP still reports synchronized and the 45-day guard alone
             # would accept the jump.
@@ -211,7 +265,9 @@ class TrashTests(unittest.TestCase):
         with patch("builtin_programs.time.time_ns",return_value=now+day+60*10**9),patch("builtin_programs.boot_ns",return_value=2*day):
             self.assertEqual(self.notes.purge_expired(),"")
             self.assertNotIn(" hold ",(self.trash/TRASH_PURGE_MARKER).read_text())
-            self.assertTrue((self.trash/name).exists())
+            row,=self.notes.trash_listing()
+            self.assertEqual(row["daysLeft"],30)
+            self.assertTrue((self.trash/row["id"]).exists())
 
     def test_061b_hold_reboot_restarts_period(self):
         now=1800000000000000000;day=TRASH_DAY_NS

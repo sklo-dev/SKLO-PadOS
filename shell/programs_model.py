@@ -858,13 +858,19 @@ class ProgramsModel(QObject):
         if self.ringing:self._start_ring()
         self._retry_alarm_write()
 
-    def _write_alarms(self, rows, *, replace=False, reset_form=False):
+    def _alarm_session_snapshot(self):
         rings=self._ring_records()
         delivered=self.scheduler.delivered[:]
         # Pin IDs of still-active rings even if the bounded ledger rotates.
         pinned={r["occurrence"] for r,_ in self._ring.queue}
-        delivered=[key for key in delivered if key not in pinned][-max(0,4096-len(pinned)):]+sorted(pinned)
+        room=max(0,4096-len(pinned))
+        history=[key for key in delivered if key not in pinned]
+        delivered=(history[-room:] if room else [])+sorted(pinned)
         self.scheduler.delivered=delivered[:]
+        return rings,delivered
+
+    def _write_alarms(self, rows, *, replace=False, reset_form=False):
+        rings,delivered=self._alarm_session_snapshot()
         future = self._alarm_worker.submit(self.store.save, rows, rings=rings, delivered=delivered)
         self._alarm_job = future, rows, replace, reset_form, rings, delivered
         future.add_done_callback(self._alarm_done.emit)
@@ -1219,11 +1225,16 @@ class ProgramsModel(QObject):
                     if not any(old["occurrence"]==row["occurrence"] for old,_ in self._ring.queue):
                         self._ring.add([row],started=started)
                         self._ring_announcements[row["occurrence"]]=row
-            if (self._ring.current and self._ring_announcements
-                    and self._ring.clock()-self._ring.started>=2):
-                self.alarm_error="Не підтверджено запис активного дзвінка"
-                self._announce_rings(self._ring_records())
             self._retry_alarm_write()
+            # Each occurrence has its own queue-add BOOTTIME. A long-running
+            # first alarm must not prematurely announce a newly queued one.
+            now=self._ring.clock()
+            timed_out={row["occurrence"] for row,started in self._ring.queue
+                       if row["occurrence"] in self._ring_announcements and now-started>=2}
+            rings=[r for r in self._ring_records() if r["occurrence"] in timed_out]
+            if rings:
+                self.alarm_error="Не підтверджено запис активного дзвінка"
+                self._announce_rings(rings)
         self._calendar.tick()
         self._reminders.tick()
         self._sync_wake()
@@ -1258,8 +1269,7 @@ class ProgramsModel(QObject):
                 if replace:
                     self.scheduler.rows=self._merge_alarm_edit(rows,self._snooze_pending)
             self._alarm_job=None
-        rings=self._ring_records()
-        delivered=self.scheduler.delivered[:]
+        rings,delivered=self._alarm_session_snapshot()
         if (self.scheduler.rows!=self._alarm_saved or rings!=self._alarm_saved_rings
                 or delivered!=self._alarm_saved_delivered):
             try:

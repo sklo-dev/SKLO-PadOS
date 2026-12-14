@@ -543,6 +543,64 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(m.store.load(), m.alarms)
         self.assertEqual(m._alarm_delay, 1)
 
+    def test_061b1_each_occurrence_has_own_write_timeout(self):
+        m=self.model
+        m._ring.clock=lambda:self.mono
+        local=self.alarm_due_next_minute()
+        from datetime import timedelta
+        second=local+timedelta(minutes=1)
+        self.assertTrue(m.alarmSave("",second.hour,second.minute,[second.weekday()]))
+        self.until(lambda:not m.alarmSaving)
+        self.advance_alarm(1)
+        self.until(lambda:not m.alarmSaving)
+        first=m.ringingAlarm["occurrence"]
+        self.assertEqual(len(self.notifications),1)
+        original=m.store.save
+        entered,release=Event(),Event()
+        def delayed(rows,**session):
+            entered.set()
+            assert release.wait(5)
+            return original(rows,**session)
+        with patch.object(m.store,"save",side_effect=delayed):
+            try:
+                self.advance_alarm(60)
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(m.ringingAlarm["occurrence"],first)
+                self.assertEqual(len(self.notifications),1)
+                self.assertFalse(m.alarm_error)
+                self.advance_alarm(1)
+                self.assertEqual(len(self.notifications),1)
+                self.advance_alarm(1)
+                self.assertEqual(len(self.notifications),2)
+                self.assertIn("Не підтверджено",m.alarm_error)
+            finally:release.set()
+            self.until(lambda:not m.alarmSaving)
+        self.assertFalse(m.alarm_error)
+        self.assertEqual(len(self.notifications),2)
+
+    def test_061b1_shutdown_pins_active_occurrence_in_full_ledger(self):
+        from time_client import occurrence_id
+        m=self.model
+        m._ring.clock=lambda:self.mono
+        self.alarm_due_next_minute()
+        self.advance_alarm(1)
+        self.until(lambda:not m.alarmSaving)
+        key=m.ringingAlarm["occurrence"]
+        row=m.scheduler.rows[0]
+        stamp=m.ringingAlarm["utc"]
+        m.scheduler.delivered=[occurrence_id("a",row["id"],stamp+i*60) for i in range(1,4097)]
+        self.assertNotIn(key,m.scheduler.delivered)
+        expected=m._alarm_session_snapshot()
+        self.assertEqual(len(expected[1]),4096)
+        self.assertIn(key,expected[1])
+        # Drop the pin again, then exercise the actual stop writer.
+        m.scheduler.delivered=[occurrence_id("a",row["id"],stamp+i*60) for i in range(1,4097)]
+        m.stop()
+        _,rings,delivered=m.store.load_session()
+        self.assertEqual((rings,delivered),expected)
+        self.assertEqual(len(delivered),4096)
+        self.assertIn(key,delivered)
+
     def test_alarm_due_during_edit_is_preserved_in_followup_write(self):
         m = self.model
         local = self.alarm_due_next_minute()

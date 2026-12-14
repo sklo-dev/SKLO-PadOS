@@ -44,8 +44,14 @@ FocusScope {
     function requestNew(option) { discardPrompt = false; confirmOption = option; confirming = true }
     function requestDiscard() { discardPrompt = true; confirming = true }
     function restart() {
+        if (discardPrompt) {
+            controller.discardUnsaved()
+            discardPrompt = false
+            confirming = false
+            closeRequested()
+            return
+        }
         confirming = false
-        if (discardPrompt) { discardPrompt = false; controller.discardUnsaved(); closeRequested(); return }
         controller.restart(confirmOption)
         page.forceActiveFocus()
     }

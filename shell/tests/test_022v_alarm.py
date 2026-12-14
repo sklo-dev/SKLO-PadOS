@@ -198,6 +198,55 @@ class ScheduleTests(unittest.TestCase):
         wall.value+=86400;mono.value+=86400
         self.assertEqual(len(s.tick()),2)
 
+    def test_061b1_edit_floor_survives_ticks_and_clock_jumps(self):
+        for delta in (-1,10):
+            with self.subTest(delta=delta):
+                self.store.save([])
+                wall,mono=Clock(self.when+2),Clock(0)
+                s=AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono)
+                s.replace([self.row])
+                wall.value+=1;mono.value+=1
+                self.assertEqual(s.tick(),[])
+                self.assertIn(self.row["id"],s._edit_floor)
+                wall.value+=3;mono.value+=3
+                self.assertEqual(s.tick(),[])
+                # A backward NTP step or a discontinuity after four seconds
+                # must not bring back 07:00, before creation at 07:00:02.
+                wall.value+=delta;mono.value+=1
+                self.assertEqual(s.tick(),[])
+                self.assertEqual(s.delivered,[])
+                wall.value=self.when+122;mono.value+=130
+                self.assertEqual(s.tick(),[])
+                self.assertNotIn(self.row["id"],s._edit_floor)
+
+    def test_061b1_floor_in_future_during_ntp_backward(self):
+        wall,mono=Clock(self.when+1),Clock(0)
+        self.store.save([])
+        s=AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono)
+        s.replace([self.row])
+        wall.value-=1;mono.value+=1
+        self.assertEqual(s.tick(),[])
+        self.assertEqual(s.delivered,[])
+
+    def test_061b1_duplicate_regular_does_not_reset_snooze(self):
+        row=dict(self.row,snooze_count=3,snooze_until=self.when+540)
+        key=occurrence_id("a",row["id"],self.when)
+        self.store.save([row],rings=[],delivered=[key])
+        wall,mono=Clock(self.when-1),Clock(0)
+        s=AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono)
+        wall.value+=2;mono.value+=2
+        self.assertEqual(s.tick(),[])
+        self.assertEqual(s.rows,[row])
+        # Mixed duplicate regular + fresh snooze: only snooze is consumed.
+        row=dict(row,snooze_until=self.when+30)
+        self.store.save([row],rings=[],delivered=[key])
+        wall.value=self.when-1
+        s=AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono)
+        wall.value=self.when+30;mono.value+=31
+        due=s.tick()
+        self.assertEqual(due,[dict(row,snooze_until=0)])
+        self.assertEqual(s.fired[row["id"]],self.when+30)
+
     def test_061b_rows_only_save_keeps_session_v2(self):
         import json
         key=occurrence_id("a",self.row["id"],self.when)

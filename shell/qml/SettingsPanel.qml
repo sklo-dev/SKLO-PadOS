@@ -98,8 +98,8 @@ FocusScope {
         case "power": controller.preparePower(entry.id,""); break
         case "kernel": controller.preparePower("kernel",entry.id); break
         case "wifiConnect": controller.wifiConnect(entry.id); break
-        case "wifiConnectSaved": controller.wifiConnectSaved(entry.id); break
-        case "wifiForget": controller.wifiForget(entry.id); break
+        case "wifiConnectSaved": controller.wifiConnectSaved(entry.id,entry.uuid||""); break
+        case "wifiForget": controller.wifiForget(entry.id,entry.uuid||""); break
         case "wifiScan": controller.wifiScan(); break
         case "btScan": controller.bluetoothScan(!snapshot.bluetooth.discovering); break
         case "btAction": controller.bluetoothAction(entry.operation,entry.id); break
@@ -169,10 +169,10 @@ FocusScope {
                 if(g.profileIds.length>1)return {id:g.id,label:g.label,detail:g.detail,info:true,profileGroup:true,
                                                action:"wifiProfiles",chevron:true}
                 const n=w.saved.find(p=>p.id===g.profileIds[0])
-                return {id:n.id,label:n.label,detail:g.detail,info:true,apId:n.apId||"",
-                        action:n.apId?"wifiConnectSaved":"",enabled:!!n.apId&&!n.connected&&snapshot.radio.wifi}
-            }):saved.map(n=>({id:n.id,label:n.label,detail:"Збережено",info:true,apId:n.apId||"",
-                              action:n.apId?"wifiConnectSaved":"",enabled:!!n.apId&&snapshot.radio.wifi}))
+                return {id:n.id,uuid:n.uuid||"",label:n.label,detail:g.detail,info:true,apId:n.apId||"",
+                        action:n.apId?"wifiConnectSaved":"",enabled:!!n.uuid&&!!n.apId&&!n.connected&&snapshot.radio.wifi}
+            }):saved.map(n=>({id:n.id,uuid:n.uuid||"",label:n.label,detail:"Збережено",info:true,apId:n.apId||"",
+                              action:n.apId?"wifiConnectSaved":"",enabled:!!n.uuid&&!!n.apId&&snapshot.radio.wifi}))
             groups.push(group(rows.length?rows:[{id:"noneSaved",label:"Немає збережених мереж"}],"Збережені мережі"))
             return groups
         }
@@ -180,10 +180,10 @@ FocusScope {
             const g=wifiGroup
             if(!g)return [group([{id:"missingNetwork",label:"Мережа більше не доступна"}])]
             const profiles=g.profileIds.map(id=>w.saved.find(p=>p.id===id)).filter(p=>!!p)
-            return [group(profiles.map(p=>({id:p.id,label:p.profileName||p.label,
+            return [group(profiles.map(p=>({id:p.id,uuid:p.uuid||"",label:p.profileName||p.label,
                 detail:(p.connected?"Під’єднано · ":"")+p.bandLabel+" · пріоритет "+p.priority,
                 info:true,action:p.apId&&!p.connected?"wifiConnectSaved":"",
-                enabled:!!p.apId&&!p.connected&&snapshot.radio.wifi})),g.label)]
+                enabled:!!p.uuid&&!!p.apId&&!p.connected&&snapshot.radio.wifi})),g.label)]
         }
         if(page==="wifiDetail"){
             const n=wifiDetail
@@ -205,7 +205,7 @@ FocusScope {
                  detail:saved&&saved.canAuto?"":n.autoconnect===undefined?"Невідомо":"Лише перегляд",
                  toggle:saved&&saved.autoconnect!==undefined?saved.autoconnect:undefined,
                  toggleEnabled:!!saved&&!!saved.canAuto}]),
-                ...(saved?[group([{id:saved.id,label:"Забути цю мережу",action:"wifiForget",danger:true}])]:[])]
+                ...(saved?[group([{id:saved.id,uuid:saved.uuid||"",label:"Забути цю мережу",action:"wifiForget",danger:true,enabled:!!saved.uuid}])]:[])]
         }
         if (page==="bluetooth") {
             let groups=[group([radioRow("bluetooth","Bluetooth",snapshot.radio.bluetoothHard?"Апаратно заблоковано":"")])]

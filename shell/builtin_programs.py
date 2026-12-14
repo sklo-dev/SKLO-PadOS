@@ -283,6 +283,34 @@ class Notes:
                 continue
         os.fsync(fd)
 
+    @staticmethod
+    def _purge_marker(fd):
+        try:
+            raw,_=read_file(fd,TRASH_PURGE_MARKER,256)
+        except FileNotFoundError:
+            return None,False,None,None
+        match=re.fullmatch(rb"([1-9][0-9]{0,19})( hold)?(?: ([0-9a-f-]{36}) ([0-9]{1,20}))?\n",raw)
+        if not match:raise ProgramError("Некоректна мітка очищення")
+        return (int(match[1]),bool(match[2]),
+                match[3].decode("ascii") if match[3] else None,
+                int(match[4]) if match[4] else None)
+
+    @staticmethod
+    def _clock_alarm(now,boot,ident,previous,old_id,old_boot):
+        return (previous is None or old_id is None or old_boot is None
+                or old_id!=ident or now<previous or boot<old_boot
+                or now-previous>TRASH_JUMP_NS
+                or abs((now-previous)-(boot-old_boot))>TRASH_CLOCK_SKEW_NS)
+
+    def _trusted_trash_stamp(self,fd):
+        if not ntp_synchronized():return 0
+        now,boot,ident=time.time_ns(),boot_ns(),boot_identity()
+        if now<=0 or boot is None or ident is None:return 0
+        try:previous,hold,old_id,old_boot=self._purge_marker(fd)
+        except (OSError,ValueError):return 0
+        if hold or self._clock_alarm(now,boot,ident,previous,old_id,old_boot):return 0
+        return now
+
     def trash(self, ident):
         name = self.name(ident)
         with directory(self.home, self.parts) as fd, directory(self.home, self.parts + (".Trash",), True) as trash:
@@ -291,7 +319,7 @@ class Notes:
             if len(entries)>=MAX_TRASH:
                 raise ProgramError('Кошик нотаток заповнено; звільніть місце вручну')
             # Unique name; same filesystem, no copy/delete window.
-            stamp=time.time_ns() if ntp_synchronized() else 0
+            stamp=self._trusted_trash_stamp(trash)
             target = f"{ident}-{max(0,stamp)}-{uuid.uuid4().hex}.txt"
             os.rename(name, target, src_dir_fd=fd, dst_dir_fd=trash)
             self._summaries.pop(name, None)
@@ -316,40 +344,26 @@ class Notes:
                 now=time.time_ns()
                 boot,ident=boot_ns(),boot_identity()
                 if now<=0 or boot is None or ident is None:return TRASH_DATE_WARNING
-                previous=None;hold=False;old_boot=None;old_id=None
-                try:
-                    raw,_=read_file(fd,TRASH_PURGE_MARKER,256)
-                    match=re.fullmatch(rb"([1-9][0-9]{0,19})( hold)?(?: ([0-9a-f-]{36}) ([0-9]{1,20}))?\n",raw)
-                    if not match:raise ProgramError("Некоректна мітка очищення")
-                    previous=int(match[1]);hold=bool(match[2])
-                    if match[3]:old_id=match[3].decode("ascii");old_boot=int(match[4])
-                except FileNotFoundError:pass
-                # Rename unknown dates without replacing any existing note.
-                # Legacy names without a timestamp remain unknown indefinitely.
-                for stamp,name in self._trash_entries(fd):
+                previous,hold,old_id,old_boot=self._purge_marker(fd)
+                def mark(wait):
+                    atomic_write(fd,TRASH_PURGE_MARKER,
+                                 f"{now}{' hold' if wait else ''} {ident} {boot}\n".encode())
+                # A legacy marker supplies no elapsed-time evidence. A hold
+                # starts anew on a jump/reboot and requires one consistent day.
+                if self._clock_alarm(now,boot,ident,previous,old_id,old_boot):
+                    mark(True)
+                    return TRASH_DATE_WARNING
+                daily_due=now-previous>=TRASH_DAY_NS and boot-old_boot>=TRASH_DAY_NS
+                if hold and not daily_due:return TRASH_DATE_WARNING
+                entries=self._trash_entries(fd)
+                # Release a verified hold before assigning unknown dates.
+                if daily_due:mark(False)
+                for stamp,name in entries:
                     if TRASH_NOTE.fullmatch(name)[1]=="0":
                         target=f"{name[:32]}-{now}-{name[-36:]}"
                         self._rename_noreplace(fd,name,fd,target)
                         os.fsync(fd)
-                def mark(wait):
-                    atomic_write(fd,TRASH_PURGE_MARKER,
-                                 f"{now}{' hold' if wait else ''} {ident} {boot}\n".encode())
-                # A legacy non-hold marker may migrate, but no hold (including
-                # a legacy hold) can be released without same-boot evidence.
-                # Even synchronized UTC can jump within the same boot.
-                # Compare elapsed wall and boot time before releasing a hold
-                # or deleting anything. BOOTTIME includes suspended time.
-                clock_jump=(previous is not None and old_id==ident and old_boot is not None
-                            and abs((now-previous)-(boot-old_boot))>TRASH_CLOCK_SKEW_NS)
-                if (previous is None or now<previous or now-previous>TRASH_JUMP_NS
-                        or old_id is not None and (old_id!=ident or boot<old_boot)
-                        or hold and old_id is None or clock_jump):
-                    mark(True)
-                    return TRASH_DATE_WARNING
-                if now-previous<TRASH_DAY_NS or old_boot is not None and boot-old_boot<TRASH_DAY_NS:
-                    return TRASH_DATE_WARNING if hold else ""
-                entries=self._trash_entries(fd)
-                mark(False)
+                if not daily_due:return ""
                 expired=[(stamp,name) for stamp,name in entries if TRASH_NOTE.fullmatch(name)[1]
                          and 0<stamp<now-TRASH_RETENTION_NS]
                 if expired:self._remove_trash(fd,expired)
@@ -827,8 +841,13 @@ class AlarmScheduler:
         known=set(self.delivered)
         rows=[]
         for row in self.rows:
-            floor=self._edit_floor.pop(row["id"],before)
-            start=max(before,floor) if floor<=now else before
+            floor=self._edit_floor.get(row["id"])
+            start=before
+            if floor is not None:
+                # A later jump may re-scan the preceding 120 s even after a
+                # normal tick. Keep the edit boundary throughout that window.
+                start=now if floor>now else max(before,floor)
+                if floor<=now-120:self._edit_floor.pop(row["id"],None)
             regular=next_regular_alarm(row,start,zone)
             snooze=row.get("snooze_until",0)
             candidates=[]
@@ -841,14 +860,13 @@ class AlarmScheduler:
                     known.add(key)
                     self.delivered.append(key)
                     fresh.append((stamp,is_regular))
-            if candidates:
-                if any(is_regular for _,is_regular in candidates):
+            if fresh:
+                if any(is_regular for _,is_regular in fresh):
                     row=dict(row,last=datetime.fromtimestamp(regular,zone).date().isoformat())
                     if "snooze_count" in row:
                         row=dict(row,snooze_count=0,snooze_until=0)
                 elif snooze:
                     row=dict(row,snooze_until=0)
-            if fresh:
                 stamp,_=max(fresh)
                 self.fired[row["id"]]=stamp
                 due.append(row)

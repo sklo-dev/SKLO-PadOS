@@ -43,7 +43,7 @@ def fixture_state():
         networks=[dict(id="/fixture/ap1",label="Домашня мережа (приклад)",strength=86,secure=True,security="psk",connected=True,saved=True,savedId="/fixture/saved1",frequency=5180,protection="WPA2",ip="192.0.2.10",gateway="192.0.2.1",dns="192.0.2.53",mac="02:00:00:00:00:01",autoconnect=True),
                   dict(id="/fixture/ap2",label="Гостьова мережа",strength=56,secure=True,security="psk",connected=False,saved=False),
                   dict(id="/fixture/ap3",label="Відкрита мережа",strength=28,secure=False,security="open",connected=False,saved=False)],
-        saved=[dict(id="/fixture/saved1",label="Домашня мережа (приклад)",apId="/fixture/ap1",connected=True,strength=86,frequency=5180,protection="WPA2",ip="192.0.2.10",gateway="192.0.2.1",dns="192.0.2.53",mac="02:00:00:00:00:01",autoconnect=True)])
+        saved=[dict(id="/fixture/saved1",uuid="11111111-1111-4111-8111-111111111111",label="Домашня мережа (приклад)",apId="/fixture/ap1",connected=True,strength=86,frequency=5180,protection="WPA2",ip="192.0.2.10",gateway="192.0.2.1",dns="192.0.2.53",mac="02:00:00:00:00:01",autoconnect=True)])
     result["bluetooth"]=dict(available=True,powered=True,discovering=False,devices=[
         dict(id="/fixture/device1",label="Навушники",paired=True,connected=True),
         dict(id="/fixture/device2",label="Клавіатура",paired=True,connected=False),
@@ -809,13 +809,14 @@ class SettingsModel(QObject):
             self._set_dialog(dict(source="wifi",kind="password",message="Пароль мережі «"+row["label"]+"»",id=ident))
         else:self._wifi_connect(ident,"")
 
-    @Slot(str)
-    def wifiConnectSaved(self,ident):
+    @Slot(str,str)
+    def wifiConnectSaved(self,ident,uuid):
         if self._page!="wifi" or self.busy or self._dialog:return
         row=next((v for v in self._data["wifi"]["saved"] if v["id"]==ident),None)
-        if row and row.get("apId") and not row.get("connected"):
+        if row and uuid and row.get("uuid")==uuid and row.get("apId") and not row.get("connected"):
             ap=row["apId"]
-            self._submit(lambda:({"wifi":self.nm.connect_saved(ident,ap)},""))
+            self._submit(lambda:({"wifi":self.nm.connect_saved(ident,uuid,ap)},""))
+        else:self._set_error("Збережений профіль Wi-Fi більше не підтверджено")
 
     def _wifi_connect(self,ident,password):
         self._submit(lambda:({"wifi":self.nm.connect(ident,password)},""))
@@ -832,12 +833,14 @@ class SettingsModel(QObject):
         else:
             self._submit(lambda:({"wifi":self.nm.refresh()},"Збережений профіль Wi-Fi більше не підтверджено"))
 
-    @Slot(str)
-    def wifiForget(self,ident):
+    @Slot(str,str)
+    def wifiForget(self,ident,uuid):
         if self._page!="wifi" or self.busy or self._dialog:return
         row=next((v for v in self._data["wifi"]["saved"] if v["id"]==ident),None)
-        if row is None:return
-        self._set_dialog(dict(source="wifi-forget",kind="confirm",id=ident,
+        if row is None or not uuid or row.get("uuid")!=uuid:
+            self._set_error("Збережений профіль Wi-Fi більше не підтверджено")
+            return
+        self._set_dialog(dict(source="wifi-forget",kind="confirm",id=ident,uuid=uuid,
             message="Забути мережу «"+row["label"]+"»? З’єднання може перерватися. Для повторного підключення може знадобитися пароль. Переконайтеся, що він вам відомий."))
 
     @Slot()
@@ -881,9 +884,10 @@ class SettingsModel(QObject):
         elif source=="wifi" and accepted and value and self._page=="wifi":
             self._wifi_connect(dialog["id"],value)
         elif source=="wifi-forget" and accepted and self._page=="wifi" and not self.busy:
-            ident=dialog["id"]
-            if any(row["id"]==ident for row in self._data["wifi"]["saved"]):
-                self._submit(lambda:({"wifi":self.nm.forget(ident)},""))
+            ident,uuid=dialog["id"],dialog["uuid"]
+            if any(row["id"]==ident and row.get("uuid")==uuid for row in self._data["wifi"]["saved"]):
+                self._submit(lambda:({"wifi":self.nm.forget(ident,uuid)},""))
+            else:self._set_error("Збережений профіль Wi-Fi більше не підтверджено")
 
     def _execute_power(self,args):
         if not self.power.execute_confirmed(args):

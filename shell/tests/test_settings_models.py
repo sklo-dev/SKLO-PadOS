@@ -794,7 +794,7 @@ class NmTests(unittest.TestCase):
         self.bus=FakeBus()
         b=self.bus
         b.answers.update(GetDevices=(["/w"],),GetAllAccessPoints=(["/ap","/open"],),
-                         ListConnections=(["/saved"],),GetSettings=({"connection":{"type":"802-11-wireless"},"802-11-wireless":{"ssid":[115]}},))
+                         ListConnections=(["/saved"],),GetSettings=({"connection":{"type":"802-11-wireless","uuid":"12345678-1234-4abc-8def-123456789abc"},"802-11-wireless":{"ssid":[115]}},))
         b.props.update({("/w",DEV):{"DeviceType":2,"Ip4Config":"/ip"},
                         ("/w",WIFI):{"ActiveAccessPoint":"/open"},
                         ("/ap",AP):{"Ssid":list(b"new"),"Strength":74,"Flags":1,"RsnFlags":0x100},
@@ -821,7 +821,7 @@ class NmTests(unittest.TestCase):
         self.assertNotIn(secret,json.dumps(self.model.refresh(),ensure_ascii=False))
         self.model.connect("/open")
         self.assertTrue(any(c[3]=="ActivateConnection" and c[5]==("/saved","/w","/open") for c in self.bus.calls))
-        self.model.forget("/saved")
+        self.model.forget("/saved","12345678-1234-4abc-8def-123456789abc")
         self.model.scan()
         self.assertTrue(any(c[3]=="Delete" for c in self.bus.calls))
         self.assertTrue(any(c[3]=="RequestScan" for c in self.bus.calls))
