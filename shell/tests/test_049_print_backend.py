@@ -77,6 +77,9 @@ elif name=="lp":
     assert args[0]=="-d" and args[-2]=="--"
     assert Path(args[-1]).is_file()
     if (root/"lp-fail").exists():sys.exit(1)
+    if (root/"lp-slow").exists():
+        (root/"lp-started").touch()
+        time.sleep(120)
     print("request id is "+args[1]+"-42 (1 file(s))")
 elif name=="cancel":
     assert args==["Canon_TS3100_series-42"]
@@ -277,6 +280,28 @@ class PrintBackendTests(unittest.TestCase):
             self.assertTrue((self.root/"scan-grace-finished").exists())
         finally:thread.join()
 
+    def test_049b1_dnssd_blank_query_cannot_bypass_uuid(self):
+        from print_backend import service_name
+        alias=EPSON_URI.split("?")[0]
+        self.assertEqual(service_name(alias),(EPSON,""))
+        self.assertEqual(service_name(alias+"?uuid=x"),(EPSON,"x"))
+        for query in ("uuid=","foo=","uuid=x&bar=","uuid=x&uuid=","uuid=x&","uuid"):
+            with self.subTest(query=query):
+                uri=alias+"?"+query
+                self.assertEqual(service_name(uri),("",""))
+                (self.root/("uri-"+EQ)).write_text(uri)
+                self.assertNotIn(EQ,[row["queue"] for row in discover_printers()])
+
+    def test_049b1_submit_cancel_is_not_generic_print_error(self):
+        import print_backend as b
+        original=b.run
+        def cancelled(argv,*args,**kwargs):
+            if argv[0]=="lp":raise Cancelled("Скасовано")
+            return original(argv,*args,**kwargs)
+        with patch.object(b,"run",side_effect=cancelled):
+            with self.assertRaisesRegex(Cancelled,"^Надсилання припинено. Перевірте чергу CUPS перед повтором$"):
+                submit(self.pdf,Options(CQ),1,expected_uri=CANON_URI)
+
     def test_049_2_route_identity_and_second_pass(self):
         # Same instance name, different service protocol: reject IPP.
         (self.root/("uri-"+CQ)).write_text(CANON_URI.replace("ipps", "ipp"))
@@ -361,6 +386,33 @@ class PrintBackendTests(unittest.TestCase):
         selector.__exit__=Mock(return_value=False)
         with patch.object(b.subprocess,"Popen",return_value=proc), patch.object(b.selectors,"DefaultSelector",return_value=selector), patch.object(b.os,"set_blocking"), patch.object(b.os,"read",side_effect=[b"data",b""]), patch.object(b,"kill_group"), patch.object(b,"leader_status",return_value=0):
             self.assertEqual(b.run(["fixture"]),"data")
+
+    def test_049b1_final_nonblocking_drain_after_slow_sink(self):
+        import print_backend as b
+        from unittest.mock import Mock
+        from types import SimpleNamespace
+        proc=Mock(pid=12345,returncode=0)
+        proc.stdout.fileno.return_value=7
+        key=SimpleNamespace(fd=7,fileobj=proc.stdout)
+        selector=Mock()
+        selector.get_map.return_value={7:key}
+        selector.select.return_value=[(key,1)]
+        selector.unregister.side_effect=lambda *args: setattr(selector.get_map,"return_value",{})
+        selector.__enter__=Mock(return_value=selector)
+        selector.__exit__=Mock(return_value=False)
+        now=[0.]
+        sink=Mock()
+        written=[]
+        def slow_write(chunk):
+            written.append(chunk)
+            now[0]+=.6
+            return len(chunk)
+        sink.write.side_effect=slow_write
+        with patch.object(b.subprocess,"Popen",return_value=proc), patch.object(b.selectors,"DefaultSelector",return_value=selector), patch.object(b.os,"set_blocking"), patch.object(b.os,"read",side_effect=[b"data",b"tail",b""]), patch.object(b,"kill_group"), patch.object(b,"leader_status",return_value=0), patch.object(b,"private_file",return_value=sink), patch.object(b.time,"monotonic",side_effect=lambda:now[0]):
+            self.assertEqual(b.run(["fixture"],output=self.root/"output",maximum=8),"")
+        self.assertEqual(written,[b"data",b"tail"])
+        sink.flush.assert_called_once()
+        selector.unregister.assert_called_once_with(proc.stdout)
 
     def test_049_2_descendant_after_leader_exit_is_killed(self):
         marker=self.root/"survived"
@@ -515,6 +567,50 @@ class PrintBackendTests(unittest.TestCase):
         path.write_bytes(JPEG)
         with self.assertRaises(PrintError):b.confirm_save(self.store,result)
         self.assertEqual(image.read_bytes(),JPEG)
+
+    def test_049b1_confirm_removes_only_matching_temporary_and_retries_sync(self):
+        import print_backend as b
+        ws=self.root/"ws";ws.mkdir()
+        image=ws/"page.jpg";image.write_bytes(JPEG)
+        unlink=os.unlink
+        def fail_temp(name,*args,**kw):
+            if str(name).startswith(".sklo-scan-"):raise OSError("fixture")
+            return unlink(name,*args,**kw)
+        with patch.object(b.os,"unlink",side_effect=fail_temp):
+            result=b.save_scans(self.store,[image],"JPEG",ws)
+        self.assertIsInstance(result,b.UnconfirmedSave)
+        path=Path(result);temp=path.parent/result.temporary
+        self.assertEqual(path.stat().st_nlink,2)
+        self.assertEqual(temp.stat().st_ino,path.stat().st_ino)
+        fsync=os.fsync
+        def fail_sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):raise OSError("fixture")
+            fsync(fd)
+        with patch.object(b.os,"fsync",side_effect=fail_sync):
+            with self.assertRaises(PrintError):b.confirm_save(self.store,result)
+        self.assertFalse(temp.exists())
+        self.assertEqual(path.stat().st_nlink,1)
+        self.assertEqual(b.confirm_save(self.store,result),str(path))
+        self.assertEqual(path.read_bytes(),JPEG)
+        self.assertEqual(image.read_bytes(),JPEG)
+
+    def test_049b1_confirm_rejects_replaced_temp_or_extra_link(self):
+        import print_backend as b
+        from files_backend import identity
+        ws=self.root/"ws";ws.mkdir()
+        image=ws/"page.jpg";image.write_bytes(JPEG)
+        path=Path(b.save_scans(self.store,[image],"JPEG",ws))
+        temp=path.parent/(".sklo-scan-"+"1"*32)
+        temp.write_bytes(b"unrelated")
+        result=b.UnconfirmedSave(str(path),identity(path.stat()),temp.name)
+        with self.assertRaises(PrintError):b.confirm_save(self.store,result)
+        self.assertEqual(temp.read_bytes(),b"unrelated")
+        extra=path.with_suffix(".extra")
+        os.link(path,extra)
+        result=b.UnconfirmedSave(str(path),identity(path.stat()))
+        with self.assertRaises(PrintError):b.confirm_save(self.store,result)
+        self.assertEqual(extra.read_bytes(),JPEG)
+        self.assertEqual(path.read_bytes(),JPEG)
 
     def test_timeout_and_private_workspace(self):
         start=time.monotonic()

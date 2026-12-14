@@ -139,6 +139,25 @@ def run(argv, cancel=lambda: False, *, timeout=10, output=None, maximum=MAX_OUTP
             with selectors.DefaultSelector() as selector:
                 selector.register(proc.stdout, selectors.EVENT_READ)
                 os.set_blocking(proc.stdout.fileno(), False)
+                def read_chunk(key):
+                    nonlocal total
+                    checkpoint(cancel)
+                    try:
+                        chunk = os.read(key.fd, min(65536, maximum - total + 1))
+                    except BlockingIOError:
+                        return False
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        return False
+                    total += len(chunk)
+                    if total > maximum:
+                        raise PrintError("Результат завеликий")
+                    if sink is None:
+                        data.extend(chunk)
+                    else:
+                        sink.write(chunk)
+                    return True
+
                 while True:
                     checkpoint(cancel)
                     status = leader_status(proc)
@@ -148,6 +167,15 @@ def run(argv, cancel=lambda: False, *, timeout=10, output=None, maximum=MAX_OUTP
                     if status is not None and drain_deadline is None:
                         drain_deadline = now + .5
                     if drain_deadline is not None and now >= min(deadline, drain_deadline):
+                        # A slow sink may have consumed the drain budget even
+                        # though the pipe already contains its final bytes/EOF.
+                        # Read only currently available bytes; keep size and
+                        # cancellation bounds, never wait on a descendant.
+                        for key in list(selector.get_map().values()):
+                            while read_chunk(key):
+                                pass
+                        if not selector.get_map():
+                            break
                         raise PrintError("Результат не підтверджено")
                     left = deadline - now
                     if left <= 0:
@@ -158,20 +186,7 @@ def run(argv, cancel=lambda: False, *, timeout=10, output=None, maximum=MAX_OUTP
                         time.sleep(min(.05, left))
                         continue
                     for key, _ in selector.select(min(.05, left)):
-                        try:
-                            chunk = os.read(key.fd, min(65536, maximum - total + 1))
-                        except BlockingIOError:
-                            continue
-                        if not chunk:
-                            selector.unregister(key.fileobj)
-                            continue
-                        total += len(chunk)
-                        if total > maximum:
-                            raise PrintError("Результат завеликий")
-                        if sink is None:
-                            data.extend(chunk)
-                        else:
-                            sink.write(chunk)
+                        read_chunk(key)
             checkpoint(cancel)
             if status not in codes:
                 raise CommandFailed("Помилка " + Path(argv[0]).name)
@@ -214,8 +229,8 @@ def service_name(uri):
         suffix = "._ipps._tcp.local"
         if not host.lower().endswith(suffix):
             return "", ""
-        query = parse_qsl(parsed.query, strict_parsing=True)
-        if query and (len(query) != 1 or query[0][0] != "uuid" or not query[0][1]):
+        query = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
+        if parsed.query and (len(query) != 1 or query[0][0] != "uuid" or not query[0][1]):
             return "", ""
         return host[:-len(suffix)], query[0][1].lower() if query else ""
     except ValueError:
@@ -439,6 +454,8 @@ def submit(path, options, pages, pass_no=0, cancel=lambda: False, *, expected_ur
     # Do not retry a timed-out submission: CUPS may have accepted it.
     try:
         result = run(args + ["--", str(path)], cancel, timeout=15)
+    except Cancelled:
+        raise Cancelled("Надсилання припинено. Перевірте чергу CUPS перед повтором") from None
     except PrintError as error:
         raise PrintError(str(error) + ". Перевірте чергу CUPS перед повтором") from None
     match = re.search(r"request id is (\S+)", result)
@@ -642,9 +659,10 @@ def scan_folder(store):
 
 
 class UnconfirmedSave(str):
-    def __new__(cls, path, key=None):
+    def __new__(cls, path, key=None, temporary=None):
         value = super().__new__(cls, path)
         value.key = key
+        value.temporary = temporary
         return value
 
 
@@ -656,8 +674,9 @@ def published_key(info):
 
 def confirm_save(store, result, cancel=lambda: False):
     path = Path(result)
+    warning = "Збереження не підтверджено; сторінки залишено"
     if result.key is None:
-        raise PrintError("Збереження не підтверджено; сторінки залишено")
+        raise PrintError(warning)
     try:
         with store.directory(path.parent, write=True) as fd:
             checkpoint(cancel)
@@ -665,14 +684,37 @@ def confirm_save(store, result, cancel=lambda: False):
                 info = os.fstat(stream.fileno())
                 if (not regular(info) or not info.st_size or identity(info)!=result.key
                         or mount_id(stream.fileno())!=mount_id(fd)):
-                    raise PrintError("Збереження не підтверджено; сторінки залишено")
+                    raise PrintError(warning)
+                temporary = result.temporary
+                if temporary is not None:
+                    if not re.fullmatch(r"\.sklo-scan-[0-9a-f]{32}", temporary):
+                        raise PrintError(warning)
+                    try:
+                        leftover = os.stat(temporary, dir_fd=fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        leftover = None
+                    if leftover is not None:
+                        if (not regular(leftover) or identity(leftover)!=result.key
+                                or identity(os.stat(path.name, dir_fd=fd, follow_symlinks=False))!=result.key):
+                            raise PrintError(warning)
+                        checkpoint(cancel)
+                        os.unlink(temporary, dir_fd=fd)
+                        # Removing our hard link changes ctime. Retain the
+                        # new full identity even if the following fsync fails.
+                        after = os.fstat(stream.fileno())
+                        if published_key(after)!=published_key(info):
+                            raise PrintError(warning)
+                        result.key = identity(after)
+                        result.temporary = None
+                if os.fstat(stream.fileno()).st_nlink!=1:
+                    raise PrintError(warning)
                 os.fsync(fd)
                 if (identity(os.fstat(stream.fileno()))!=result.key
                         or identity(os.stat(path.name, dir_fd=fd, follow_symlinks=False))!=result.key):
-                    raise PrintError("Збереження не підтверджено; сторінки залишено")
+                    raise PrintError(warning)
         return str(result)
     except OSError:
-        raise PrintError("Збереження не підтверджено; сторінки залишено") from None
+        raise PrintError(warning) from None
 
 
 def check_save_space(workspace, directory, total, fmt):
@@ -715,6 +757,7 @@ def save_scans(store, paths, fmt, workspace, cancel=lambda: False):
         temporary = ".sklo-scan-" + uuid.uuid4().hex
         unconfirmed = False
         key = None
+        leftover = None
         with store.directory(directory, write=True) as fd:
             created = published = False
             try:
@@ -745,6 +788,7 @@ def save_scans(store, paths, fmt, workspace, cancel=lambda: False):
                         if not published:
                             raise
                         unconfirmed = True
+                        leftover = temporary
             if published:
                 # The link/unlink operations change ctime. Capture the full
                 # final identity only if the stable fields still match the
@@ -755,11 +799,13 @@ def save_scans(store, paths, fmt, workspace, cancel=lambda: False):
                         unconfirmed = True
                     else:
                         key = identity(final)
+                        if final.st_nlink!=1:
+                            unconfirmed = True
                     os.fsync(fd)
                 except OSError:
                     unconfirmed = True
         result = str(directory / name)
-        return UnconfirmedSave(result,key) if unconfirmed else result
+        return UnconfirmedSave(result,key,leftover) if unconfirmed else result
     finally:
         if generated:
             try:

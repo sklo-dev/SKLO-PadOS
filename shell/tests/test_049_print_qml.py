@@ -73,6 +73,7 @@ def exercise(tmp):
         until(lambda:p.stage=='queued' and not p.busy); p.refreshJob(); until(lambda:p.stage=='reload' and not p.busy)
         named('printDialog').setProperty('stackConfirmed',True)
         assert button('Друк парних').isEnabled(); tap(button('Друк парних'))
+        assert p.stage=='submitting' and p.jobMessage==''
         until(lambda:p.stage=='queued' and not p.busy); p.refreshJob(); until(lambda:p.stage=='done' and not p.busy)
         assert len(fixture.calls('lp'))==3; assert p.dismiss()
         (tmp/'job-state').write_text('pending')
@@ -87,6 +88,11 @@ def exercise(tmp):
         tap(button("Скасувати завдання CUPS")); until(lambda:not p.busy and not p.cancelling)
         assert 'Скасування прийнято, чекаю підтвердження' in p.jobMessage and p.cancelRequested
         (tmp/'cancel-pending').unlink()
+        (tmp/'job-started').unlink(missing_ok=True)
+        p.refreshJob(); until(lambda:(tmp/'job-started').exists())
+        tap(button('Припинити перевірку стану')); until(lambda:not p.busy)
+        assert p.message=='Перевірку стану припинено. Підтвердження скасування не отримано'
+        assert p.cancelRequested and not p.autoPoll
         assert fixture.calls('cancel')==[['Canon_TS3100_series-42']]
         (tmp/'job-slow').unlink(); (tmp/'job-state').write_text('completed')
         p.refreshJob(); until(lambda:p.stage=='done' and not p.busy)
@@ -126,12 +132,54 @@ def exercise(tmp):
         assert len(fixture.calls('lp'))==before and p.dismiss()
         (tmp/'uri-Canon_TS3100_series').unlink()
 
+        # Cancel during the actual fixture lp process, not discovery.
+        model.printNote(); until(prepared)
+        (tmp/'lp-slow').touch()
+        p.printDocument(1,'auto',1,1,True,False,True)
+        until(lambda:(tmp/'lp-started').exists())
+        p.cancelPrint(); until(lambda:p.stage=='done' and not p.busy)
+        assert p.message=='Надсилання припинено. Перевірте чергу CUPS перед повтором'
+        assert p.dismiss()
+        (tmp/'lp-slow').unlink()
+
         root.closeProgram('apps'); until(lambda:root.property('screenName')=='apps')
         root.showProgram('sklo-scanner'); until(lambda:named('scannerProgram') and model.scanner.scanners and not model.scanner.busy)
         scan=model.scanner; assert named('scannerProgram').property('dpi')==300
         scan.scan(0,300,'Color'); until(lambda:scan.count==1 and not scan.busy)
         scan.scan(0,150,'Gray'); until(lambda:scan.count==2 and not scan.busy)
         scan.scan(0,300,'Color'); until(lambda:scan.count==3 and not scan.busy)
+        # Actual Main.qml host and switcher controller; compositor is synthetic.
+        from switcher_controller import SwitcherController
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+        from threading import Event
+        class Executor:
+            def submit(self,fn,*args):
+                f=Future()
+                try:f.set_result(fn(*args))
+                except Exception as e:f.set_exception(e)
+                return f
+        class Launcher:
+            stopping=Event()
+            focused=[]
+            def checked_tree(self):return {"type":"root","nodes":[{"id":11,"app_id":"google-chrome","pid":999999}]}
+            def show_power_menu(self,opened):pass
+            def clear_power_menu(self):pass
+            def _focus_app(self,cmd):self.focused.append(cmd);return True
+            def log(self,message):raise AssertionError(message)
+        launcher=Launcher()
+        switcher=SwitcherController(root,SimpleNamespace(menuOpen=False,dialog={}),launcher,Executor(),
+            {"google-chrome":{"name":"Chrome","icon":"browser","color":"#243546"}},view)
+        root.setProperty("switcherModel",switcher)
+        root.goHome();until(lambda:named('scanCloseDialog'))
+        switcher.toggle();until(lambda:switcher.opened and not switcher.busy)
+        assert not scan.closePending and not root.property("programCloseTarget")
+        switcher.select("google-chrome","11",False)
+        until(lambda:launcher.focused==["[con_id=11] focus"])
+        assert not switcher.opened and not switcher.busy
+        assert scan.count==3 and scan.unsaved and root.property("programId")=="sklo-scanner"
+        switcher.stop()
+        root.setProperty("switcherModel",None)
         root.goHome(); until(lambda:named('scanCloseDialog'))
         tap(button('Повернутися')); until(lambda:not scan.closePending)
         assert scan.count==3 and scan.unsaved and root.property('programId')=='sklo-scanner'
@@ -159,8 +207,26 @@ def exercise(tmp):
             assert scan.closePending and scan.unconfirmed and all(p.is_file() for p in pages)
             assert list(published.parent.glob("*.pdf"))==[published]
             tap(button('Повернутися'));until(lambda:not scan.closePending)
+            assert button('Відкрити у Файлах') is None
+            assert button('Зберегти в новий файл') is not None
+            opened=[];scan.folderRequested.connect(opened.append)
+            scan.openResult()
+            assert not opened and all(p.is_file() for p in pages) and scan.unsaved
+            assert root.property('programId')=='sklo-scanner'
             root.goHome();until(lambda:named('scanCloseDialog'))
-            tap(button('Відкинути'));until(lambda:root.property('screenName')=='home')
+        # The old result can never be confirmed; explicit new save creates
+        # an independent file. The close dialog must remain until success.
+        with patch.object(backend,'confirm_save',side_effect=backend.PrintError('fixture')):
+            tap(button('Перевірити збереження'));until(lambda:not scan.busy)
+            assert scan.unconfirmed and scan.closePending
+            (tmp/'save-slow').touch();(tmp/'save-started').unlink(missing_ok=True)
+            tap(next(i for i in items(named('scanCloseDialog'))
+                     if i.isVisible() and i.isEnabled() and i.property('label')=='Зберегти в новий файл'))
+            until(lambda:(tmp/'save-started').exists())
+            assert scan.busy and scan.unsaved and all(p.is_file() for p in pages)
+            until(lambda:root.property('screenName')=='home')
+            (tmp/'save-slow').unlink()
+            assert len(list(published.parent.glob("*.pdf")))==2
             assert not any(p.exists() for p in pages) and published.is_file()
         root.setProperty('screenName','apps')
         root.showProgram('sklo-scanner');until(lambda:named('scannerProgram') and not scan.busy)

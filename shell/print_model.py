@@ -107,9 +107,11 @@ class PrintModel(QObject, Worker):
 
     def _cancel_message(self):
         if self._finishing_operation == "poll":
+            if self._cancel_intent:
+                return "Перевірку стану припинено. Підтвердження скасування не отримано"
             return "Перевірку стану припинено. Друк не скасовано"
         if self._finishing_operation == "submit":
-            return "Надсилання припинено. Перевірте чергу CUPS"
+            return "Надсилання припинено. Перевірте чергу CUPS перед повтором"
         return super()._cancel_message()
 
     @Slot()
@@ -314,6 +316,7 @@ class PrintModel(QObject, Worker):
     def _submit_print(self, row, pass_no):
         source, options, pages = self._source, self._options, self._pages
         self._job, self._stage, self._operation = "", "submitting", "submit"
+        self._job_message = self._cancel_warning = ""
         def work(cancel):
             # Re-discover rather than using a stale selection or old IP.
             current = next((r for r in backend.discover_printers(cancel)
@@ -328,6 +331,8 @@ class PrintModel(QObject, Worker):
                 return "", "Можливості принтера змінилися"
             try:
                 return backend.submit(source, options, pages, pass_no, cancel, expected_uri=row["queue_uri"]), ""
+            except backend.Cancelled:
+                raise
             except backend.PrintError as error:
                 # lp may already have handed off the document; never repeat
                 # automatically or expose a second-pass retry on this dialog.
@@ -342,6 +347,8 @@ class PrintModel(QObject, Worker):
         def guarded(cancel):
             try:
                 return work(cancel)
+            except backend.Cancelled:
+                raise
             except backend.PrintError as error:
                 return "", str(error)
         self._submit(guarded, ready)
@@ -642,9 +649,20 @@ class ScanModel(QObject, Worker):
         paths, workspace = tuple(self._pages), Path(self._temp.name)
         self._submit(lambda cancel: backend.save_scans(self.store, paths, fmt, workspace, cancel), ready)
 
+    @Slot(str)
+    def saveNew(self, fmt):
+        # Explicit recovery only. Never remove the first publication or
+        # discard the working pages, even if the new save fails.
+        if not self._active or self.busy or not self._pages or not self.unconfirmed:
+            return
+        self._unconfirmed = None
+        self._result = ""
+        self._dirty = True
+        self.save(fmt)
+
     @Slot()
     def openResult(self):
-        if not self.busy and self._result:
+        if not self.busy and not self.unsaved and not self._close_pending and self._result:
             self.folderRequested.emit(str(Path(self._result).parent))
 
     def stop(self):

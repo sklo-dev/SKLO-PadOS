@@ -96,7 +96,13 @@ Item {
             }
             SettingButton {
                 width: parent.width; height: 48; theme: page.theme; typeface: page.typeface
-                visible: !!page.controller.result; enabled:page.ready; label:"Відкрити у Файлах"; onClicked:page.controller.openResult()
+                visible: page.controller.unconfirmed; enabled:page.ready
+                label:"Зберегти в новий файл"
+                onClicked:page.controller.saveNew(page.controller.count>1?"PDF":page.format)
+            }
+            SettingButton {
+                width: parent.width; height: 48; theme: page.theme; typeface: page.typeface
+                visible: !!page.controller.result && !page.controller.unsaved; enabled:page.ready; label:"Відкрити у Файлах"; onClicked:page.controller.openResult()
             }
             SettingText {
                 width: parent.width; height: 60; theme: page.theme; typeface: page.typeface; role:"muted"
@@ -112,7 +118,7 @@ Item {
         MouseArea { anchors.fill: parent }
         Rectangle {
             anchors.centerIn: parent
-            width: Math.min(parent.width-24, 620); height: 330
+            width: Math.min(parent.width-24, 620); height: page.controller.unconfirmed ? 390 : 330
             radius: page.theme.cardRadius; color: page.theme.colorFor("card")
             Column {
                 anchors.fill: parent; anchors.margins: 16; spacing: 8
@@ -125,6 +131,12 @@ Item {
                     width: parent.width; height: 52; theme: page.theme; typeface: page.typeface
                     label: page.controller.unconfirmed ? "Перевірити збереження" : "Зберегти"; filled: true; enabled: !page.controller.busy && page.controller.unsaved
                     onClicked: page.controller.saveAndClose(page.controller.count>1?"PDF":page.format)
+                }
+                SettingButton {
+                    width: parent.width; height: 52; theme: page.theme; typeface: page.typeface
+                    visible: page.controller.unconfirmed; enabled: !page.controller.busy
+                    label: "Зберегти в новий файл"
+                    onClicked:page.controller.saveNew(page.controller.count>1?"PDF":page.format)
                 }
                 SettingButton {
                     width: parent.width; height: 52; theme: page.theme; typeface: page.typeface
