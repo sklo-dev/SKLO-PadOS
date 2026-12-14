@@ -280,25 +280,37 @@ static bool receive_commands(struct helper *h) {
     /* Process all already queued revocations before any authorized edit.
      * Bounded drain: flooding is a protocol failure, not a way to starve Wayland. */
     unsigned char buf[SKLO_LINE_MAX];
+    bool ok = false;
     for (unsigned batch = 0; batch < 8; ++batch) {
         ssize_t n = recv(h->ipc, buf, sizeof(buf), 0);
-        if (n < 0 && errno == EAGAIN) return true;
+        if (n < 0 && errno == EAGAIN) {
+            ok = true;
+            goto out;
+        }
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
+        if (n <= 0) goto out;
         for (ssize_t i = 0; i < n && !h->status; ++i) {
             int result = frame_byte(&h->frame, buf[i]);
-            if (result < 0) return false;
+            if (result < 0) goto out;
             if (result == 1) {
                 struct command c;
-                bool ok = parse_command(h->frame.data, &c) && handle_command(h, &c);
+                bool handled = parse_command(h->frame.data, &c) && handle_command(h, &c);
                 explicit_bzero(&c, sizeof(c));
                 explicit_bzero(h->frame.data, sizeof(h->frame.data));
-                if (!ok) return false;
+                if (!handled) goto out;
             }
         }
         explicit_bzero(buf, sizeof(buf));
     }
-    return false;
+out:
+    explicit_bzero(buf, sizeof(buf));
+    /* Only a successful nonblocking drain may retain an incomplete frame
+     * for the next read. On every failure discard it as well. */
+    if (!ok || !h->frame.used) {
+        explicit_bzero(h->frame.data, sizeof(h->frame.data));
+        h->frame.used = 0;
+    }
+    return ok;
 }
 static bool finish_pending(struct helper *h) {
     if (!h->waiting) return true;

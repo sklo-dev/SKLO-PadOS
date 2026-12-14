@@ -52,7 +52,40 @@ static void write_all(int fd, const char *line) {
     size_t n = strlen(line);
     assert(send(fd, line, n, MSG_NOSIGNAL) == (ssize_t)n);
 }
+static void expect_zero_frame(const struct helper *h) {
+    assert(h->frame.used == 0);
+    for (size_t i = 0; i < sizeof(h->frame.data); ++i)
+        assert(h->frame.data[i] == 0);
+}
+static void test_receive_cleanup(void) {
+    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0);
+        struct helper h = {.ipc = fds[0]};
+        write_all(fds[1], "{\"v\":2,\"op\":");
+        assert(receive_commands(&h));
+        assert(h.frame.used != 0); /* successful EAGAIN retains partial frame */
+        if (scenario == 0) {
+            write_all(fds[1], "\"focus\",\"generation\":1,\"con\":0,\"pid\":0,\"app\":\"\"}\n");
+            assert(receive_commands(&h));
+            assert(h.focus.generation == 1);
+        } else if (scenario == 1) {
+            const char invalid[] = {1};
+            assert(send(fds[1], invalid, sizeof(invalid), MSG_NOSIGNAL) == 1);
+            assert(!receive_commands(&h));
+        } else if (scenario == 2) {
+            write_all(fds[1], "\"invalid\"}\n");
+            assert(!receive_commands(&h));
+        } else {
+            assert(shutdown(fds[1], SHUT_WR) == 0);
+            assert(!receive_commands(&h));
+        }
+        expect_zero_frame(&h);
+        close(fds[1]); close(fds[0]);
+    }
+}
 int main(void) {
+    test_receive_cleanup();
     int sockets[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
     struct helper h = {.ipc = sockets[0]};

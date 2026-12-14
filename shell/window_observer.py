@@ -79,6 +79,7 @@ class WindowObserver(QObject):
         self._focus_notice = 0
         self._processed_notice = 0
         self._input_check_busy = False
+        self._input_check_next = None
         self._focus_connected = workspace_watch is None
         self._focus_probe_busy = False
         self._focus_probe_again = False
@@ -160,6 +161,7 @@ class WindowObserver(QObject):
             self.external_epoch += 1
             self.external_pending = None
             self.external_pending_kind = None
+            self._input_check_next = None
             self.external_keyboard.hide()
 
     def _reset_external_focus(self, identity=None, probe=False):
@@ -267,23 +269,34 @@ class WindowObserver(QObject):
             self.external_keyboard.set_fallback(expected[1])
             self.external_keyboard.show_automatic(epoch, activated, touch, expected, observed, focus_since)
 
+    def _external_input_valid(self, pending):
+        return (not self.stopped and not self.osk_blocked and self._focus_connected
+                and self._focus_notice == self._processed_notice
+                and self.external_keyboard._pending_valid(pending)
+                and pending[-1] == self.external_focus)
+
     @Slot(object)
     def request_external_input(self, pending):
         # Helper holds the key, not Wayland. Authorize only after a fresh
         # GET_TREE, from the worker, and recheck all tokens on GUI delivery.
         keyboard = self.external_keyboard
-        if (self.stopped or self.osk_blocked or not self._focus_connected
-                or self._focus_notice != self._processed_notice
-                or self._input_check_busy or not keyboard._pending_valid(pending)):
+        if not self._external_input_valid(pending):
             keyboard.hide()
             return
-        expected = pending[-1]
-        if expected != self.external_focus:
-            keyboard.hide()
+        began = keyboard._boot_clock()
+        if self._input_check_busy:
+            # Serial feedback can invalidate a ticket while its GET_TREE
+            # is still running. Keep only the newest confirmation request,
+            # never replay a key and never hide just because the worker is busy.
+            if self._input_check_next is None or self._input_check_next[0] != pending:
+                self._input_check_next = (pending, self._focus_notice, self._focus_generation, began)
             return
+        self._start_external_input(pending, began)
+
+    def _start_external_input(self, pending, began):
+        keyboard = self.external_keyboard
         notice = self._focus_notice
         generation = self._focus_generation
-        began = keyboard._boot_clock()
         self._input_check_busy = True
         def confirm():
             try:
@@ -302,18 +315,32 @@ class WindowObserver(QObject):
         self._input_check_busy = False
         pending, notice, generation, began, observed, checked_ns = result
         keyboard = self.external_keyboard
-        if not keyboard._pending_valid(pending):
-            return  # old check must not hide a new panel
-        if (self.stopped or self.osk_blocked or not self._focus_connected
-                or notice != self._focus_notice or notice != self._processed_notice
-                or generation != self._focus_generation
-                or observed is None or observed[0] != pending[-1]
-                or self.external_focus != pending[-1]
-                or not 0 <= keyboard._boot_clock() - began <= 300_000_000):
-            self.invalidate_external()
-            return
-        if not keyboard.authorize(pending, checked_ns):
-            self.invalidate_external()
+        # Remove the saved request before any callbacks can invalidate it.
+        queued, self._input_check_next = self._input_check_next, None
+        if keyboard._pending_valid(pending):
+            if (not self._external_input_valid(pending)
+                    or notice != self._focus_notice or generation != self._focus_generation
+                    or observed is None or observed[0] != pending[-1]
+                    or not 0 <= keyboard._boot_clock() - began <= 300_000_000):
+                self.invalidate_external()
+                return
+            if not keyboard.authorize(pending, checked_ns):
+                self.invalidate_external()
+                return
+        # An obsolete result must not hide a new panel. A saved request
+        # gets its own fresh tree, never the old result or authorization.
+        if queued is not None:
+            latest, queued_notice, queued_generation, queued_began = queued
+            if (latest != pending and not self._input_check_busy
+                    and queued_notice == self._focus_notice
+                    and queued_generation == self._focus_generation
+                    and self._external_input_valid(latest)):
+                # Preserve the original request's 300 ms limit, including
+                # time spent behind the previous worker check.
+                if not 0 <= keyboard._boot_clock() - queued_began <= 300_000_000:
+                    self.invalidate_external()
+                    return
+                self._start_external_input(latest, queued_began)
 
     def request_external_toggle(self, received_at):
         keyboard = self.external_keyboard
@@ -514,6 +541,7 @@ class WindowObserver(QObject):
     @Slot()
     def stop(self):
         self.stopped = True
+        self._input_check_next = None
         self.timer.stop()
         self.launcher.stop()
         if self.workspace_thread is not None and self.workspace_thread.ident is not None:

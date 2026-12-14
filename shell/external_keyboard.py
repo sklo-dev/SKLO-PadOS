@@ -513,10 +513,10 @@ class ExternalKeyboard(QObject):
             raise ValueError("epoch gap")
         new_context = old is None or old["epoch"] != obj["epoch"] or old["active"] != obj["active"]
         policy_changed = old is not None and (old["purpose"], old["hint"]) != (obj["purpose"], obj["hint"])
-        if new_context:
+        if new_context or policy_changed:
             self.hide()
-        elif policy_changed:
-            self.hide()
+            if not self._ready_seen or self._socket is None:
+                return
         elif self._pending is not None:
             # A serial advance while a ticket is unconfirmed invalidates
             # that ticket. Its execution is uncertain: never replay it or

@@ -5,9 +5,10 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtTest import QSignalSpy
 from PySide6.QtTest import QTest
 from settings_model import SettingsModel, EMPTY
 from external_keyboard import ExternalKeyboard, TouchIntent, touch_allows_show, read_touch, decode_message, MAX_QUEUED
@@ -121,6 +122,7 @@ class FocusTests(unittest.TestCase):
         now=[1_000_000_000]
         tap=[None]
         helper=ExternalKeyboard(clock=lambda:now[0],touch_reader=lambda:tap[0])
+        helper._socket=Mock()
         helper._write_frame=lambda line: True
         launcher=SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=lambda:tree())
         observer=WindowObserver(launcher,Executor(),SimpleNamespace(),None,external_keyboard=helper)
@@ -188,6 +190,7 @@ class FocusTests(unittest.TestCase):
         now=[1_000_000_000]
         writes=[]
         helper=ExternalKeyboard(clock=lambda:now[0])
+        helper._socket=Mock()
         helper._write_frame=lambda line:(writes.append(json.loads(line)) or True)
         current=[9]
         launcher=SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=lambda:tree(current[0]))
@@ -266,6 +269,7 @@ class FocusTests(unittest.TestCase):
         now=[1_000_000_000]
         writes=[]
         helper=ExternalKeyboard(clock=lambda:now[0])
+        helper._socket=Mock()
         helper._write_frame=lambda line:writes.append(json.loads(line)) or True
         executor=Executor()
         current=[9]
@@ -293,6 +297,138 @@ class FocusTests(unittest.TestCase):
             self.assertEqual(writes[-1]["serial"],pending[2])
             helper._apply(dict(v=2,type="accepted",ticket=pending[0]))
         return helper,writes,focus,show,accept,executor
+
+    def _overlapping_checks(self):
+        class Executor:
+            def __init__(self):self.queue=[]
+            def submit(self,fn,*args):self.queue.append(lambda:fn(*args))
+            def run(self):self.queue.pop(0)()
+        now=[1_000_000_000]
+        helper=ExternalKeyboard(clock=lambda:now[0])
+        helper._socket=Mock()
+        writes=[]
+        helper._write_frame=lambda line:writes.append(json.loads(line)) or True
+        executor=Executor()
+        current=[9]
+        def checked_tree():return tree(current[0])
+        observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=checked_tree),
+                                executor,SimpleNamespace(),None,external_keyboard=helper)
+        self.addCleanup(helper.stop)
+        self.addCleanup(setattr,observer,"stopped",True)
+        helper._apply(dict(v=2,type="ready"))
+        helper._apply(state(1,1))
+        helper.set_allowed(True)
+        observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
+        self.assertTrue(helper.show_manual(observer.external_focus))
+        def ask(serial):
+            if serial!=1:
+                helper._apply(state(serial,1))
+            self.assertTrue(helper.send("text","x"))
+            pending=helper._pending
+            helper._apply(dict(v=2,type="check",ticket=pending[0]))
+            return pending
+        def run():
+            executor.run()
+            self.app.processEvents()
+        return helper,observer,executor,writes,ask,run,current,now
+
+    def test_029e_serial_feedback_queues_fresh_check_without_hide(self):
+        helper,observer,executor,writes,ask,run,_,_=self._overlapping_checks()
+        with patch.object(helper,"hide",wraps=helper.hide) as hide:
+            first=ask(1)
+            second=ask(2)
+            self.assertTrue(helper.visible)
+            self.assertEqual(len(executor.queue),1)
+            self.assertEqual(observer._input_check_next[0],second)
+            run()
+            self.assertTrue(helper.visible)
+            self.assertEqual(len(executor.queue),1)
+            self.assertFalse(any(w["op"]=="allow" for w in writes))
+            run()
+            self.assertEqual([w["ticket"] for w in writes if w["op"]=="allow"],[second[0]])
+            self.assertNotEqual(first,second)
+            hide.assert_not_called()
+
+    def test_029e_busy_keeps_only_latest_check(self):
+        helper,observer,executor,writes,ask,run,_,_=self._overlapping_checks()
+        with patch.object(helper,"hide",wraps=helper.hide) as hide:
+            for serial in range(1,5):
+                latest=ask(serial)
+            self.assertEqual(len(executor.queue),1)
+            self.assertEqual(observer._input_check_next[0],latest)
+            run()
+            self.assertEqual(len(executor.queue),1)
+            run()
+            self.assertFalse(executor.queue)
+            self.assertEqual([w["ticket"] for w in writes if w["op"]=="allow"],[latest[0]])
+            self.assertTrue(helper.visible)
+            hide.assert_not_called()
+
+    def test_029e_stale_queued_check_does_not_hide_new_panel(self):
+        helper,observer,executor,writes,ask,run,current,_=self._overlapping_checks()
+        ask(1);ask(2)
+        current[0]=10
+        observer.external_focus_observed(("focus",external_focus_details(tree(10))[0]))
+        self.assertFalse(helper.visible) # legitimate focus invalidation
+        self.assertTrue(helper.show_manual(observer.external_focus))
+        with patch.object(helper,"hide",wraps=helper.hide) as hide:
+            run()
+            self.assertTrue(helper.visible)
+            self.assertFalse(executor.queue)
+            self.assertFalse(any(w["op"]=="allow" for w in writes))
+            hide.assert_not_called()
+
+    def test_029e_queued_check_revalidates_notice_block_and_deadline(self):
+        for reason in ("notice","blocked","stopped","deadline"):
+            with self.subTest(reason=reason):
+                helper,observer,executor,writes,ask,run,_,now=self._overlapping_checks()
+                ask(1);ask(2)
+                if reason=="notice":observer._focus_notice+=1
+                elif reason=="blocked":observer.osk_blocked=True
+                elif reason=="stopped":observer.stopped=True
+                run()
+                if reason=="deadline":
+                    self.assertEqual(len(executor.queue),1)
+                    now[0]+=300_000_001
+                    run()
+                    self.assertFalse(helper.visible)
+                self.assertFalse(executor.queue)
+                self.assertFalse(any(w["op"]=="allow" for w in writes))
+
+    def test_029e_waiting_does_not_extend_original_deadline(self):
+        helper,observer,executor,writes,ask,run,_,now=self._overlapping_checks()
+        ask(1);ask(2)
+        now[0]+=200_000_000
+        run()
+        self.assertEqual(len(executor.queue),1)
+        self.assertTrue(helper.visible)
+        now[0]+=100_000_001
+        run()
+        self.assertFalse(helper.visible)
+        self.assertFalse(any(w["op"]=="allow" for w in writes))
+
+    def test_029e_apply_stops_after_hide_fault(self):
+        for next_state in (state(2,2,123),state(2,1,purpose=8)):
+            with self.subTest(next_state=next_state):
+                helper=ExternalKeyboard(clock=lambda:1_000_000_000,log=lambda _:None)
+                helper._socket=Mock()
+                helper._apply(dict(v=2,type="ready"))
+                helper._apply(state(1,1))
+                helper.set_allowed(True)
+                self.addCleanup(helper.stop)
+                changed=QSignalSpy(helper.changed)
+                context=QSignalSpy(helper.contextChanged)
+                activation=QSignalSpy(helper.activationRequested)
+                with patch.object(helper,"hide",side_effect=helper._fault):
+                    helper._apply(next_state)
+                # The fault itself emits one cleanup notification; _apply
+                # must not emit additional changes or resurrect old state.
+                self.assertEqual(changed.count(),1)
+                self.assertEqual(context.count(),1)
+                self.assertEqual(activation.count(),0)
+                self.assertIsNone(helper._state)
+                self.assertIsNone(helper._socket)
+                self.assertFalse(helper._ready_seen)
 
     def test_029d2_ten_rapid_keys_with_serial_feedback(self):
         helper,writes,focus,show,accept,executor=self._fifo()
