@@ -7,7 +7,7 @@ import time
 from urllib.parse import quote
 from caldav_client import Client, Budget, CalDAVError, endpoint, clean_label
 from caldav_cache import Cache, MAX_ACCOUNTS, MAX_SELECTED, COLOR, PROVIDERS
-from caldav_events import parse_resources
+from caldav_events import parse_resources, BrokenResource
 from vault_store import VaultStore, VaultError, WrongPassword
 
 class UnlockError(CalDAVError):
@@ -148,15 +148,17 @@ class Service:
         for account in accounts:
             budget.remaining()
             old=next((a for a in index if a["id"]==account["id"]),None)
-            if old is None:
-                old=dict(id=account["id"],provider=account["provider"],calendars=[])
-                index.append(old)
+            previous=old["calendars"] if old is not None else []
             try:
-                raw,public=self.catalog(account,old["calendars"],budget)
-                removed={c["id"] for c in old["calendars"]}-{c["id"] for c in public}
-                old["calendars"]=public
+                raw,public=self.catalog(account,previous,budget)
+                removed={c["id"] for c in previous}-{c["id"] for c in public}
+                new=dict(id=account["id"],provider=account["provider"],calendars=public)
+                candidate=[new if a["id"]==account["id"] else a for a in index]
+                if old is None:
+                    candidate.append(new)
                 budget.remaining()
-                self.cache.save_index(index)
+                self.cache.save_index(candidate)
+                index=candidate
                 for ident in removed:
                     self.cache.remove_snapshot(account["id"],ident)
                 selected={c["id"] for c in public if c["selected"]}
@@ -167,10 +169,16 @@ class Service:
                     budget.remaining()
                     try:
                         resources=client.report(c["url"],now-30*DAY,now+365*DAY)
-                        rows,skipped=parse_resources(resources,now-30*DAY,now+365*DAY,zone,budget,
+                        rows,counts=parse_resources(resources,now-30*DAY,now+365*DAY,zone,budget,
                             label_filter=lambda value:safe_label(value,account,"Без назви"))
+                        if counts.total and counts.broken==counts.total:
+                            previous_snapshot=self.cache.snapshot(account["id"],c["id"])
+                            if previous_snapshot and previous_snapshot["rows"]:
+                                raise BrokenResource()
                         budget.remaining()
-                        self.cache.save_snapshot(account["id"],c["id"],dict(updated=int(self.wall()),skipped=skipped,rows=rows))
+                        self.cache.save_snapshot(account["id"],c["id"],dict(updated=int(self.wall()),
+                            skipped=counts.broken+counts.unsupported,broken=counts.broken,
+                            unsupported=counts.unsupported,rows=rows))
                         updated+=1
                     except (CalDAVError,OSError,ValueError,TypeError,KeyError,RecursionError) as e:
                         budget.remaining()

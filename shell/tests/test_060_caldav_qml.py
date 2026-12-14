@@ -158,6 +158,33 @@ with tempfile.TemporaryDirectory() as tmp:
 
 
 class CalDAVQmlTests(unittest.TestCase):
+    def test_060b2_separate_counter_status(self):
+        script=r"""
+from datetime import timezone
+from PySide6.QtCore import QCoreApplication
+from caldav_model import CalDAVModel
+from types import SimpleNamespace
+import tempfile
+app=QCoreApplication([])
+with tempfile.TemporaryDirectory() as h:
+    model=CalDAVModel(home=h,zone=lambda:timezone.utc,screen_on=lambda:True,
+                      service=SimpleNamespace(lock=lambda:None))
+    model._index=[dict(id="a",provider="caldav",calendars=[dict(id="x"),dict(id="y")])]
+    model._snapshots=[
+        dict(account="a",calendar="x",data=dict(updated=1800000000,skipped=3,broken=2,unsupported=1,rows=[])),
+        dict(account="a",calendar="y",data=dict(updated=1800000000,skipped=4,rows=[]))]
+    status=model.cacheStatus
+    assert "пошкоджені: 2" in status and "непідтримувані: 1" in status
+    assert "не показано (старий кеш): 4" in status
+    first,second=model.accounts[0]["calendars"]
+    assert (first["skipped"],first["broken"],first["unsupported"])==(3,2,1)
+    assert second["skipped"]==4
+    model.stop()
+"""
+        result=subprocess.run([sys.executable,"-B","-c",script],cwd=SHELL,
+            env=dict(os.environ,QT_QPA_PLATFORM="offscreen"),capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
     def test_account_form_readonly_and_screen_policy(self):
         result=subprocess.run([sys.executable,"-B","-c",SCRIPT],cwd=SHELL,
             env=dict(os.environ,QT_QPA_PLATFORM="offscreen",QT_QUICK_BACKEND="software"),

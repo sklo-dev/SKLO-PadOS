@@ -78,7 +78,9 @@ class CalDAVModel(QObject):
                         updated=datetime.fromtimestamp(data["updated"],self._zone()).strftime("%Y-%m-%d %H:%M")
                     except (ValueError,OSError,OverflowError):
                         pass
-                cals.append(dict(c,updated=updated,skipped=data["skipped"] if data else 0))
+                cals.append(dict(c,updated=updated,skipped=data["skipped"] if data else 0,
+                                 broken=data.get("broken",0) if data else 0,
+                                 unsupported=data.get("unsupported",0) if data else 0))
             result.append(dict(id=a["id"],label=("iCloud" if a["provider"]=="icloud" else "CalDAV")+" "+str(i),calendars=cals))
         return result
 
@@ -86,7 +88,9 @@ class CalDAVModel(QObject):
     def cacheStatus(self):
         times=[s["data"]["updated"] for s in self._snapshots if s["data"]]
         missing=sum(s["data"] is None for s in self._snapshots)
-        skipped=sum(s["data"]["skipped"] for s in self._snapshots if s["data"])
+        broken=sum(s["data"].get("broken",0) for s in self._snapshots if s["data"])
+        unsupported=sum(s["data"].get("unsupported",0) for s in self._snapshots if s["data"])
+        unknown=sum(s["data"]["skipped"] for s in self._snapshots if s["data"] and "broken" not in s["data"])
         if not times:
             return "Підписки ще не оновлено" if self._snapshots else ""
         try:
@@ -95,7 +99,9 @@ class CalDAVModel(QObject):
             label="невідомо"
         return ("Найдавніше оновлення: "+label
                 +(f" · {missing} без кешу" if missing else "")
-                +(f" · {skipped} подій не показано" if skipped else ""))
+                +(f" · пошкоджені: {broken}" if broken else "")
+                +(f" · непідтримувані: {unsupported}" if unsupported else "")
+                +(f" · не показано (старий кеш): {unknown}" if unknown else ""))
 
     def visible_events(self,day,days,zone):
         rows=[]
