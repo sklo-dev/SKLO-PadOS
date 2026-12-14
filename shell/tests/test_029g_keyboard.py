@@ -181,6 +181,65 @@ class FocusTests(unittest.TestCase):
             helper.stop()
             observer.stopped=True
 
+    def _own_touch_fixture(self):
+        now=[1_000_000_000]
+        helper=ExternalKeyboard(clock=lambda:now[0])
+        helper._socket=Mock()
+        helper._write_frame=lambda line:True
+        self.addCleanup(helper.stop)
+        target=external_focus_details(tree())
+        helper._apply(dict(v=2,type="ready"))
+        helper._apply(state(1,1))
+        helper.set_allowed(True)
+        self.assertTrue(helper.show_manual(target[0]))
+        return helper,now,target
+
+    def _check_old_then_fresh_touch(self, helper, now, target, tap):
+        now[0]+=100_000_000
+        helper._apply(state(2,2,now[0]))
+        self.assertFalse(helper.visible)
+        self.assertFalse(helper.show_automatic(2,now[0],tap,target[0],target,0))
+        self.assertFalse(helper.visible)
+        # Another IM activation after a genuine new tap in the same window.
+        now[0]+=100_000_000
+        fresh=TouchIntent(now[0])
+        helper._apply(state(3,3,now[0]))
+        self.assertTrue(helper.show_automatic(3,now[0],fresh,target[0],target,0))
+        self.assertTrue(helper.visible)
+
+    def test_029ye1_hide_consumes_own_touch(self):
+        helper,now,target=self._own_touch_fixture()
+        now[0]+=100_000_000
+        tap=TouchIntent(now[0])
+        self.assertGreater(tap.stamp,helper._touch_floor)
+        helper.hide()
+        self.assertEqual(helper._touch_floor,tap.stamp)
+        self.assertFalse(helper.visible)
+        now[0]+=10_000_000
+        helper.hide() # Already hidden: must not consume later taps.
+        self.assertEqual(helper._touch_floor,tap.stamp)
+        self._check_old_then_fresh_touch(helper,now,target,tap)
+
+    def test_029ye1_enter_consumes_own_touch_before_im_feedback(self):
+        helper,now,target=self._own_touch_fixture()
+        now[0]+=100_000_000
+        tap=TouchIntent(now[0])
+        self.assertGreater(tap.stamp,helper._touch_floor)
+        self.assertTrue(helper.send("enter",""))
+        # Verify send itself, independently of hide during IM feedback.
+        self.assertEqual(helper._touch_floor,tap.stamp)
+        self.assertIsNotNone(helper._pending)
+        self._check_old_then_fresh_touch(helper,now,target,tap)
+
+    def test_029ye1_queued_and_refused_commands_consume_own_touch(self):
+        helper,now,target=self._own_touch_fixture()
+        for action,value,accepted in (("text","x",True),("text","y",True),("text","",False)):
+            now[0]+=10_000_000
+            self.assertGreater(now[0],helper._touch_floor)
+            self.assertEqual(helper.send(action,value),accepted)
+            self.assertEqual(helper._touch_floor,now[0])
+        self.assertEqual(len(helper._queue),1)
+
     def test_authorization_race_and_restricted_inactive(self):
         class Executor:
             def __init__(self):self.queue=[]

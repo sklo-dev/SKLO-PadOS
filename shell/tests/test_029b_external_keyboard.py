@@ -352,6 +352,77 @@ class ExternalKeyboardTests(unittest.TestCase):
             self.assertEqual((runtime/"calls").read_text().splitlines(),
                              ["-q","-t","send_tick","sklo-osk-toggle"])
 
+    def test_029ye1_squeekboard_start_cleans_only_orphan_socket(self):
+        import fcntl
+        from shell_config_mode import save_external_keyboard
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            runtime=root/"runtime"; runtime.mkdir(mode=0o700)
+            home=root/"home"; home.mkdir(mode=0o700)
+            config=root/"system.json"
+            config.write_text('{"external_keyboard":"squeekboard"}')
+            starter=root/"osk-start.sh"
+            starter.write_text((HERE/"bin/osk-start.sh").read_text()
+                .replace("/opt/sklo-shell/config/shell.json",str(config))
+                .replace("/opt/sklo-shell/shell/shell_config_mode.py",str(HERE/"shell_config_mode.py")))
+            starter.chmod(0o700)
+            log=root/"calls"
+            stubs={
+                "squeekboard":'#!/bin/sh\nprintf "squeekboard\n" >> "$CALLS"\n',
+                "swaymsg":'#!/bin/sh\nprintf "sway %s\n" "$*" >> "$CALLS"\n',
+                "dbus-send":'#!/bin/sh\nfor a do\n case "$a" in\n org.freedesktop.DBus.Properties.Get) printf "  variant  boolean false\n" ;;\n boolean:*) printf "dbus %s\n" "$a" >> "$CALLS" ;;\n esac\ndone\n',
+            }
+            for name,script in stubs.items():
+                path=root/name;path.write_text(script);path.chmod(0o700)
+            env=dict(os.environ,HOME=str(home),XDG_RUNTIME_DIR=str(runtime),
+                     SWAYSOCK=str(runtime/"sway.sock"),CALLS=str(log),
+                     PATH=tmp+os.pathsep+os.environ["PATH"])
+            endpoint=runtime/"sklo-keyboard.sock"
+            lock=runtime/"sklo-keyboard.lock"
+            def orphan():
+                with socket.socket(socket.AF_UNIX) as server:
+                    server.bind(str(endpoint))
+            def start():
+                subprocess.run([starter],env=env,check=True,timeout=5,capture_output=True)
+            def menu():
+                subprocess.run([HERE/"bin/osk-toggle.sh"],env=env,check=True,timeout=5,capture_output=True)
+            orphan()
+            save_external_keyboard(home,"sklo")
+            start()
+            self.assertTrue(endpoint.is_socket())
+            self.assertFalse(log.exists())
+            # Next-session setting alone must not change Menu's live routing.
+            save_external_keyboard(home,"squeekboard")
+            menu()
+            self.assertEqual(log.read_text(),"sway -q -t send_tick sklo-osk-toggle\n")
+            log.unlink()
+            start()
+            self.assertFalse(endpoint.exists())
+            menu()
+            self.assertEqual(log.read_text(),"squeekboard\ndbus boolean:true\n")
+            self.assertEqual(lock.stat().st_mode&0o777,0o600)
+            # Live listener, an owned but locked endpoint, a symlink and a
+            # regular file are all left untouched.
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(endpoint)); server.listen(1)
+                inode=endpoint.stat().st_ino
+                start()
+                self.assertEqual(endpoint.stat().st_ino,inode)
+            endpoint.unlink();orphan()
+            with lock.open("r+") as stream:
+                fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                start()
+                self.assertTrue(endpoint.is_socket())
+            endpoint.unlink()
+            target=root/"untouched";target.write_text("fixture")
+            endpoint.symlink_to(target)
+            start()
+            self.assertTrue(endpoint.is_symlink())
+            self.assertEqual(target.read_text(),"fixture")
+            endpoint.unlink();endpoint.write_text("fixture")
+            start()
+            self.assertEqual(endpoint.read_text(),"fixture")
+
     def test_helper_restart_and_shared_panel(self):
         result=subprocess.run([sys.executable,"-B","-c",QML_TEST,FAKE],cwd=HERE,
                               env=dict(os.environ,QT_QPA_PLATFORM="offscreen",QT_QUICK_BACKEND="software"),
