@@ -245,6 +245,7 @@ class VTTests(unittest.TestCase):
                 menu.active,menu.prev_vt,menu.prev_graphics=True,'4',False
                 with patch.object(pk.os.path,'exists',return_value=True), \
                      patch.object(pk,'confirm_vt_return',side_effect=successes) as switch, \
+                     patch.object(pk,'active_vt',return_value=str(pk.MENU_TTY)), \
                      patch.object(pk.time,'monotonic',return_value=0), patch.object(pk,'log') as log:
                     menu.close()
                     self.assertFalse(menu.active)
@@ -254,6 +255,26 @@ class VTTests(unittest.TestCase):
                     self.assertEqual(menu.prev_vt,None if successes[-1] else '4')
                     self.assertEqual(menu.returning,not successes[-1])
                     self.assertEqual(sum('return pending' in c.args[0] for c in log.call_args_list),1)
+
+    def test_062b2_late_or_manual_vt_return_after_attempt_limit(self):
+        for target in ("4","5"):
+            with self.subTest(target=target):
+                menu=pk.Menu(return_executor=InlineExecutor())
+                menu.return_target=menu.prev_vt="4"
+                menu.prev_graphics=True
+                menu.return_attempts=3
+                with patch.object(pk,"active_vt",side_effect=[None,str(pk.MENU_TTY),target]) as active, \
+                     patch.object(pk,"confirm_vt_return") as switch,patch.object(pk,"log") as log:
+                    for now in (0,.5,1,1.5):
+                        menu.poll_return(now)
+                        self.assertTrue(menu.returning)
+                    menu.poll_return(2)
+                    self.assertFalse(menu.returning)
+                    self.assertIsNone(menu.prev_vt)
+                    self.assertFalse(menu.prev_graphics)
+                    self.assertEqual(active.call_count,3)
+                    switch.assert_not_called()
+                    log.assert_called_once_with("menu close")
 
     def test_062_return_never_waits_for_worker(self):
         from concurrent.futures import Future
@@ -418,7 +439,7 @@ class RequestTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root=Path(tmp.name)
         self.run=root/'powerkey'
-        self.run.mkdir()
+        self.run.mkdir(mode=0o755)
         self.charge=root/'charge'
         self.charge.mkdir()
         self.state=pk.PowerState(0,True)
@@ -624,6 +645,22 @@ class RequestTests(unittest.TestCase):
                 air.assert_not_called()
                 close.assert_not_called()
                 event.assert_not_called()
+
+    def test_062b_clear_requests_refuses_writable_directory_and_nonregular(self):
+        for name in ('charge-mode','charge-perm','wake'):
+            (self.run/name).write_text(name)
+        self.run.chmod(0o777)
+        pk.clear_shell_charge_requests()
+        for name in ('charge-mode','charge-perm','wake'):
+            self.assertEqual((self.run/name).read_text(),name)
+        self.logs.assert_any_call('shell request cleanup: directory unavailable or unsafe; ignored')
+        self.run.chmod(0o755)
+        (self.run/'charge-mode').unlink()
+        (self.run/'charge-mode').symlink_to('wake')
+        pk.clear_shell_charge_requests()
+        self.assertTrue((self.run/'charge-mode').is_symlink())
+        self.assertFalse((self.run/'charge-perm').exists())
+        self.assertEqual((self.run/'wake').read_text(),'wake')
 
     def test_clear_requests_does_not_follow_directory_symlink(self):
         for name in ('charge-mode','charge-perm','wake'):

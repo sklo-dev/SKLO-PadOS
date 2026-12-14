@@ -5,6 +5,8 @@ from collections import deque
 import os
 import select
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -27,6 +29,7 @@ class Supervisor:
         self.ready_timeout, self.retry, self.clock = ready_timeout, retry, clock
         self.exit_sway = exit_sway or self.request_exit
         self.stopping = False
+        self.sway_fd = self.pin_sway() if exit_sway is None else None
 
     def stop(self, *_):
         self.stopping = True
@@ -49,23 +52,58 @@ class Supervisor:
                 break
         return False
 
+    def pin_sway(self):
+        fd = None
+        try:
+            runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+            path = os.environ.get("SWAYSOCK", "")
+            if not os.path.isabs(runtime) or not os.path.isabs(path):
+                raise ValueError("socket path")
+            runtime, path = os.path.realpath(runtime), os.path.realpath(path)
+            if path == runtime or os.path.commonpath((runtime, path)) != runtime:
+                raise ValueError("socket outside runtime")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                peer.settimeout(1)
+                peer.connect(path)
+                pid, uid, _ = struct.unpack("3i", peer.getsockopt(
+                    socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+                if pid <= 1 or uid != os.getuid():
+                    raise ValueError("peer credentials")
+                fd = os.pidfd_open(pid)
+                with open(f"/proc/{pid}/comm", encoding="ascii") as source:
+                    if source.read(64).strip() != "sway":
+                        raise ValueError("peer name")
+                with open(f"/proc/{pid}/cgroup", "rb") as source:
+                    membership = source.read(65537)
+                with open("/proc/self/cgroup", "rb") as source:
+                    ours = source.read(65537)
+                if not membership or len(membership)>65536 or membership != ours:
+                    raise ValueError("peer cgroup")
+                if self.wait_sway_exit(fd, 0):
+                    raise ValueError("peer exited")
+                pinned, fd = fd, None
+                return pinned
+        except (OSError, ValueError, UnicodeError, AttributeError, struct.error):
+            log("sway identity unavailable; IPC only, no direct signals")
+            return None
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def close(self):
+        fd, self.sway_fd = self.sway_fd, None
+        if fd is not None:
+            os.close(fd)
+
     def request_exit(self):
         if self.stopping:
             return False
-        # Pin and verify the parent BEFORE even the IPC exit request.
-        # The same pidfd is used for all signals and exit confirmation.
-        pid = os.getppid()
-        if pid <= 1:
-            log("sway exit unavailable; no safe parent")
-            return False
-        fd = None
+        # The socket peer was pinned once before the first shell launch.
+        # IPC is still useful if pinning failed, but cannot prove exit.
+        fd = self.sway_fd
         try:
-            fd = os.pidfd_open(pid)
-            with open(f"/proc/{pid}/comm", encoding="ascii") as source:
-                name = source.read(64).strip()
-            if self.stopping or name != "sway" or os.getppid() != pid:
-                log("sway exit unavailable; parent is not confirmed sway")
-                return False
+            if fd is not None and self.wait_sway_exit(fd, 0):
+                return True
             for _ in range(3):
                 if self.stopping:
                     return False
@@ -76,30 +114,30 @@ class Supervisor:
                 except (OSError, subprocess.SubprocessError):
                     pass
             else:
-                if self.stopping:
+                if self.stopping or fd is None:
                     return False
                 try:
                     signal.pidfd_send_signal(fd, signal.SIGTERM)
-                    log("sway exit IPC failed; SIGTERM sent to verified parent sway")
+                    log("sway exit IPC failed; SIGTERM sent to verified sway peer")
                 except ProcessLookupError:
                     # ESRCH alone is not confirmation; inspect the pinned fd.
                     return self.wait_sway_exit(fd, 0)
+            if fd is None:
+                log("sway exit IPC sent; exit not confirmed")
+                return False
             if self.wait_sway_exit(fd, 5):
                 return True
             if self.stopping:
                 return False
             try:
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
-                log("sway exit deadline; SIGKILL sent to verified parent sway")
+                log("sway exit deadline; SIGKILL sent to verified sway peer")
             except ProcessLookupError:
                 return self.wait_sway_exit(fd, 0)
             return self.wait_sway_exit(fd, 2)
         except (OSError, UnicodeError, AttributeError):
-            log("sway exit unavailable; parent signal or confirmation failed")
+            log("sway exit unavailable; peer signal or confirmation failed")
             return False
-        finally:
-            if fd is not None:
-                os.close(fd)
 
     def reap(self, child):
         if child.poll() is None:
@@ -108,7 +146,10 @@ class Supervisor:
                 child.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 child.kill()
-                child.wait(timeout=2)
+                try:
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    log("child still alive after SIGKILL; escalating recovery")
 
     def attempt(self):
         read_fd, write_fd = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
@@ -151,6 +192,12 @@ class Supervisor:
                 self.reap(child)
 
     def run(self):
+        try:
+            return self._run()
+        finally:
+            self.close()
+
+    def _run(self):
         failures = deque(maxlen=FAILURES)
         retry = self.retry
         while not self.stopping:
@@ -164,6 +211,8 @@ class Supervisor:
             log(f"{reason}; {len(failures)}/{FAILURES} failures in {int(WINDOW)} s")
             # Leave time for systemd's simultaneous SIGTERM of the control
             # group to reach us; never request another sway exit on stop.
+            if len(failures) == 1:
+                retry = self.retry
             deadline = self.clock() + retry
             while not self.stopping and self.clock() < deadline:
                 time.sleep(min(.1, max(0, deadline - self.clock())))
@@ -176,8 +225,6 @@ class Supervisor:
                     break
                 retry = min(MAX_RETRY, max(self.retry, retry * 2))
                 log(f"sway recovery unavailable; retrying shell (pause {retry:g}s)")
-            elif len(failures) == 1:
-                retry = self.retry
         return 0
 
 

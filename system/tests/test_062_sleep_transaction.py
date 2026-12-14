@@ -48,7 +48,9 @@ class TransactionTests(unittest.TestCase):
             (subprocess.CompletedProcess([], 1, stderr='Call failed: Operation not supported'), 'refused'),
             (subprocess.CompletedProcess([], 1, stderr="Call failed: Sleep verb 'suspend' is disabled by config"), 'refused'),
             (subprocess.CompletedProcess([], 1, stderr="Call failed: Sleep verb 'suspend' is not configured or configuration is not supported by kernel"), 'refused'),
-            (subprocess.CompletedProcess([], 1, stderr='Call failed: Action suspend already in progress, refusing requested suspend operation.'), 'refused'),
+            (subprocess.CompletedProcess([], 1, stderr='Call failed: Action suspend already in progress, refusing requested suspend operation.'), 'uncertain'),
+            (subprocess.CompletedProcess([], 1, stderr='Call failed: Operation already in progress'), 'uncertain'),
+            (subprocess.CompletedProcess([], 1, stderr='Call failed: Already in progress'), 'uncertain'),
             (subprocess.CompletedProcess([], 1, stderr='Call failed: Software caused connection abort'), 'uncertain'),
             (subprocess.CompletedProcess([], 1, stderr='Call failed: Unexpected diagnostic'), 'uncertain'),
             (subprocess.CompletedProcess([], 1, stderr='Call failed: Failed to read inhibitor status'), 'uncertain'),
@@ -61,6 +63,19 @@ class TransactionTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 with patch('sklo_power_state.subprocess.run', side_effect=[outcome] if isinstance(outcome, BaseException) else None, return_value=outcome):
                     self.assertEqual(request_sleep(), expected)
+
+    def test_062b2_already_in_progress_observes_busy_then_idle(self):
+        with ThreadPoolExecutor(max_workers=1) as pool, patch("sklo_power_state.subprocess.run",return_value=subprocess.CompletedProcess([],1,stderr="Call failed: Operation already in progress")):
+            tx=SuspendTransaction(probe=Mock(side_effect=["idle","busy","idle"]),submit=request_sleep,executor=pool)
+            self.assertTrue(tx.request(0))
+            tx.future.result(timeout=2);tx.poll(0)
+            self.assertEqual(tx.result,"uncertain")
+            tx.future.result(timeout=2);tx.poll(1)
+            self.assertTrue(tx.pending)
+            self.assertFalse(tx.wake_allowed)
+            tx.poll(2);tx.future.result(timeout=2);tx.poll(3)
+            self.assertFalse(tx.pending)
+            self.assertTrue(tx.wake_allowed)
 
     def test_worker_pending_cancel_before_send(self):
         entered, release = Event(), Event()

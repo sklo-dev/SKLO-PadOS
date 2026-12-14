@@ -45,17 +45,40 @@ def wait_output(seconds=18):
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
     if not runtime.is_absolute():
         return False
+    # systemd supplies MAINPID to ExecStartPost. Missing or malformed
+    # values must not break standalone use of this helper.
+    try:
+        mainpid = int(os.environ.get("MAINPID", ""))
+        if not 1 < mainpid <= 2**31 - 1:
+            mainpid = None
+    except ValueError:
+        mainpid = None
+
+    def main_alive():
+        if mainpid is not None:
+            try:
+                os.kill(mainpid, 0)
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                pass  # existence is not disproved
+        return True
+
     deadline = time.monotonic() + seconds
     previous = os.environ.get("SWAYSOCK")
     try:
         while time.monotonic() < deadline:
+            if not main_alive():
+                return False
             for path in sockets(runtime):
                 if time.monotonic() >= deadline:
                     break
+                if not main_alive():
+                    return False
                 os.environ["SWAYSOCK"] = path
                 try:
                     if active_internal_output(request(GET_OUTPUTS)):
-                        return True
+                        return main_alive()
                 except IPC_ERRORS:
                     continue
             time.sleep(.2)
@@ -168,7 +191,7 @@ def main():
     if sys.argv[1:] == ["--wait-output"]:
         ready = wait_output()
         print("057: internal sway output ready" if ready else
-              "057: sway output deadline; ordinary Plymouth quit", flush=True)
+              "057: sway output unavailable (deadline or main process exited); ordinary Plymouth quit", flush=True)
         return 0 if ready else 1
     if sys.argv[1:] == ["--cursor"]:
         cursor()

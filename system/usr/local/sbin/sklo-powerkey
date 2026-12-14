@@ -7,7 +7,7 @@ import os, struct, select, time, glob, subprocess, syslog, fcntl, re, stat, json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
-from sklo_power_state import BusyDiagnostic, PowerConfig, PowerState, WakeRequest, SuspendTransaction
+from sklo_power_state import BusyDiagnostic, PowerConfig, PowerState, WakeRequest, SuspendTransaction, open_request_directory
 
 sys.path.insert(0, '/usr/local/lib/sklo')
 from sklo_volume import STORE_COMMAND, Volume, VolumeError, VOL_FILE, VOL_MAX, VOL_DEFAULT, execute, vol_db
@@ -294,7 +294,7 @@ class Inputs:
     def refresh(self, now, screen_on):
         if now < self.next_scan:
             return
-        self.next_scan = now + (2 if now - self.started < 60 else 30)
+        self.next_scan = now + (2 if now - self.started < 60 or self.failed else 30)
         wake_required = False
         keys, touch = find_inputs()
         wanted = set(keys) | set(touch)
@@ -325,6 +325,8 @@ class Inputs:
                 if path in touch and not screen_on:
                     log(f'touch unavailable while screen off: {path}; waking screen')
                     wake_required = True
+        if self.failed:
+            self.next_scan = min(self.next_scan, now + 2)
         return wake_required
 
     @property
@@ -335,6 +337,7 @@ class Inputs:
         device = self.devices.pop(fd)
         if device['touch'] and device['path'] in self.touch_paths:
             self.failed.add(device['path'])
+            self.next_scan = min(self.next_scan, time.monotonic() + 2)
         os.close(fd)  # close releases EVIOCGRAB even on an unplugged device
         log(f'input disappeared: {device["path"]}')
 
@@ -613,14 +616,24 @@ def clear_shell_charge_requests():
     # or confirmed unplug. Never remove wake
     # or other runtime files, and never follow a replaced directory symlink.
     try:
-        if not stat.S_ISDIR(os.lstat(REQUEST_DIR).st_mode):
-            return
+        directory = open_request_directory(REQUEST_DIR)
     except OSError:
+        log('shell request cleanup: directory unavailable or unsafe; ignored')
         return
-    for kind in ('charge-mode', 'charge-perm'):
-        try: os.unlink(os.path.join(REQUEST_DIR, kind))
-        except FileNotFoundError: pass
-        except OSError as error: log(f'shell request cleanup {kind}: {error}')
+    try:
+        for kind in ('charge-mode', 'charge-perm'):
+            try:
+                info = os.stat(kind, dir_fd=directory, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    log(f'shell request cleanup {kind}: not a regular file; ignored')
+                    continue
+                os.unlink(kind, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                log(f'shell request cleanup {kind}: request not removed')
+    finally:
+        os.close(directory)
 
 
 POWER_MENU_EVENTS = frozenset(('open', 'up', 'down', 'confirm', 'close'))
@@ -792,7 +805,17 @@ class Menu:
                 log('menu return pending; up to 3 bounded attempts')
                 self.return_logged = True
             self.return_next = now + 1
-        if self.return_attempts >= 3 or now < self.return_next:
+        if now < self.return_next:
+            return
+        if self.return_attempts >= 3:
+            # No more chvt calls, but a delayed or manual VT change can
+            # still complete the return. Observe once per second.
+            self.return_next = now + 1
+            vt = active_vt()
+            if valid_vt(vt) and (vt == self.return_target or vt != str(MENU_TTY)):
+                self.prev_vt, self.prev_graphics = None, False
+                self.return_target = None
+                log('menu close')
             return
         if self.return_executor is None:
             self.return_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='menu-return')
@@ -1351,13 +1374,12 @@ def run_loop(queue_volume_step, volume_busy):
                     and ScreenshotChord.VOLUME_KEYS[code] != chord.pending_step):
                 # The other volume key: apply the deferred step first, keep order.
                 queue_volume_step(chord.take_pending())
-            if val == 2:
+            was_on = scr.on is True
+            if val == 1 or was_on:
                 state.activity(now)
                 sync_screen(now)
+            if val == 2:
                 continue
-            was_on = scr.on is True
-            state.activity(now)
-            sync_screen(now)
             eligible = (val == 1 and was_on and not menu.active and
                         code in (KEY_POWER, KEY_VOLUP, KEY_VOLDOWN) and
                         (code == KEY_POWER or down_at is None or chord.power_at is not None) and
@@ -1381,7 +1403,7 @@ def run_loop(queue_volume_step, volume_busy):
                 elif val == 0 and down_at is not None:
                     if not long_fired and at - down_at >= LONG:
                         long_fired = True
-                        if scr.on is True and not menu.active: menu.open()
+                        if scr.on is True and not menu.active and not sleep_tx.pending: menu.open()
                     down_at = None
                     if long_fired: continue
                     if scr.on is True and menu.active: menu.confirm()
@@ -1421,7 +1443,8 @@ def run_loop(queue_volume_step, volume_busy):
                     inputs.remove(fd)
         # Reconcile all physical chord participants, grouped by origin fd.
         # A snapshot never synthesizes a release/menu/volume/screenshot action.
-        long_due = down_at is not None and not long_fired and now - down_at >= LONG
+        long_due = (scr.on is True and not sleep_tx.pending and
+                    down_at is not None and not long_fired and now - down_at >= LONG)
         checks = {}
         for code, (fd, last_event, last_check) in list(held_keys.items()):
             if fd not in inputs.devices:

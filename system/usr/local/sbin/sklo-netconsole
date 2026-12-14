@@ -68,6 +68,8 @@ load_config() {
         esac
         # A corrupt enormous file must not exhaust the shutdown budget.
         [ "${info##*:}" -le 16384 ] || return 1
+        # The shell silently drops NUL bytes while reading; reject them first.
+        [ "$(LC_ALL=C tr -d '\000' < "$config" | wc -c)" -eq "${info##*:}" ] || return 1
         while IFS= read -r line || [ -n "$line" ]; do
             case "$line" in ''|\#*) continue;; *=*) ;; *) return 1;; esac
             key=${line%%=*}; value=${line#*=}
@@ -256,7 +258,8 @@ level() {
 }
 up() {
     if [ "$ENABLED" = 0 ]; then
-        action=down; stop_mark="$state/stop.all"
+        [ "$action" = post ] || action=down
+        stop_mark="$state/stop.all"
         stop_target locked || fail 'disabled: removal failed'
         log 'disabled by configuration'; return 0
     fi
@@ -374,6 +377,11 @@ finish_restore() {
         *) return "$result";;
     esac
 }
+post_idle() {
+    [ -f "$paused" ] && [ "$(cat "$paused")" = idle ] || return 1
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then return 0; fi
+    fast_owned && [ "$(fast_read_enabled)" = 0 ]
+}
 post() {
     if [ ! -f "$paused" ]; then log 'sleep post: no pause state'; return 0; fi
     prior=$(cat "$paused") || fail 'cannot read sleep state'
@@ -383,6 +391,10 @@ post() {
         *) fail 'invalid sleep state';;
     esac
     load_config || { disable_fast || :; fail "$config_error; restoration pending"; }
+    if [ "$ENABLED" = 0 ]; then
+        finish_restore && rm -f -- "$paused"
+        return $?
+    fi
     finish_restore
 }
 status() {
@@ -448,10 +460,28 @@ deny_policy() {
     fail "$reason; target disabled"
 }
 disabled_policy() {
-    action=down
+    [ "$action" = post ] || action=down
     stop_mark="$state/stop.all"
     priority_stop || fail 'disabled by configuration; priority disable failed'
+    if [ "$action" = post ]; then
+        rm -f -- "$paused" || fail 'cannot release sleep state'
+    fi
     log 'disabled by configuration'
+}
+# A post with no restoration work must not depend on a route returning
+# before systemd-sleep finishes. Invalid/disabled configuration still wins
+# for a live target; ordinary dispatcher events still enforce the profile.
+activation_policy() {
+    if [ "$action" = post ] && post_idle; then return 0; fi
+    load_config || deny_policy "$config_error"
+    if [ "$ENABLED" = 0 ]; then disabled_policy; exit $?; fi
+    if ! select_iface; then
+        if [ "$action" = post ] && [ ! -f "$paused" ] && [ "$SLEEP_POLICY" = keep ]; then
+            return 0
+        fi
+        deny_policy 'connection not allowed or unknown'
+    fi
+    allowed_connection || deny_policy 'connection not allowed or unknown'
 }
 locked() {
     case "$action" in
@@ -525,26 +555,14 @@ esac
 if [ "$action" = post ]; then rm -f -- "$sleeping" || fail 'cannot release sleep barrier'; fi
 case "$action" in
     up|event-up|post)
-        # A denial is an urgent stop, not an ordinary queued activation.
-        load_config || deny_policy "$config_error"
-        if [ "$ENABLED" = 0 ]; then disabled_policy; exit $?; fi
-        # Determine a denial before waiting for the main lock. Revalidate
-        # after acquisition, since the connection may have changed.
-        if ! select_iface || ! allowed_connection; then
-            deny_policy 'connection not allowed or unknown'
-        fi;;
+        # Revalidate after lock acquisition for actual restoration.
+        activation_policy;;
 esac
 (
     if ! flock -w .4 9; then
         case "$action" in
             up|event-up|post)
-                load_config || deny_policy "$config_error"
-                if [ "$ENABLED" = 0 ]; then disabled_policy; exit $?; fi
-                # Never trust a stale event profile. A missing route or NM
-                # answer is also a denial; seal the in-flight up barrier.
-                if ! select_iface || ! allowed_connection; then
-                    deny_policy 'connection not allowed or unknown'
-                fi;;
+                activation_policy;;
         esac
         log 'lock busy; skipped'
         exit 1

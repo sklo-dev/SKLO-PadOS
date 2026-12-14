@@ -243,6 +243,18 @@ class WakeRequestTests(unittest.TestCase):
             with patch('sklo_power_state.os.geteuid', return_value=os.stat(directory).st_uid+1):
                 self.assertFalse(WakeRequest(os.path.join(directory, 'wake')).enabled)
 
+    def test_062b_directory_becomes_world_writable_after_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"wake"
+            logs=[]
+            request=WakeRequest(str(path),logs.append)
+            path.write_text("fixture")
+            os.chmod(directory,0o777)
+            self.assertFalse(request.poll(0))
+            self.assertFalse(request.poll(1))
+            self.assertEqual(path.read_text(),"fixture")
+            self.assertEqual(logs,["wake directory unavailable or unsafe; disabled"])
+
     def test_nonregular_request_logs_once_and_can_be_replaced_by_file(self):
         for kind in ('directory', 'symlink', 'fifo'):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
@@ -1466,6 +1478,63 @@ class MainLoopTests(unittest.TestCase):
         ],graphical_menu=True,screenshot=True)
         self.assertEqual(history,[('screenshot',1),('volume',12)])
         self.assertEqual(self.power_snapshots,[(11,123)])
+
+    def test_062b_volume_release_and_repeat_do_not_wake_dark_screen(self):
+        for key in (114,115):
+            with self.subTest(key=key):
+                history,_=self.run_loop([
+                    (1, [(key,1)], '0', 0),
+                    (2, [(116,1)], '0', 0),
+                    (2.1, [(116,0)], '0', 0),
+                    (2.3, [(key,2)], '0', 0),
+                    (2.4, [(key,0)], '0', 0),
+                    (3, [(key,1)], '0', 0),
+                    (3.2, [(key,0)], '0', 0),
+                ])
+                self.assertEqual(history,[('volume',11+(1 if key==115 else -1)),
+                                          ('off',2.1),('wake',3)])
+                self.assertEqual(self.wake_attempt_times,[3])
+
+    def test_062b_long_press_not_throttled_by_pending_sleep(self):
+        history,_=self.run_loop([
+            (120, [], '0', 0), (420, [], '0', 0),
+            (421, [], '0', 0), (422, [], '0', 0),
+            (423, [(116,1)], '0', 0), (424.5, [], '0', 0),
+            (425, [], '0', 0), (426, [], '0', 0),
+            (427, [], '0', 0), (428, [], '0', 0),
+            (428.2, [], '0', 0), (428.3, [(116,0)], '0', 0),
+        ],suspend_failure=subprocess.TimeoutExpired('busctl',3),
+           sleep_status_at=lambda now,submitted:'unknown' if submitted and now<425 else 'idle')
+        self.assertIn(('wake',423),history)
+        menus=[t for kind,t in history if kind=='menu']
+        self.assertEqual(len(menus),1)
+        self.assertEqual(menus,[428.2])
+        self.assertEqual(self.power_snapshots,[(428.2,123)])
+
+    def test_062b2_long_release_cannot_open_menu_during_pending_sleep(self):
+        history,_=self.run_loop([
+            (120, [], '0', 0), (420, [], '0', 0),
+            (421, [], '0', 0), (422, [], '0', 0),
+            (423, [(116,1)], '0', 0), (425, [(116,0)], '0', 0),
+        ],suspend_failure=subprocess.TimeoutExpired('busctl',3),
+          sleep_status_at=lambda now,submitted:"unknown" if submitted else "idle")
+        self.assertEqual(self.suspend_times,[420])
+        self.assertIn(("wake",423),history)
+        self.assertFalse(any(event=="menu" for event,_ in history))
+
+    def test_062b_failed_touch_rescans_after_first_minute(self):
+        inputs=powerkey.Inputs(0)
+        inputs.failed.add("fake-touch")
+        with patch.object(powerkey,"find_inputs",return_value=([],{"fake-touch":"/fake/input"})) as find, \
+             patch.object(powerkey.os,"open",side_effect=OSError("fixture")), \
+             patch.object(powerkey,"log"):
+            inputs.refresh(61,True)
+            self.assertEqual(inputs.next_scan,63)
+            inputs.refresh(62.99,True)
+            self.assertEqual(find.call_count,1)
+            inputs.refresh(63,True)
+            self.assertEqual(find.call_count,2)
+            self.assertEqual(inputs.next_scan,65)
 
     def test_056b_wake_retries_bounded_no_dark_touch_wake(self):
         history,_=self.run_loop([

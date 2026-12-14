@@ -1,13 +1,25 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Device-free power policy and reloadable configuration (time is supplied by caller)."""
 import os
-import re
 import stat
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
 DEFAULTS = {'SCREEN_OFF_AFTER': 120, 'SLEEP_AFTER': 300, 'LID_WAKE': 0}
+
+
+def open_request_directory(path):
+    """Open and pin a trusted request directory; never follow its symlink."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise OSError('unsafe request directory')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 class WakeRequest:
@@ -41,15 +53,7 @@ class WakeRequest:
             self.errors.add(message)
 
     def open_directory(self):
-        fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            info = os.fstat(fd)
-            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-                raise OSError('unsafe wake directory')
-            return fd
-        except BaseException:
-            os.close(fd)
-            raise
+        return open_request_directory(self.directory)
 
     def valid_directory(self):
         try:
@@ -277,10 +281,9 @@ def request_sleep():
         'operation not supported', 'sleep verb not supported',
         "sleep verb 'suspend' is disabled by config",
         "sleep verb 'suspend' is not configured or configuration is not supported by kernel",
-        'operation already in progress', 'already in progress',
     }
-    if (message in refusals or
-            re.fullmatch(r'action [a-z-]+ already in progress, refusing requested suspend operation\.', message)):
+    # An already-running action may still be a sleep transaction.
+    if message in refusals:
         return 'refused'
     return 'uncertain'
 
