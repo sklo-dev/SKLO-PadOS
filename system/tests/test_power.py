@@ -26,7 +26,7 @@ import sklo_audio_keys
 if Path(sklo_volume.__file__).resolve() != Path(SBIN).resolve().parent / 'lib/sklo/sklo_volume.py':
     raise ImportError(f'expected repository sklo_volume, got {sklo_volume.__file__}')
 
-from sklo_power_state import BusyDiagnostic, DEFAULTS, PowerConfig, PowerState, WakeRequest
+from sklo_power_state import BusyDiagnostic, DEFAULTS, PowerConfig, PowerState, WakeRequest, SuspendTransaction, LOGIN, MANAGER, request_sleep
 
 loader = importlib.machinery.SourceFileLoader('powerkey', os.path.join(SBIN, 'sklo-powerkey'))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -290,10 +290,12 @@ class WakeRequestTests(unittest.TestCase):
             with open(path, 'w'): pass
             logs = []
             request = WakeRequest(path, logs.append)
-            with patch('sklo_power_state.os.remove', side_effect=PermissionError('denied')) as remove:
+            with patch('sklo_power_state.os.unlink', side_effect=PermissionError('denied')) as remove:
                 self.assertFalse(request.poll(0))
                 self.assertFalse(request.poll(0.5))
-                remove.assert_called_once_with(path)
+                self.assertEqual(remove.call_count, 1)
+                self.assertEqual(remove.call_args.args, ('wake',))
+                self.assertIsInstance(remove.call_args.kwargs['dir_fd'], int)
                 self.assertFalse(request.poll(1))
             self.assertTrue(os.path.isfile(path))
             self.assertEqual(len(logs), 1)
@@ -334,6 +336,32 @@ class WakeRequestTests(unittest.TestCase):
                 self.assertEqual(len(logs), 1)
                 if kind == 'symlink':
                     self.assertTrue(os.path.isfile(os.path.join(directory, 'wake')))
+
+    def test_untrusted_runtime_directory_disables_requests(self):
+        for mode in (0o775, 0o777):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                os.chmod(directory, mode)
+                path = os.path.join(directory, 'wake')
+                with open(path, 'w'): pass
+                request = WakeRequest(path)
+                self.assertFalse(request.enabled)
+                self.assertFalse(request.poll(0))
+                self.assertTrue(os.path.isfile(path))
+        with tempfile.TemporaryDirectory() as directory:
+            with patch('sklo_power_state.os.geteuid', return_value=os.stat(directory).st_uid+1):
+                self.assertFalse(WakeRequest(os.path.join(directory, 'wake')).enabled)
+
+    def test_062b_directory_becomes_world_writable_after_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"wake"
+            logs=[]
+            request=WakeRequest(str(path),logs.append)
+            path.write_text("fixture")
+            os.chmod(directory,0o777)
+            self.assertFalse(request.poll(0))
+            self.assertFalse(request.poll(1))
+            self.assertEqual(path.read_text(),"fixture")
+            self.assertEqual(logs,["wake directory unavailable or unsafe; disabled"])
 
     def test_nonregular_request_logs_once_and_can_be_replaced_by_file(self):
         for kind in ('directory', 'symlink', 'fifo'):
@@ -420,7 +448,7 @@ class ConfigTests(unittest.TestCase):
     def test_lid_wake_values_and_live_application(self):
         lid = powerkey.LidWake()
         with patch.object(powerkey.os.path, 'exists', return_value=True), \
-             patch.object(powerkey, 'wr') as write:
+             patch.object(powerkey, 'wr', return_value=True) as write:
             for now, raw, expected in ((0, '0', 0), (2, '1', 1), (4, '1', 1),
                                        (6, '2', 0), (8, '-1', 0), (10, 'yes', 0),
                                        (12, '1.0', 0), (14, '', 0), (16, '1', 1)):
@@ -428,7 +456,7 @@ class ConfigTests(unittest.TestCase):
                     self.write('LID_WAKE=' + raw + '\n')
                     self.assertTrue(self.config.reload(now))
                     self.assertEqual(self.config.values['LID_WAKE'], expected)
-                    lid.apply(self.config.values['LID_WAKE'])
+                    lid.apply(self.config.values['LID_WAKE'], now)
             self.assertEqual(write.call_args_list, [
                 unittest.mock.call(powerkey.LID_WAKEUP, value)
                 for value in ('disabled', 'enabled', 'disabled', 'enabled')])
@@ -441,6 +469,15 @@ class ConfigTests(unittest.TestCase):
             for value in (0, 0, 1, 0): lid.apply(value)
             write.assert_not_called()
             log.assert_called_once_with(f'lid wakeup unavailable: {powerkey.LID_WAKEUP}')
+
+    def test_062_lid_write_retries_only_after_failure_and_interval(self):
+        lid=powerkey.LidWake()
+        with patch.object(powerkey.os.path, 'exists', return_value=True), \
+             patch.object(powerkey, 'wr', side_effect=[False, True]) as write:
+            lid.apply(1,0); self.assertIsNone(lid.value)
+            lid.apply(1,4.9); self.assertEqual(write.call_count,1)
+            lid.apply(1,5); self.assertEqual(lid.value,1)
+            lid.apply(1,10); self.assertEqual(write.call_count,2)
 
     def test_bad_encoding_does_not_crash(self):
         with open(self.path, 'wb') as stream:
@@ -1137,9 +1174,10 @@ class BoundedCommandTests(unittest.TestCase):
             calls.append((argv[0],timeout))
             clock.now += timeout
             raise subprocess.TimeoutExpired(argv,timeout)
-        menu=powerkey.Menu()
+        menu=powerkey.Menu(return_executor=InlineExecutor())
         with patch.object(powerkey,'current_vt',return_value='4'), \
              patch.object(powerkey,'graphical_session',return_value=False), \
+             patch.object(powerkey,'active_vt',return_value='8'), \
              patch.object(powerkey,'open',unittest.mock.mock_open(),create=True), \
              patch.object(powerkey,'rd',return_value='0'), \
              patch.object(powerkey,'airplane_state',return_value=False), \
@@ -1154,12 +1192,26 @@ class BoundedCommandTests(unittest.TestCase):
 
 
 
+class InlineExecutor:
+    def submit(self, fn, *args):
+        from concurrent.futures import Future
+        future = Future()
+        try:
+            future.set_result(fn(*args))
+        except Exception as error:
+            future.set_exception(error)
+        return future
+
+    def shutdown(self, **kwargs):
+        pass
+
+
 class MainLoopTests(unittest.TestCase):
     def run_loop(self, frames, real_inputs=False, discovery=None, open_failure=None, grab_failure=None,
                  config_override=None, wake_at=None, snapshot_failure=None, graphical_menu=False,
                  background_volume=False, volume_events=None, screenshot=False,
                  tablet_inputs=False, race=None, wake_failure=None, suspend_failure=None,
-                 unknown_wake=False):
+                 unknown_wake=False, sleep_status_at=None, resume_count_at=None, suspend_result=None):
         """Frames: (time, events, charger, slept[, snapshot contact]).
 
         Events are (key, value) or (fd, type, code, value). Real Inputs and
@@ -1174,7 +1226,7 @@ class MainLoopTests(unittest.TestCase):
         self.grab_calls, self.sysfs_writes, self.cleared_requests = [], [], []
         self.snapshot_calls, self.power_snapshots, self.wake_attempt_times = [], [], []
         screen = SimpleNamespace(on=True)
-        menu = powerkey.Menu() if graphical_menu else SimpleNamespace(active=False, t0=0)
+        menu = powerkey.Menu() if graphical_menu else SimpleNamespace(active=False, t0=0, returning=False, poll_return=lambda now: None)
         history = []
 
         def off(automatic=False):
@@ -1316,6 +1368,8 @@ class MainLoopTests(unittest.TestCase):
             if path == powerkey.CHG_ONLINE:
                 self.charger_reads.append(clock.now)
                 return clock.charger
+            if path == powerkey.SUSPEND_SUCCESS:
+                return str(resume_count_at(clock.now)) if resume_count_at else ''
             return ''
 
         def remove_request(path):
@@ -1342,13 +1396,31 @@ class MainLoopTests(unittest.TestCase):
             if path == powerkey.LID_WAKEUP: return True
             self.ask_checks.append((path, clock.now))
             return False
+        next_wake_check = float('-inf')
+        def wake_poll(now):
+            nonlocal next_wake_check
+            if now < next_wake_check: return False
+            next_wake_check = now + 1
+            self.wake_checks.append(now)
+            if wake_at is not None and now >= wake_at and not self.wake_removed:
+                self.wake_removed.append('/run/sklo-powerkey/wake')
+                return True
+            return False
+        def probe():
+            if sleep_status_at is not None:
+                return sleep_status_at(clock.now, bool(self.suspend_times))
+            # Existing regression fixtures model a submitted sleep as pending
+            # until a kernel resume is observed, not an arbitrary time limit.
+            return 'busy' if self.suspend_times and not clock.slept else 'idle'
         config = config_override or SimpleNamespace(values=dict(DEFAULTS), reload=lambda now: None)
         with ExitStack() as stack:
             for name, value in (
                 ('Inputs', lambda now: inputs), ('Screen', lambda inputs: screen),
                 ('Menu', lambda: menu), ('PowerConfig', lambda **kwargs: config),
                 ('rd', read_status), ('log', self.loop_logs.append),
-                ('wr', lambda path, value: self.sysfs_writes.append((path, value))),
+                ('wr', lambda path, value: self.sysfs_writes.append((path, value)) or True),
+                ('WakeRequest', lambda **kwargs: SimpleNamespace(poll=wake_poll)),
+                ('SuspendTransaction', lambda **kwargs: SuspendTransaction(**kwargs, probe=probe, submit=request_sleep, executor=InlineExecutor())),
                 ('clear_shell_charge_requests', lambda: self.cleared_requests.append(clock.now)),
                 ('clear_power_menu', lambda: None),
                 ('screenshot_session_available', lambda: screenshot),
@@ -1385,13 +1457,10 @@ class MainLoopTests(unittest.TestCase):
             stack.enter_context(patch.object(powerkey.select, 'select', side_effect=select_frame))
             stack.enter_context(patch.object(powerkey.os, 'read', side_effect=read_events))
             stack.enter_context(patch.object(powerkey.os.path, 'exists', side_effect=exists))
-            stack.enter_context(patch.object(powerkey.os, 'mkdir', side_effect=FileExistsError))
-            stack.enter_context(patch.object(powerkey.os, 'lstat', side_effect=lstat))
-            stack.enter_context(patch.object(powerkey.os, 'remove', side_effect=remove_request))
             def suspend(argv, **kwargs):
                 self.suspend_times.append(clock.now)
                 if suspend_failure: raise suspend_failure
-                return subprocess.CompletedProcess(argv, 0)
+                return suspend_result if suspend_result is not None else subprocess.CompletedProcess(argv, 0)
             run = stack.enter_context(patch.object(powerkey.subprocess, 'run', side_effect=suspend))
             with self.assertRaises(StopIteration):
                 powerkey.main()
@@ -1518,6 +1587,63 @@ class MainLoopTests(unittest.TestCase):
         self.assertEqual(history,[('screenshot',1),('volume',12)])
         self.assertEqual(self.power_snapshots,[(11,123)])
 
+    def test_062b_volume_release_and_repeat_do_not_wake_dark_screen(self):
+        for key in (114,115):
+            with self.subTest(key=key):
+                history,_=self.run_loop([
+                    (1, [(key,1)], '0', 0),
+                    (2, [(116,1)], '0', 0),
+                    (2.1, [(116,0)], '0', 0),
+                    (2.3, [(key,2)], '0', 0),
+                    (2.4, [(key,0)], '0', 0),
+                    (3, [(key,1)], '0', 0),
+                    (3.2, [(key,0)], '0', 0),
+                ])
+                self.assertEqual(history,[('volume',11+(1 if key==115 else -1)),
+                                          ('off',2.1),('wake',3)])
+                self.assertEqual(self.wake_attempt_times,[3])
+
+    def test_062b_long_press_not_throttled_by_pending_sleep(self):
+        history,_=self.run_loop([
+            (120, [], '0', 0), (420, [], '0', 0),
+            (421, [], '0', 0), (422, [], '0', 0),
+            (423, [(116,1)], '0', 0), (424.5, [], '0', 0),
+            (425, [], '0', 0), (426, [], '0', 0),
+            (427, [], '0', 0), (428, [], '0', 0),
+            (428.2, [], '0', 0), (428.3, [(116,0)], '0', 0),
+        ],suspend_failure=subprocess.TimeoutExpired('busctl',3),
+           sleep_status_at=lambda now,submitted:'unknown' if submitted and now<425 else 'idle')
+        self.assertIn(('wake',423),history)
+        menus=[t for kind,t in history if kind=='menu']
+        self.assertEqual(len(menus),1)
+        self.assertEqual(menus,[428.2])
+        self.assertEqual(self.power_snapshots,[(428.2,123)])
+
+    def test_062b2_long_release_cannot_open_menu_during_pending_sleep(self):
+        history,_=self.run_loop([
+            (120, [], '0', 0), (420, [], '0', 0),
+            (421, [], '0', 0), (422, [], '0', 0),
+            (423, [(116,1)], '0', 0), (425, [(116,0)], '0', 0),
+        ],suspend_failure=subprocess.TimeoutExpired('busctl',3),
+          sleep_status_at=lambda now,submitted:"unknown" if submitted else "idle")
+        self.assertEqual(self.suspend_times,[420])
+        self.assertIn(("wake",423),history)
+        self.assertFalse(any(event=="menu" for event,_ in history))
+
+    def test_062b_failed_touch_rescans_after_first_minute(self):
+        inputs=powerkey.Inputs(0)
+        inputs.failed.add("fake-touch")
+        with patch.object(powerkey,"find_inputs",return_value=([],{"fake-touch":"/fake/input"})) as find, \
+             patch.object(powerkey.os,"open",side_effect=OSError("fixture")), \
+             patch.object(powerkey,"log"):
+            inputs.refresh(61,True)
+            self.assertEqual(inputs.next_scan,63)
+            inputs.refresh(62.99,True)
+            self.assertEqual(find.call_count,1)
+            inputs.refresh(63,True)
+            self.assertEqual(find.call_count,2)
+            self.assertEqual(inputs.next_scan,65)
+
     def test_056b_wake_retries_bounded_no_dark_touch_wake(self):
         history,_=self.run_loop([
             (120, [], '0', 0),
@@ -1533,18 +1659,50 @@ class MainLoopTests(unittest.TestCase):
         self.assertEqual(self.grab_calls,[(120,124,1),(127,124,0)])
         self.assertEqual(self.loop_logs.count('screen wake retries exhausted; waiting for new wake request'),1)
 
-    def test_056b_suspend_timeout_keeps_loop_alive_and_retries_only_after_interval(self):
+    def test_062_uncertain_suspend_reconciles_then_retries_on_normal_timer(self):
         history,calls=self.run_loop([
             (120, [], '0', 0), (420, [], '0', 0),
-            (421, [], '0', 0), (719.9, [], '0', 0), (720, [], '0', 0),
-            (721, [(116,1)], '0', 0), (721.1, [(116,0)], '0', 0),
-            (735, [], '0', 0),
-        ],suspend_failure=subprocess.TimeoutExpired('systemctl',3))
-        self.assertEqual(history,[('off',120),('wake',735)])
+            (421, [], '0', 0), (422, [], '0', 0), (423, [], '0', 0),
+            (424, [], '0', 0), (425, [], '0', 0), (426, [], '0', 0),
+            (700, [], '0', 0), (730, [], '0', 0),
+        ],suspend_failure=subprocess.TimeoutExpired('busctl',3),
+           sleep_status_at=lambda now, submitted:'idle')
+        self.assertEqual(history,[('off',120)])
+        self.assertEqual(len(self.suspend_times),2)
+        self.assertEqual(self.suspend_times[0],420)
+        self.assertIn('suspend request uncertain; three idle observations, no sleep confirmed',self.loop_logs)
+        self.assertEqual(calls[0].args[0],[*LOGIN,'call',*MANAGER,'Suspend','b','false'])
+        self.assertEqual(calls[0].kwargs['timeout'],3)
+
+    def test_062b_refused_allows_normal_auto_sleep_retry(self):
+        history,_=self.run_loop([
+            (120, [], '0', 0), (420, [], '0', 0), (421, [], '0', 0),
+            (720, [], '0', 0), (721, [], '0', 0), (722, [], '0', 0),
+        ],suspend_result=subprocess.CompletedProcess([],1,stderr='Call failed: Access denied'),
+           sleep_status_at=lambda now, submitted:'idle')
+        self.assertEqual(history,[('off',120)])
         self.assertEqual(self.suspend_times,[420,720])
-        for call in calls:
-            self.assertEqual(call.args[0],['systemctl','--no-block','suspend'])
-            self.assertEqual(call.kwargs['timeout'],3)
+        self.assertIn('suspend request refused',self.loop_logs)
+
+    def test_062b_unknown_wake_via_power_charger_and_request(self):
+        for kind in ('power','charger','request'):
+            with self.subTest(kind=kind):
+                frames=[(120, [], '0', 0), (420, [], '0', 0),
+                        (421, [], '0', 0), (422, [], '0', 0)]
+                if kind=='power':
+                    frames += [(423, [(116,1)], '0', 0), (423.1, [(116,0)], '0', 0)]
+                elif kind=='charger':
+                    frames += [(423, [], '1', 0), (424, [], '1', 0), (425, [], '1', 0), (426, [], '1', 0), (427, [], '1', 0)]
+                else:
+                    frames += [(423, [], '0', 0)]
+                history,_=self.run_loop(frames,suspend_failure=subprocess.TimeoutExpired('busctl',3),
+                      sleep_status_at=lambda now, submitted:'unknown' if submitted else 'idle',
+                      wake_at=423 if kind=='request' else None)
+                self.assertEqual(self.suspend_times,[420])
+                self.assertEqual(history[0],('off',120))
+                self.assertEqual(len(history),2)
+                self.assertEqual(history[-1][0],'wake')
+                self.assertGreaterEqual(history[-1][1],423)
 
     def test_056v_pending_suspend_latches_power_until_resume(self):
         history,calls=self.run_loop([
@@ -1555,7 +1713,7 @@ class MainLoopTests(unittest.TestCase):
         ])
         self.assertEqual(history,[('off',120),('wake',423)])
         self.assertEqual(self.suspend_times,[420])
-        self.assertEqual([c.args[0] for c in calls],[['systemctl','--no-block','suspend']])
+        self.assertEqual([c.args[0] for c in calls],[[*LOGIN,'call',*MANAGER,'Suspend','b','false']])
 
     def test_056v_pending_suspend_confirmed_charger_wakes_on_resume(self):
         history,calls=self.run_loop([
@@ -1567,16 +1725,37 @@ class MainLoopTests(unittest.TestCase):
         self.assertEqual(self.suspend_times,[420])
         self.assertEqual(len(calls),1)
 
-    def test_056v_pending_without_resume_releases_latched_wake_after_deadline(self):
+    def test_062_delayed_transaction_resumes_after_old_deadline(self):
         history,calls=self.run_loop([
             (120, [], '0', 0), (420, [], '0', 0),
             (421, [(116,1)], '0', 0), (421.1, [(116,0)], '0', 0),
             (434.99, [], '0', 0), (435, [], '0', 0),
+            (450, [], '0', .25), (453, [], '0', .25),
         ])
-        self.assertEqual(history,[('off',120),('wake',435)])
+        self.assertEqual(history,[('off',120),('wake',450)])
         self.assertEqual(self.suspend_times,[420])
-        self.assertIn('suspend request: no resume observed within pending interval',self.loop_logs)
         self.assertEqual(len(calls),1)
+
+    def test_062_short_sleep_interval_cannot_resubmit_pending(self):
+        from types import SimpleNamespace
+        cfg=SimpleNamespace(values=dict(DEFAULTS, SLEEP_AFTER=3), reload=lambda now:None)
+        history,calls=self.run_loop([
+            (120, [], '0', 0), (123, [], '0', 0), (124, [], '0', 0),
+            (127, [], '0', 0), (140, [], '0', 0), (150, [], '0', 0),
+            (155, [], '0', .25),
+        ],config_override=cfg)
+        self.assertEqual(self.suspend_times,[123])
+        self.assertEqual(history,[('off',120),('wake',155)])
+        self.assertEqual(len(calls),1)
+
+    def test_062_kernel_counter_detects_subthreshold_resume(self):
+        history,calls=self.run_loop([
+            (120, [], '0', 0), (420, [], '0', 0),
+            (421, [(116,1)], '0', .05), (421.1, [(116,0)], '0', .05),
+            (424, [], '0', .05),
+        ], resume_count_at=lambda now: 1 if now<421 else 2)
+        self.assertEqual(history,[('off',120),('wake',421)])
+        self.assertEqual(self.suspend_times,[420])
 
     def test_056v_lost_volume_release_after_screenshot_both_signs(self):
         for key,level in ((114,10),(115,12)):
@@ -1753,7 +1932,7 @@ class MainLoopTests(unittest.TestCase):
         ], real_inputs=True)
         self.assertEqual(history, [('off', 120)])
         self.assertEqual(self.suspend_times, [420])
-        self.assertEqual(calls[0].args, (['systemctl', '--no-block', 'suspend'],))
+        self.assertEqual(calls[0].args, ([*LOGIN, 'call', *MANAGER, 'Suspend', 'b', 'false'],))
         self.assertEqual(self.grab_calls, [(120, 124, 1)])
         self.assertTrue(self.loop_inputs.devices[124]['touch'].touching())
 
@@ -2115,7 +2294,7 @@ class MainLoopTests(unittest.TestCase):
         ])
         self.assertIn(('off', 1.1), history)
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0].args, (['systemctl', '--no-block', 'suspend'],))
+        self.assertEqual(calls[0].args, ([*LOGIN, 'call', *MANAGER, 'Suspend', 'b', 'false'],))
 
     def test_short_power_wakes_without_reblanking(self):
         history, calls = self.run_loop([
@@ -2152,7 +2331,7 @@ class MainLoopTests(unittest.TestCase):
         self.assertEqual(history, [('off', 120), ('wake', 124), ('off', 244)])
         self.assertEqual(self.cleared_requests, [0, 1004])
         self.assertEqual(self.suspend_times, [1304])
-        self.assertEqual(calls[0].args, (['systemctl', '--no-block', 'suspend'],))
+        self.assertEqual(calls[0].args, ([*LOGIN, 'call', *MANAGER, 'Suspend', 'b', 'false'],))
 
     def test_charger_flicker_does_not_wake(self):
         frames = [(120, [], '0', 0)]

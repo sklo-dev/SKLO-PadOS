@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -86,6 +87,38 @@ class StartupDisplayTests(unittest.TestCase):
             with patch.dict(os.environ, XDG_RUNTIME_DIR=tmp), \
                  patch.object(startup, "request", return_value=[]):
                 self.assertFalse(startup.wait_output(seconds=.01))
+
+    def test_062b_wait_output_exits_when_main_process_disappears(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, XDG_RUNTIME_DIR=tmp, MAINPID="1234", SWAYSOCK="previous"), \
+             patch.object(startup.os, "kill", side_effect=[None, ProcessLookupError()]) as probe:
+            before=time.monotonic()
+            self.assertFalse(startup.wait_output(seconds=5))
+            self.assertLess(time.monotonic()-before,1)
+            self.assertEqual([c.args for c in probe.call_args_list],[(1234,0),(1234,0)])
+            self.assertEqual(os.environ["SWAYSOCK"],"previous")
+
+    def test_062b_missing_or_invalid_mainpid_keeps_normal_timeout(self):
+        for value in (None,"","bad","0","1","-2","999999999999999999999"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp, \
+                 patch.dict(os.environ, XDG_RUNTIME_DIR=tmp), \
+                 patch.object(startup.os,"kill",side_effect=AssertionError("invalid PID probed")):
+                if value is None:os.environ.pop("MAINPID",None)
+                else:os.environ["MAINPID"]=value
+                before=time.monotonic()
+                self.assertFalse(startup.wait_output(seconds=.21))
+                self.assertGreaterEqual(time.monotonic()-before,.21)
+                with patch.object(startup,"sockets",return_value=["fixture"]), \
+                     patch.object(startup,"request",return_value=ACTIVE):
+                    self.assertTrue(startup.wait_output(seconds=1))
+
+    def test_062b_permission_error_is_not_process_exit(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, XDG_RUNTIME_DIR=tmp, MAINPID="1234"), \
+             patch.object(startup.os,"kill",side_effect=PermissionError()), \
+             patch.object(startup,"sockets",return_value=["fixture"]), \
+             patch.object(startup,"request",return_value=ACTIVE):
+            self.assertTrue(startup.wait_output(seconds=1))
 
     def test_restore_failure_does_not_loop_forever(self):
         with patch.object(startup, "request", return_value=[{"success": False}]):
