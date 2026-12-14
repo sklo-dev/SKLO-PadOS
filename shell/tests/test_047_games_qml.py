@@ -256,6 +256,25 @@ with TemporaryDirectory() as h:
     assert g.tableau[1]==[12,24,10],g.tableau
     click(f,x+w*.5,2+f.property("cardH")*.5)
     assert len(g.waste)==1
+    # Record actual QML drawing calls on a synthetic canvas context.
+    engine=view.engine()
+    engine.globalObject().setProperty("fixtureBoard",engine.newQObject(f))
+    def stock_labels():
+        result=engine.evaluate("""(function(){
+            const calls=[], ctx={fillText:(t,x,y)=>calls.push([t,x,y])};
+            for(const method of ["beginPath","moveTo","lineTo","quadraticCurveTo","closePath",
+                "fill","stroke","arc","save","translate","rotate","bezierCurveTo","restore","fillRect"])
+                ctx[method]=()=>{};
+            fixtureBoard.cards(ctx);
+            const x=fixtureBoard.cardLeft+fixtureBoard.cardW/2, y=2+fixtureBoard.cardH/2;
+            return calls.filter(c=>Math.abs(c[1]-x)<.01&&Math.abs(c[2]-y)<.01).map(c=>c[0]);
+        })()""")
+        assert not result.isError(),result.toString()
+        return result.toVariant()
+    assert stock_labels()==[str(len(g.stock))]
+    g.waste.extend(g.stock);g.stock=[]
+    model.games.changed.emit();QTest.qWait(30)
+    assert stock_labels()==["Знову"],stock_labels()
     assert not model.games.timerRunning
     menu_back()
 

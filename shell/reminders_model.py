@@ -13,6 +13,7 @@ from reminders_store import (RemindersStore, INBOX, SMART, empty, new_row, valid
                              complete, notice_action, due_rows, due_stamp, scan_window, view_rows, list_rows)
 
 ERRORS=(OSError,ValueError,TypeError,KeyError,RecursionError)
+WRITE_FAILURE_LIMIT=12
 
 
 class RemindersModel(QObject):
@@ -45,6 +46,8 @@ class RemindersModel(QObject):
         self._action_label=""
         self._closed=False
         self._retry=0
+        self._write_failures=0
+        self._write_incident=False
         self._due=deque()
         self._actions=deque()
         self._pending=None
@@ -117,11 +120,29 @@ class RemindersModel(QObject):
         try:validate(state)
         except ERRORS as error:return self.fail(error)
         if kind=="edit":self._error=""
+        if kind!="receipt":self._resume_write()
         future=self._worker.submit(self.store.save,state)
         self._job=(future,state,kind)
         future.add_done_callback(self._done.emit)
         self.changed.emit()
         return True
+
+    def _resume_write(self):
+        self._retry=0
+        self._write_failures=0
+
+    def _write_failed(self):
+        if not self._write_incident:
+            print("Нагадування: не вдалося записати стан нагадувань",file=sys.stderr)
+            self._write_incident=True
+        self._write_failures+=1
+        self._retry=(float("inf") if self._write_failures>=WRITE_FAILURE_LIMIT else self.boot()+5)
+
+    def _write_recovered(self):
+        if self._write_incident:
+            print("Нагадування: запис стану нагадувань відновлено",file=sys.stderr)
+        self._write_incident=False
+        self._resume_write()
 
     @Slot(object)
     def _finish(self,future):
@@ -130,14 +151,14 @@ class RemindersModel(QObject):
         self._job=None
         try:future.result()
         except ERRORS as error:
-            self._retry=self.boot()+5
+            if kind=="receipt" or self._state!=self._saved:self._write_failed()
             self.fail(error)
             if kind=="action":self.status("Дію сповіщення не збережено; перевірте нагадування")
             return
         different=state!=self._saved
         self._state=self._saved=state
         self._next_check=None
-        self._retry=0
+        self._write_recovered()
         self._error=""
         if self._selected not in SMART and not any(l["id"]==self._selected for l in state["lists"]):
             self._selected=INBOX
@@ -299,6 +320,7 @@ class RemindersModel(QObject):
             try:self.on_notice(row["title"],sent)
             except Exception:print("Нагадування: локальний сигнал недоступний",file=sys.stderr)
         self._state=dict(self._state,rows=[dict(r,last=max(r["last"],utc)) if r["id"]==row["id"] else r for r in self._state["rows"]])
+        self._resume_write()
         self._next_check=None
         if not shutdown:self.changed.emit()
         return True
@@ -339,7 +361,9 @@ class RemindersModel(QObject):
             try:
                 future.result()
                 self._state=self._saved=state
-            except ERRORS:pass
+                self._write_recovered()
+            except ERRORS:
+                if self._job[2]=="receipt" or self._state!=self._saved:self._write_failed()
             self._job=None
         if self._pending is not None:self._receipt(shutdown=True)
         # A tap already queued in the GUI must not be silently lost on normal shutdown.
@@ -348,9 +372,16 @@ class RemindersModel(QObject):
             if row is None:continue
             try:
                 updated=notice_action(row,rev,utc,key,self.zone(),self._state["date_time"],self.wall())
-                if updated is not None:self._state=dict(self._state,rows=[updated if r["id"]==ident else r for r in self._state["rows"]])
+                if updated is not None:
+                    self._state=dict(self._state,rows=[updated if r["id"]==ident else r for r in self._state["rows"]])
+                    # An explicit queued action, like an edit, permits a new
+                    # attempt. A paused receipt alone does not.
+                    self._resume_write()
             except ERRORS:print("Нагадування: не вдалося завершити дію",file=sys.stderr)
-        if self._state!=self._saved:
-            try:self._worker.submit(self.store.save,self._state).result()
-            except ERRORS:print("Нагадування: не вдалося завершити запис",file=sys.stderr)
+        if self._state!=self._saved and self._write_failures<WRITE_FAILURE_LIMIT:
+            try:
+                self._worker.submit(self.store.save,self._state).result()
+                self._saved=self._state
+                self._write_recovered()
+            except ERRORS:self._write_failed()
         self._worker.shutdown(wait=True,cancel_futures=False)

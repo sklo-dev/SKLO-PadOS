@@ -701,9 +701,11 @@ class FileStore:
             if (old.st_dev,old.st_ino)==(s.st_dev,s.st_ino): raise FilesError('Це той самий файл')
             return n,old
         if policy=='both':
-            stem,ext=os.path.splitext(n)
+            limit=min(255,os.fpathconf(d,'PC_NAME_MAX'))
             for i in range(1,1000):
-                candidate=name_ok(f'{stem} ({i}){ext}')
+                suffix=f' ({i})'
+                if limit<=len(suffix):raise FilesError('Назва задовга')
+                candidate=name_ok(trash_name(n,suffix,limit))
                 try: info(d,candidate)
                 except FileNotFoundError: return candidate,None
         raise FilesError('Конфлікт назв')
@@ -769,7 +771,7 @@ class FileStore:
                     same(d,n,s)
                 finally: os.close(fd)
             elif regular(s):
-                fd=os.open(n,READ,dir_fd=d)
+                fd=os.open(n,os.O_PATH|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=d)
                 try:
                     if identity(os.fstat(fd))!=identity(s) or mount_id(fd)!=mount:
                         raise FilesError('Файл змінився або є точкою монтування')

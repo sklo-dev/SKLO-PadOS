@@ -12,7 +12,7 @@ SCRIPT=r'''
 from datetime import datetime,timezone
 from pathlib import Path
 import tempfile,time
-from PySide6.QtCore import QUrl,Qt
+from PySide6.QtCore import QUrl,Qt,QObject,Property,Slot
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
@@ -105,6 +105,21 @@ with tempfile.TemporaryDirectory() as tmp:
             assert named("statusClock").property("text")=="13:04"
         format_time("calendarDisplayTime","9:00 AM","09:00")
         ident=model.calendar.events[0]["id"]
+        class BusyManager(QObject):
+            @Property("QStringList",constant=True)
+            def hidden(self):return []
+            @Property(bool,constant=True)
+            def destructiveBusy(self):return True
+            @Slot(str,result=bool)
+            def contains(self,ident):return False
+        manager=BusyManager(view)
+        root.setProperty("appManager",manager)
+        assert not named("calendarProgram").property("editor")
+        root.openCalendarNotice(ident,"2026-12-10")
+        QTest.qWait(50)
+        assert not root.property("pendingDockAction")
+        assert not named("calendarProgram").property("editor")
+        root.setProperty("appManager",None)
         root.openCalendarNotice(ident,"2026-12-10")
         until(lambda:named("calendarProgram").property("editor"))
         assert named("calendarProgram").property("editing")==ident

@@ -146,6 +146,50 @@ class TrashTests(FileFixture):
         old=self.trash_rows()[0]
         self.assertEqual((self.store.trash_root/'files'/old['name']).read_bytes(),b'old again')
 
+    def test_061v1_unreadable_files_do_not_block_empty_trash(self):
+        tree=self.src/"tree";tree.mkdir(mode=0o700)
+        for mode in (0o000,0o200):
+            child=tree/str(mode)
+            child.write_bytes(b"fixture")
+            child.chmod(mode)
+        row=next(r for r in self.store.listing(self.src,True) if r["name"]=="tree")
+        self.store.trash(self.src,row)
+        self.assertFalse(tree.exists())
+        rows=self.trash_rows()
+        self.assertEqual(rows.all_count,1)
+        self.assertIsNotNone(rows.snapshot)
+        self.assertEqual(self.store.empty_trash(rows.all_count,rows.snapshot,report=True),(1,0))
+        self.assertFalse(list((self.store.trash_root/"files").iterdir()))
+        self.assertFalse(list((self.store.trash_root/"info").iterdir()))
+
+    def test_061v1_long_utf8_conflict_restore_both(self):
+        for length in (252,254):
+            with self.subTest(length=length):
+                name="ї"*((length-4)//2)+".txt"
+                self.assertEqual(len(name.encode()),length)
+                row=self.trash_file(name,b"new")
+                original=self.src/name
+                original.write_bytes(b"old")
+                expected="ї"*123+" (1).txt"
+                self.assertTrue(self.store.restore(row,"both"))
+                self.assertEqual(original.read_bytes(),b"old")
+                self.assertEqual((self.src/expected).read_bytes(),b"new")
+                self.assertLessEqual(len(expected.encode()),255)
+                (self.src/expected).unlink()
+                original.unlink()
+
+    def test_061v1_long_utf8_conflict_uses_destination_limit(self):
+        from unittest.mock import patch
+        name="ї"*125+".txt"
+        row=self.trash_file(name,b"new")
+        (self.src/name).write_bytes(b"old")
+        with patch("files_backend.os.fpathconf",return_value=254):
+            self.assertTrue(self.store.restore(row,"both"))
+        expected="ї"*123+" (1).txt"
+        self.assertEqual(len(expected.encode()),254)
+        self.assertEqual((self.src/expected).read_bytes(),b"new")
+        self.assertEqual((self.src/name).read_bytes(),b"old")
+
     def test_missing_origin_parent_create_or_choose_other(self):
         folder=self.src/'missing'
         folder.mkdir()
@@ -423,7 +467,7 @@ class MimeIntegrationTests(unittest.TestCase):
         desktop.read(system/'usr/share/applications/sklo-files.desktop',encoding='utf-8')
         entry=desktop['Desktop Entry']
         self.assertEqual(entry['Type'],'Application')
-        self.assertEqual(entry['Exec'],'/opt/sklo-shell/shell/bin/sklo-files-open %U')
+        self.assertEqual(entry['Exec'],'/opt/sklo-shell/shell/bin/sklo-files-open %u')
         self.assertEqual(entry['MimeType'],'inode/directory;')
         self.assertEqual(entry['NoDisplay'],'true')
         self.assertEqual(entry['Terminal'],'false')

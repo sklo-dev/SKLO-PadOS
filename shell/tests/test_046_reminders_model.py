@@ -183,6 +183,75 @@ class ReminderModelTests(unittest.TestCase):
         self.assertEqual(len(self.fallback),1)
         self.assertEqual(self.store.load()["rows"][0]["last"],NOW+3600)
 
+    def test_061v1_failed_receipt_writes_pause_and_recover_on_new_receipt(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        m=self.model([self.row(),self.row("Second","09:02")],notify=lambda *a:False)
+        log=StringIO()
+        with redirect_stderr(log):
+            with patch.object(m.store,"save",side_effect=OSError("private fixture")) as save:
+                self.advance(3600);m.tick();m.tick();self.settle(m)
+                self.advance(4);m.tick()
+                self.assertEqual(save.call_count,1)
+                self.advance(1);m.tick();self.settle(m)
+                for _ in range(10):
+                    self.advance(5);m.tick();self.settle(m)
+                self.assertEqual(save.call_count,12)
+                self.assertEqual(m._write_failures,12)
+                self.assertEqual(m._retry,float("inf"))
+                self.assertTrue(m.error)
+                self.advance(60);m.tick();self.settle(m)
+                self.assertEqual(save.call_count,12)
+                self.assertEqual(len(self.fallback),1)
+                self.assertEqual(m.saved_state["rows"][0]["last"],0)
+            self.advance(5);m.tick();m.tick();self.settle(m)
+            self.assertEqual(len(self.fallback),2)
+            self.assertEqual(m._write_failures,0)
+            self.assertEqual(m._retry,0)
+            self.assertFalse(m.error)
+            self.assertEqual([r["last"] for r in self.store.load()["rows"]],[NOW+3600,NOW+3720])
+        self.assertEqual(log.getvalue().splitlines(),[
+            "Нагадування: не вдалося записати стан нагадувань",
+            "Нагадування: запис стану нагадувань відновлено"])
+
+    def test_061v1_paused_receipt_can_recover_by_explicit_edit(self):
+        m=self.model([self.row()],notify=lambda *a:False)
+        self.advance(3600);m.tick()
+        with patch.object(m.store,"save",side_effect=OSError("fixture")) as save:
+            m.tick();self.settle(m)
+            for _ in range(11):
+                self.advance(5);m.tick();self.settle(m)
+            self.assertEqual(save.call_count,12)
+        self.assertTrue(m.quickAdd("New"));self.settle(m)
+        self.assertEqual(m._write_failures,0)
+        self.assertEqual(m._retry,0)
+        self.assertEqual(m.saved_state["rows"][0]["last"],NOW+3600)
+        self.assertEqual(m.saved_state["rows"][1]["title"],"New")
+
+    def test_061v1_paused_receipt_does_not_repeat_write_on_shutdown(self):
+        m=self.model([self.row()],notify=lambda *a:False)
+        self.advance(3600);m.tick()
+        with patch.object(m.store,"save",side_effect=OSError("fixture")) as save:
+            m.tick();self.settle(m)
+            for _ in range(11):
+                self.advance(5);m.tick();self.settle(m)
+            m.stop()
+            self.assertEqual(save.call_count,12)
+
+    def test_061v1_paused_receipt_preserves_queued_shutdown_action(self):
+        m=self.model([self.row()],notify=lambda *a:False)
+        self.advance(3600);m.tick()
+        with patch.object(m.store,"save",side_effect=OSError("fixture")) as save:
+            m.tick();self.settle(m)
+            for _ in range(11):
+                self.advance(5);m.tick();self.settle(m)
+            self.assertEqual(save.call_count,12)
+        row=m._state["rows"][0]
+        m._actions.append((row["id"],row["rev"],row["last"],"done"))
+        m.stop()
+        self.assertTrue(self.store.load()["rows"][0]["done"])
+        self.assertEqual(m._write_failures,0)
+
     def test_061b_five_slow_receipts_do_not_expire_detected_rows(self):
         m=self.model([self.row(str(i)) for i in range(5)])
         self.advance(3600);m.tick()

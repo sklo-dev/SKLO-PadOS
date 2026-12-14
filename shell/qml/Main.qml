@@ -502,6 +502,7 @@ Item {
     }
     function openCalendarNotice(ident,day) {
         if(!programModel || alarmWanted || pendingScreenshot || pendingDockAction || programCloseTarget!=="" ||
+            (appManager && appManager.destructiveBusy) ||
             (settingsModel && (settingsModel.menuOpen || !!settingsModel.dialog.source)))return
         if(switcherOpen)switcherModel.close()
         shadeOpen=false
