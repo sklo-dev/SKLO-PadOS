@@ -25,7 +25,7 @@ class Fake(z.Host):
         self.calls=[]
         self.boot=A;self.now=100;self.day=20000
         self.fail=None;self.spend=100;self.eio=False;self.timeouts=[]
-        self.raced=0
+        self.raced=0;self.enospc=False
         self.set("/proc/swaps","Filename Type Size Used Priority\n")
         self.set("/proc/self/mountinfo","1 0 8:1 / / rw - ext4 /dev/root rw\n")
         self.set("/proc/meminfo","MemTotal:       1950720 kB\n")
@@ -58,6 +58,7 @@ class Fake(z.Host):
     def clocks(self):return self.boot,self.now,self.day
 
     def write(self,name,value):
+        self.budget(1)
         self.calls.append(("write",name,str(value)))
         if self.fail==name:raise OSError(SECRET)
         self.set(name,value)
@@ -80,6 +81,7 @@ class Fake(z.Host):
             self.set(prefix+"writeback_limit",quota-used)
             self.set(prefix+"bd_stat",f"0 0 {self.write_count()+used+self.raced}")
             if self.eio:raise OSError(errno.EIO,SECRET)
+            if self.enospc:raise OSError(errno.ENOSPC,SECRET)
 
     def activate(self,name,priority=100):
         self.set("/proc/swaps",self.read("/proc/swaps")+"\n"+name+f" partition 1024 0 {priority}")
@@ -469,6 +471,43 @@ class Tests(unittest.TestCase):
         self.assertIn("writeback-incomplete; remaining_4k=0",self.logs)
         self.assertEqual(self.data()["remaining"],0)
 
+    def test_020a3_enospc_preserves_unused_quota(self):
+        self.fund()
+        remaining=z.QUOTA
+        total=0
+        self.h.enospc=True
+        for spent,raced in ((0,0),(7,0),(3,2)):
+            with self.subTest(spent=spent,raced=raced):
+                self.h.spend=spent;self.h.raced=raced
+                self.assertTrue(self.c.writeback())
+                total+=spent+raced
+                remaining-=spent+raced
+                data=self.data()
+                self.assertEqual(data["remaining"],remaining)
+                self.assertEqual(data["bd_writes"],total)
+                self.assertEqual(data["debt"],0)
+                self.assertEqual(data["reserved"],0)
+                self.assertEqual(self.h.attr("writeback_limit"),str(remaining))
+                self.assertIn(f"backing-full written_4k={spent+raced} remaining_4k={remaining}",self.logs)
+        self.assertTrue(self.c.start(50))
+        self.assertEqual(self.data()["remaining"],remaining)
+
+    def test_020a3_enospc_inconsistent_stats_still_fail_closed(self):
+        self.fund()
+        self.h.enospc=True;self.h.spend=3
+        original=self.h.write
+        def wrong_count(name,value):
+            try:original(name,value)
+            except OSError as error:
+                if error.errno==errno.ENOSPC:
+                    self.h.set("/sys/block/zram0/bd_stat","0 0 2")
+                raise
+        with patch.object(self.h,"write",side_effect=wrong_count):
+            self.assertFalse(self.c.writeback())
+        self.assertEqual(self.h.attr("writeback_limit"),"0")
+        self.assertEqual(self.data()["remaining"],0)
+        self.assertEqual(self.data()["reserved"],z.QUOTA)
+
     def test_020a2_raced_slots_charge_actual_writes(self):
         self.fund()
         self.h.spend=3;self.h.raced=2
@@ -636,6 +675,103 @@ class Tests(unittest.TestCase):
         self.assertIn("mode=emergency-emmc",self.logs)
         self.assertIn(("cmd","/usr/sbin/swapon","-p","-2",z.BACKING),self.h.calls)
         self.assertFalse(any(c[:2]==("cmd","/usr/sbin/mkswap") for c in self.h.calls))
+
+    def test_020a3_emergency_waits_for_uuid_after_failed_modprobe(self):
+        # Remove only the synthetic zram subtree, not a real sysfs node.
+        import shutil
+        shutil.rmtree(self.h.path("/sys/block/zram0"))
+        self.h.path(z.ALIAS).unlink()
+        self.h.fail="/usr/sbin/modprobe"
+        sleeps=[]
+        def delayed_alias(seconds):
+            sleeps.append(seconds)
+            if len(sleeps)==3:
+                self.h.path(z.ALIAS).symlink_to("../../mmcblk0p3")
+        with patch.object(z.time,"sleep",side_effect=delayed_alias):
+            self.assertFalse(self.c.start(50))
+        self.assertEqual(len(sleeps),3)
+        self.assertEqual(sum(call[:2]==("cmd","/usr/sbin/modprobe") for call in self.h.calls),2)
+        self.assertEqual(self.h.priority(z.BACKING),-2)
+        self.assertIn("mode=emergency-emmc",self.logs)
+        self.assertFalse(any(c[:2]==("cmd","/usr/sbin/mkswap") for c in self.h.calls))
+
+    def test_020a3_emergency_without_backing_attribute(self):
+        self.h.path("/sys/block/zram0/backing_dev").unlink()
+        with patch.object(self.h,"ensure_zram",side_effect=z.Unsafe("fixture")):
+            self.assertFalse(self.c.start(50))
+        self.assertEqual(self.h.priority(z.BACKING),-2)
+        self.assertIn("mode=emergency-emmc",self.logs)
+
+    def test_020a3_expired_existing_deadline_still_disables_writeback(self):
+        self.fund()
+        clock=[0.]
+        original=self.h.backing_active
+        def expire():
+            backed=original()
+            clock[0]=z.PRIMARY_SECONDS+1
+            return backed
+        with patch.object(z.time,"monotonic",side_effect=lambda:clock[0]),patch.object(self.h,"backing_active",side_effect=expire):
+            self.assertFalse(self.c.start(50))
+        self.assertTrue(self.h.active(z.ZRAM))
+        self.assertEqual(self.h.attr("writeback_limit"),"0")
+        self.assertEqual(self.h.read("/proc/sys/vm/swappiness"),"100")
+        self.assertEqual(self.h.read("/proc/sys/vm/page-cluster"),"3")
+        self.assertFalse(self.attr_calls("reset"))
+        self.assertIsNone(self.h.deadline)
+        self.assertIn("mode=existing-unconfirmed (startup-budget-exhausted)",self.logs)
+
+    def test_020a3_expired_plain_phase_has_cleanup_budget(self):
+        clock=[0.]
+        self.h.signature="TYPE=ext4"
+        def fail_plain(*args):
+            self.h.set("/proc/sys/vm/swappiness",180)
+            self.h.set("/proc/sys/vm/page-cluster",0)
+            clock[0]=z.PRIMARY_SECONDS+z.FALLBACK_SECONDS+1
+            self.h.budget(1)
+        with patch.object(z.time,"monotonic",side_effect=lambda:clock[0]),patch.object(self.c,"initialize",side_effect=fail_plain):
+            self.assertFalse(self.c.start(50))
+        self.assertEqual(self.h.read("/proc/sys/vm/swappiness"),"100")
+        self.assertEqual(self.h.read("/proc/sys/vm/page-cluster"),"3")
+        # The synthetic invalid signature still prevents emergency swap.
+        self.assertFalse(self.h.active(z.BACKING))
+        self.assertTrue(any(x.startswith("emergency-emmc-unavailable") for x in self.logs))
+
+    def test_020a3_busy_start_does_not_change_live_tuning(self):
+        self.fund()
+        with self.state.locked():
+            self.assertFalse(self.c.start(50))
+            self.assertEqual(self.h.calls,[])
+        self.assertEqual(self.h.attr("writeback_limit"),str(z.QUOTA))
+        self.assertEqual(self.h.read("/proc/sys/vm/swappiness"),"180")
+        self.assertEqual(self.h.read("/proc/sys/vm/page-cluster"),"0")
+
+    def test_020a3_existing_mismatch_disables_writeback(self):
+        self.fund()
+        self.assertFalse(self.c.start(25))
+        self.assertEqual(self.h.attr("writeback_limit"),"0")
+        self.assertEqual(self.h.attr("writeback_limit_enable"),"1")
+        self.assertEqual(self.h.read("/proc/sys/vm/swappiness"),"100")
+        self.assertEqual(self.h.read("/proc/sys/vm/page-cluster"),"3")
+        self.assertTrue(self.h.active(z.ZRAM))
+        self.assertFalse(self.attr_calls("reset"))
+
+    def test_020a3_blkid_non_ascii_export(self):
+        import subprocess
+        raw=(f"UUID={z.UUID}\nTYPE=swap\nLABEL=Дані\nPART_ENTRY_NAME=запасник\n".encode()+b"OTHER=\xff\n")
+        result=subprocess.CompletedProcess(["fixture"],0,stdout=raw)
+        # Exercise the actual Host decoder through the synthetic backing
+        # validation. subprocess.run is mocked; no command is executed.
+        with patch.object(z.subprocess,"run",return_value=result) as run,patch.object(self.h,"cmd",side_effect=lambda *a,**kw:z.Host.cmd(self.h,*a,**kw)):
+            self.h.check_backing()
+            run.assert_called_once()
+
+    def test_020a3_fstab_hash_inside_fields_and_crlf(self):
+        self.h.set("/etc/fstab","  # comment\r\nsshfs#host:/dir /mnt fuse defaults 0 0\r\n/dev/root /mnt/a#1 ext4 defaults 0 0\r")
+        self.h.no_fstab_swap()
+        for row in ("/mnt/a#1 none swap sw 0 0","LABEL=swap#1 none swap sw 0 0"):
+            self.h.set("/etc/fstab",row+"\r")
+            with self.assertRaisesRegex(z.Unsafe,"fstab-swap-still-configured"):
+                self.h.no_fstab_swap()
 
     def test_emergency_refuses_held_or_invalid_backing(self):
         for reason in ("held","signature","mount"):

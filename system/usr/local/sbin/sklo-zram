@@ -107,7 +107,7 @@ class Host:
             env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL":"C"}, check=False)
         if result.returncode:
             raise Unsafe("command-failed:"+Path(argv[0]).name)
-        return result.stdout.decode("ascii").strip()
+        return os.fsdecode(result.stdout).strip()
 
     def clocks(self):
         boot = self.read("/proc/sys/kernel/random/boot_id", 64)
@@ -176,7 +176,9 @@ class Host:
         # Fail closed even for alternative LABEL/PARTUUID spellings. This
         # dedicated device should have no separate fstab swap units.
         for line in self.read("/etc/fstab").split("\n"):
-            fields = re.findall(r"[^ \t]+",line.split("#",1)[0])
+            line=line.rstrip("\r")
+            if line.lstrip(" \t").startswith("#"):continue
+            fields = re.findall(r"[^ \t]+",line)
             if fields and len(fields)<3:
                 raise Unsafe("invalid-fstab")
             if len(fields)>=3 and fields[2]=="swap":
@@ -512,13 +514,22 @@ class Controller:
             return False
         except ExistingMismatch as error:
             self.failure("mode=existing-mismatch",error)
+            self.cleanup_budget()
+            self.disable_writeback()
             self.tune(False)
             return False
         except (OSError,ValueError,subprocess.SubprocessError) as error:
             self.failure("mode=existing-unconfirmed",error)
+            self.cleanup_budget()
             self.disable_writeback()
             self.tune(False)
             return False
+
+    def cleanup_budget(self):
+        # Safety cleanup must still be attempted after a phase times out.
+        # Startup has a separate 40 s systemd margin for these short actions.
+        if self.h.deadline is not None:
+            self.h.deadline=max(self.h.deadline,time.monotonic()+5)
 
     def disable_writeback(self):
         try:
@@ -531,8 +542,11 @@ class Controller:
     def emergency(self):
         h=self.h
         try:
+            h.wait_backing()
             if h.active(ZRAM):raise Unsafe("zram-still-active")
-            if h.path("/sys/block/zram0").exists() and h.attr("backing_dev")!="none":
+            try:current=h.attr("backing_dev")
+            except FileNotFoundError:current="none"
+            if current!="none":
                 raise Unsafe("backing-still-held")
             h.check_backing(emergency=True)
             if not h.active(BACKING):
@@ -548,8 +562,9 @@ class Controller:
         started=time.monotonic()
         h.deadline=started+PRIMARY_SECONDS
         try:
-            self.tune(False)
             try:
+                if h.active(ZRAM):return self.existing(h.size(percent))
+                self.tune(False)
                 h.ensure_zram()
                 size=h.size(percent)
                 if h.active(ZRAM):return self.existing(size)
@@ -578,6 +593,7 @@ class Controller:
                 return True
             except (OSError,ValueError,subprocess.SubprocessError) as error:
                 self.failure("plain-zram-failed",error)
+                self.cleanup_budget()
                 self.tune(False)
             h.deadline=started+PRIMARY_SECONDS+FALLBACK_SECONDS+EMERGENCY_SECONDS
             return self.emergency()
@@ -625,10 +641,12 @@ class Controller:
                         self.log(f"written_4k=0 remaining_4k={grant}")
                         return True
                     exhausted=False
+                    backing_full=False
                     try:h.put("writeback","idle")
                     except OSError as error:
-                        if error.errno!=errno.EIO:raise
-                        exhausted=True
+                        if error.errno==errno.EIO:exhausted=True
+                        elif error.errno==errno.ENOSPC:backing_full=True
+                        else:raise
                     left=number(h.attr("writeback_limit"))
                     after=h.write_count()
                     written=after-before
@@ -647,7 +665,8 @@ class Controller:
                     self.limit(state["remaining"])
                     self.state.save(state)
                     if extra:self.log(f"overrun_4k={extra} debt_4k={state['debt']}")
-                    self.log(f"written_4k={written} remaining_4k={state['remaining']}")
+                    prefix="backing-full " if backing_full else ""
+                    self.log(f"{prefix}written_4k={written} remaining_4k={state['remaining']}")
                     return True
                 except (OSError,ValueError):
                     self.limit(0)

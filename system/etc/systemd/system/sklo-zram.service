@@ -3,9 +3,9 @@
 Description=SKLO zram swap with optional eMMC writeback
 DefaultDependencies=no
 RequiresMountsFor=/var/lib/sklo-zram
-After=systemd-remount-fs.service systemd-modules-load.service systemd-udev-trigger.service systemd-sysctl.service zramswap.service
+After=systemd-remount-fs.service systemd-modules-load.service systemd-udev-trigger.service systemd-udevd.service systemd-sysctl.service
 Before=swap.target shutdown.target
-Conflicts=zramswap.service shutdown.target
+Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
