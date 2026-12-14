@@ -655,6 +655,10 @@ class ExternalKeyboard(QObject):
     @Slot()
     def hide(self):
         was_visible = self._visible
+        if was_visible:
+            # The tap on the panel's own hide button is not a request
+            # to reopen it on a later IM activation.
+            self.suppress_touch()
         had_target = self._target is not None
         self._visible = False
         self._clear_pending()
@@ -698,7 +702,12 @@ class ExternalKeyboard(QObject):
 
     @Slot(str, str, bool, bool, result=bool)
     def send(self, action, value, ctrl=False, alt=False):
-        if not self._visible or not self._allowed or not self.ready or self._target is None:
+        if not self._visible:
+            return False
+        # Each panel command consumes its own tap, even if queued or
+        # refused. In particular Enter can cause a page to autofocus.
+        self.suppress_touch()
+        if not self._allowed or not self.ready or self._target is None:
             return False
         if self._restricted_inactive():
             self.hide()
