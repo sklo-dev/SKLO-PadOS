@@ -92,6 +92,25 @@ Window {
                                 surface.host.shadeOpen = true
                         }
                     }
+                    Rectangle {
+                        objectName: "statusClipboardWarning"
+                        readonly property var vaultModel: surface.host.programModel && surface.host.programModel.vault !== undefined ? surface.host.programModel.vault : null
+                        readonly property string warningText: vaultModel ? vaultModel.clipboardWarning : ""
+                        visible: warningText !== ""
+                        enabled: false
+                        x: 8; y: 1; width: 312; height: surfaceTheme.statusHeight - 2
+                        color: surfaceTheme.colorFor("overlay"); radius: 5
+                        border.color: surfaceTheme.colorFor("criticalFill")
+                        Text {
+                            anchors.fill: parent; anchors.margins: 4
+                            font.family: surface.host.settings.font; font.pixelSize: 14; font.weight: Font.DemiBold
+                            fontSizeMode: Text.HorizontalFit; minimumPixelSize: 10
+                            verticalAlignment: Text.AlignVCenter; horizontalAlignment: Text.AlignHCenter
+                            color: surfaceTheme.colorFor("criticalFill"); textFormat: Text.PlainText
+                            text: "Пароль у буфері — вставте щось інше"
+                            Accessible.name: parent.warningText
+                        }
+                    }
                 }
             }
         }

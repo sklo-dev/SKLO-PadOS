@@ -63,9 +63,27 @@ FocusScope {
         role:vault.controller.error?"criticalFill":"muted"
         wrapMode:Text.WordWrap;maximumLineCount:2
     }
+    SettingText {
+        id:clipboardWarning
+        objectName:"vaultClipboardWarning"
+        y:status.y+status.height+4;width:parent.width
+        text:vault.controller.clipboardWarning
+        height:text?Math.max(56,implicitHeight):0;visible:!!text
+        theme:vault.theme;typeface:vault.typeface;role:"criticalFill"
+        wrapMode:Text.WordWrap
+    }
+    SettingText {
+        id:conflicts
+        objectName:"vaultConflicts"
+        y:clipboardWarning.y+clipboardWarning.height+4;width:parent.width
+        text:vault.controller.conflicts
+        height:text?80:0;visible:!!text
+        theme:vault.theme;typeface:vault.typeface;role:"muted"
+        wrapMode:Text.WordWrap;maximumLineCount:3
+    }
     Loader {
         id:body
-        y:status.y+status.height+4;width:parent.width;height:Math.max(0,parent.height-y)
+        y:conflicts.y+conflicts.height+4;width:parent.width;height:Math.max(0,parent.height-y)
         sourceComponent:!vault.controller.available?missing:
             !vault.controller.unlocked?locked:
             Object.keys(vault.controller.draft).length?editor:listPage
@@ -161,7 +179,7 @@ FocusScope {
                     width:parent.width;height:56;filled:true
                     theme:vault.theme;typeface:vault.typeface
                     label:vault.controller.busy?"Зачекайте…":vault.controller.exists?"Розблокувати":"Створити"
-                    enabled:!vault.controller.busy&&vault.controller.cooldown===0&&vault.controller.screenReady&&
+                    enabled:!vault.controller.busy&&vault.controller.canUnlock&&vault.controller.screenReady&&
                         !master.tooLong&&(vault.controller.exists||!again.tooLong)&&
                         master.value.length>0&&(vault.controller.exists||(master.value.length>=12&&master.value===again.value))
                     onClicked:loginPage.submit()

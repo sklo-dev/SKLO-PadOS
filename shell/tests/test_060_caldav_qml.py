@@ -32,6 +32,7 @@ with tempfile.TemporaryDirectory() as tmp:
     clock=[100.]
     mono=[100.]
     screen=[True]
+    screen_gen=[100]
     model=ProgramsModel(view,home=Path(tmp),sound=False,zone=lambda:timezone.utc,
         wall=lambda:NOW,vault_screen_on=lambda:screen[0])
     settings=SettingsModel(view,fixture=True)
@@ -39,7 +40,7 @@ with tempfile.TemporaryDirectory() as tmp:
     vault=FakeVault()
     service=Service(tmp,vault=vault,send=server,wall=lambda:NOW)
     cal=CalDAVModel(model.calendar,home=tmp,zone=lambda:timezone.utc,screen_on=lambda:screen[0],
-                   service=service,clock=lambda:clock[0],monotonic=lambda:mono[0],auth=model._vault_auth)
+                   service=service,clock=lambda:clock[0],monotonic=lambda:mono[0],auth=model._vault_auth,screen_generation=lambda:screen_gen[0])
     model.calendar._caldav=cal
     cal.viewChanged.connect(model.calendar.refresh)
     live={"clock":"12:34","date":"Субота","tone":"night","battery":{"state":"battery","percent":84,"severity":"normal"},"wifi":{"state":"up","arcs":3},"bluetooth":"on","volume":10}
@@ -146,6 +147,47 @@ with tempfile.TemporaryDirectory() as tmp:
         cal.unlock(MASTER)
         until(lambda:cal.unlocked and not cal.busy)
         assert model._vault_auth.failures==0
+        # A quick blank/wake between polls must also close Calendar's vault.
+        screen_gen[0]+=1
+        cal.check()
+        until(lambda:not cal.unlocked and vault.db is None)
+        assert cal.status==LOCKED
+        assert screen[0]
+        # A transition while already locked clears the actual typed form.
+        page.setProperty("accountsOpen",True)
+        until(lambda:named("caldavMaster"))
+        named("caldavMaster").setProperty("text",MASTER)
+        screen_gen[0]+=1
+        cal.check()
+        assert named("caldavMaster").property("text")==""
+        named("caldavMaster").setProperty("text",MASTER)
+        screen_gen[0]+=1
+        cal.unlock(MASTER)
+        assert not cal.busy and not cal.unlocked
+        assert named("caldavMaster").property("text")==""
+        cal.unlock(MASTER)
+        until(lambda:cal.unlocked and not cal.busy)
+        known=screen_gen[0]
+        screen_gen[0]=None
+        cal.check()
+        until(lambda:not cal.unlocked and vault.db is None)
+        cal.unlock(MASTER);assert not cal.busy
+        # Vault created later in the same shell must not fall back to legacy.
+        from vault_model import VaultModel
+        from vault_fixture import VaultFixture
+        peer=VaultModel(store=VaultFixture(),auth=model._vault_auth,screen_on=lambda:screen[0],screen_generation=lambda:screen_gen[0],clock=lambda:clock[0],monotonic=lambda:mono[0])
+        try:
+            peer.activate()
+            assert not peer.screenReady and not peer.canUnlock
+            peer.unlock(MASTER,MASTER)
+            assert not peer.busy and not peer.unlocked
+        finally:peer.stop()
+        screen_gen[0]=known
+        cal.check()
+        cal.unlock(MASTER)
+        until(lambda:cal.unlocked and not cal.busy)
+        root.back()
+        until(lambda:not page.property("accountsOpen"))
         root.back()
         until(lambda:root.property("screenName")=="apps")
         assert not cal._active

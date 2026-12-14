@@ -52,6 +52,12 @@ Column {
         text:controller?controller.status:"";role:"muted"
     }
     SettingText {
+        objectName:"caldavScreenUnavailable"
+        width:parent.width;theme:accountsPage.theme;typeface:accountsPage.typeface
+        visible:!!controller&&!controller.screenReady
+        text:"Екран вимкнено або стан недоступний";role:"criticalFill"
+    }
+    SettingText {
         width:parent.width;theme:accountsPage.theme;typeface:accountsPage.typeface
         text:controller?controller.cacheStatus:"";visible:!!text;role:"muted"
     }
@@ -65,12 +71,13 @@ Column {
             id:master
             width:parent.width;theme:accountsPage.theme;typeface:accountsPage.typeface;host:accountsPage.host
             label:"Головний пароль";secret:true;limit:256;fieldName:"caldavMaster"
+            enabled:!!controller&&controller.screenReady&&!controller.busy
             onKeyboardRequested:function(f,p,e,t){accountsPage.keyboardRequested(f,p,e,t)}
             onAccepted:accountsPage.unlock()
         }
         SettingButton {
             objectName:"caldavUnlock";width:parent.width;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-            label:controller&&controller.cooldown>0?"Зачекайте "+controller.cooldown+" с":"Розблокувати";filled:true;enabled:!!controller&&controller.canUnlock&&!!master.value&&!master.tooLong
+            label:controller&&controller.cooldown>0?"Зачекайте "+controller.cooldown+" с":"Розблокувати";filled:true;enabled:!!controller&&controller.screenReady&&controller.canUnlock&&!!master.value&&!master.tooLong
             onClicked:accountsPage.unlock()
         }
     }

@@ -20,10 +20,11 @@ class CalendarModel(QObject):
     eventsSaved=Signal()
     openRequested=Signal(str,str)
     _done=Signal(object)
-    def __init__(self,parent=None,*,home,zone,wall=time.time,notify=None,on_reminder=None,startup_grace=False,notify_event=None,on_write_warning=None,screen_on=lambda: True,vault_auth=None):
+    def __init__(self,parent=None,*,home,zone,wall=time.time,notify=None,on_reminder=None,startup_grace=False,notify_event=None,on_write_warning=None,screen_on=lambda: True,vault_auth=None,screen_generation=lambda:None):
         super().__init__(parent)
         self._caldav=None
         self._caldav_screen_on=screen_on
+        self._caldav_screen_generation=screen_generation
         self._vault_auth=vault_auth
         self.home=Path(home)
         self._home_root=Path(os.path.realpath(self.home))
@@ -70,7 +71,7 @@ class CalendarModel(QObject):
     def caldav(self):
         if self._caldav is None:
             from caldav_model import CalDAVModel
-            self._caldav=CalDAVModel(self,home=self._home_root,zone=self.zone,screen_on=self._caldav_screen_on,auth=self._vault_auth)
+            self._caldav=CalDAVModel(self,home=self._home_root,zone=self.zone,screen_on=self._caldav_screen_on,auth=self._vault_auth,screen_generation=self._caldav_screen_generation)
             self._caldav.viewChanged.connect(self.refresh)
         return self._caldav
 
