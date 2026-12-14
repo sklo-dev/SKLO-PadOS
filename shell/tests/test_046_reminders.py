@@ -153,8 +153,8 @@ class ScheduleTests(unittest.TestCase):
     def test_resume_window_and_clock_jump(self):
         now=utc("2026-12-12T09:00")
         self.assertEqual(scan_window(now-3600,0,now,3600),(now-120,now))
-        self.assertIsNone(scan_window(now-3600,0,now,1))
-        self.assertIsNone(scan_window(now,0,now-1,1))
+        self.assertEqual(scan_window(now-3600,0,now,1),(now-120,now))
+        self.assertEqual(scan_window(now,0,now-1,1),(now-121,now-1))
         rows=[new_row(INBOX,"Old",when="2026-12-12",at="08:57"),
               new_row(INBOX,"Recent",when="2026-12-12",at="08:59")]
         self.assertEqual([r["title"] for r,_ in due_rows(state(*rows),now-120,now,UTC)],["Recent"])

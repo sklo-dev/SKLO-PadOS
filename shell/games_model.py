@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """047: a disposable game page model; timers run only in presented games."""
 import time
+from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import sys
-from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer
+from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer, Qt
 from games_logic import ENGINES, KINDS, SNAKE_W, SNAKE_H, MAX_SCORE
 from games_store import GamesStore
 
 
 class GamesModel(QObject):
     changed = Signal()
+    closeReady = Signal(bool)
+    _saved = Signal(object)
 
     def __init__(self, parent=None, *, home, screen_on=lambda: True, monotonic=time.monotonic):
         super().__init__(parent)
@@ -23,6 +27,14 @@ class GamesModel(QObject):
         self._closed = False
         self._save_failed = False
         self._discard = False
+        self._closing = False
+        self._worker = ThreadPoolExecutor(max_workers=1,thread_name_prefix='games')
+        self._job = None
+        self._saved.connect(self._finish_save,Qt.ConnectionType.QueuedConnection)
+        self._close_timer = QTimer(self)
+        self._close_timer.setSingleShot(True)
+        self._close_timer.setInterval(3000)
+        self._close_timer.timeout.connect(self._close_timeout)
         self._clock = monotonic
         self._mine_stamp = None
         self._mine_fraction = 0.0
@@ -39,7 +51,7 @@ class GamesModel(QObject):
 
     @Property(bool, notify=changed)
     def saveFailed(self):
-        return self._save_failed
+        return self._save_failed and self._job is None
 
     @Property("QVariantMap", notify=changed)
     def scores(self):
@@ -71,7 +83,7 @@ class GamesModel(QObject):
         return self._timer.isActive()
 
     def _active(self):
-        return self._presented and self._screen and not self._closed
+        return self._presented and self._screen and not self._closed and not self._closing
 
     def _read_screen(self):
         try:
@@ -104,7 +116,9 @@ class GamesModel(QObject):
         g = self.games.get("snake")
         if g is not None:
             g.paused, g.pending = True, None
-        self.save()
+        # A failed write is a decision point, not permission to retry
+        # implicitly while the user is deciding whether to discard.
+        if not self._save_failed:self.save()
 
     def refresh_screen(self):
         if not self._presented or self._closed:
@@ -131,38 +145,112 @@ class GamesModel(QObject):
             self._update_timer()
         self.changed.emit()
 
+    def _snapshot(self):
+        return deepcopy({"version":1,"records":self.records,
+                         "games":{k:v.state() for k,v in self.games.items()}})
+
     def save(self):
-        if self._discard or not self._dirty:
-            return True
-        try:
-            self.store.save(self.records, self.games)
-        except (OSError, ValueError):
-            self._warning = "Не вдалося зберегти ігри. Перевірте права і місце"
-            self._save_failed = True
+        if self.store.read_failed:return True # volatile session, never overwrite unread data
+        if self._discard:
+            return self._job is None
+        if self._job is not None:
             return False
-        self._dirty = False
-        self._save_failed = False
-        self._warning = ""
+        if not self._dirty:
+            return True
+        snapshot=self._snapshot()
+        self._dirty=False
+        self._job=self._worker.submit(self.store.save_snapshot,snapshot)
+        self._job.add_done_callback(self._save_completed)
+        return False
+
+    def _save_completed(self,future):
+        if not self._closed:
+            try:self._saved.emit(future)
+            except RuntimeError:pass # QObject may have been destroyed at shutdown
+
+    def _accept_save(self, future):
+        self._job=None
+        try:
+            future.result()
+        except (OSError,ValueError):
+            self._dirty=True
+            self._save_failed=True
+            self._warning="Не вдалося зберегти ігри. Перевірте права і місце"
+            return False
+        self._save_failed=False
+        self._warning=""
         return True
 
+    @Slot(object)
+    def _finish_save(self,future):
+        if self._closed or self._job is not future:return
+        success=self._accept_save(future)
+        if self._closing:
+            if success and not self.save():
+                self.changed.emit()
+                return
+            self._closing=False
+            self._close_timer.stop()
+            if not success:self._update_timer()
+            self.changed.emit()
+            self.closeReady.emit(success)
+        else:
+            self.changed.emit()
+            # Coalesce changes made while an earlier snapshot was written.
+            if success and (not self._active() or not self._kind) and self._dirty:self.save()
+
     def prepare_close(self):
-        self._accrue_mine()
-        saved = self.save()
+        if self._closing:return False
+        self._stop_mine_clock()
+        self._timer.stop()
+        g=self.games.get("snake")
+        if g is not None:g.paused,g.pending=True,None
+        if self.save():return True
+        self._closing=True
+        self._close_timer.start()
         self.changed.emit()
-        return saved
+        return False
+
+    def cancel_close(self):
+        if self._closing:
+            self._closing=False
+            self._close_timer.stop()
+            self._update_timer()
+            self.changed.emit()
+
+    def _close_timeout(self):
+        if self._closing:
+            self._closing=False
+            self._warning="Запис ігор ще не підтверджено. Повторіть вихід"
+            self._update_timer()
+            self.changed.emit()
+            self.closeReady.emit(False)
 
     @Slot()
     def discardUnsaved(self):
-        # Explicit UI confirmation, never modifies the previous on-disk file.
-        if self._save_failed:
-            self._discard = True
+        # Never discard while an older write could still replace games.json.
+        if self._save_failed and self._job is None:
+            self._discard=True
 
     def close(self):
-        self._presented = False
-        self._closed = True
-        self._suspend()
-        if self._dirty and not self._discard:
-            print("Ігри: не вдалося зберегти зміни перед завершенням", file=sys.stderr)
+        if self._closed:return
+        self._close_timer.stop()
+        self._presented=False
+        self._closed=True
+        self._stop_mine_clock()
+        self._timer.stop()
+        # Enqueue the latest independent snapshot before waiting, even if
+        # an earlier write has not completed. No GUI callback is required.
+        future=self._job
+        if not self._discard and not self.store.read_failed and self._dirty:
+            future=self._worker.submit(self.store.save_snapshot,self._snapshot())
+            self._dirty=False
+        self._worker.shutdown(wait=False,cancel_futures=False)
+        if future is not None:
+            try:future.result(timeout=3)
+            except (TimeoutError,OSError,ValueError):
+                print("Ігри: не вдалося підтвердити запис перед завершенням",file=sys.stderr)
+
 
     def _update_timer(self):
         interval = 0

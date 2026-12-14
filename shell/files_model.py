@@ -142,6 +142,7 @@ class FilesModel(QObject):
         self._hidden, self._sort = False, 'name'
         self._query, self._total = '', 0
         self._trash_count, self._trash_snapshot = 0, None
+        self._trash_revision = 0
         self._restore_plan = {}
         self._pending_directory = None
         self.clip = None
@@ -176,6 +177,10 @@ class FilesModel(QObject):
     def total(self): return self._total
     @Property(int, notify=rowsChanged)
     def trashCount(self): return self._trash_count
+    @Property(int, notify=rowsChanged)
+    def trashRevision(self): return self._trash_revision
+    @Property(bool, notify=rowsChanged)
+    def canEmptyTrash(self): return self._trash_count>0 and self._trash_snapshot is not None
     @Property(bool, notify=crumbsChanged)
     def inTrash(self): return self._path==TRASH_PLACE
     @Property('QVariantMap', notify=restorePlanChanged)
@@ -298,6 +303,9 @@ class FilesModel(QObject):
                 self._total = getattr(self._rows,'total',len(self._rows))
                 self._trash_count=getattr(self._rows,'all_count',0)
                 self._trash_snapshot=getattr(self._rows,'snapshot',None)
+                self._trash_revision+=1
+                if path==TRASH_PLACE and self._trash_count and self._trash_snapshot is None:
+                    self._status='Повне очищення недоступне: межа або небезпечний запис; видаляйте частинами'
                 self._query = query
                 self.clearRestorePlan()
                 if path==TRASH_PLACE:
@@ -566,12 +574,19 @@ class FilesModel(QObject):
                 checkpoint(c);self.store.delete_trash(row,c)
             return f'Остаточно видалено: {len(rows)}'
         self._submit('mutation',run)
-    @Slot(int)
-    def emptyTrash(self,expected):
-        if (self.busy or not self.inTrash or expected<=0 or expected!=self._trash_count
-                or self._trash_snapshot is None): return
+    @Slot(int,int)
+    def emptyTrash(self,expected,revision):
+        if self.busy or not self.inTrash:return
+        if (expected<=0 or expected!=self._trash_count or revision!=self._trash_revision
+                or self._trash_snapshot is None):
+            self._error='Кошик змінився; підтвердьте знову'
+            self.statusChanged.emit()
+            return
         snapshot=self._trash_snapshot
-        self._submit('mutation',lambda c,p:f'Остаточно видалено: {self.store.empty_trash(expected,snapshot,c)}')
+        def run(c,p):
+            done,left=self.store.empty_trash(expected,snapshot,c,report=True)
+            return f'Остаточно видалено: {done}' + (f' · {left} нових, змінених або непідтверджених записів лишилося в кошику' if left else '')
+        self._submit('mutation',run)
     @Slot()
     def share(self):
         if self.inTrash or self.busy: return

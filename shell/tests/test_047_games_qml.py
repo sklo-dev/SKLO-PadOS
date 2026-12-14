@@ -53,11 +53,89 @@ with TemporaryDirectory() as h:
     game.cardHome(0,0)
     assert cards.won and game.records["cards"]==1
     game.finishCards();assert game.records["cards"]==1
-    with patch.object(game.store,"save",side_effect=OSError("test")):
-        assert not game.prepare_close() and game.saveFailed
+    with patch.object(game.store,"save_snapshot",side_effect=OSError("test")):
+        assert not game.prepare_close()
+        for _ in range(150):
+            if game.saveFailed:break
+            QTest.qWait(20)
+        assert game.saveFailed
         game.discardUnsaved()
         assert game.prepare_close()
     game.close()
+with TemporaryDirectory() as h:
+    from threading import Event,get_ident
+    from time import monotonic
+    game=GamesModel(home=h);game.setPresented(True);game.select("merge")
+    g=game.games["merge"];g.board=[2,2]+[0]*14
+    entered=Event();release=Event();snapshots=[];thread_ids=[]
+    original=game.store.save_snapshot
+    def slow(snapshot):
+        snapshots.append(snapshot);thread_ids.append(get_ident());entered.set()
+        assert release.wait(5)
+        original(snapshot)
+    results=[];game.closeReady.connect(results.append)
+    with patch.object(game.store,"save_snapshot",side_effect=slow):
+        assert not game.save()
+        assert entered.wait(1)
+        assert thread_ids[0]!=get_ident()
+        game.direction("left")
+        assert snapshots[0]["games"]["merge"]["score"]==0 and g.score==4
+        assert not game.prepare_close()
+        # Simulate the deadline without waiting 3s; do not allow discard
+        # while the original writer can still replace the file.
+        game._close_timeout()
+        assert results==[False] and not game.saveFailed
+        game.discardUnsaved();assert not game._discard
+        assert not game.prepare_close()
+        release.set()
+        deadline=monotonic()+3
+        while results!=[False,True] and monotonic()<deadline:QTest.qWait(20)
+        assert results==[False,True],results
+        assert [x["games"]["merge"]["score"] for x in snapshots]==[0,4]
+        assert game.store.load()[1]["merge"].score==4
+    game.close()
+with TemporaryDirectory() as h:
+    from threading import Timer,Event
+    from time import monotonic
+    game=GamesModel(home=h);game.setPresented(True);game.select("cards")
+    g=game.games["cards"]
+    entered=Event();release=Event();completed=Event();snapshots=[]
+    nested={"values":[[1,2]]}
+    with patch.object(g,"state",return_value=nested):
+        copied=game._snapshot()
+    nested["values"][0].append(3)
+    assert copied["games"]["cards"]=={"values":[[1,2]]}
+    original=game.store.save_snapshot
+    def slow(snapshot):
+        snapshots.append(snapshot)
+        if len(snapshots)==1:
+            entered.set();assert release.wait(8)
+        original(snapshot)
+        if len(snapshots)==2:completed.set()
+    with patch.object(game.store,"save_snapshot",side_effect=slow):
+        game.save();assert entered.wait(1)
+        first=[x[:] for x in g.tableau]
+        g.tableau[0].append(51);game._changed()
+        assert snapshots[0]["games"]["cards"]["tableau"]==first
+        # Restore a valid deck and create a real final state.
+        g.tableau=first;game.deal()
+        final=g.state()
+        start=monotonic()
+        timer=Timer(3.2,release.set);timer.start()
+        game.close()
+        assert monotonic()-start<3.5
+        assert completed.wait(3)
+        timer.join()
+        assert snapshots[1]["games"]["cards"]==final
+with TemporaryDirectory() as h:
+    game=GamesModel(home=h);game.setPresented(True);game.select("merge")
+    game.close()
+    path=Path(h)/".config/sklo-shell/games.json";before=path.read_bytes()
+    with patch("games_store.read_file",side_effect=OSError("read failure")):
+        blocked=GamesModel(home=h)
+    assert blocked.store.read_failed and "заблоковано" in blocked.warning
+    blocked.setPresented(True);blocked.select("merge");blocked.close()
+    assert path.read_bytes()==before
 with TemporaryDirectory() as h:
     screen=[True]
     model=ProgramsModel(home=h,sound=False,vault_screen_on=lambda:screen[0])
@@ -178,6 +256,25 @@ with TemporaryDirectory() as h:
     assert g.tableau[1]==[12,24,10],g.tableau
     click(f,x+w*.5,2+f.property("cardH")*.5)
     assert len(g.waste)==1
+    # Record actual QML drawing calls on a synthetic canvas context.
+    engine=view.engine()
+    engine.globalObject().setProperty("fixtureBoard",engine.newQObject(f))
+    def stock_labels():
+        result=engine.evaluate("""(function(){
+            const calls=[], ctx={fillText:(t,x,y)=>calls.push([t,x,y])};
+            for(const method of ["beginPath","moveTo","lineTo","quadraticCurveTo","closePath",
+                "fill","stroke","arc","save","translate","rotate","bezierCurveTo","restore","fillRect"])
+                ctx[method]=()=>{};
+            fixtureBoard.cards(ctx);
+            const x=fixtureBoard.cardLeft+fixtureBoard.cardW/2, y=2+fixtureBoard.cardH/2;
+            return calls.filter(c=>Math.abs(c[1]-x)<.01&&Math.abs(c[2]-y)<.01).map(c=>c[0]);
+        })()""")
+        assert not result.isError(),result.toString()
+        return result.toVariant()
+    assert stock_labels()==[str(len(g.stock))]
+    g.waste.extend(g.stock);g.stock=[]
+    model.games.changed.emit();QTest.qWait(30)
+    assert stock_labels()==["Знову"],stock_labels()
     assert not model.games.timerRunning
     menu_back()
 
@@ -235,6 +332,111 @@ with TemporaryDirectory() as h:
 
 @unittest.skipUnless(importlib.util.find_spec("PySide6"),"PySide6 required")
 class GamesQmlTests(unittest.TestCase):
+    def test_061_3_oversized_file_survives_play_and_close(self):
+        script=r"""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from PySide6.QtGui import QGuiApplication
+from games_model import GamesModel
+from games_store import MAX_BYTES
+from unittest.mock import patch
+app=QGuiApplication([])
+with TemporaryDirectory() as h:
+    path=Path(h)/".config/sklo-shell/games.json"
+    path.parent.mkdir(parents=True,mode=0o700)
+    path.parent.chmod(0o700)
+    before=b" "*MAX_BYTES+b"x"
+    path.write_bytes(before);path.chmod(0o600)
+    for _ in range(2):
+        game=GamesModel(home=h)
+        try:
+            assert game.store.read_failed and "заблоковано" in game.warning
+            with patch.object(game.store,"save_snapshot",wraps=game.store.save_snapshot) as writer:
+                game.setPresented(True);game.select("merge")
+                game.games["merge"].board=[2,2]+[0]*14
+                game.direction("left")
+                assert game.games["merge"].score==4
+                game.back()
+                game.setPresented(False)
+                assert game.prepare_close()
+                game.close()
+                writer.assert_not_called()
+            assert path.read_bytes()==before
+        finally:game.close()
+"""
+        result=subprocess.run([sys.executable,"-B","-c",script],cwd=SHELL,
+            env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software"},
+            capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+    def test_061b1_discard_prompt_does_not_retry_write(self):
+        script=r"""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQuick import QQuickView
+from PySide6.QtTest import QTest
+from games_model import GamesModel
+from unittest.mock import patch
+from time import monotonic
+app=QGuiApplication([])
+with TemporaryDirectory() as h:
+    game=GamesModel(home=h)
+    game.setPresented(True);game.select("merge")
+    g=game.games["merge"];g.board=[2,2]+[0]*14
+    def until(check):
+        end=monotonic()+3
+        while not check():
+            assert monotonic()<end
+            QTest.qWait(20)
+    game.save();until(lambda:game._job is None)
+    path=Path(h)/".config/sklo-shell/games.json"
+    before=path.read_bytes()
+    game.direction("left")
+    with patch.object(game.store,"save_snapshot",side_effect=OSError("fixture")) as failure:
+        assert not game.prepare_close()
+        until(lambda:game.saveFailed)
+        failure.assert_called_once()
+    # QML's gameVisible becomes false when requestDiscard opens the dialog.
+    # This test exercises the actual QML functions as well as the model.
+    from main import HERE
+    from PySide6.QtQml import QQmlComponent
+    view=QQuickView()
+    view.resize(768,1024)
+    component=QQmlComponent(view.engine(),QUrl.fromLocalFile(str(HERE/"qml/Theme.qml")))
+    theme=component.create()
+    assert theme is not None,component.errors()
+    view.setInitialProperties({"theme":theme,"typeface":"sans-serif","controller":game})
+    view.setSource(QUrl.fromLocalFile(str(HERE/"qml/GamesProgram.qml")))
+    assert view.rootObject() is not None,view.errors()
+    page=view.rootObject()
+    view.show();QTest.qWait(30)
+    assert game.saveFailed
+    closed=[]
+    def close():
+        closed.append(True)
+        assert game.prepare_close()
+        game.close()
+    page.closeRequested.connect(close)
+    with patch.object(game.store,"save_snapshot",wraps=game.store.save_snapshot) as writer:
+        page.requestDiscard()
+        QTest.qWait(100)
+        assert page.property("confirming") and game.saveFailed
+        assert game._job is None and path.read_bytes()==before
+        writer.assert_not_called()
+        page.restart()
+        QTest.qWait(30)
+        assert closed==[True] and game._discard
+        assert path.read_bytes()==before
+        writer.assert_not_called()
+    view.close()
+"""
+        result=subprocess.run([sys.executable,"-B","-c",script],cwd=SHELL,
+            env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software"},
+            capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
     def test_real_main_touch_geometry_and_lifecycle(self):
         result=subprocess.run([sys.executable,"-B","-c",SCRIPT],cwd=SHELL,
             env={**os.environ,"QT_QPA_PLATFORM":"offscreen","QT_QUICK_BACKEND":"software"},

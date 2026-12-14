@@ -12,6 +12,8 @@ class Bus:
         self.calls=[]
         self.profiles={"/saved":self.profile(b"same",False),"/other":self.profile(b"same",True),
                        "/offline":self.profile(b"offline",True)}
+        for i,profile in enumerate(self.profiles.values(),1):
+            profile["connection"]["uuid"]=f"00000000-0000-4000-8000-{i:012d}"
         self.props={
             ("/w",DEV):dict(DeviceType=2,Ip4Config="/ip",ActiveConnection="/active"),
             ("/w",WIFI):dict(ActiveAccessPoint="/ap",HwAddress="02:00:00:00:00:01"),
@@ -32,7 +34,7 @@ class Bus:
         if method=="GetAllAccessPoints":return (["/ap","/better","/open"],)
         if method=="ListConnections":return (list(self.profiles),)
         if method=="GetSettings":return (self.profiles[path],)
-        if method=="ActivateConnection":return ()
+        if method in ("ActivateConnection","Delete"):return ()
         raise AssertionError(method)
     def properties(self,name,path,iface):
         return self.props.get((path,iface),{})
@@ -88,12 +90,24 @@ class WifiDetailTests(unittest.TestCase):
 
     def test_exact_saved_profile_connect(self):
         self.model.refresh()
-        self.model.connect_saved("/other","/better")
+        self.model.connect_saved("/other",self.model.uuids["/other"],"/better")
         self.assertIn((ROOT,"ActivateConnection",("/other","/w","/better")),self.bus.calls)
-        before=len(self.bus.calls)
+        before=sum(c[1]=="ActivateConnection" for c in self.bus.calls)
         for profile,ap in (("/offline","/ap"),("/saved","/open"),("/missing","/ap"),("/saved","/missing")):
-            with self.assertRaises(BusError):self.model.connect_saved(profile,ap)
-        self.assertEqual(len(self.bus.calls),before)
+            with self.assertRaises(BusError):self.model.connect_saved(profile,self.model.uuids.get(profile,""),ap)
+        self.assertEqual(sum(c[1]=="ActivateConnection" for c in self.bus.calls),before)
+    def test_061b1_reused_path_is_not_deleted_or_activated(self):
+        self.model.refresh()
+        old=self.model.uuids["/other"]
+        cfg=self.bus.profiles["/other"]["connection"]
+        cfg["uuid"]="ffffffff-ffff-4fff-8fff-ffffffffffff"
+        for action,args in ((self.model.forget,("/other",old)),
+                            (self.model.connect_saved,("/other",old,"/better"))):
+            with self.assertRaisesRegex(BusError,"не підтверджено"):action(*args)
+        self.assertFalse(any(c[1] in ("Delete","ActivateConnection") for c in self.bus.calls))
+        self.model.forget("/other",cfg["uuid"])
+        self.assertIn(("/other","Delete",()),self.bus.calls)
+
     def test_ambiguous_ssid_no_arbitrary_forget_id(self):
         self.bus.props["/w",DEV].pop("ActiveConnection")
         result=self.model.refresh()

@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""NetworkManager through Gio only; no command-line or shell-stored secrets."""
+"""NetworkManager via Gio; one bounded nmcli property edit, no secret reads."""
 from pathlib import Path
 import ctypes
 import fcntl
 import socket
 import struct
+import re
+import subprocess
+import os
 from dbus_adapter import BusError
 
 NAME="org.freedesktop.NetworkManager"
@@ -18,6 +21,7 @@ IP4=NAME+".IP4Config"
 PSK=0x100
 SAE=0x400
 MAX_ROWS=48
+UUID=re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
 FALLBACK="NetworkManager не запущено; мережами керує система"
 NO_WIFI="Пристрій Wi-Fi не знайдено"
 NO_BUS="Системна шина недоступна; мережами керує система"
@@ -115,11 +119,13 @@ class NmModel:
         self.device=None
         self.aps={}
         self.saved={}
+        self.uuids={}
 
     def unavailable(self,message):
         self.device=None
         self.aps={}
         self.saved={}
+        self.uuids={}
         return dict(available=False,message=message,networks=[],saved=[],**self.fallback())
 
     def refresh(self):
@@ -127,6 +133,7 @@ class NmModel:
         self.device=None
         self.aps={}
         self.saved={}
+        self.uuids={}
         try:
             devices=self.bus.call(NAME,ROOT,NAME,"GetDevices")[0]
             probe_error=None
@@ -196,6 +203,11 @@ class NmModel:
                     auto=cfg.get("connection",{}).get("autoconnect",True)
                     if type(auto) is bool:row["autoconnect"]=auto
                     connection=cfg.get("connection",{})
+                    uuid=connection.get("uuid")
+                    if isinstance(uuid,str) and UUID.fullmatch(uuid):
+                        self.uuids[path]=uuid
+                        row["canAuto"]=True
+                        row["uuid"]=uuid
                     band=cfg.get("802-11-wireless",{}).get("band","")
                     row["band"]=band if isinstance(band,str) else "unknown"
                     priority=connection.get("autoconnect-priority",0)
@@ -331,7 +343,15 @@ class NmModel:
             self._control(ROOT,NAME,"AddAndActivateConnection","a{sa{sv}}oo",(cfg,self.device,path),timeout=20000)
         return self.refresh()
 
-    def connect_saved(self,path,ap_path):
+    def _confirm_saved(self,path,uuid):
+        if not isinstance(uuid,str) or not UUID.fullmatch(uuid):
+            raise BusError("Збережений профіль Wi-Fi більше не підтверджено")
+        self.refresh()
+        if path not in self.saved or self.uuids.get(path)!=uuid:
+            raise BusError("Збережений профіль Wi-Fi більше не підтверджено")
+
+    def connect_saved(self,path,uuid,ap_path):
+        self._confirm_saved(path,uuid)
         if self.device is None or path not in self.saved or ap_path not in self.aps:
             raise BusError("Збережена мережа більше не доступна")
         raw,_=self.aps[ap_path]
@@ -341,9 +361,34 @@ class NmModel:
         self._control(ROOT,NAME,"ActivateConnection","ooo",(path,self.device,ap_path),timeout=20000)
         return self.refresh()
 
-    def forget(self,path):
-        if path not in self.saved:
-            raise BusError("Збережена мережа не знайдена")
+    def set_autoconnect(self,path,uuid,enabled):
+        if not isinstance(uuid,str) or not UUID.fullmatch(uuid) or type(enabled) is not bool:
+            raise BusError("Збережений профіль Wi-Fi більше не підтверджено")
+        self.refresh()
+        if path not in self.saved or self.uuids.get(path)!=uuid:
+            raise BusError("Збережений профіль Wi-Fi більше не підтверджено")
+        try:
+            result=subprocess.run(["nmcli","--wait","5","connection","modify","uuid",uuid,
+                                   "connection.autoconnect","yes" if enabled else "no"],
+                                  stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,
+                                  text=True,timeout=7,check=False,env=dict(os.environ,LC_ALL="C"))
+        except subprocess.TimeoutExpired:
+            raise BusError("NetworkManager: час очікування вичерпано; оновіть стан") from None
+        except OSError:
+            raise BusError("nmcli недоступний") from None
+        if result.returncode:
+            error=(result.stderr or "").casefold()
+            if "permission" in error or "not authorized" in error or "access denied" in error:
+                raise BusError(ACCESS_DENIED)
+            raise BusError("NetworkManager відхилив зміну автопідключення")
+        state=self.refresh()
+        row=next((r for r in state["saved"] if r["id"]==path),None)
+        if row is None or self.uuids.get(path)!=uuid or row.get("autoconnect") is not enabled:
+            raise BusError("Зміну не підтверджено; оновіть стан Wi-Fi")
+        return state
+
+    def forget(self,path,uuid):
+        self._confirm_saved(path,uuid)
         self.bus.begin(5)
         self._control(path,CONNECTION,"Delete")
         return self.refresh()

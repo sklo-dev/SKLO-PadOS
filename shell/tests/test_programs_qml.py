@@ -223,7 +223,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
     assert len(model.trashRows)==1
     click("Видалити назавжди");click("Видалити назавжди")
     until(lambda:not model.noteBusy and not model.trashRows)
-    assert not any((model.notes.home / "Документи/Нотатки/.Trash").iterdir())
+    assert not any(p.name.endswith(".txt") for p in (model.notes.home / "Документи/Нотатки/.Trash").iterdir())
     click("‹ Усі нотатки")
     click("+ Нова нотатка");until(lambda:model.selectedNote and not model.noteBusy)
     tap(find("notesTrashButton"));click("Перемістити")
@@ -234,7 +234,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
     assert len(model.trashRows)==1
     click("Очистити все");click("Очистити")
     until(lambda:not model.noteBusy and not model.trashRows)
-    assert not any((model.notes.home / "Документи/Нотатки/.Trash").iterdir())
+    assert not any(p.name.endswith(".txt") for p in (model.notes.home / "Документи/Нотатки/.Trash").iterdir())
     QTest.keyClick(view,Qt.Key.Key_Back)
     assert not find("notesProgram").property("trashOpen")
     QTest.keyClick(view, Qt.Key.Key_Back)
@@ -399,6 +399,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
     fake[0] = 3.0
     model.tick()
     model.tick()
+    until(lambda:not model.alarmSaving)
     assert alerts == [("Таймер", "Час вичерпано"), ("Будильник", f"{due:%H:%M}")], alerts
     until(lambda:named("alarmRing"))
     QTest.keyClick(view, Qt.Key.Key_VolumeDown)

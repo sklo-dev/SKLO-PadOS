@@ -513,7 +513,7 @@ class ModelTests(unittest.TestCase):
         local = self.alarm_due_next_minute()
         attempts = []
 
-        def fail_save(rows):
+        def fail_save(rows,**session):
             attempts.append(get_ident())
             raise OSError("injected")
 
@@ -543,6 +543,64 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(m.store.load(), m.alarms)
         self.assertEqual(m._alarm_delay, 1)
 
+    def test_061b1_each_occurrence_has_own_write_timeout(self):
+        m=self.model
+        m._ring.clock=lambda:self.mono
+        local=self.alarm_due_next_minute()
+        from datetime import timedelta
+        second=local+timedelta(minutes=1)
+        self.assertTrue(m.alarmSave("",second.hour,second.minute,[second.weekday()]))
+        self.until(lambda:not m.alarmSaving)
+        self.advance_alarm(1)
+        self.until(lambda:not m.alarmSaving)
+        first=m.ringingAlarm["occurrence"]
+        self.assertEqual(len(self.notifications),1)
+        original=m.store.save
+        entered,release=Event(),Event()
+        def delayed(rows,**session):
+            entered.set()
+            assert release.wait(5)
+            return original(rows,**session)
+        with patch.object(m.store,"save",side_effect=delayed):
+            try:
+                self.advance_alarm(60)
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(m.ringingAlarm["occurrence"],first)
+                self.assertEqual(len(self.notifications),1)
+                self.assertFalse(m.alarm_error)
+                self.advance_alarm(1)
+                self.assertEqual(len(self.notifications),1)
+                self.advance_alarm(1)
+                self.assertEqual(len(self.notifications),2)
+                self.assertIn("Не підтверджено",m.alarm_error)
+            finally:release.set()
+            self.until(lambda:not m.alarmSaving)
+        self.assertFalse(m.alarm_error)
+        self.assertEqual(len(self.notifications),2)
+
+    def test_061b1_shutdown_pins_active_occurrence_in_full_ledger(self):
+        from time_client import occurrence_id
+        m=self.model
+        m._ring.clock=lambda:self.mono
+        self.alarm_due_next_minute()
+        self.advance_alarm(1)
+        self.until(lambda:not m.alarmSaving)
+        key=m.ringingAlarm["occurrence"]
+        row=m.scheduler.rows[0]
+        stamp=m.ringingAlarm["utc"]
+        m.scheduler.delivered=[occurrence_id("a",row["id"],stamp+i*60) for i in range(1,4097)]
+        self.assertNotIn(key,m.scheduler.delivered)
+        expected=m._alarm_session_snapshot()
+        self.assertEqual(len(expected[1]),4096)
+        self.assertIn(key,expected[1])
+        # Drop the pin again, then exercise the actual stop writer.
+        m.scheduler.delivered=[occurrence_id("a",row["id"],stamp+i*60) for i in range(1,4097)]
+        m.stop()
+        _,rings,delivered=m.store.load_session()
+        self.assertEqual((rings,delivered),expected)
+        self.assertEqual(len(delivered),4096)
+        self.assertIn(key,delivered)
+
     def test_alarm_due_during_edit_is_preserved_in_followup_write(self):
         m = self.model
         local = self.alarm_due_next_minute()
@@ -551,12 +609,12 @@ class ModelTests(unittest.TestCase):
         original_save = m.store.save
         snapshots = []
 
-        def save(rows):
+        def save(rows,**session):
             snapshots.append(rows)
             started.set()
             if not release.wait(3):
                 raise OSError("test deadline")
-            original_save(rows)
+            original_save(rows,**session)
 
         with patch.object(m.store, "save", save):
             m.alarmToggle(ident)
@@ -564,15 +622,59 @@ class ModelTests(unittest.TestCase):
                 self.assertTrue(started.wait(2))
                 self.advance_alarm(1)
                 self.assertTrue(m.alarmSaving)
-                self.assertEqual(self.notifications, [("Будильник", f"{local:%H:%M}")])
+                self.assertEqual(self.notifications, []) # no signal before durable commit
             finally:
                 release.set()
             self.until(lambda: not m.alarmSaving)
         self.assertEqual(len(snapshots), 2)
+        self.assertEqual(self.notifications,[("Будильник",f"{local:%H:%M}")])
         self.assertEqual(snapshots[0][0]["last"], "")
         self.assertEqual(m.alarms[0]["last"], local.date().isoformat())
         self.assertFalse(m.alarms[0]["enabled"])
         self.assertEqual(m.store.load(), m.alarms)
+
+    def test_061b_edit_other_alarm_cannot_skip_due_tick(self):
+        m=self.model
+        local=self.alarm_due_next_minute()
+        m.tick()
+        self.wall+=1;self.mono+=1
+        self.assertTrue(m.alarmSave("",23,59,list(range(7))))
+        self.until(lambda:not m.alarmSaving)
+        m.tick()
+        self.until(lambda:not m.alarmSaving)
+        self.assertEqual(len(self.notifications),1)
+        self.assertEqual(m.ringingAlarm["hour"],local.hour)
+        self.assertEqual(m.ringingAlarm["minute"],local.minute)
+
+    def test_061b_dismiss_requires_own_delivered_id(self):
+        m=self.model
+        self.alarm_due_next_minute()
+        from threading import Event
+        entered,release=Event(),Event()
+        original=m.store.save
+        def delayed(rows,**session):
+            entered.set()
+            assert release.wait(3)
+            return original(rows,**session)
+        with patch.object(m.store,"save",side_effect=delayed):
+            self.assertTrue(m.alarmSave("",23,59,list(range(7))))
+            try:
+                self.assertTrue(entered.wait(2))
+                self.advance_alarm(1)
+                self.assertTrue(m.ringing)
+                key=m.ringingAlarm["occurrence"]
+                m.dismissAlarm()
+                self.assertTrue(m.dismissPending)
+                self.assertNotIn(key,m._alarm_job[-1])
+            finally:release.set()
+            # Process the preceding acknowledgment directly, not the next one.
+            first=m._alarm_job[0];first.result(timeout=3)
+            m._complete_alarm_write(first)
+            self.assertTrue(m.dismissPending)
+            self.assertTrue(m.ringing)
+            self.assertIn(key,m._alarm_job[-1])
+            self.until(lambda:not m.alarmSaving and not m.dismissPending)
+            self.assertFalse(m.ringing)
 
     def test_alarm_create_toggle_and_delete(self):
         m=self.model
@@ -638,7 +740,32 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(m.ringingAlarm["snooze_count"],1)
         self.assertEqual(m.store.load()[0]["snooze_until"],0)
         m.dismissAlarm()
+        self.until(lambda:not m.alarmSaving and not m.dismissPending)
         self.assertFalse(m.ringing)
+
+    def test_061b_new_occurrence_while_snooze_waits_for_rtc(self):
+        m=self.model;m._ring.clock=lambda:self.mono
+        self.alarm_due_next_minute();self.advance_alarm(1)
+        self.until(lambda:not m.alarmSaving)
+        first=m.ringingAlarm["occurrence"]
+        class Wake:
+            available=True;error="";status={}
+            def replace(self,entries):return True
+        m._wake=Wake()
+        # Hold RTC acknowledgment until the next regular occurrence is detected.
+        with patch.object(m,"_wake_changed"),patch.object(m,"_sync_wake"):
+            m.snoozeAlarm()
+            self.until(lambda:not m.alarmSaving)
+            self.assertTrue(m.snoozePending)
+            self.wall+=7*86400;self.mono+=1
+            m.tick();self.until(lambda:not m.alarmSaving)
+            self.assertEqual(len(m._ring.queue),2)
+            second=m._ring.queue[1][0]["occurrence"]
+            self.assertNotEqual(first,second)
+            self.assertEqual([x["occurrence"] for x in m.store.load_session()[1]],[second])
+            m._complete_snooze(False)
+            self.assertEqual(m.ringingAlarm["occurrence"],second)
+        m._wake=None
 
     def test_snooze_storage_failure_keeps_ring_actionable(self):
         m=self.model
@@ -652,7 +779,59 @@ class ModelTests(unittest.TestCase):
         self.assertFalse(m.snoozePending)
         self.assertIn("Не вдалося зберегти відкладення",m.ringAudioError)
         m.dismissAlarm()
+        self.until(lambda:not m.alarmSaving and not m.dismissPending)
         self.assertFalse(m.ringing)
+
+    def test_061_ring_survives_restart_at_10s_then_dismissed_once(self):
+        m=self.model
+        m._ring.clock=lambda:self.mono
+        self.alarm_due_next_minute();self.advance_alarm(1)
+        self.until(lambda:not m.alarmSaving)
+        saved=m.store.load_session()
+        self.assertEqual(len(saved[1]),1)
+        ident=saved[1][0]["occurrence"]
+        self.assertIn(ident,saved[2])
+        self.assertTrue(m.ringing)
+        # Discard the model without calling dismissal. The persistent file
+        # alone is the restart input; stop must leave the active ring intact.
+        m.stop()
+        self.wall+=10;self.mono+=10
+        cls=load_model()
+        restarted=cls(home=Path(self.tmp.name),sound=False,notify=self.notify,
+                      monotonic=lambda:self.mono,wall=lambda:self.wall,countdown_clock=lambda:self.boot,
+                      zone=lambda:ZoneInfo("Europe/Berlin"),alarm_clock=lambda:self.mono)
+        self.addCleanup(restarted.stop)
+        self.assertTrue(restarted.ringing)
+        self.assertEqual(restarted.ringingAlarm["occurrence"],ident)
+        self.assertEqual(restarted._ring.clock()-restarted._ring.started,10)
+        self.assertEqual(len(self.notifications),1)
+        restarted.dismissAlarm()
+        self.until(lambda:not restarted.alarmSaving and not restarted.dismissPending)
+        self.assertFalse(restarted.ringing)
+        self.assertEqual(restarted.store.load_session()[1],[])
+        restarted.stop()
+        again=cls(home=Path(self.tmp.name),sound=False,wall=lambda:self.wall,
+                  monotonic=lambda:self.mono,zone=lambda:ZoneInfo("Europe/Berlin"),countdown_clock=lambda:self.boot)
+        self.addCleanup(again.stop)
+        self.assertFalse(again.ringing)
+        again.tick();self.assertFalse(again.ringing)
+
+    def test_061_restart_after_700s_only_missed_notice(self):
+        m=self.model
+        m._ring.clock=lambda:self.mono
+        self.alarm_due_next_minute();self.advance_alarm(1)
+        self.until(lambda:not m.alarmSaving)
+        self.assertTrue(m.ringing)
+        m.stop()
+        self.wall+=700;self.mono+=700
+        restarted=load_model()(home=Path(self.tmp.name),sound=False,notify=self.notify,
+             wall=lambda:self.wall,monotonic=lambda:self.mono,zone=lambda:ZoneInfo("Europe/Berlin"),countdown_clock=lambda:self.boot,alarm_clock=lambda:self.mono)
+        self.addCleanup(restarted.stop)
+        self.assertFalse(restarted.ringing)
+        self.until(lambda:not restarted.alarmSaving)
+        self.assertTrue(self.notifications[-1][1].startswith("Пропущений будильник"))
+        self.assertEqual(restarted.store.load_session()[1],[])
+        self.assertEqual(len(self.notifications),2)
 
     def test_ringing_deadline_sends_missed_notice(self):
         m=self.model
@@ -664,4 +843,5 @@ class ModelTests(unittest.TestCase):
         m._alarm_audio_tick()
         self.assertFalse(m.ringing)
         self.assertFalse(m._alarm_audio_timer.running)
-        self.assertTrue(self.notifications[-1][1].startswith("Пропущено:"))
+        self.until(lambda:not m.alarmSaving)
+        self.assertTrue(self.notifications[-1][1].startswith("Пропущений будильник"))

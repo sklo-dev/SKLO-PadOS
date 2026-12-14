@@ -794,7 +794,7 @@ class NmTests(unittest.TestCase):
         self.bus=FakeBus()
         b=self.bus
         b.answers.update(GetDevices=(["/w"],),GetAllAccessPoints=(["/ap","/open"],),
-                         ListConnections=(["/saved"],),GetSettings=({"connection":{"type":"802-11-wireless"},"802-11-wireless":{"ssid":[115]}},))
+                         ListConnections=(["/saved"],),GetSettings=({"connection":{"type":"802-11-wireless","uuid":"12345678-1234-4abc-8def-123456789abc"},"802-11-wireless":{"ssid":[115]}},))
         b.props.update({("/w",DEV):{"DeviceType":2,"Ip4Config":"/ip"},
                         ("/w",WIFI):{"ActiveAccessPoint":"/open"},
                         ("/ap",AP):{"Ssid":list(b"new"),"Strength":74,"Flags":1,"RsnFlags":0x100},
@@ -821,10 +821,53 @@ class NmTests(unittest.TestCase):
         self.assertNotIn(secret,json.dumps(self.model.refresh(),ensure_ascii=False))
         self.model.connect("/open")
         self.assertTrue(any(c[3]=="ActivateConnection" and c[5]==("/saved","/w","/open") for c in self.bus.calls))
-        self.model.forget("/saved")
+        self.model.forget("/saved","12345678-1234-4abc-8def-123456789abc")
         self.model.scan()
         self.assertTrue(any(c[3]=="Delete" for c in self.bus.calls))
         self.assertTrue(any(c[3]=="RequestScan" for c in self.bus.calls))
+    def test_061_autoconnect_exact_uuid_and_failure(self):
+        uuid="12345678-1234-4abc-8def-123456789abc"
+        cfg=self.bus.answers["GetSettings"][0]["connection"]
+        cfg.update(uuid=uuid,autoconnect=True)
+        self.model.refresh()
+        def run(argv,**kwargs):
+            self.assertEqual(argv,["nmcli","--wait","5","connection","modify","uuid",uuid,
+                                   "connection.autoconnect","no"])
+            self.assertEqual(kwargs["timeout"],7)
+            self.assertFalse(kwargs.get("shell",False))
+            cfg["autoconnect"]=False
+            return subprocess.CompletedProcess(argv,0,stderr="")
+        with patch("nm_model.subprocess.run",side_effect=run):
+            self.assertFalse(self.model.set_autoconnect("/saved",uuid,False)["saved"][0]["autoconnect"])
+        for failure,expected in ((subprocess.TimeoutExpired("nmcli",7),"час очікування"),
+            (OSError("private detail"),"nmcli недоступний")):
+            with patch("nm_model.subprocess.run",side_effect=failure):
+                with self.assertRaisesRegex(BusError,expected):self.model.set_autoconnect("/saved",uuid,True)
+        with patch("nm_model.subprocess.run",return_value=subprocess.CompletedProcess([],1,stderr="Permission denied: secret fixture")):
+            with self.assertRaisesRegex(BusError,ACCESS_DENIED) as error:self.model.set_autoconnect("/saved",uuid,True)
+            self.assertNotIn("secret",str(error.exception))
+        cfg["uuid"]="22345678-1234-4abc-8def-123456789abc"
+        with patch("nm_model.subprocess.run") as run:
+            with self.assertRaises(BusError):self.model.set_autoconnect("/saved",uuid,True)
+            run.assert_not_called()
+        self.assertFalse(any(c[3] in ("GetSecrets","Update","Update2") for c in self.bus.calls))
+
+    def test_061_autoconnect_real_fixture_process(self):
+        uuid="12345678-1234-4abc-8def-123456789abc"
+        cfg=self.bus.answers["GetSettings"][0]["connection"];cfg.update(uuid=uuid,autoconnect=True)
+        self.model.refresh()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);tool=root/"nmcli";log=root/"args"
+            tool.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$TEST_ARGS\"\nexit 0\n")
+            tool.chmod(0o700)
+            original=self.model.refresh
+            def refreshed():
+                cfg["autoconnect"]=False
+                return original()
+            with patch.dict(os.environ,{"PATH":str(root)+":"+os.environ["PATH"],"TEST_ARGS":str(log)}),patch.object(self.model,"refresh",side_effect=refreshed):
+                self.model.set_autoconnect("/saved",uuid,False)
+            self.assertEqual(log.read_text().splitlines(),["--wait","5","connection","modify","uuid",uuid,"connection.autoconnect","no"])
+
     def test_unavailable_and_invalid(self):
         self.model.refresh()
         with self.assertRaises(BusError):self.model.connect("/ap")

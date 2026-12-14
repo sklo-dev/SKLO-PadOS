@@ -44,8 +44,14 @@ FocusScope {
     function requestNew(option) { discardPrompt = false; confirmOption = option; confirming = true }
     function requestDiscard() { discardPrompt = true; confirming = true }
     function restart() {
+        if (discardPrompt) {
+            controller.discardUnsaved()
+            discardPrompt = false
+            confirming = false
+            closeRequested()
+            return
+        }
         confirming = false
-        if (discardPrompt) { discardPrompt = false; controller.discardUnsaved(); closeRequested(); return }
         controller.restart(confirmOption)
         page.forceActiveFocus()
     }
@@ -346,9 +352,10 @@ FocusScope {
                 function cards(ctx){
                     const d=page.gameState
                     const stockX=columnX(0),wasteX=columnX(1)
-                    if(d.stock)card(ctx,0,stockX,2,true)
-                    else slot(ctx,stockX,2,"Знову")
-                    label(ctx,d.stock,stockX+cardW/2,2+cardH/2,Math.min(18,cardW*.24),ink("primary"),cardW-8)
+                    if(d.stock){
+                        card(ctx,0,stockX,2,true)
+                        label(ctx,d.stock,stockX+cardW/2,2+cardH/2,Math.min(18,cardW*.24),ink("primary"),cardW-8)
+                    }else slot(ctx,stockX,2,"Знову")
                     slot(ctx,wasteX,2,"Скид")
                     if(d.waste.length){
                         // Only the top card may be moved; the other two are a small fan.

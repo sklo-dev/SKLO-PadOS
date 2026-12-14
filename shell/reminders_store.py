@@ -185,7 +185,8 @@ def wake_entries(state,after,before,zone):
 
 def scan_window(previous,previous_boot,now,boot):
     elapsed=now-previous
-    if elapsed<=0 or abs(elapsed-(boot-previous_boot))>5:return None
+    if elapsed<0 or abs(elapsed-(boot-previous_boot))>5:return now-120,now
+    if elapsed==0:return None
     return max(previous,now-120),now
 
 

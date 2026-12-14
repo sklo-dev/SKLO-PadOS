@@ -146,6 +146,50 @@ class TrashTests(FileFixture):
         old=self.trash_rows()[0]
         self.assertEqual((self.store.trash_root/'files'/old['name']).read_bytes(),b'old again')
 
+    def test_061v1_unreadable_files_do_not_block_empty_trash(self):
+        tree=self.src/"tree";tree.mkdir(mode=0o700)
+        for mode in (0o000,0o200):
+            child=tree/str(mode)
+            child.write_bytes(b"fixture")
+            child.chmod(mode)
+        row=next(r for r in self.store.listing(self.src,True) if r["name"]=="tree")
+        self.store.trash(self.src,row)
+        self.assertFalse(tree.exists())
+        rows=self.trash_rows()
+        self.assertEqual(rows.all_count,1)
+        self.assertIsNotNone(rows.snapshot)
+        self.assertEqual(self.store.empty_trash(rows.all_count,rows.snapshot,report=True),(1,0))
+        self.assertFalse(list((self.store.trash_root/"files").iterdir()))
+        self.assertFalse(list((self.store.trash_root/"info").iterdir()))
+
+    def test_061v1_long_utf8_conflict_restore_both(self):
+        for length in (252,254):
+            with self.subTest(length=length):
+                name="ї"*((length-4)//2)+".txt"
+                self.assertEqual(len(name.encode()),length)
+                row=self.trash_file(name,b"new")
+                original=self.src/name
+                original.write_bytes(b"old")
+                expected="ї"*123+" (1).txt"
+                self.assertTrue(self.store.restore(row,"both"))
+                self.assertEqual(original.read_bytes(),b"old")
+                self.assertEqual((self.src/expected).read_bytes(),b"new")
+                self.assertLessEqual(len(expected.encode()),255)
+                (self.src/expected).unlink()
+                original.unlink()
+
+    def test_061v1_long_utf8_conflict_uses_destination_limit(self):
+        from unittest.mock import patch
+        name="ї"*125+".txt"
+        row=self.trash_file(name,b"new")
+        (self.src/name).write_bytes(b"old")
+        with patch("files_backend.os.fpathconf",return_value=254):
+            self.assertTrue(self.store.restore(row,"both"))
+        expected="ї"*123+" (1).txt"
+        self.assertEqual(len(expected.encode()),254)
+        self.assertEqual((self.src/expected).read_bytes(),b"new")
+        self.assertEqual((self.src/name).read_bytes(),b"old")
+
     def test_missing_origin_parent_create_or_choose_other(self):
         folder=self.src/'missing'
         folder.mkdir()
@@ -206,16 +250,127 @@ class TrashTests(FileFixture):
         rows=self.trash_rows()
         self.assertEqual(rows.all_count,3)
         (trash/'files'/'new').write_bytes(b'new')
-        with self.assertRaises(FilesError):
-            self.store.empty_trash(rows.all_count,rows.snapshot)
-        self.assertEqual(len(list((trash/'files').iterdir())),4)
+        self.assertEqual(self.store.empty_trash(rows.all_count,rows.snapshot,report=True),(3,1))
+        self.assertEqual([p.name for p in (trash/'files').iterdir()],['new'])
         rows=self.store.listing(TRASH_PLACE,query='file')
-        self.assertEqual(rows.total,1)
-        self.assertEqual(rows.all_count,4)
-        self.assertEqual(self.store.empty_trash(rows.all_count,rows.snapshot),4)
+        self.assertEqual(rows.total,0)
+        self.assertEqual(rows.all_count,1)
+        self.assertEqual(self.store.empty_trash(rows.all_count,rows.snapshot),1)
         self.assertEqual(keep.read_bytes(),b'keep')
         self.assertFalse(list((trash/'files').iterdir()))
         self.assertFalse(list((trash/'info').iterdir()))
+
+    def test_061_empty_keeps_new_and_replaced_entries_and_metadata(self):
+        from unittest.mock import patch
+        a=self.trash_file('a.txt'); b=self.trash_file('b.txt'); c=self.trash_file('c.txt')
+        trash=self.store.trash_root; data=trash/'files'; meta=trash/'info'
+        rows=self.trash_rows()
+        original=self.store._delete_tree
+        first=[True]
+        def interleave(*args,**kwargs):
+            result=original(*args,**kwargs)
+            if first[0]:
+                first[0]=False
+                (data/'arrived').write_text('new')
+                # Replace a different confirmed entry and its metadata.
+                remaining=[n for n in (a['name'],b['name'],c['name']) if (data/n).exists()]
+                (data/remaining[0]).unlink()
+                (data/remaining[0]).write_text('replacement')
+                record=meta/(remaining[1]+'.trashinfo')
+                record.write_text(record.read_text()+'\n# changed')
+            return result
+        with patch.object(self.store,'_delete_tree',side_effect=interleave):
+            self.assertEqual(self.store.empty_trash(rows.all_count,rows.snapshot,report=True),(1,3))
+        self.assertEqual((data/'arrived').read_text(),'new')
+        self.assertIn('replacement',[p.read_text() for p in data.iterdir()])
+        self.assertEqual(len(list(data.iterdir())),3)
+
+    def test_061b_uncheckable_entry_counts_and_disables_bulk(self):
+        self.trash_file("one.txt")
+        data=self.store.trash_root/"files"
+        # Linux permits a non-UTF-8 byte in a filename. It cannot safely
+        # be represented by the UI and must not disappear from the count.
+        raw=os.fsencode(data)+b"/bad-\xff"
+        with open(raw,"wb") as stream:stream.write(b"keep")
+        rows=self.trash_rows()
+        self.assertEqual(rows.all_count,2)
+        self.assertIsNone(rows.snapshot)
+        with self.assertRaises(FilesError):
+            self.store.empty_trash(rows.all_count,rows.snapshot)
+        self.assertTrue(os.path.exists(raw))
+
+    def test_061b1_unsafe_metadata_disables_bulk_before_any_deletion(self):
+        a=self.trash_file("a.txt")
+        b=self.trash_file("b.txt")
+        root=self.store.trash_root
+        record=root/"info"/(a["name"]+".trashinfo")
+        record.unlink()
+        record.mkdir()
+        (record/"keep").write_text("keep")
+        rows=self.trash_rows()
+        self.assertEqual(rows.all_count,2)
+        self.assertIsNone(rows.snapshot)
+        with self.assertRaises(FilesError):
+            self.store.empty_trash(rows.all_count,rows.snapshot)
+        self.assertTrue((root/"files"/a["name"]).exists())
+        self.assertTrue((root/"files"/b["name"]).exists())
+        self.assertEqual((record/"keep").read_text(),"keep")
+
+    def test_061b1_metadata_changes_after_payload_removal_continue(self):
+        from unittest.mock import patch
+        a=self.trash_file("a.txt");b=self.trash_file("b.txt")
+        rows=self.trash_rows()
+        meta=self.store.trash_root/"info"
+        original=self.store._remove_record
+        changed=[]
+        def race(fd,name,old):
+            if not changed:
+                record=meta/(name+".trashinfo")
+                record.write_text("changed")
+                changed.append(record)
+            return original(fd,name,old)
+        with patch.object(self.store,"_remove_record",side_effect=race):
+            self.assertEqual(self.store.empty_trash(rows.all_count,rows.snapshot,report=True),(2,0))
+        self.assertEqual(changed[0].read_text(),"changed")
+        self.assertEqual(list(meta.iterdir()),changed)
+
+    def test_061b1_confirm_tree_uses_parent_device(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from contextlib import contextmanager
+        row=self.trash_file("mount.txt")
+        data=self.store.trash_root/"files"
+        original=os.scandir
+        target=data.stat()
+        @contextmanager
+        def scan(path):
+            with original(path) as entries:
+                if isinstance(path,int) and os.fstat(path).st_ino==target.st_ino and os.fstat(path).st_dev==target.st_dev:
+                    class Entry:
+                        def __init__(self,e):self.e=e;self.name=e.name
+                        def stat(self,**kw):
+                            st=self.e.stat(**kw)
+                            fields={k:getattr(st,k) for k in dir(st) if k.startswith("st_")}
+                            fields["st_dev"]=target.st_dev+1
+                            return SimpleNamespace(**fields)
+                    yield iter(Entry(e) for e in entries)
+                else:yield entries
+        with patch("files_backend.os.scandir",side_effect=scan):
+            rows=self.trash_rows()
+            self.assertEqual(rows.all_count,1)
+            self.assertIsNone(rows.snapshot)
+        self.assertTrue((data/row["name"]).exists())
+
+    def test_061_new_nested_child_not_deleted(self):
+        row=self.trash_file('one.txt')
+        data=self.store.trash_root/'files'
+        deep=data/'tree'/'inner';deep.mkdir(parents=True,mode=0o700);(data/'tree').chmod(0o700)
+        (deep/'old').write_text('old')
+        rows=self.trash_rows()
+        (deep/'new').write_text('keep')
+        self.assertEqual(self.store.empty_trash(rows.all_count,rows.snapshot,report=True),(1,1))
+        self.assertEqual((deep/'new').read_text(),'keep')
+        self.assertEqual((deep/'old').read_text(),'old')
 
     def test_restore_refuses_unsafe_destination_and_changed_metadata(self):
         row=self.trash_file('file.txt')
@@ -312,7 +467,7 @@ class MimeIntegrationTests(unittest.TestCase):
         desktop.read(system/'usr/share/applications/sklo-files.desktop',encoding='utf-8')
         entry=desktop['Desktop Entry']
         self.assertEqual(entry['Type'],'Application')
-        self.assertEqual(entry['Exec'],'/opt/sklo-shell/shell/bin/sklo-files-open %U')
+        self.assertEqual(entry['Exec'],'/opt/sklo-shell/shell/bin/sklo-files-open %u')
         self.assertEqual(entry['MimeType'],'inode/directory;')
         self.assertEqual(entry['NoDisplay'],'true')
         self.assertEqual(entry['Terminal'],'false')

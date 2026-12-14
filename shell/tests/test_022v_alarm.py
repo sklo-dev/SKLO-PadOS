@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Alarm playback, secure persistence and sleep-aware scheduling without Qt."""
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import fcntl
 import os
 from pathlib import Path
@@ -184,6 +184,82 @@ class ScheduleTests(unittest.TestCase):
             with self.assertRaises(ProgramError):
                 self.store.save([dict(self.row, **fields)])
 
+    def test_061b_new_or_rescheduled_alarm_does_not_ring_retroactively(self):
+        wall,mono=Clock(self.when-1),Clock(0)
+        old=dict(self.row,hour=8)
+        self.store.save([old])
+        s=AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono)
+        self.assertEqual(s.tick(),[])
+        wall.value=self.when;mono.value=1
+        new=dict(self.row,id="b"*32)
+        s.replace([self.row,new])
+        self.assertEqual(s.tick(),[])
+        self.assertEqual(s.delivered,[])
+        wall.value+=86400;mono.value+=86400
+        self.assertEqual(len(s.tick()),2)
+
+    def test_061b1_edit_floor_survives_ticks_and_clock_jumps(self):
+        for delta in (-1,10):
+            with self.subTest(delta=delta):
+                self.store.save([])
+                wall,mono=Clock(self.when+2),Clock(0)
+                s=AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono)
+                s.replace([self.row])
+                wall.value+=1;mono.value+=1
+                self.assertEqual(s.tick(),[])
+                self.assertIn(self.row["id"],s._edit_floor)
+                wall.value+=3;mono.value+=3
+                self.assertEqual(s.tick(),[])
+                # A backward NTP step or a discontinuity after four seconds
+                # must not bring back 07:00, before creation at 07:00:02.
+                wall.value+=delta;mono.value+=1
+                self.assertEqual(s.tick(),[])
+                self.assertEqual(s.delivered,[])
+                wall.value=self.when+122;mono.value+=130
+                self.assertEqual(s.tick(),[])
+                self.assertNotIn(self.row["id"],s._edit_floor)
+
+    def test_061b1_floor_in_future_during_ntp_backward(self):
+        wall,mono=Clock(self.when+1),Clock(0)
+        self.store.save([])
+        s=AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono)
+        s.replace([self.row])
+        wall.value-=1;mono.value+=1
+        self.assertEqual(s.tick(),[])
+        self.assertEqual(s.delivered,[])
+
+    def test_061b1_duplicate_regular_does_not_reset_snooze(self):
+        row=dict(self.row,snooze_count=3,snooze_until=self.when+540)
+        key=occurrence_id("a",row["id"],self.when)
+        self.store.save([row],rings=[],delivered=[key])
+        wall,mono=Clock(self.when-1),Clock(0)
+        s=AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono)
+        wall.value+=2;mono.value+=2
+        self.assertEqual(s.tick(),[])
+        self.assertEqual(s.rows,[row])
+        # Mixed duplicate regular + fresh snooze: only snooze is consumed.
+        row=dict(row,snooze_until=self.when+30)
+        self.store.save([row],rings=[],delivered=[key])
+        wall.value=self.when-1
+        s=AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono)
+        wall.value=self.when+30;mono.value+=31
+        due=s.tick()
+        self.assertEqual(due,[dict(row,snooze_until=0)])
+        self.assertEqual(s.fired[row["id"]],self.when+30)
+
+    def test_061b_rows_only_save_keeps_session_v2(self):
+        import json
+        key=occurrence_id("a",self.row["id"],self.when)
+        ring=dict(row=self.row,occurrence=key,utc=self.when,started_utc=self.when,
+                  ring_time="07:00",boot_id="11111111-1111-1111-1111-111111111111",
+                  started_boottime_ns=1)
+        self.store.save([self.row],rings=[ring],delivered=[key])
+        updated=dict(self.row,hour=8)
+        self.store.save([updated])
+        self.assertEqual(self.store.load_session(),([updated],[ring],[key]))
+        path=Path(self.tmp.name)/".config/sklo-shell/alarms.json"
+        self.assertEqual(json.loads(path.read_bytes())["version"],2)
+
     def test_snooze_persist_and_wake_plan(self):
         stamp = self.when+9*60
         row = dict(self.row,last='2026-12-12',snooze_until=stamp,snooze_count=1,snooze_minutes=9)
@@ -215,6 +291,36 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(s.tick(),[])
         restarted = AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono,resume_clock=boot)
         self.assertEqual(restarted.tick(),[])
+
+    def test_061_clock_jump_history_persists_across_restart(self):
+        wall,mono=Clock(self.when-2),Clock(0)
+        self.store.save([self.row])
+        s=AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono)
+        wall.value+=8;mono.value+=1
+        self.assertEqual(len(s.tick()),1)
+        first=s.delivered[0]
+        self.store.save(s.rows,rings=[],delivered=s.delivered)
+        wall.value+=86400;mono.value+=1
+        s=AlarmScheduler(self.store,lambda:self.zone,wall=wall,monotonic=mono)
+        wall.value-=86400;mono.value+=1
+        self.assertEqual(s.tick(),[])
+        wall.value+=86400;mono.value+=1
+        self.assertEqual(len(s.tick()),1)
+        self.assertEqual(len(s.delivered),2)
+        wall.value-=86400;mono.value+=1
+        self.assertEqual(s.tick(),[])
+        wall.value+=86400;mono.value+=1
+        self.assertEqual(s.tick(),[])
+        self.assertIn(first,s.delivered)
+
+    def test_061_timezone_change_rechecks_nearby_occurrence(self):
+        wall,mono=Clock(self.when+6),Clock(0)
+        self.store.save([self.row])
+        zones=[timezone(timedelta(hours=1))]
+        s=AlarmScheduler(self.store,lambda:zones[0],wall=wall,monotonic=mono)
+        zones[0]=timezone.utc
+        self.assertEqual(len(s.tick()),1)
+        self.assertEqual(s.tick(),[])
 
     def test_regular_resets_snooze_count(self):
         self.store.save([dict(self.row,last='2026-12-11',snooze_count=4,snooze_until=0)])
