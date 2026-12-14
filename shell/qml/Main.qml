@@ -496,6 +496,7 @@ Item {
         target: root.programModel || null
         function onCloseReady(success) { root.finishProgramClose(success) }
         function onFileNoteRequested(ident) { Qt.callLater(root.openNoteFromFiles, ident) }
+        function onScanFolderRequested(path) { Qt.callLater(root.openExternalFolder, path) }
     }
     Connections {
         target:root.programModel?root.programModel.calendar:null

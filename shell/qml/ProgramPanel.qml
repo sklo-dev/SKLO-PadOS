@@ -21,7 +21,7 @@ FocusScope {
     readonly property bool terminalOpen: appId === "sklo-terminal"
     readonly property var titles: ({
         "sklo-notes": "Нотатки", "sklo-calculator": "Калькулятор", "sklo-stopwatch": "Секундомір",
-        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-reminders": "Нагадування", "sklo-games": "Ігри"
+        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-reminders": "Нагадування", "sklo-games": "Ігри", "sklo-scanner": "Сканер"
     })
     function openCalendarEvent(ident,day) {
         if(panel.appId==="sklo-calendar" && page.item)page.item.openEvent(ident,day)
@@ -33,6 +33,7 @@ FocusScope {
         panel.forceActiveFocus()
     }
     function back() {
+        if (controller && controller.printing && controller.printing.active) { controller.printing.dismiss(); return }
         if (keyboardController && keyboardController.opened) {keyboardController.hide();return}
         if (page.item && page.item.back && page.item.back()) return
         closeRequested()
@@ -66,6 +67,7 @@ FocusScope {
     }
     Loader {
         id: page
+        enabled: !panel.controller || !panel.controller.printing || !panel.controller.printing.active
         objectName: "programPageLoader"
         x: 24; y: (panel.filesOpen || panel.terminalOpen) ? panel.theme.statusHeight + 8 : 145
         width: 720
@@ -76,7 +78,23 @@ FocusScope {
                          panel.filesOpen ? filesPage :
                          panel.terminalOpen ? terminalPage : panel.appId === "sklo-calendar" ? calendarPage :
                          panel.appId === "sklo-reminders" ? remindersPage :
-                         panel.appId === "sklo-games" ? gamesPage : null
+                         panel.appId === "sklo-games" ? gamesPage : panel.appId === "sklo-scanner" ? scannerPage : null
+    }
+    Component {
+        id: scannerPage
+        ScannerProgram {
+            theme: panel.theme; typeface: panel.typeface
+            controller: panel.controller.scanner
+        }
+    }
+    Loader {
+        anchors.fill: parent; z: 20
+        active: !!panel.controller && !!panel.controller.printing && panel.controller.printing.active
+        sourceComponent: PrintDialog {
+            theme: panel.theme; typeface: panel.typeface
+            controller: panel.controller.printing
+            presented: panel.presented
+        }
     }
     Component {
         id: gamesPage
