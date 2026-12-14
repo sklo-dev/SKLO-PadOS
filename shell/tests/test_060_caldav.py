@@ -16,8 +16,8 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 from caldav_client import (DAV,CAL,APPLE,MAX_XML,Budget,CalDAVError,Client,endpoint,
-                           safe_xml,same_origin,transport)
-from caldav_events import parse_resources,visible,mark_days
+                           safe_xml,same_origin,transport,href_key)
+from caldav_events import parse_resources,visible,mark_days,MAX_COMPONENTS
 from caldav_cache import Cache, valid_snapshot
 from caldav_service import Service
 from local_calendar import CalendarStore,event
@@ -326,6 +326,178 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(CalDAVError):c.report(url,NOW-86400,NOW+86400)
 
 
+    def test_060v1_href_comparison_preserves_encoded_slash_and_wire_url(self):
+        self.assertEqual(href_key(BASE+"/user%40example.com/%d0%b0/%7e/%21"),
+                         BASE+"/user@example.com/%D0%B0/~/!")
+        self.assertNotEqual(href_key(BASE+"/a%2fb"),href_key(BASE+"/a/b"))
+        self.assertEqual(href_key(BASE+"/a%2fb"),BASE+"/a%2Fb")
+        self.assertNotEqual(href_key(BASE+"/a%252Fb"),href_key(BASE+"/a%2Fb"))
+        calls=[]
+        home="/home/user%40example.com/%d0%b0/"
+        home_reply="/home/user@example.com/%D0%B0/"
+        calendar=home_reply+"family%2farchive/"
+        def send(method,url,headers,body,budget):
+            calls.append(url)
+            path=url[len(BASE):]
+            if path=="/.well-known/caldav":
+                return 301,"/dav/user%40example.com/",b""
+            if path=="/dav/user%40example.com/":
+                return 207,None,result(("/dav/user@example.com/",{
+                    DAV+"current-user-principal":(DAV+"href",{},"/principal/%d0%b0/")}))
+            if path=="/principal/%d0%b0/":
+                return 207,None,result(("/principal/%D0%B0/",{CAL+"calendar-home-set":(DAV+"href",{},home)}))
+            if path==home:
+                return 207,None,result((home_reply,{DAV+"resourcetype":(DAV+"collection",{})}),
+                    (calendar,{DAV+"resourcetype":(CAL+"calendar",{})}))
+            if path==calendar:
+                return 207,None,with_status(result((home+"family%2Farchive/one.ics",
+                    {CAL+"calendar-data":GOOD})),home+"family%2Farchive/gone.ics",404)
+            raise AssertionError("Unexpected fixture request")
+        client=self.client(send)
+        calendars=client.discover()
+        self.assertEqual(len(calendars),1)
+        self.assertEqual(calendars[0]["url"],BASE+calendar)
+        self.assertEqual(client.report(calendars[0]["url"],NOW-86400,NOW+86400),
+                         [GOOD.replace("\r\n","\n")])
+        self.assertIn(BASE+home,calls)
+        self.assertIn(BASE+calendar,calls)
+        # Equivalent href spellings are duplicates, not distinct resources.
+        duplicate=result((calendar+"one%40x.ics",{CAL+"calendar-data":GOOD}),
+                         (calendar+"one@x.ics",{CAL+"calendar-data":GOOD}))
+        for raw in (duplicate,with_status(result(),home_reply+"family/archive/gone.ics",404)):
+            c=self.client(lambda *args:(207,None,raw))
+            with self.assertRaises(CalDAVError):
+                c.report(BASE+calendar,NOW-86400,NOW+86400)
+
+    def test_060v1_well_known_ambiguous_falls_back_to_explicit_url(self):
+        tag=DAV+"current-user-principal"
+        well="/.well-known/caldav"
+        multiple=ET.fromstring(result((well,{tag:(DAV+"href",{},"/principal/")})))
+        ET.SubElement(multiple.find(".//"+tag),DAV+"href").text="/other-principal/"
+        missing=with_propstat(result((well,{})),tag,404)
+        for reply in (result(),result((well,{})),missing,
+                      ET.tostring(multiple,encoding="utf-8"),
+                      result(("/unexpected/",{tag:(DAV+"href",{},"/principal/")}))):
+            with self.subTest(reply=reply):
+                server=FakeServer()
+                calls=[]
+                def send(method,url,headers,body,budget):
+                    calls.append(url)
+                    if url==BASE+well:
+                        return 207,None,reply
+                    return server(method,url,headers,body,budget)
+                client=Client(BASE+"/dav/",LOGIN,SECRET,Budget(),send=send)
+                self.assertEqual(len(client.discover()),1)
+                self.assertEqual(calls[:2],[BASE+well,BASE+"/dav/"])
+        # A broken, forbidden, or cross-origin response must not fall back.
+        for reply in (with_error(result()),with_propstat(result((well,{})),tag,507),
+                      with_propstat(result((well,{})),tag,403),
+                      result((well,{tag:(DAV+"href",{},"https://other.invalid/principal/")}))):
+            calls=[]
+            def send(*args):
+                calls.append(args[1])
+                return 207,None,reply
+            with self.assertRaises(CalDAVError):
+                Client(BASE+"/dav/",LOGIN,SECRET,Budget(),send=send).discover()
+            self.assertEqual(calls,[BASE+well])
+        # Do not retry the same URL or fall back after a genuine redirect.
+        calls=[]
+        def empty(*args):
+            calls.append(args[1]);return 207,None,result()
+        with self.assertRaises(CalDAVError):
+            Client(BASE+well,LOGIN,SECRET,Budget(),send=empty).discover()
+        self.assertEqual(calls,[BASE+well])
+        calls=[]
+        def redirected(*args):
+            calls.append(args[1])
+            return (301,"/redirected/",b"") if args[1]==BASE+well else (207,None,result())
+        with self.assertRaises(CalDAVError):
+            Client(BASE+"/dav/",LOGIN,SECRET,Budget(),send=redirected).discover()
+        self.assertEqual(calls,[BASE+well,BASE+"/redirected/"])
+
+    def test_060v1_optional_and_known_non_calendar_403(self):
+        server=FakeServer()
+        home=("/home/",{DAV+"resourcetype":(DAV+"collection",{})})
+        child=("/home/family/",{DAV+"resourcetype":(CAL+"calendar",{})})
+        base=with_propstat(result(home,child),DAV+"displayname",403,1)
+        base=with_propstat(base,APPLE+"calendar-color",403,1)
+        for name in ("inbox","outbox","notification","trashbin"):
+            raw=with_status(base,"/home/"+name+"/",403)
+            server.discovery_reply=raw
+            self.assertEqual(len(self.client(server).discover()),1)
+            raw=result(home,child,("/home/"+name+"/",{}))
+            server.discovery_reply=with_propstat(raw,DAV+"resourcetype",403,2)
+            self.assertEqual(len(self.client(server).discover()),1)
+        for raw in (with_status(base,"/home/unknown/",403),
+                    with_status(base,"/home/nested/inbox/",403),
+                    with_status(result(child),"/home/",403),
+                    with_propstat(result(home,("/home/family/",{})),DAV+"resourcetype",403,1),
+                    with_propstat(result(home,child,("/home/inbox/",{})),DAV+"resourcetype",507,2),
+                    with_status(base,"/elsewhere/inbox/",403)):
+            server.discovery_reply=raw
+            with self.assertRaises(CalDAVError):self.client(server).discover()
+        raw=with_propstat(result(home,child,("/home/inbox/",{})),DAV+"resourcetype",403,2)
+        root=ET.fromstring(raw)
+        ET.SubElement(root.findall(DAV+"response")[2].findall(DAV+"propstat")[-1],DAV+"error")
+        server.discovery_reply=ET.tostring(root,encoding="utf-8")
+        with self.assertRaises(CalDAVError):self.client(server).discover()
+        server.discovery_reply=None
+        c=self.client(server)
+        url=c.discover()[0]["url"]
+        report=result(("/home/family/one.ics",{CAL+"calendar-data":GOOD}))
+        server.report_failure=(207,None,with_propstat(report,DAV+"getetag",403))
+        self.assertEqual(c.report(url,NOW-86400,NOW+86400),[GOOD.replace("\r\n","\n")])
+        server.report_failure=(207,None,with_propstat(result(("/home/family/one.ics",{})),
+                                                     CAL+"calendar-data",403))
+        with self.assertRaises(CalDAVError):c.report(url,NOW-86400,NOW+86400)
+
+    def test_060v1_real_dtd_rejected_but_cdata_accepted(self):
+        for raw in (b'<!DOCTYPE D:multistatus><D:multistatus xmlns:D="DAV:"/>',
+                    b'<!DOCTYPE x [<!ENTITY z "fixture">]><D:multistatus xmlns:D="DAV:"/>',
+                    b'<!DOCTYPE x SYSTEM "file:///nonexistent-fixture"><D:multistatus xmlns:D="DAV:"/>'):
+            with self.assertRaises(CalDAVError):safe_xml(raw)
+        payload=GOOD.replace("END:VEVENT","DESCRIPTION:<!DOCTYPE html> & literal\r\nEND:VEVENT")
+        raw=(b'<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
+             b'<!-- <!DOCTYPE ignored> --><D:response><D:href>/home/family/one.ics</D:href>'
+             b'<D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop><C:calendar-data><![CDATA['
+             +payload.encode()+b']]></C:calendar-data></D:prop></D:propstat></D:response></D:multistatus>')
+        root=safe_xml(raw)
+        self.assertEqual(root.find(".//"+CAL+"calendar-data").text,payload.replace("\r\n","\n"))
+        server=FakeServer()
+        server.report_failure=(207,None,raw)
+        c=self.client(server)
+        rows,counts=parse_resources(c.report(BASE+"/home/family/",NOW-86400,NOW+86400),
+                                    NOW-86400,NOW+86400,UTC,Budget())
+        self.assertEqual((len(rows),counts.broken,counts.unsupported),(1,0,0))
+        self.assertEqual(safe_xml(b'<D:multistatus xmlns:D="DAV:"><D:responsedescription>A&amp;B</D:responsedescription></D:multistatus>').find(DAV+"responsedescription").text,"A&B")
+
+    def test_060v1_date_case_extensions_and_unsupported_parameters(self):
+        rows,counts=parse_resources([ics(
+            vevent("date","SUMMARY:Date","DTSTART;VALUE=date:20261212","DTEND;VALUE=date:20261213"),
+            vevent("apple","SUMMARY:Apple","DTSTART;X-APPLE-OMIT-YEAR=1604;VALUE=DATE:20261212",
+                   "DTEND;VALUE=DATE;X-FIXTURE=foo:20261213","RRULE:FREQ=DAILY;COUNT=3",
+                   "EXDATE;x-foo=bar;VALUE=date:20261213"),
+            vevent("timed","SUMMARY:Timed","DTSTART;X-FIXTURE=foo;VALUE=date-time:20261212T140000Z",
+                   "DTEND;X-OTHER=bar:20261212T150000Z"),
+            vevent("other-param","DTSTART;VALUE=DATE;OTHER=fixture:20261212"),
+            vevent("timezone-date","DTSTART;TZID=Europe/Berlin:20261212"))],
+            NOW-86400,NOW+7*86400,UTC,Budget())
+        self.assertEqual((counts.total,counts.broken,counts.unsupported),(5,0,2))
+        self.assertEqual([r["day"] for r in rows if r["title"]=="Apple"],["2026-12-12","2026-12-14"])
+        self.assertEqual([r["endDay"] for r in rows if r["title"]=="Date"],["2026-12-13"])
+        self.assertEqual(len([r for r in rows if r["title"]=="Timed"]),1)
+        with self.assertRaises(CalDAVError):
+            parse_resources([ics(vevent("bad","DTSTART;VALUE=date:20260230"))],
+                            NOW-86400,NOW+86400,UTC,Budget())
+
+    def test_060v1_multiple_exrules_and_rdates_are_unsupported_not_broken(self):
+        rows,counts=parse_resources([GOOD,ics(
+            vevent("rdates","DTSTART:20261212T140000Z","RDATE:20261213T140000Z","RDATE:20261214T140000Z"),
+            vevent("exrules","DTSTART:20261212T140000Z","EXRULE:FREQ=DAILY","EXRULE:FREQ=WEEKLY"))],
+            NOW-86400,NOW+7*86400,UTC,Budget())
+        self.assertEqual((len(rows),counts.total,counts.broken,counts.unsupported),(1,3,0,2))
+
+
 
 def exercise(self,service,server,home):
     with self.assertRaises(CalDAVError):service.sync(UTC,lambda:True)
@@ -515,6 +687,34 @@ class ServiceTests(unittest.TestCase):
             self.assertIn("Оновлено календарів: 1",service.sync(UTC,lambda:True))
             snapshot=service.cache.snapshot(ident,cal)
             self.assertEqual((snapshot["rows"],snapshot["broken"],snapshot["unsupported"]),([],2,0))
+
+    def test_060v1_sync_100_events_with_repeated_rdate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service,server,ident,cal=self.setup_snapshot(tmp)
+            server.resources=[ics(vevent("valid-"+str(i),"DTSTART:20261212T140000Z"))
+                              for i in range(100)]
+            server.resources.append(ics(vevent("rdates","DTSTART:20261212T140000Z",
+                             "RDATE:20261213T140000Z","RDATE:20261214T140000Z")))
+            self.assertEqual(service.sync(UTC,lambda:True),"Оновлено календарів: 1")
+            snap=service.cache.snapshot(ident,cal)
+            self.assertEqual((len(snap["rows"]),snap["skipped"],snap["broken"],snap["unsupported"]),(100,1,0,1))
+
+    def test_060v1_component_limit_counts_skipped_and_preserves_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service,server,ident,cal=self.setup_snapshot(tmp)
+            events=[vevent("unsupported-"+str(i),"DTSTART:20261212T140000Z",
+                           "RDATE:20261213T140000Z") for i in range(MAX_COMPONENTS-1)]
+            server.resources=[GOOD]+[ics(*events[i:i+256]) for i in range(0,len(events),256)]
+            self.assertEqual(service.sync(UTC,lambda:True),"Оновлено календарів: 1")
+            snap=service.cache.snapshot(ident,cal)
+            self.assertEqual((len(snap["rows"]),snap["skipped"],snap["broken"],snap["unsupported"]),
+                             (1,MAX_COMPONENTS-1,0,MAX_COMPONENTS-1))
+            self.assertEqual(valid_snapshot(snap),snap)
+            path=Path(tmp)/".local/share/sklo-calendar/caldav"/service.cache.filename(ident,cal)
+            before=path.read_bytes(),path.stat().st_mtime_ns
+            server.resources.append(ics(vevent("overflow","DTSTART:20261212T140000Z","RDATE:20261213T140000Z")))
+            self.assertIn("Забагато подій календаря",service.sync(UTC,lambda:True))
+            self.assertEqual((path.read_bytes(),path.stat().st_mtime_ns),before)
 
     def test_060b2_snapshot_counter_compatibility(self):
         old=dict(updated=NOW,skipped=2,rows=[])

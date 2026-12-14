@@ -11,6 +11,7 @@ import threading
 import time
 from urllib.parse import urljoin, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 from datetime import datetime, timezone
 
 DAV = "{DAV:}"
@@ -69,6 +70,24 @@ def same_origin(base, href):
     return target
 
 
+# Comparisons only: preserve the server's original request URL and cache ID.
+# In particular, encoded slash and percent must never become delimiters.
+_PATH_EQUIVALENT = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=@")
+_NON_CALENDAR_MEMBERS = frozenset(("inbox","outbox","notification","trashbin"))
+
+
+def href_key(url):
+    p=urlsplit(url)
+    def normalize(match):
+        c=chr(int(match[0][1:],16))
+        return c if c in _PATH_EQUIVALENT else match[0].upper()
+    return urlunsplit((p.scheme,p.netloc,re.sub(r"%[0-9A-Fa-f]{2}",normalize,p.path),"",""))
+
+
+class AmbiguousPropertyHref(CalDAVError):
+    pass
+
+
 def calendar_id(url):
     return hashlib.sha256(url.encode("ascii")).hexdigest()
 
@@ -84,27 +103,41 @@ def safe_xml(data):
     if len(data) > MAX_XML:
         raise CalDAVError("Відповідь CalDAV завелика")
     try:
-        # Force UTF-8 before rejecting declarations, including NUL/UTF-16 tricks.
-        text = data.decode("utf-8-sig")
-        if "\x00" in text or re.search(r"<!\s*(?:DOCTYPE|ENTITY)", text, re.I):
+        # Decode UTF-8 first, then reject actual declarations at parse time.
+        # Markup-like text in CDATA/comments is not a DTD.
+        text=data.decode("utf-8-sig")
+        if "\x00" in text:
             raise ValueError
-        class BoundedTree(ET.TreeBuilder):
-            def __init__(self):
-                super().__init__()
-                self.depth=self.count=0
-            def start(self,tag,attrs):
-                self.depth+=1
-                self.count+=1
-                if self.count>30000 or self.depth>24:
-                    raise ValueError
-                return super().start(tag,attrs)
-            def end(self,tag):
-                self.depth-=1
-                return super().end(tag)
-        root=ET.fromstring(text,parser=ET.XMLParser(target=BoundedTree()))
+        tree=ET.TreeBuilder()
+        parser=expat.ParserCreate(namespace_separator="}")
+        depth=count=0
+        def name(tag):
+            return "{"+tag if "}" in tag else tag
+        def start(tag,attrs):
+            nonlocal depth,count
+            depth+=1
+            count+=1
+            if count>30000 or depth>24:
+                raise ValueError
+            tree.start(name(tag),{name(k):v for k,v in attrs.items()})
+        def end(tag):
+            nonlocal depth
+            tree.end(name(tag))
+            depth-=1
+        def forbidden(*args):
+            raise ValueError
+        parser.StartElementHandler=start
+        parser.EndElementHandler=end
+        parser.CharacterDataHandler=tree.data
+        parser.StartDoctypeDeclHandler=forbidden
+        parser.EntityDeclHandler=forbidden
+        parser.ExternalEntityRefHandler=forbidden
+        parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+        parser.Parse(text,True)
+        root=tree.close()
         if root.tag != DAV + "multistatus":
             raise ValueError
-    except (ET.ParseError, UnicodeError, ValueError, RecursionError):
+    except (ET.ParseError, expat.ExpatError, UnicodeError, ValueError, RecursionError):
         raise CalDAVError("Некоректна або небезпечна XML-відповідь CalDAV") from None
     validate_multistatus(root)
     return root
@@ -278,11 +311,13 @@ def _status_code(value):
     return int(match[1]) if match else None
 
 
-def properties(root, required=()):
-    """Yield a complete property map, or None for explicit resource 404.
+def properties(root, required=(), forbidden_member=None, missing_required=False):
+    """Yield a property map, or None for an allowed absent/denied resource.
 
-    A property 404 is not a resource 404. Only optional properties may
-    be absent; every other unsuccessful status is treated as incomplete.
+    A property 404/403 is not a resource 404. Only optional properties
+    may be absent, except a denied known non-calendar home member, or
+    an absent (not forbidden) principal in the well-known fallback.
+    All other unsuccessful statuses are treated as incomplete.
     """
     validate_multistatus(root)
     required=set(required)
@@ -298,8 +333,10 @@ def properties(root, required=()):
         if response.find(DAV+"error") is not None:
             raise incomplete()
         if statuses:
-            if (len(statuses)!=1 or len(statuses[0]) or groups
-                    or _status_code(statuses[0].text)!=404):
+            if len(statuses)!=1 or len(statuses[0]) or groups:
+                raise incomplete()
+            code=_status_code(statuses[0].text)
+            if code!=404 and not (code==403 and forbidden_member and forbidden_member(href)):
                 raise incomplete()
             yield href,None
             continue
@@ -307,6 +344,7 @@ def properties(root, required=()):
             raise incomplete()
         props={}
         seen=set()
+        denied_required=False
         for propstat in groups:
             nodes=propstat.findall(DAV+"prop")
             statuses=propstat.findall(DAV+"status")
@@ -314,7 +352,7 @@ def properties(root, required=()):
                     or propstat.find(DAV+"error") is not None):
                 raise incomplete()
             code=_status_code(statuses[0].text)
-            if code not in (200,404) or (code==404 and not len(nodes[0])):
+            if code not in (200,403,404) or (code!=200 and not len(nodes[0])):
                 raise incomplete()
             for prop in nodes[0]:
                 if prop.tag in seen:
@@ -323,8 +361,15 @@ def properties(root, required=()):
                 if code==200:
                     props[prop.tag]=prop
                 elif prop.tag in required:
-                    raise incomplete()
-        if not required.issubset(props):
+                    if code==404 and missing_required:
+                        continue
+                    if code!=403 or not forbidden_member or not forbidden_member(href):
+                        raise incomplete()
+                    denied_required=True
+        if denied_required:
+            yield href,None
+            continue
+        if not missing_required and not required.issubset(props):
             raise incomplete()
         yield href,props
 
@@ -379,31 +424,42 @@ class Client:
             ET.SubElement(prop,tag)
         return self.request("PROPFIND",url,ET.tostring(root,encoding="utf-8"),depth,missing)
 
-    def property_href(self, base, root, tag):
+    def property_href(self, base, root, tag, allow_missing=False):
         # A depth-0 result must identify the requested resource.
         found=[]
         seen=set()
-        for href,props in properties(root,(tag,)):
-            resource=same_origin(base,href).rstrip("/")
+        for href,props in properties(root,(tag,),missing_required=allow_missing):
+            resource=href_key(same_origin(base,href)).rstrip("/")
             if resource in seen:
                 raise CalDAVError("Повторний ресурс CalDAV; кеш збережено")
             seen.add(resource)
-            if resource != base.rstrip("/") or props is None:
+            if resource != href_key(base).rstrip("/") or props is None:
                 continue
             value=props.get(tag)
             if value is not None:
-                found.extend(child.text for child in value.findall(DAV+"href") if child.text)
+                found.extend(same_origin(base,child.text) for child in value.findall(DAV+"href") if child.text)
         if len(found)!=1:
-            raise CalDAVError("Сервер не вказав однозначну адресу календаря")
-        return same_origin(base,found[0])
+            raise AmbiguousPropertyHref("Сервер не вказав однозначну адресу календаря")
+        return found[0]
 
     def discover(self):
         well=same_origin(self.url,"/.well-known/caldav")
         # Prefer an explicit collection path if well-known is unavailable.
         base,root=self.propfind(well,[DAV+"current-user-principal"],missing=True)
+        tag=DAV+"current-user-principal"
         if root is None:
-            base,root=self.propfind(self.url,[DAV+"current-user-principal"])
-        principal=self.property_href(base,root,DAV+"current-user-principal")
+            base,root=self.propfind(self.url,[tag])
+            principal=self.property_href(base,root,tag)
+        else:
+            unredirected=href_key(base).rstrip("/")==href_key(well).rstrip("/")
+            fallback=unredirected and href_key(self.url).rstrip("/")!=href_key(well).rstrip("/")
+            try:
+                principal=self.property_href(base,root,tag,allow_missing=fallback)
+            except AmbiguousPropertyHref:
+                if not fallback:
+                    raise
+                base,root=self.propfind(self.url,[tag])
+                principal=self.property_href(base,root,tag)
         base,root=self.propfind(principal,[CAL+"calendar-home-set"])
         home=self.property_href(base,root,CAL+"calendar-home-set")
         base,root=self.propfind(home,[DAV+"resourcetype",DAV+"displayname",
@@ -411,12 +467,16 @@ class Client:
         result={}
         seen=set()
         home_seen=False
-        home_key=base.rstrip("/")
+        home_key=href_key(base).rstrip("/")
+        prefix=home_key+"/"
+        def forbidden_member(href):
+            key=href_key(same_origin(base,href)).rstrip("/")
+            return key.startswith(prefix) and key[len(prefix):] in _NON_CALENDAR_MEMBERS
         # Validate even non-calendar responses before returning a catalog.
-        entries=list(properties(root,(DAV+"resourcetype",)))
+        entries=list(properties(root,(DAV+"resourcetype",),forbidden_member))
         for href,props in entries:
             url=same_origin(base,href)
-            key=url.rstrip("/")
+            key=href_key(url).rstrip("/")
             if key in seen:
                 raise CalDAVError("Повторний ресурс у списку календарів; кеш збережено")
             seen.add(key)
@@ -429,10 +489,9 @@ class Client:
                 home_seen=True
                 continue
             # Depth 1 describes the home and its direct members only.
-            prefix=home_key+"/"
             if not key.startswith(prefix) or "/" in key[len(prefix):]:
                 raise CalDAVError("Неоднозначний список календарів; кеш збережено")
-            if props is None:  # explicit 404 for a direct member, not the home
+            if props is None:  # explicit 404 or denied known non-calendar member
                 continue
             resource=props[DAV+"resourcetype"]
             if resource.find(CAL+"calendar") is None:
@@ -473,7 +532,7 @@ class Client:
         results=[]
         seen=set()
         for href,props in properties(reply,(CAL+"calendar-data",)):
-            resource=same_origin(base,href)
+            resource=href_key(same_origin(base,href))
             if resource in seen:
                 raise CalDAVError("Повторна відповідь для ресурсу CalDAV")
             seen.add(resource)
@@ -483,8 +542,8 @@ class Client:
             if props is None:
                 # A missing member is positive evidence of removal. A 404
                 # for the queried collection itself is not an empty calendar.
-                prefix=base.rstrip("/")+"/"
-                if not resource.startswith(prefix) or resource.rstrip("/")==base.rstrip("/"):
+                prefix=href_key(base).rstrip("/")+"/"
+                if not resource.startswith(prefix) or resource.rstrip("/")==href_key(base).rstrip("/"):
                     raise CalDAVError("Неповна відповідь календаря; кеш збережено")
                 continue
             data=props[CAL+"calendar-data"]

@@ -142,7 +142,7 @@ def fields(lines):
                     "RECURRENCE-ID","STATUS","DURATION"):
             result.setdefault(name,[]).append((value,params))
     for key,values in result.items():
-        if key!="EXDATE" and len(values)!=1:
+        if key not in ("EXDATE","RDATE","EXRULE") and len(values)!=1:
             raise BrokenResource()
     if not result.get("UID") or not result["UID"][0][0].strip() or not result.get("DTSTART"):
         raise BrokenResource()
@@ -155,9 +155,20 @@ def fields(lines):
 
 def time_value(value, params, zone):
     # DATE is civil, not an instant; UTC/TZID are preserved as instants.
-    params=[p.partition("=")[0].upper()+"="+p.partition("=")[2] if "=" in p else p for p in params]
-    if params==["VALUE=DATE"] or (not params and re.fullmatch(r"\d{8}",value)):
+    normalized=[]
+    for param in params:
+        key,sep,val=param.partition("=")
+        key=key.upper()
+        if key.startswith("X-"):
+            continue
+        normalized.append(key+sep+(val.upper() if key=="VALUE" else val))
+    params=normalized
+    if re.fullmatch(r"[0-9]{8}",value):
+        if params not in ([],["VALUE=DATE"]):
+            raise UnsupportedEvent
         return datetime.strptime(value,"%Y%m%d").date()
+    if "VALUE=DATE" in params:
+        raise ValueError
     if not re.fullmatch(r"\d{8}T\d{6}Z?",value):
         raise ValueError
     # Reuse the local parser for strict TZID validation; allow seconds.
