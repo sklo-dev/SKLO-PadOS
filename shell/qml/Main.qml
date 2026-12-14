@@ -705,23 +705,25 @@ Item {
                 root.shadeOpen=true
             }
         }
-        // Vault owns the warning even when its settings page is unloaded.
+        // A non-interactive warning within the status strip, not navigation.
         Rectangle {
             objectName: "shellClipboardWarning"
             readonly property var vaultModel: root.programModel && root.programModel.vault !== undefined ? root.programModel.vault : null
             readonly property string warningText: vaultModel ? vaultModel.clipboardWarning : ""
             visible: root.homeWorkspace && !root.vaultSectionOpen && warningText !== ""
             enabled: false
-            x: 16; y: shellTheme.statusHeight + 4; width: scene.width - 32
-            height: clipboardWarningText.implicitHeight + 16
-            z: 12; radius: 8
+            x: 8; y: 1; width: 312; height: shellTheme.statusHeight - 2
+            z: 12; radius: 5
             color: shellTheme.colorFor("overlay")
             border.color: shellTheme.colorFor("criticalFill")
-            SettingText {
-                id: clipboardWarningText
-                anchors.fill: parent; anchors.margins: 8
-                theme: shellTheme; typeface: root.settings.font
-                role: "criticalFill"; text: parent.warningText
+            Text {
+                anchors.fill: parent; anchors.margins: 4
+                font.family: root.settings.font; font.pixelSize: 14; font.weight: Font.DemiBold
+                fontSizeMode: Text.HorizontalFit; minimumPixelSize: 10
+                verticalAlignment: Text.AlignVCenter; horizontalAlignment: Text.AlignHCenter
+                color: shellTheme.colorFor("criticalFill"); textFormat: Text.PlainText
+                text: "Пароль у буфері — вставте щось інше"
+                Accessible.name: parent.warningText
             }
         }
         Dock {

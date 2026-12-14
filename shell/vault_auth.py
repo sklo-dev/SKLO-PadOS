@@ -15,7 +15,7 @@ from files_backend import checked_dir
 NAME = "vault-auth.json"
 MAX_FAILURES = 11
 MAX_DELAY = 300
-ERROR = "Не вдалося зберегти обмеження спроб; розблокування недоступне"
+ERROR = "Попередній запис обмеження не вдався; повторіть розблокування"
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 

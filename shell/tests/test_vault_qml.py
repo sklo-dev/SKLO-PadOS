@@ -235,6 +235,19 @@ with tempfile.TemporaryDirectory() as tmp:
         tap(one("vaultSave"))
         until(lambda:not vault.busy and named("vaultEntry"))
         until(lambda:named("vaultCode") and one("vaultCode").property("text")=="123456")
+        # Verify the explicit URI mode survives the real QML/Python boundary.
+        # The fake store records the exact submitted fields.
+        ident=vault.rows[0]["id"]
+        vault.editEntry("totp",ident)
+        until(lambda:named("vaultEditor") and not vault.busy)
+        editor=one("vaultEditor")
+        editor.setProperty("uriMode",True)
+        editor.save()
+        until(lambda:not vault.busy and not vault.draft)
+        fields=store.items[ident][1]
+        assert fields["uriMode"] is True and fields["uri"]==""
+        # The production store rejects that combination; this fixture only
+        # validates the GUI payload, not the real storage implementation.
         tap(one("vaultEntry"));until(lambda:not vault.busy)
         assert app.clipboard().text()=="123456"
         root.setProperty("shadeOpen",True)

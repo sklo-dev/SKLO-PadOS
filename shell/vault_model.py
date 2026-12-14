@@ -8,7 +8,7 @@ import math
 import secrets
 import time
 from pathlib import Path
-from PySide6.QtCore import QObject, Property, Signal, Slot, Qt, QTimer, QMimeData, QByteArray
+from PySide6.QtCore import QObject, Property, Signal, Slot, Qt, QTimer, QMimeData, QByteArray, QCoreApplication, QEventLoop
 from PySide6.QtGui import QGuiApplication
 from vault_store import VaultStore, VaultError, WrongPassword, GROUPS, KEY_TYPES, generate_password, password_strength
 from vault_auth import UnlockThrottle, ERROR as AUTH_ERROR
@@ -339,7 +339,8 @@ class VaultModel(QObject):
                 if not screen_valid():
                     self.store.lock()
                     raise VaultError("Екран змінився; розблокуйте повторно")
-                status, message = "ok", self.store.warning
+                status = "ok"
+                message, self.store.warning = self.store.warning, ""
             except WrongPassword:
                 status, message = "password", "Невірний пароль або пошкоджений заголовок"
             except VaultError as error:
@@ -506,7 +507,8 @@ class VaultModel(QObject):
         self._clip_retries=0
         self._clip_timer.stop()
         self._clipboard_warning=""
-        if self._notice == "Скопійовано — очиститься за 30 с":
+        if self._notice in ("Скопійовано — очиститься за 30 с",
+                            "Очищення попереднього значення перед копіюванням"):
             self._notice=""
         if not self._active:self._timer.stop()
         self.changed.emit()
@@ -588,9 +590,12 @@ class VaultModel(QObject):
             try:
                 self._clipboard.clear()
                 mine=self._mine()
-                # Qt may return null MIME data for a successfully emptied
-                # clipboard. Verify with its text API after clear returned.
-                if mine is None and self._clipboard.mimeData() is None and self._clipboard.text()=="":mine=False
+                # Only Qt's in-process offscreen clipboard is known to have
+                # no external owner. Null MIME on Wayland is NOT evidence.
+                if (mine is None and QGuiApplication.platformName()=="offscreen"
+                        and self._clipboard is QGuiApplication.clipboard()
+                        and self._clipboard.mimeData() is None):
+                    mine=False
             except Exception:mine=None
             finally:self._clip_clearing=False
         if mine is False:
@@ -707,7 +712,13 @@ class VaultModel(QObject):
         # pauses to leave time for KDBX shutdown within systemd's stop budget.
         for attempt in range(4):
             if not self._clip_marker:break
-            if attempt:time.sleep(.1)
+            if attempt:
+                until=time.monotonic()+.1
+                while time.monotonic()<until:
+                    if QGuiApplication.instance() is not None:
+                        QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents,50)
+                    remaining=until-time.monotonic()
+                    if remaining>0:time.sleep(min(.05,remaining))
             self._clip_retries=0
             self._clear_clipboard()
         if self._clip_marker:

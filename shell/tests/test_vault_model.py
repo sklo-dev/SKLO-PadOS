@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from PySide6.QtCore import QMimeData,QByteArray
+from PySide6.QtCore import QMimeData,QByteArray,QTimer
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 from vault_model import VaultModel,MIME,CLIP_WARNING
@@ -150,6 +150,24 @@ try:
     m._clipboard=original_clip
     advance(3)
     assert not original_clip.text() and not m._clip_marker
+    # A successful clear call is not a successful verification when the
+    # returned MIME data is unavailable, even if text() reports empty.
+    m.copy("password",ident,"secret");ready()
+    class UnknownAfterClear:
+        calls=0
+        def mimeData(self):
+            return None if self.calls else original_clip.mimeData()
+        def text(self):return ""
+        def clear(self):self.calls+=1
+    unknown=UnknownAfterClear();m._clipboard=unknown
+    advance(30)
+    assert unknown.calls==1 and m._clip_marker and m.clipboardWarning==CLIP_WARNING
+    assert m._clip_retries==1
+    advance(3)
+    assert m._clip_marker and m.clipboardWarning==CLIP_WARNING and m._clip_retries==2
+    m._clipboard=original_clip
+    original_clip.setText("unrelated fixture")
+    assert not m._clip_marker and not m.clipboardWarning
     m.setIdleMinutes(5);ready()
     m.copy("password",ident,"secret");ready()
     class NoOpClear:
@@ -225,6 +243,9 @@ try:
         m.unlock("synthetic wrong master","")
         ready()
     assert m.cooldown==5
+    m.deactivate();locked()
+    m.activate()
+    assert m.cooldown==5 and not m.canUnlock
     m.unlock(master,master);assert not m.busy
     advance(5)
     m.unlock("synthetic wrong master","");ready()
@@ -237,6 +258,44 @@ try:
     before=sum(k=="codes" for k,v in store.calls)
     m.check();ready()
     assert sum(k=="codes" for k,v in store.calls)==before
+    # The worker consumes a one-time notice even if a refresh follows.
+    original_save=store.save_entry
+    warning="Записано, але не вдалося очистити старі резервні копії"
+    def save_with_warning(*args):
+        original_save(*args)
+        store.warning=warning
+    store.save_entry=save_with_warning
+    m.newEntry("password")
+    m.saveEntry(dict(title="Synthetic warning fixture",secret="fixture"))
+    ready()
+    assert m.notice==warning and store.warning==""
+    store.save_entry=original_save
+    m.copy("password",ident,"secret");ready()
+    assert m.notice=="Скопійовано — очиститься за 30 с"
+    # Clearing a stale copy-progress notice must not leave it visible.
+    m._notice="Очищення попереднього значення перед копіюванням"
+    original_clip.setText("unrelated fixture")
+    assert not m.notice and not m._clip_marker
+    entered,release=Event(),Event()
+    def slow_save(*args):
+        entered.set()
+        assert release.wait(5)
+        original_save(*args)
+    store.save_entry=slow_save
+    try:
+        m.newEntry("password")
+        m.saveEntry(dict(title="Synthetic save while locking",secret="fixture"))
+        assert entered.wait(2)
+        m.lock()
+        assert not m.unlocked and not m.draft and not m.rows
+        release.set()
+        ready();locked()
+        store.save_entry=original_save
+        unlock()
+        assert any(r["title"]=="Synthetic save while locking" for r in m.rows)
+    finally:
+        release.set()
+        store.save_entry=original_save
 finally:
     m.stop()
 
@@ -283,7 +342,10 @@ with TemporaryDirectory() as tmp:
     for _ in range(3):
         clock[0]+=3;monotonic[0]+=3;closing.check()
     assert noop.calls==4 and closing.clipboardWarning
+    dispatched=[]
+    QTimer.singleShot(0,lambda:dispatched.append(True))
     closing.stop()
+    assert dispatched==[True]
     assert noop.calls==8 and closing.clipboardWarning
     assert original_clip.text()=="synthetic closing value"
     original_clip.clear()

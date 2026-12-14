@@ -25,6 +25,7 @@ from settings_model import SettingsModel
 from keyboard_bridge import attach_keyboard
 from vault_model import VaultModel,CLIP_WARNING
 from vault_fixture import VaultFixture
+from layer_surfaces import LayerSurfaces
 
 app=QGuiApplication([])
 clock=[0.]
@@ -103,8 +104,36 @@ with TemporaryDirectory() as tmp:
         banner=named("shellClipboardWarning")[0]
         assert no.calls==4 and banner.property("warningText")==CLIP_WARNING
         assert "synthetic clipboard" not in banner.property("warningText")
+        # No overlap with navigation: the whole banner is in the existing
+        # 30 logical-pixel status strip.
+        assert banner.y()>=0 and banner.y()+banner.height()<=30
+        layers=LayerSurfaces(view,component_path=HERE/"qml/Surface.qml")
+        def status_warning():
+            return [x for x in items(layers.windows["status"].contentItem())
+                    if x.objectName()=="statusClipboardWarning" and x.isVisible()]
+        try:
+            root.setProperty("homeWorkspace",False)
+            until(lambda:layers.windows["status"].isVisible() and status_warning())
+            ext=status_warning()[0]
+            assert ext.property("warningText")==CLIP_WARNING
+            assert ext.y()>=0 and ext.y()+ext.height()<=30
+            assert not named("shellClipboardWarning")
+            vault._clipboard=clip
+            clip.setText("unrelated fixture")
+            until(lambda:not vault.clipboardWarning and not status_warning())
+            # Re-establish the fixture warning for the remaining original
+            # assertions about entering and leaving Vault.
+            vault._clipboard=clip
+            vault._write_clip("synthetic clipboard")
+            vault._clipboard=no
+            advance(30)
+            for _ in range(3):advance(3)
+            until(status_warning)
+            root.setProperty("homeWorkspace",True)
+            until(lambda:named("shellClipboardWarning"))
+        finally:layers.close()
         assert not vault.unlocked and not vault.rows
-        advance(60);assert no.calls==4
+        advance(60);assert no.calls==8
         # Warning stays visible in Vault alongside unrelated error and notice.
         open_section()
         until(lambda:named("vaultClipboardWarning"))

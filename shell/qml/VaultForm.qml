@@ -38,7 +38,7 @@ Item {
             secret:kind==="key"?keyField.value:kind==="totp"?otpField.value:passwordField.value,
             url:urlField.value,note:noteField.value,keyType:controller.keyTypes[keyTypeIndex],
             issuer:issuerField.value,account:accountField.value,digits:digits,period:period,
-            algorithm:algorithm,uri:uriMode?uriField.value:""})
+            algorithm:algorithm,uriMode:form.uriMode,uri:uriMode?uriField.value:""})
     }
     Flickable {
         id: scroll
@@ -128,6 +128,12 @@ Item {
                 theme:form.theme;typeface:form.typeface;host:form.host
                 onKeyboardRequested:function(f,p,e,t){form.forward(f,p,e,t)}
                 onActivity:form.controller.touch()
+            }
+            SettingText {
+                objectName:"vaultOtpInvalid"
+                width:parent.width;theme:form.theme;typeface:form.typeface;role:"criticalFill"
+                visible:form.kind==="totp" && form.record.otpInvalid===true
+                text:"Непридатний код. Введіть новий секрет або вставте URI."
             }
             Row {
                 width:parent.width;spacing:8;visible:form.kind==="totp"

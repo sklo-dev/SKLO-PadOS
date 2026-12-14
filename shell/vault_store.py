@@ -163,7 +163,7 @@ def parse_totp(uri):
             raise ValueError()
         values = _totp_values(params["secret"], issuer, account,
                               int(params.get("digits", "6")), int(params.get("period", "30")),
-                              params.get("algorithm", "SHA1"))
+                              params.get("algorithm", "SHA1").upper())
         values["uri"] = _canonical_uri(values)
         return values
     except VaultError:
@@ -811,8 +811,15 @@ class VaultStore:
                       secret=e.password or "", url=e.url or "", note=e.notes or "",
                       keyType=e.get_custom_property("SkloKeyType") or KEY_TYPES[-1])
         if kind == "totp":
-            result.update(parse_totp(e.otp))
-            result.pop("uri", None)
+            try:
+                result.update(parse_totp(e.otp))
+                result.pop("uri", None)
+                result["otpInvalid"] = False
+            except VaultError:
+                # The editor must remain usable for a malformed imported OTP.
+                # Never expose unrelated hidden Password as the OTP secret.
+                result.update(secret="", issuer="", account="", digits=6,
+                              period=30, algorithm="SHA1", otpInvalid=True)
         return result
 
     def save_entry(self, kind, fields):
@@ -829,8 +836,11 @@ class VaultStore:
             raise VaultError("Невідомий тип ключа")
         otp = None
         if kind == "totp":
-            if fields.get("uri"):
-                info = parse_totp(fields["uri"])
+            if fields.get("uriMode") is True or fields.get("uri"):
+                uri = fields.get("uri", "")
+                if not isinstance(uri, str) or not uri.strip():
+                    raise VaultError("Вставте URI коду")
+                info = parse_totp(uri)
                 otp = info["uri"]
             else:
                 account = _text(fields.get("account", ""), 256)

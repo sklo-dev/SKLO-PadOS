@@ -59,7 +59,10 @@ class CalDAVModel(QObject):
     def unlocked(self):return self._unlocked
 
     @Property(str,notify=changed)
-    def status(self):return self._status
+    def status(self):
+        if self._status==AUTH_ERROR and self.cooldown>0:
+            return "Не вдалося зберегти обмеження спроб; зачекайте "+str(self.cooldown)+" с"
+        return self._status
 
     @Property(int,notify=changed)
     def cooldown(self):return max(0,math.ceil(self._auth.retry_at-self._clock()))
