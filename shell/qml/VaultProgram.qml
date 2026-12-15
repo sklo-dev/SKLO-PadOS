@@ -134,9 +134,9 @@ FocusScope {
                     wrapMode:Text.WordWrap
                 }
                 SettingText {
-                    width:parent.width;height:96;visible:!vault.controller.exists
+                    width:parent.width;height:visible?implicitHeight:0;visible:!vault.controller.exists
                     theme:vault.theme;typeface:vault.typeface;role:"criticalFill"
-                    text:"Якщо забудете головний пароль — відновити базу неможливо. Щонайменше 12 символів."
+                    text:"Якщо забудете головний пароль — відновити базу неможливо."
                     wrapMode:Text.WordWrap
                 }
                 VaultField {
@@ -146,6 +146,15 @@ FocusScope {
                     onKeyboardRequested:function(f,p,e,t){vault.forward(f,p,e,t)}
                     onActivity:vault.controller.touch()
                     onAccepted:if(vault.controller.exists)loginPage.submit()
+                }
+                SettingText {
+                    objectName:"vaultMasterAdvice"
+                    width:parent.width;height:visible?implicitHeight:0;visible:!vault.controller.exists
+                    theme:vault.theme;typeface:vault.typeface
+                    readonly property bool shortPassword:master.value.length>0&&!master.overLimit(master.value,11)
+                    role:shortPassword?"lowFill":"muted"
+                    text:(shortPassword?"Короткий пароль. ":"")+"Радимо щонайменше 12 символів: короткий пароль легко підібрати, якщо хтось отримає копію файла бази."
+                    wrapMode:Text.WordWrap
                 }
                 Row {
                     width:parent.width;spacing:8;visible:!vault.controller.exists&&master.value.length>0
@@ -181,7 +190,7 @@ FocusScope {
                     label:vault.controller.busy?"Зачекайте…":vault.controller.exists?"Розблокувати":"Створити"
                     enabled:!vault.controller.busy&&vault.controller.canUnlock&&vault.controller.screenReady&&
                         !master.tooLong&&(vault.controller.exists||!again.tooLong)&&
-                        master.value.length>0&&(vault.controller.exists||(master.value.length>=12&&master.value===again.value))
+                        master.value.length>0&&(vault.controller.exists||master.value===again.value)
                     onClicked:loginPage.submit()
                 }
                 SettingText {
