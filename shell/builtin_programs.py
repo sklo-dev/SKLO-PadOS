@@ -180,6 +180,7 @@ class Notes:
         self._summaries = {}
         self._query = ""
         self._purge_warning = ''
+        self._purge_trusted = False
         self._trash_snapshot = {}
 
     @staticmethod
@@ -289,27 +290,37 @@ class Notes:
         try:
             raw,_=read_file(fd,TRASH_PURGE_MARKER,256)
         except FileNotFoundError:
-            return None,False,None,None
-        match=re.fullmatch(rb"([1-9][0-9]{0,19})( hold)?(?: ([0-9a-f-]{36}) ([0-9]{1,20}))?\n",raw)
+            return None,False,None,None,False
+        match=re.fullmatch(rb"([1-9][0-9]{0,19})( hold(?: alarm)?)?(?: ([0-9a-f-]{36}) ([0-9]{1,20}))?\n",raw)
         if not match:raise ProgramError("Некоректна мітка очищення")
         return (int(match[1]),bool(match[2]),
                 match[3].decode("ascii") if match[3] else None,
-                int(match[4]) if match[4] else None)
+                int(match[4]) if match[4] else None,
+                match[2]==b" hold alarm")
 
     @staticmethod
     def _clock_alarm(now,boot,ident,previous,old_id,old_boot):
-        return (previous is None or old_id is None or old_boot is None
-                or old_id!=ident or now<previous or boot<old_boot
-                or now-previous>TRASH_JUMP_NS
+        if previous is None:return False
+        # A backwards wall clock is evidence even across a reboot. Across
+        # different boots, elapsed BOOTTIME cannot be compared at all.
+        if now<previous:return True
+        if old_id is None or old_boot is None or old_id!=ident:return False
+        return (now-previous>TRASH_JUMP_NS
                 or abs((now-previous)-(boot-old_boot))>TRASH_CLOCK_SKEW_NS)
+
+    @staticmethod
+    def _clock_baseline(boot,ident,previous,old_id,old_boot):
+        return (previous is not None and old_id is not None and old_id==ident
+                and old_boot is not None and boot>=old_boot)
 
     def _trusted_trash_stamp(self,fd):
         if not ntp_synchronized():return 0
         now,boot,ident=time.time_ns(),boot_ns(),boot_identity()
         if now<=0 or boot is None or ident is None:return 0
-        try:previous,hold,old_id,old_boot=self._purge_marker(fd)
+        try:previous,hold,old_id,old_boot,_=self._purge_marker(fd)
         except (OSError,ValueError):return 0
-        if hold or self._clock_alarm(now,boot,ident,previous,old_id,old_boot):return 0
+        if (hold or not self._clock_baseline(boot,ident,previous,old_id,old_boot)
+                or self._clock_alarm(now,boot,ident,previous,old_id,old_boot)):return 0
         return now
 
     def trash(self, ident):
@@ -339,23 +350,29 @@ class Notes:
 
     def purge_expired(self):
         """Unknown deletion dates start at first trusted observation."""
+        # A silent pause is not evidence that the dates are reliable.
+        self._purge_trusted=False
         try:
             with directory(self.home,self.parts+(".Trash",)) as fd:
-                if not ntp_synchronized():return TRASH_DATE_WARNING
+                if not ntp_synchronized():return ""
                 now=time.time_ns()
                 boot,ident=boot_ns(),boot_identity()
-                if now<=0 or boot is None or ident is None:return TRASH_DATE_WARNING
-                previous,hold,old_id,old_boot=self._purge_marker(fd)
-                def mark(wait):
+                if now<=0 or boot is None or ident is None:return ""
+                previous,hold,old_id,old_boot,alarm=self._purge_marker(fd)
+                def mark(wait,clock_alarm=False):
+                    state=" hold alarm" if clock_alarm else " hold" if wait else ""
                     atomic_write(fd,TRASH_PURGE_MARKER,
-                                 f"{now}{' hold' if wait else ''} {ident} {boot}\n".encode())
-                # A legacy marker supplies no elapsed-time evidence. A hold
-                # starts anew on a jump/reboot and requires one consistent day.
+                                 f"{now}{state} {ident} {boot}\n".encode())
+                # Persist a real alarm separately from a normal hold, so the
+                # warning survives app restarts without making reboot alarming.
                 if self._clock_alarm(now,boot,ident,previous,old_id,old_boot):
-                    mark(True)
+                    mark(True,True)
                     return TRASH_DATE_WARNING
+                if not self._clock_baseline(boot,ident,previous,old_id,old_boot):
+                    mark(True)
+                    return ""
                 daily_due=now-previous>=TRASH_DAY_NS and boot-old_boot>=TRASH_DAY_NS
-                if hold and not daily_due:return TRASH_DATE_WARNING
+                if hold and not daily_due:return TRASH_DATE_WARNING if alarm else ""
                 entries=self._trash_entries(fd)
                 # Release a verified hold before assigning unknown dates.
                 if daily_due:mark(False)
@@ -364,10 +381,11 @@ class Notes:
                         target=f"{name[:32]}-{now}-{name[-36:]}"
                         self._rename_noreplace(fd,name,fd,target)
                         os.fsync(fd)
-                if not daily_due:return ""
-                expired=[(stamp,name) for stamp,name in entries if TRASH_NOTE.fullmatch(name)[1]
-                         and 0<stamp<now-TRASH_RETENTION_NS]
-                if expired:self._remove_trash(fd,expired)
+                if daily_due:
+                    expired=[(stamp,name) for stamp,name in entries if TRASH_NOTE.fullmatch(name)[1]
+                             and 0<stamp<now-TRASH_RETENTION_NS]
+                    if expired:self._remove_trash(fd,expired)
+                self._purge_trusted=True
         except FileNotFoundError:return ""
         except (OSError,ValueError):
             return "Не вдалося автоматично очистити кошик нотаток"
@@ -393,7 +411,7 @@ class Notes:
                     except UnsafeLink:raise
                     except (OSError,ValueError):
                         row=dict(title="Недоступна нотатка",preview="Не вдалося прочитати вміст")
-                    reliable=not warning and TRASH_NOTE.fullmatch(name)[1] is not None and 0<deleted<=now
+                    reliable=self._purge_trusted and not warning and TRASH_NOTE.fullmatch(name)[1] is not None and 0<deleted<=now
                     remaining=max(0,(deleted+TRASH_RETENTION_NS-now+TRASH_DAY_NS-1)//TRASH_DAY_NS) if reliable else None
                     row.update(id=name,deletedAt=deleted//1000000,daysLeft=remaining if remaining is not None else -1)
                     rows.append(row)
