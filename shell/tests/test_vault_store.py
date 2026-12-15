@@ -414,6 +414,27 @@ class KdbxTests(unittest.TestCase):
         self.assertEqual(wrong.read_bytes(),b"fixture wrong mode")
         self.assertEqual(hard.read_bytes(),b"fixture hardlink")
 
+    def test_055g1_one_character_master_and_empty_rejection(self):
+        # A separate synthetic database, never a user's vault.
+        with tempfile.TemporaryDirectory() as tmp:
+            store=VaultStore(Path(tmp))
+            try:
+                with self.assertRaises(VaultError):
+                    store.create("")
+                self.assertFalse(store.exists())
+                store.create("1")
+                self.assertTrue(store.exists())
+                store.lock()
+                store.unlock("1")
+                self.assertIsNotNone(store.db)
+                store.lock()
+                with self.assertRaises(VaultError):
+                    store.unlock("")
+                store.unlock("1")
+                self.assertIsNotNone(store.db)
+            finally:
+                store.lock()
+
     def test_creation_wrong_password_and_roundtrip(self):
         from pykeepass import PyKeePass
         path=self.store.path

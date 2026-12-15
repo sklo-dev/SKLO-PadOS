@@ -374,8 +374,6 @@ class VaultStore:
 
     def create(self, password):
         _text(password, 256, True)
-        if len(password) < 12:
-            raise VaultError("Головний пароль має містити щонайменше 12 символів")
         PyKeePass, template, template_password, uuids, _, _ = libraries()
         try:
             self._begin()

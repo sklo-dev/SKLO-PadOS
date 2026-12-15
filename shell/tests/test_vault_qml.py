@@ -150,6 +150,23 @@ with tempfile.TemporaryDirectory() as tmp:
         master=one("vaultMaster")
         assert master.property("keyboardPurpose")=="password"
         assert named("vaultCreationDescription") and not named("vaultStrength")
+        advice=one("vaultMasterAdvice")
+        assert "Радимо щонайменше 12 символів" in advice.property("text")
+        assert advice.property("role")=="muted"
+        assert not one("vaultUnlock").isEnabled()
+        master.setProperty("text","1")
+        one("vaultConfirm").setProperty("text","2")
+        assert not one("vaultUnlock").isEnabled()
+        one("vaultConfirm").setProperty("text","1")
+        until(lambda:one("vaultUnlock").isEnabled())
+        assert advice.isVisible() and advice.property("shortPassword")
+        assert advice.property("role")=="lowFill"
+        assert "Короткий пароль" in advice.property("text")
+        # Twelve Unicode code points, even when represented by surrogate pairs.
+        master.setProperty("text","🙂"*11)
+        assert advice.property("shortPassword")
+        master.setProperty("text","🙂"*12)
+        assert not advice.property("shortPassword") and advice.property("role")=="muted"
         master.setProperty("text","x"*257)
         one("vaultConfirm").setProperty("text","x"*257)
         assert master.property("text")=="x"*257
@@ -157,6 +174,8 @@ with tempfile.TemporaryDirectory() as tmp:
         master.setProperty("text","")
         one("vaultConfirm").setProperty("text","")
         assert not named("vaultStrength")
+        assert not one("vaultUnlock").isEnabled()
+        assert advice.property("role")=="muted"
         assert not master.property("passwordRevealed")
         tap(one("vaultMasterEye"))
         assert master.property("passwordRevealed")
