@@ -72,18 +72,27 @@ def point_in_rect(point, rect):
     return width > 0 and height > 0 and left <= x < left + width and top <= y < top + height
 
 
-def touch_allows_show(touch, expected, observed, activated, now, floor, exclusions=()):
+def touch_refusal(touch, expected, observed, activated, now, floor, exclusions=()):
     """Bound the evidence in the same BOOTTIME domain, including worker delay.
-    expected/observed use the compositor's window identity, not just app_id."""
-    if (not isinstance(touch, TouchIntent) or type(touch.stamp) is not int
-            or expected is None or observed is None or observed[0] != expected
-            or not floor < touch.stamp <= activated <= now
-            or now - touch.stamp > TOUCH_WINDOW_NS):
-        return False
-    if touch.point is not None:
-        return (point_in_rect(touch.point, observed[1]) and
-                not any(point_in_rect(touch.point, r) for r in exclusions))
-    return True
+    Return only a fixed reason code; never log the stamp or identity."""
+    if expected is None or observed is None or observed[0] != expected:
+        return "focus"
+    if not isinstance(touch, TouchIntent) or type(touch.stamp) is not int:
+        return "touch-missing"
+    if touch.stamp <= floor:
+        return "touch-floor"
+    if not touch.stamp <= activated <= now:
+        return "touch-order"
+    if now - touch.stamp > TOUCH_WINDOW_NS:
+        return "touch-expired"
+    if touch.point is not None and (not point_in_rect(touch.point, observed[1]) or
+                                   any(point_in_rect(touch.point, r) for r in exclusions)):
+        return "touch-point"
+    return None
+
+
+def touch_allows_show(touch, expected, observed, activated, now, floor, exclusions=()):
+    return touch_refusal(touch, expected, observed, activated, now, floor, exclusions) is None
 PURPOSE = {0: "text", 1: "text", 2: "integer", 3: "number", 4: "number",
            5: "url", 6: "email", 7: "text", 8: "password", 9: "pin",
            10: "date", 11: "time", 12: "datetime", 13: "terminal"}
@@ -211,6 +220,7 @@ class ExternalKeyboard(QObject):
         self.retry_ms = retry_ms
         self.touch_reader, self._boot_clock = touch_reader, clock
         self._touch_floor = self._boot_clock()
+        self._refusal_log = {}
         self._lock = None
         self._running = False
         self._conflict = False
@@ -540,21 +550,46 @@ class ExternalKeyboard(QObject):
         if policy_changed and not new_context:
             self.contextChanged.emit()
         self.changed.emit()
-        if new_context and obj["active"] and activated and self._allowed:
-            self.activationRequested.emit((obj["epoch"], activated))
+        if new_context and obj["active"]:
+            if not self._allowed:
+                self.report_refusal("auto", "blocked")
+            elif not activated:
+                self.report_refusal("auto", "activation")
+            else:
+                self.activationRequested.emit((obj["epoch"], activated))
 
+    def report_refusal(self, mode, reason):
+        # Only constant reason codes from the policy; no IPC data, titles,
+        # identities or input. Bound both rate and the number of log keys.
+        key = (mode, reason)
+        now = self._boot_clock()
+        previous = self._refusal_log.get(key)
+        if previous is None or now - previous >= 5_000_000_000:
+            self._refusal_log[key] = now
+            self.log(f"Системна клавіатура: {mode} {reason}")
+
+    @Slot()
     def suppress_touch(self):
         # Menu hide, overlays, helper restart: do not reuse an old tap.
         self._touch_floor = max(self._touch_floor, self._boot_clock())
 
     def show_automatic(self, epoch, activated, touch, expected, observed, focus_since):
-        if (not self._allowed or not self.ready or self._state["epoch"] != epoch
-                or not self._state["active"] or self._visible
-                or not touch_allows_show(touch, expected, observed, activated,
-                                         self._boot_clock(), max(self._touch_floor, focus_since))):
-            return False
-        self._touch_floor = touch.stamp  # consume this event only once
-        return self.show_manual(expected)
+        if not self._allowed:
+            reason = "blocked"
+        elif not self.ready:
+            reason = "not-ready"
+        elif self._state["epoch"] != epoch or not self._state["active"]:
+            reason = "context"
+        elif self._visible:
+            reason = "visible"
+        else:
+            reason = touch_refusal(touch, expected, observed, activated,
+                                   self._boot_clock(), max(self._touch_floor, focus_since))
+            if reason is None:
+                self._touch_floor = touch.stamp  # consume this event only once
+                return self.show_manual(expected, mode="auto")
+        self.report_refusal("auto", reason)
+        return False
 
     def set_allowed(self, allowed):
         allowed = bool(allowed)
@@ -633,12 +668,23 @@ class ExternalKeyboard(QObject):
         return not self._state["active"] and (self._inactive_blocked or
                                                self.purpose in ("password", "pin", "terminal"))
 
-    def show_manual(self, identity):
-        if (not self._allowed or not self.ready or identity is None
-                or self._restricted_inactive()):
+    def show_manual(self, identity, *, mode="menu"):
+        if not self._allowed:
+            reason = "blocked"
+        elif not self.ready:
+            reason = "not-ready"
+        elif identity is None:
+            reason = "no-focus"
+        elif self._restricted_inactive():
+            reason = "restricted-inactive"
+        else:
+            reason = None
+        if reason is not None:
+            self.report_refusal(mode, reason)
             self.hide()
             return False
         if not self._change_target(identity):
+            self.report_refusal(mode, "ipc")
             return False
         self.suppress_touch()
         self._visible = True
