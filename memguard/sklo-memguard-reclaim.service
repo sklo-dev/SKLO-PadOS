@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO proactive background memory reclaim (020b)
+After=sklo-shell.service
+Requisite=sklo-shell.service
+PartOf=sklo-shell.service
+StartLimitIntervalSec=300s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/sklo-memguard
+ExecStart=/usr/bin/python3 -BS /opt/sklo-memguard/sklo-memguard-reclaim
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=3s
+TimeoutStopSec=15s
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ProtectControlGroups=no
+ProtectKernelTunables=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ReadOnlyPaths=/sys/fs/cgroup
+ReadWritePaths=/sys/fs/cgroup/system.slice/sklo-shell.service
+ProtectHome=tmpfs
+BindReadOnlyPaths=-/home/andriy/.config/sklo-shell
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=sklo-shell.service

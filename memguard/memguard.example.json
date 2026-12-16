@@ -10,7 +10,20 @@
   "psi_some_recover": 10,
   "psi_full": 10,
   "psi_full_recover": 5,
-  "whitelist": ["python3", "squeekboard"],
+  "whitelist": [
+    "python3",
+    "squeekboard"
+  ],
   "sigterm_app_ids": [],
-  "notify": true
+  "notify": true,
+  "reclaim_enabled": true,
+  "reclaim_after_s": 180,
+  "reclaim_repeat_s": 300,
+  "reclaim_percent": 50,
+  "reclaim_max_mib": 128,
+  "session_low_mib": 400,
+  "reclaim_resume_s": 30,
+  "reclaim_global_interval_s": 60,
+  "reclaim_budget_mib": 256,
+  "reclaim_exclude": []
 }
