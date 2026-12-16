@@ -105,10 +105,16 @@ bool focus_update(struct focus *current, const struct focus *next) {
     *current = *next;
     return true;
 }
+static bool vertical(const char *key) {
+    return !strcmp(key, "↑") || !strcmp(key, "↓");
+}
+static bool arrow(const char *key) {
+    return vertical(key) || !strcmp(key, "←") || !strcmp(key, "→");
+}
 bool parse_command(const char *p, struct command *out) {
-    struct command c = {0};
+    struct command c = {.repeat = 1};
     uint32_t active = 0;
-    if (!literal(&p, "{\"v\":2,\"op\":\"")) return false;
+    if (!literal(&p, "{\"v\":3,\"op\":\"")) return false;
     if (literal(&p, "focus\"")) {
         c.op = OP_FOCUS;
         if (!parse_focus(&p, &c.focus)) return false;
@@ -136,6 +142,10 @@ bool parse_command(const char *p, struct command *out) {
                 || !literal(&p, ",\"mods\":") || !number(&p, &c.mods)
                 || c.mods > 3 || (c.op == OP_PREEDIT && c.mods)
                 || (c.op != OP_PREEDIT && !c.text[0])) return false;
+            if (literal(&p, ",\"repeat\":")) {
+                if (c.op != OP_KEY || c.mods || !arrow(c.text)
+                    || !number(&p, &c.repeat) || !c.repeat || c.repeat > 32) return false;
+            }
         }
     }
     if (strcmp(p, "}")) return false;
@@ -228,6 +238,7 @@ bool ime_accept(const struct ime_state *s, const struct command *c, const struct
     if (s->changed || c->epoch != s->epoch || c->serial != s->serial
         || c->active != s->current.active || !focus->con || !focus_equal(focus, &c->focus)
         || c->op == OP_FOCUS || c->op == OP_ALLOW) return false;
+    if (c->op == OP_KEY && ime_sensitive(&s->current) && vertical(c->text)) return false;
     if (!s->current.active)
         return !s->inactive_blocked && strcmp(focus->app, "qterminal")
             && !c->mods && (c->op == OP_TEXT || c->op == OP_KEY);

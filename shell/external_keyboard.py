@@ -22,7 +22,13 @@ MAX_U32 = 2**32 - 1
 SOCKET_NAME = "sklo-keyboard.sock"
 HELPER = "/opt/sklo-shell/keyboard-helper/sklo-keyboard-helper"
 TOUCH_DIR = Path("/run/sklo-powerkey")
-TOUCH_WINDOW_NS = 700_000_000
+# (a) Correlation: activation - touch. Chrome focuses a field after the
+# finger is lifted, while the stamp is the moment of touching. Provisional
+# value until measured on the tablet (see the "auto show" log lines).
+TOUCH_WINDOW_NS = 400_000_000
+# (b) Freshness of the evidence: now - activation, including IPC, the shared
+# executor queue and GET_TREE (request_external_input uses 300 ms).
+CHECK_WINDOW_NS = 400_000_000
 
 
 def boot_ns():
@@ -83,8 +89,10 @@ def touch_refusal(touch, expected, observed, activated, now, floor, exclusions=(
         return "touch-floor"
     if not touch.stamp <= activated <= now:
         return "touch-order"
-    if now - touch.stamp > TOUCH_WINDOW_NS:
+    if activated - touch.stamp > TOUCH_WINDOW_NS:
         return "touch-expired"
+    if now - activated > CHECK_WINDOW_NS:
+        return "check-expired"
     if touch.point is not None and (not point_in_rect(touch.point, observed[1]) or
                                    any(point_in_rect(touch.point, r) for r in exclusions)):
         return "touch-point"
@@ -118,7 +126,7 @@ def decode_message(raw):
     if not raw or len(raw) + 1 > MAX_LINE or any(b < 32 or b > 126 for b in raw):
         raise ValueError("invalid frame")
     obj = json.loads(raw, object_pairs_hook=unique_pairs)
-    if type(obj) is not dict or type(obj.get("v")) is not int or obj["v"] != 2:
+    if type(obj) is not dict or type(obj.get("v")) is not int or obj["v"] != 3:
         raise ValueError("invalid version")
     kind = obj.get("type")
     if kind == "ready" and set(obj) == {"v", "type"}:
@@ -178,12 +186,16 @@ def command_header(op, ticket, epoch, serial, active, generation, identity):
     if (not uint32(ticket) or not ticket or not uint32(epoch) or not uint32(serial)
             or type(active) is not bool or identity is None):
         raise ValueError("invalid command context")
-    return dict(v=2, op=op, ticket=ticket, epoch=epoch, serial=serial, active=int(active),
+    return dict(v=3, op=op, ticket=ticket, epoch=epoch, serial=serial, active=int(active),
                 **focus_fields(generation, identity))
 
 
 def encode_command(epoch, action, value, ctrl=False, alt=False, *,
-                   ticket, serial, active, generation, identity):
+                   ticket, serial, active, generation, identity, repeat=1):
+    if type(repeat) is not int or not 1 <= repeat <= 32 or (repeat != 1 and action != "cursor"):
+        raise ValueError("invalid repeat")
+    if action == "cursor" and (value not in ("←", "→", "↑", "↓") or ctrl or alt):
+        raise ValueError("invalid cursor command")
     if type(value) is not str:
         raise ValueError("invalid command")
     mods = int(bool(ctrl)) | (int(bool(alt)) << 1)
@@ -200,7 +212,8 @@ def encode_command(epoch, action, value, ctrl=False, alt=False, *,
             raise ValueError("invalid key")
         op = "key"
     return frame(dict(command_header(op, ticket, epoch, serial, active, generation, identity),
-                      hex=value.encode("utf-8").hex(), mods=mods))
+                      hex=value.encode("utf-8").hex(), mods=mods,
+                      **({"repeat": repeat} if action == "cursor" else {})))
 
 
 class ExternalKeyboard(QObject):
@@ -508,8 +521,10 @@ class ExternalKeyboard(QObject):
                 # update serial before encoding the next command. This is
                 # pacing, not a delivery guarantee or a retry.
                 if self._queue_allowed():
-                    # Active IM feedback may arrive asynchronously. Wait for
-                    # the next state or, for clients that send none, 50 ms.
+                    # Active IM feedback (surrounding_text+done, e.g. Chrome)
+                    # may arrive asynchronously, also after a cursor series.
+                    # Wait for the next state, which restarts the drain at
+                    # once, or for clients that send none, 50 ms.
                     # Inactive fallback has no such feedback to await.
                     self._drain_timer.start(QUEUE_SETTLE_MS if self._state["active"] else 0)
             else:
@@ -568,6 +583,18 @@ class ExternalKeyboard(QObject):
             self._refusal_log[key] = now
             self.log(f"Системна клавіатура: {mode} {reason}")
 
+    def report_measure(self, decision, touch_ns, check_ns):
+        # Calibration only: one decision word and two durations in whole
+        # milliseconds. No text, identity or coordinates; rate-limited like
+        # refusals, separately for each decision word.
+        key = ("auto", decision)
+        now = self._boot_clock()
+        previous = self._refusal_log.get(key)
+        if previous is None or now - previous >= 5_000_000_000:
+            self._refusal_log[key] = now
+            self.log(f"Системна клавіатура: auto {decision} "
+                     f"touch={touch_ns // 1_000_000}ms check={check_ns // 1_000_000}ms")
+
     @Slot()
     def suppress_touch(self):
         # Menu hide, overlays, helper restart: do not reuse an old tap.
@@ -583,11 +610,20 @@ class ExternalKeyboard(QObject):
         elif self._visible:
             reason = "visible"
         else:
+            now = self._boot_clock()
             reason = touch_refusal(touch, expected, observed, activated,
-                                   self._boot_clock(), max(self._touch_floor, focus_since))
+                                   now, max(self._touch_floor, focus_since))
             if reason is None:
                 self._touch_floor = touch.stamp  # consume this event only once
-                return self.show_manual(expected, mode="auto")
+                shown = self.show_manual(expected, mode="auto")
+                if shown:
+                    self.report_measure("show", activated - touch.stamp, now - activated)
+                return shown
+            if reason in ("touch-expired", "check-expired"):
+                # touch_refusal has verified the types and the ordering
+                # stamp <= activated <= now before these two reasons.
+                self.report_measure(reason, activated - touch.stamp, now - activated)
+                return False
         self.report_refusal("auto", reason)
         return False
 
@@ -641,11 +677,15 @@ class ExternalKeyboard(QObject):
                 or not self._queue_allowed()):
             self._clear_pending()
             return
-        context, action, value, ctrl, alt = self._queue.popleft()
+        context, action, value, ctrl, alt, repeat, _serial = self._queue.popleft()
+        # A plain serial advance inside the same epoch/context is ordinary
+        # input-method feedback: keep the queued series. Each one is still
+        # dispatched with the current serial and needs its own check,
+        # fresh GET_TREE and allow. Any context change clears the queue.
         if context != self._queue_context():
             self._clear_pending()
             return
-        if not self._dispatch(action, value, ctrl, alt):
+        if not self._dispatch(action, value, ctrl, alt, repeat):
             self._clear_pending()
             if self._visible:
                 self._show_busy()
@@ -655,7 +695,7 @@ class ExternalKeyboard(QObject):
         self._generation += 1
         self._target = None
         try:
-            line = frame(dict(v=2, op="focus", **focus_fields(self._generation, identity)))
+            line = frame(dict(v=3, op="focus", **focus_fields(self._generation, identity)))
         except (ValueError, UnicodeError):
             self._fault()
             return False
@@ -728,17 +768,17 @@ class ExternalKeyboard(QObject):
         return self._write_frame(frame(dict(command_header("allow", ticket, epoch, serial, active,
                                                            generation, identity), checked_ns=checked_ns)))
 
-    def _command(self, ticket, action, value, ctrl, alt):
+    def _command(self, ticket, action, value, ctrl, alt, repeat):
         pending = (ticket, self._state["epoch"], self._state["serial"],
                    self._state["active"], self._generation, self._target)
         line = encode_command(pending[1], action, value, ctrl, alt, ticket=pending[0],
                               serial=pending[2], active=pending[3],
-                              generation=pending[4], identity=pending[5])
+                              generation=pending[4], identity=pending[5], repeat=repeat)
         return pending, line
 
-    def _dispatch(self, action, value, ctrl, alt):
+    def _dispatch(self, action, value, ctrl, alt, repeat):
         try:
-            pending, line = self._command(self._ticket + 1, action, value, ctrl, alt)
+            pending, line = self._command(self._ticket + 1, action, value, ctrl, alt, repeat)
         except (ValueError, UnicodeError):
             return False
         self._ticket = pending[0]
@@ -747,7 +787,8 @@ class ExternalKeyboard(QObject):
         return self._write_frame(line)
 
     @Slot(str, str, bool, bool, result=bool)
-    def send(self, action, value, ctrl=False, alt=False):
+    @Slot(str, str, bool, bool, int, result=bool)
+    def send(self, action, value, ctrl=False, alt=False, repeat=1):
         if not self._visible:
             return False
         # Each panel command consumes its own tap, even if queued or
@@ -758,21 +799,30 @@ class ExternalKeyboard(QObject):
         if self._restricted_inactive():
             self.hide()
             return False
+        if self.purpose in ("password", "pin") and value in ("↑", "↓") and action in ("cursor", "special"):
+            return False
         if (ctrl or alt) and self.purpose != "terminal":
             return False
         # Validate before retaining any payload; each actual dispatch gets
         # a new ticket and current serial, not a stale encoded frame.
         try:
-            self._command(self._ticket + 1, action, value, ctrl, alt)
+            self._command(self._ticket + 1, action, value, ctrl, alt, repeat)
         except (ValueError, UnicodeError):
             return False
         if self._pending is not None or self._queue or self._drain_timer.isActive():
+            context, serial = self._queue_context(), self._state["serial"]
+            if action == "cursor" and self._queue:
+                last = self._queue[-1]
+                if (last[:3] == (context, action, value) and last[-1] == serial
+                        and last[-2] + repeat <= 32):
+                    self._queue[-1] = (*last[:-2], last[-2] + repeat, serial)
+                    return True
             if not self._queue_allowed() or len(self._queue) >= MAX_QUEUED:
                 self._show_busy()
                 return False
-            self._queue.append((self._queue_context(), action, value, ctrl, alt))
+            self._queue.append((context, action, value, ctrl, alt, repeat, serial))
             return True
-        return self._dispatch(action, value, ctrl, alt)
+        return self._dispatch(action, value, ctrl, alt, repeat)
 
     @Slot()
     def stop(self):

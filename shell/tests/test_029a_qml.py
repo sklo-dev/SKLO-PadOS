@@ -74,6 +74,16 @@ try:
     assert not opened()
     assert not (search.flags()&QQuickItem.Flag.ItemAcceptsInputMethod)
     touch_field()
+    area=find("shellKeyArea")
+    rows={}
+    for k in named("shellKey"):
+        pos=k.mapToItem(keyboard,QPointF(0,0))
+        rows.setdefault(pos.y(),[]).append((pos.x(),pos.x()+k.width(),pos.y()+k.height()))
+    assert len(rows)>=4
+    for keys in rows.values():
+        assert abs(min(k[0] for k in keys))<=4
+        assert abs(keyboard.width()-max(k[1] for k in keys))<=4
+    assert abs(keyboard.property("reservedHeight")-max(k[2] for k in rows[max(rows)]))<=4
     assert keyboard.property("purpose")=="search" and keyboard.property("enterLabel")=="Шукати"
     assert not requests
     search.setProperty("text","абв")

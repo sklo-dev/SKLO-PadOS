@@ -23,11 +23,11 @@ s.connect(sys.argv[-1])
 def send(obj):
     s.sendall(json.dumps(obj,separators=(",",":")).encode()+b"\n")
 def state(serial,epoch,purpose,active=True):
-    send(dict(v=2,type="state",serial=serial,epoch=epoch,active=active,purpose=purpose,
+    send(dict(v=3,type="state",serial=serial,epoch=epoch,active=active,purpose=purpose,
               hint=0,surrounding=purpose==5,length=3 if purpose==5 else 0,
               cursor=3 if purpose==5 else 0,anchor=3 if purpose==5 else 0,
               activation_ns=time.clock_gettime_ns(time.CLOCK_BOOTTIME) if active else 0))
-send(dict(v=2,type="ready"))
+send(dict(v=3,type="ready"))
 state(1,1,5)
 with s.makefile("rb") as stream:
     focus=None
@@ -40,20 +40,20 @@ with s.makefile("rb") as stream:
                 continue
             assert msg["op"] in ("text","key")
             assert all(msg[k]==focus[k] for k in ("generation","con","pid","app"))
-            send(dict(v=2,type="check",ticket=msg["ticket"]))
+            send(dict(v=3,type="check",ticket=msg["ticket"]))
             allow=json.loads(stream.readline())
             assert allow["op"]=="allow"
             assert all(allow[k]==msg[k] for k in ("ticket","epoch","serial","active","generation","con","pid","app"))
             if msg["epoch"]==2:time.sleep(.12)
-            send(dict(v=2,type="accepted",ticket=msg["ticket"]))
+            send(dict(v=3,type="accepted",ticket=msg["ticket"]))
             return msg
     # Burst through actual Unix IPC, each edit advances the IM serial.
     serial=1
     # Hold/drag in the actual QML layer after hide/reopen: arrow keys,
     # never the space character or modifiers.
-    for name in ("→","→","←"):
+    for name,count in (("→",2),("←",1)):
         cmd=receive()
-        assert cmd["epoch"]==1 and cmd["serial"]==serial
+        assert cmd["epoch"]==1 and cmd["serial"]==serial and cmd["repeat"]==count
         assert cmd["op"]=="key" and bytes.fromhex(cmd["hex"]).decode()==name and cmd["mods"]==0
     cmd=receive()
     assert cmd["epoch"]==1 and cmd["serial"]==serial
@@ -195,7 +195,9 @@ with tempfile.TemporaryDirectory() as tmp:
         wait(lambda:"keyboard" in layers.windows)
         window=layers.windows["keyboard"]
         wait(lambda:window.isVisible())
-        assert window.property("reservedHeight")>0
+        panel=find(window,"shellKeyboard")
+        assert window.property("reservedHeight")==round(panel.height()*window.property("unit"))
+        assert abs(panel.width()*window.property("unit")-window.width())<=1
         assert window.flags() & Qt.WindowType.WindowDoesNotAcceptFocus
         wait(lambda:any(i.objectName()=="shellKey" and i.property("label")=="ї" for i in items(window.contentItem())))
         # Exercise the actual hide button, destroy the surface and reopen
@@ -287,7 +289,7 @@ s=socket.socket(socket.AF_UNIX)
 s.settimeout(5)
 s.connect(sys.argv[-1])
 def send(**obj):
-    s.sendall(json.dumps(dict(v=2,**obj),separators=(",",":")).encode()+b"\n")
+    s.sendall(json.dumps(dict(v=3,**obj),separators=(",",":")).encode()+b"\n")
 def state(serial,epoch,active,purpose=0):
     send(type="state",serial=serial,epoch=epoch,active=active,purpose=purpose,
          hint=0,surrounding=False,length=0,cursor=0,anchor=0,activation_ns=0)
@@ -398,8 +400,8 @@ KeyboardPanel {
         property int acceptCount: 0
         signal contextChanged()
         function suppress_touch() {}
-        function send(action, value, ctrl, alt) {
-            calls.push([action,value,ctrl,alt])
+        function send(action, value, ctrl, alt, repeat) {
+            calls.push([action,value,ctrl,alt,repeat])
             return calls.length <= acceptCount
         }
     }
@@ -417,11 +419,11 @@ assert component.isReady(),component.errors()
 panel=component.create()
 assert panel is not None,component.errors()
 import json
-right=["cursor","→",False,False]
-down=["cursor","↓",False,False]
+right=["cursor","→",False,False,2]
+down=["cursor","↓",False,False,1]
 assert json.loads(panel.runTest(0))==[right],panel.runTest(0)
-assert json.loads(panel.runTest(1))==[right,right],panel.runTest(1)
-assert json.loads(panel.runTest(3))==[right,right,down],panel.runTest(3)
+assert json.loads(panel.runTest(1))==[right,down],panel.runTest(1)
+assert json.loads(panel.runTest(3))==[right,down],panel.runTest(3)
 """
         result=subprocess.run([sys.executable,"-B","-c",script],cwd=HERE,
                               env=dict(os.environ,QT_QPA_PLATFORM="offscreen",QT_QUICK_BACKEND="software"),
@@ -429,7 +431,7 @@ assert json.loads(panel.runTest(3))==[right,right,down],panel.runTest(3)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
     def test_wire_and_purposes(self):
-        state = dict(v=2,type="state",serial=1,epoch=1,active=True,purpose=8,hint=0,
+        state = dict(v=3,type="state",serial=1,epoch=1,active=True,purpose=8,hint=0,
                      surrounding=False,length=0,cursor=0,anchor=0)
         raw = json.dumps(state,separators=(",",":")).encode()
         self.assertEqual(decode_message(raw), state)
@@ -439,14 +441,14 @@ assert json.loads(panel.runTest(3))==[right,right,down],panel.runTest(3)
             with self.subTest(changes=changes):
                 with self.assertRaises(ValueError):
                     decode_message(json.dumps(dict(state,**changes)).encode())
-        for data in (b"",b" "*4096,b'{"v":2,"v":2,"type":"ready"}',b'{"v":2,"type":"ready"}\r'):
+        for data in (b'{"v":2,"type":"ready"}',b"",b" "*4096,b'{"v":3,"v":3,"type":"ready"}',b'{"v":3,"type":"ready"}\r'):
             with self.assertRaises(ValueError): decode_message(data)
         for n, hint, expected in ((5,0,"url"),(6,0,"email"),(3,0,"number"),
                                    (13,0,"terminal"),(8,0,"password"),(0,128,"password"),(9,64,"pin")):
             self.assertEqual(layout_purpose(n,hint),expected)
         kwargs=dict(ticket=8,serial=9,active=True,generation=10,identity=(11,"app",12,None))
         obj=json.loads(encode_command(7,"text","ї",**kwargs))
-        self.assertEqual(obj,dict(v=2,op="text",ticket=8,epoch=7,serial=9,active=1,
+        self.assertEqual(obj,dict(v=3,op="text",ticket=8,epoch=7,serial=9,active=1,
                                   generation=10,con=11,pid=12,app="617070",hex="d197",mods=0))
         self.assertEqual(json.loads(encode_command(7,"backspace","",**kwargs))["hex"],b"Backspace".hex())
         for value in ("", "a\n", "a"*17):

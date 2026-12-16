@@ -11,7 +11,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtTest import QTest
 from settings_model import SettingsModel, EMPTY
-from external_keyboard import ExternalKeyboard, TouchIntent, touch_allows_show, read_touch, decode_message, MAX_QUEUED
+from external_keyboard import ExternalKeyboard, TouchIntent, touch_allows_show, touch_refusal, read_touch, decode_message, MAX_QUEUED
 from shell_config_mode import load_external_keyboard, save_external_keyboard, startup_mode
 from window_observer import WindowObserver, external_focus_details
 
@@ -23,7 +23,7 @@ def tree(con_id=9):
 
 
 def state(serial, epoch, activation=0, *, active=True, purpose=0):
-    return dict(v=2,type="state",serial=serial,epoch=epoch,active=active,purpose=purpose,
+    return dict(v=3,type="state",serial=serial,epoch=epoch,active=active,purpose=purpose,
                 hint=0,surrounding=False,length=0,cursor=0,anchor=0,activation_ns=activation)
 
 
@@ -34,8 +34,8 @@ class TouchPolicyTests(unittest.TestCase):
         now = 2_000_000_000
         def accepts(touch, observed=target, activated=now, floor=0, exclusions=()):
             return touch_allows_show(touch, ident, observed, activated, now, floor, exclusions)
-        self.assertTrue(accepts(TouchIntent(now-700_000_000)))
-        self.assertFalse(accepts(TouchIntent(now-700_000_001)))
+        self.assertTrue(accepts(TouchIntent(now-400_000_000)))
+        self.assertFalse(accepts(TouchIntent(now-400_000_001)))
         self.assertFalse(accepts(TouchIntent(now+1)))
         self.assertFalse(accepts(TouchIntent(now), activated=now-1))
         self.assertFalse(accepts(TouchIntent(now), floor=now))
@@ -45,6 +45,23 @@ class TouchPolicyTests(unittest.TestCase):
         # covering the entire window cannot establish the touch target.
         self.assertTrue(accepts(TouchIntent(now), exclusions=((0,0,768,1024),)))
         self.assertIsNone(TouchIntent(now).point)
+
+    def test_029z2_correlation_and_check_freshness_are_separate(self):
+        target=external_focus_details(tree())
+        ident=target[0]
+        base=5_000_000_000
+        def refusal(stamp,activated,now):
+            return touch_refusal(TouchIntent(stamp),ident,target,activated,now,0)
+        # Ordinary tap: 180 ms press + 80 ms Chrome; slow executor adds 150 ms.
+        self.assertIsNone(refusal(base,base+260_000_000,base+410_000_000))
+        # Correlation bound is activation - touch, not now - touch.
+        self.assertIsNone(refusal(base,base+400_000_000,base+400_000_000))
+        self.assertEqual(refusal(base,base+400_000_001,base+400_000_001),"touch-expired")
+        # Page autofocus 600 ms after a tap on a link.
+        self.assertEqual(refusal(base,base+600_000_000,base+620_000_000),"touch-expired")
+        # Freshness of the check is a separate bound after activation.
+        self.assertIsNone(refusal(base,base+100_000_000,base+500_000_000))
+        self.assertEqual(refusal(base,base+100_000_000,base+500_000_001),"check-expired")
 
     def test_reserved_coordinate_policy_only_synthetic(self):
         target=external_focus_details(tree())
@@ -116,6 +133,66 @@ class FocusTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app=QGuiApplication.instance() or QGuiApplication([])
 
+    def test_029z_delayed_autofocus_and_immediate_field_activation(self):
+        now=[1_000_000_000]
+        helper=ExternalKeyboard(clock=lambda:now[0])
+        helper._socket=Mock()
+        helper._write_frame=lambda line:True
+        self.addCleanup(helper.stop)
+        helper._apply(dict(v=3,type="ready"))
+        helper.set_allowed(True)
+        target=external_focus_details(tree())
+        for epoch,delay,visible in ((1,600_000_000,False),(2,80_000_000,True)):
+            tap=TouchIntent(now[0]+1)
+            now[0]=tap.stamp+delay
+            helper._apply(state(epoch,epoch,now[0]))
+            helper.show_automatic(epoch,now[0],tap,target[0],target,1_000_000_000)
+            self.assertEqual(helper.visible,visible)
+
+    def test_029z2_measurement_log_format_and_rate(self):
+        import re
+        now=[1_000_000_000]
+        logs=[]
+        helper=ExternalKeyboard(clock=lambda:now[0],log=logs.append)
+        helper._socket=Mock()
+        helper._write_frame=lambda line:True
+        self.addCleanup(helper.stop)
+        helper._apply(dict(v=3,type="ready"))
+        helper.set_allowed(True)
+        target=external_focus_details(tree())
+        pattern=re.compile(r"^Системна клавіатура: auto (show|touch-expired|check-expired) touch=[0-9]+ms check=[0-9]+ms$")
+        def attempt(epoch,touch_ms,check_ms,gap_ms=1000):
+            now[0]+=gap_ms*1_000_000
+            tap=TouchIntent(now[0])
+            activated=tap.stamp+touch_ms*1_000_000
+            now[0]=activated
+            helper._apply(state(epoch,epoch,activated))
+            now[0]=activated+check_ms*1_000_000
+            return helper.show_automatic(epoch,activated,tap,target[0],target,0)
+        mark=len(logs)
+        self.assertTrue(attempt(1,214,38))
+        new=[m for m in logs[mark:] if "auto" in m and "touch=" in m]
+        self.assertEqual(new,["Системна клавіатура: auto show touch=214ms check=38ms"])
+        helper.hide()
+        # Time refusals are measured too; a show does not rate-limit them.
+        mark=len(logs)
+        self.assertFalse(attempt(2,600,20))
+        self.assertEqual(logs[mark:],["Системна клавіатура: auto touch-expired touch=600ms check=20ms"])
+        mark=len(logs)
+        self.assertFalse(attempt(3,100,450))
+        self.assertEqual(logs[mark:],["Системна клавіатура: auto check-expired touch=100ms check=450ms"])
+        # Same rate limit as refusals: 5 s per decision word.
+        mark=len(logs)
+        self.assertFalse(attempt(4,700,10,gap_ms=1000))
+        self.assertEqual(logs[mark:],[])
+        self.assertFalse(attempt(5,700,10,gap_ms=6000))
+        self.assertEqual(len(logs)-mark,1)
+        for message in logs:
+            if "touch=" in message:
+                self.assertRegex(message,pattern)
+                for forbidden in ("google-chrome","999999","768","1024"):
+                    self.assertNotIn(forbidden,message)
+
     def test_context_and_menu(self):
         class Executor:
             def submit(self,fn,*args):fn(*args)
@@ -127,7 +204,7 @@ class FocusTests(unittest.TestCase):
         launcher=SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=lambda:tree())
         observer=WindowObserver(launcher,Executor(),SimpleNamespace(),None,external_keyboard=helper)
         try:
-            helper._apply(dict(v=2,type="ready"))
+            helper._apply(dict(v=3,type="ready"))
             helper.set_allowed(True)
             observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
             now[0]+=100_000_000
@@ -195,7 +272,7 @@ class FocusTests(unittest.TestCase):
         observer=WindowObserver(launcher,Executor(),SimpleNamespace(),None,external_keyboard=helper)
         self.addCleanup(helper.stop)
         self.addCleanup(setattr,observer,"stopped",True)
-        helper._apply(dict(v=2,type="ready"))
+        helper._apply(dict(v=3,type="ready"))
         helper.set_allowed(True)
         observer.external_focus_observed(("focus",external_focus_details(tree(9))[0]))
         now[0]+=100_000_000;tap[0]=TouchIntent(now[0])
@@ -237,7 +314,7 @@ class FocusTests(unittest.TestCase):
                                 executor,SimpleNamespace(),None,external_keyboard=helper)
         self.addCleanup(helper.stop)
         self.addCleanup(setattr,observer,"stopped",True)
-        helper._apply(dict(v=2,type="ready"));helper.set_allowed(True)
+        helper._apply(dict(v=3,type="ready"));helper.set_allowed(True)
         observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
         now[0]+=100_000_000;tap[0]=TouchIntent(now[0])
         helper._apply(state(1,1,now[0]));self.app.processEvents()
@@ -267,7 +344,7 @@ class FocusTests(unittest.TestCase):
                                 executor,SimpleNamespace(),None,external_keyboard=helper)
         self.addCleanup(helper.stop)
         self.addCleanup(setattr,observer,"stopped",True)
-        helper._apply(dict(v=2,type="ready"));helper._apply(state(1,1))
+        helper._apply(dict(v=3,type="ready"));helper._apply(state(1,1))
         helper.set_allowed(True)
         observer.external_focus_observed(("focus",external_focus_details(tree(9))[0]))
         self.assertTrue(helper.show_manual(observer.external_focus))
@@ -300,7 +377,7 @@ class FocusTests(unittest.TestCase):
         observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=tree),
                                 executor,SimpleNamespace(),None,external_keyboard=helper)
         self.addCleanup(helper.stop);self.addCleanup(setattr,observer,"stopped",True)
-        helper._apply(dict(v=2,type="ready"));helper.set_allowed(True)
+        helper._apply(dict(v=3,type="ready"));helper.set_allowed(True)
         observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
         now[0]+=150_000_000;tap[0]=TouchIntent(now[0])
         helper._apply(state(1,1,now[0]))
@@ -340,7 +417,7 @@ class FocusTests(unittest.TestCase):
                 observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=checked_tree),
                                         executor,SimpleNamespace(),None,external_keyboard=helper)
                 try:
-                    helper._apply(dict(v=2,type="ready"));helper.set_allowed(True)
+                    helper._apply(dict(v=3,type="ready"));helper.set_allowed(True)
                     observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
                     now[0]+=100_000_000;tap[0]=TouchIntent(now[0])
                     helper._apply(state(1,1,now[0]))
@@ -388,7 +465,7 @@ class FocusTests(unittest.TestCase):
         observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=tree),
                                 executor,SimpleNamespace(),None,external_keyboard=helper)
         self.addCleanup(helper.stop);self.addCleanup(setattr,observer,"stopped",True)
-        helper._apply(dict(v=2,type="ready"));helper.set_allowed(True)
+        helper._apply(dict(v=3,type="ready"));helper.set_allowed(True)
         observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
         now[0]+=100_000_000;tap[0]=TouchIntent(now[0])
         helper._apply(state(1,1,now[0]));executor.run();self.app.processEvents()
@@ -419,7 +496,7 @@ class FocusTests(unittest.TestCase):
         observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=lambda:tree(current[0])),
                                 Executor(),SimpleNamespace(),None,external_keyboard=helper)
         self.addCleanup(helper.stop);self.addCleanup(setattr,observer,"stopped",True)
-        helper._apply(dict(v=2,type="ready"));helper._apply(state(1,1))
+        helper._apply(dict(v=3,type="ready"));helper._apply(state(1,1))
         helper.set_allowed(True)
         observer.external_focus_observed(("focus",external_focus_details(tree(9))[0]))
         self.assertTrue(helper.show_manual(observer.external_focus))
@@ -451,7 +528,7 @@ class FocusTests(unittest.TestCase):
         observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=tree),
                                 executor,SimpleNamespace(),None,external_keyboard=helper)
         self.addCleanup(helper.stop);self.addCleanup(setattr,observer,"stopped",True)
-        helper._apply(dict(v=2,type="ready"));helper.set_allowed(True)
+        helper._apply(dict(v=3,type="ready"));helper.set_allowed(True)
         observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
         serial=1
         for mode in ("raise","failed"):
@@ -477,7 +554,7 @@ class FocusTests(unittest.TestCase):
         helper=ExternalKeyboard(clock=lambda:now[0],log=logs.append)
         helper._socket=Mock();helper._write_frame=lambda line:True
         self.addCleanup(helper.stop)
-        helper._apply(dict(v=2,type="ready"));helper._apply(state(1,1))
+        helper._apply(dict(v=3,type="ready"));helper._apply(state(1,1))
         helper.set_allowed(True)
         observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=tree),
                                 Mock(),SimpleNamespace(),None,external_keyboard=helper)
@@ -500,7 +577,7 @@ class FocusTests(unittest.TestCase):
         helper._write_frame=lambda line:True
         self.addCleanup(helper.stop)
         target=external_focus_details(tree())
-        helper._apply(dict(v=2,type="ready"))
+        helper._apply(dict(v=3,type="ready"))
         helper._apply(state(1,1))
         helper.set_allowed(True)
         self.assertTrue(helper.show_manual(target[0]))
@@ -576,12 +653,12 @@ class FocusTests(unittest.TestCase):
             self.app.processEvents()
         def ask():
             ticket=helper._pending[0]
-            helper._apply(dict(v=2,type="check",ticket=ticket))
+            helper._apply(dict(v=3,type="check",ticket=ticket))
             return ticket
         def allows():
             return [x for x in writes if x["op"]=="allow"]
         try:
-            helper._apply(dict(v=2,type="ready"))
+            helper._apply(dict(v=3,type="ready"))
             helper._apply(state(0,0,active=False))
             helper.set_allowed(True)
             focus(9);menu()
@@ -605,7 +682,7 @@ class FocusTests(unittest.TestCase):
             ask()
             executor.run();self.app.processEvents()
             self.assertEqual(len(allows()),1)
-            helper._apply(dict(v=2,type="accepted",ticket=helper._pending[0]))
+            helper._apply(dict(v=3,type="accepted",ticket=helper._pending[0]))
             # New active password context, followed by deactivation while
             # the command is waiting for its fresh focus confirmation.
             helper._apply(state(1,1,purpose=8))
@@ -646,7 +723,7 @@ class FocusTests(unittest.TestCase):
         current=[9]
         observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=lambda:tree(current[0])),
                                 executor,SimpleNamespace(),None,external_keyboard=helper)
-        helper._apply(dict(v=2,type="ready"))
+        helper._apply(dict(v=3,type="ready"))
         helper._apply(state(1,1))
         helper.set_allowed(True)
         def focus(n):
@@ -661,13 +738,81 @@ class FocusTests(unittest.TestCase):
         self.addCleanup(setattr,observer,"stopped",True)
         def accept():
             pending=helper._pending
-            helper._apply(dict(v=2,type="check",ticket=pending[0]))
+            helper._apply(dict(v=3,type="check",ticket=pending[0]))
             executor.run();self.app.processEvents()
             self.assertEqual(writes[-1]["op"],"allow")
             self.assertEqual(writes[-1]["ticket"],pending[0])
             self.assertEqual(writes[-1]["serial"],pending[2])
-            helper._apply(dict(v=2,type="accepted",ticket=pending[0]))
+            helper._apply(dict(v=3,type="accepted",ticket=pending[0]))
         return helper,writes,focus,show,accept,executor
+
+    def test_029z_cursor_batch_and_serial(self):
+        helper,writes,focus,show,accept,executor=self._fifo()
+        for bad in (0,-1,33,True,1.5):
+            self.assertFalse(helper.send("cursor","→",False,False,bad))
+        self.assertFalse(helper.send("text","x",False,False,2))
+        self.assertTrue(helper.send("cursor","→",False,False,32))
+        for count in (2,3):
+            self.assertTrue(helper.send("cursor","←",False,False,count))
+        accept()
+        QTest.qWait(120)  # settle pause of an active IM without feedback
+        self.assertEqual([x["repeat"] for x in writes if x["op"]=="key"],[32,5])
+        self.assertEqual(sum(x["op"]=="allow" for x in writes),1)
+        self.assertTrue(helper.send("cursor","→",False,False,4))
+        accept()
+        helper._apply(state(2,1))
+        self.app.processEvents()
+        # Ordinary serial feedback keeps the series; it is sent with the
+        # new serial and still needs its own check/allow.
+        self.assertFalse(helper._queue)
+        self.assertEqual([(x["repeat"],x["serial"]) for x in writes if x["op"]=="key"],
+                         [(32,1),(5,1),(4,2)])
+        accept()
+        self.assertFalse(helper._pending)
+        for serial,purpose in ((3,8),(4,9)):
+            helper._apply(state(serial,serial-1,purpose=purpose))
+            show()
+            self.assertFalse(helper.send("cursor","↑",False,False,2))
+            self.assertTrue(helper.send("cursor","←",False,False,2))
+            accept()
+
+    def test_029z2_cursor_series_survive_async_serial_feedback(self):
+        # Active clients (Chrome) answer an accepted series with
+        # surrounding_text+done: a new serial in the same epoch/context.
+        # Neither ordering may drop queued cursor series or show "busy".
+        for early_state in (False, True):
+            helper,writes,focus,show,accept,executor=self._fifo()
+            self.assertTrue(helper.send("cursor","→",False,False,3))
+            self.assertTrue(helper.send("cursor","←",False,False,2))
+            accept()
+            if early_state:
+                helper._apply(state(2,1))        # done before the drain timer
+            else:
+                self.app.processEvents()          # the next series must wait...
+                self.assertEqual(sum(x["op"]=="key" for x in writes),1)
+                self.assertTrue(helper._queue)
+                helper._apply(state(2,1))        # ...for the real feedback
+            self.app.processEvents()
+            keys=[x for x in writes if x["op"]=="key"]
+            self.assertEqual([(x["repeat"],x["serial"]) for x in keys],[(3,1),(2,2)])
+            self.assertFalse(helper.inputBusy)
+            self.assertIsNotNone(helper._pending)
+            # A new series still needs its own check/allow before any key.
+            self.assertEqual(sum(x["op"]=="allow" for x in writes),1)
+            accept()
+            self.assertEqual(sum(x["op"]=="allow" for x in writes),2)
+            helper.stop()
+
+    def test_029z2_context_change_still_drops_cursor_queue(self):
+        helper,writes,focus,show,accept,executor=self._fifo()
+        self.assertTrue(helper.send("cursor","→",False,False,3))
+        self.assertTrue(helper.send("cursor","←",False,False,2))
+        accept()
+        helper._apply(state(2,2))                # new epoch: hide() clears all
+        self.app.processEvents()
+        self.assertEqual(sum(x["op"]=="key" for x in writes),1)
+        self.assertFalse(helper._queue)
+        helper.stop()
 
     def _overlapping_checks(self):
         class Executor:
@@ -686,7 +831,7 @@ class FocusTests(unittest.TestCase):
                                 executor,SimpleNamespace(),None,external_keyboard=helper)
         self.addCleanup(helper.stop)
         self.addCleanup(setattr,observer,"stopped",True)
-        helper._apply(dict(v=2,type="ready"))
+        helper._apply(dict(v=3,type="ready"))
         helper._apply(state(1,1))
         helper.set_allowed(True)
         observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
@@ -696,7 +841,7 @@ class FocusTests(unittest.TestCase):
                 helper._apply(state(serial,1))
             self.assertTrue(helper.send("text","x"))
             pending=helper._pending
-            helper._apply(dict(v=2,type="check",ticket=pending[0]))
+            helper._apply(dict(v=3,type="check",ticket=pending[0]))
             return pending
         def run():
             executor.run()
@@ -783,7 +928,7 @@ class FocusTests(unittest.TestCase):
             with self.subTest(next_state=next_state):
                 helper=ExternalKeyboard(clock=lambda:1_000_000_000,log=lambda _:None)
                 helper._socket=Mock()
-                helper._apply(dict(v=2,type="ready"))
+                helper._apply(dict(v=3,type="ready"))
                 helper._apply(state(1,1))
                 helper.set_allowed(True)
                 self.addCleanup(helper.stop)
@@ -873,10 +1018,10 @@ class FocusTests(unittest.TestCase):
                 elif reason=="hint":helper._apply(dict(state(2,1),hint=128))
                 elif reason=="ipc":helper._abort_connection()
                 elif reason=="fallback":helper.set_fallback("qterminal")
-                else:helper._apply(dict(v=2,type="rejected",ticket=ticket))
+                else:helper._apply(dict(v=3,type="rejected",ticket=ticket))
                 self.assertFalse(helper._queue)
                 self.assertIsNone(helper._pending)
-                if helper._ready_seen:helper._apply(dict(v=2,type="accepted",ticket=ticket))
+                if helper._ready_seen:helper._apply(dict(v=3,type="accepted",ticket=ticket))
                 QTest.qWait(25)
                 self.assertEqual(len([x for x in writes if x["op"]=="text"]),1)
 
