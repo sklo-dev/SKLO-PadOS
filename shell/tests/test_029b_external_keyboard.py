@@ -49,6 +49,15 @@ with s.makefile("rb") as stream:
             return msg
     # Burst through actual Unix IPC, each edit advances the IM serial.
     serial=1
+    # Hold/drag in the actual QML layer after hide/reopen: arrow keys,
+    # never the space character or modifiers.
+    for name in ("→","→","←"):
+        cmd=receive()
+        assert cmd["epoch"]==1 and cmd["serial"]==serial
+        assert cmd["op"]=="key" and bytes.fromhex(cmd["hex"]).decode()==name and cmd["mods"]==0
+    cmd=receive()
+    assert cmd["epoch"]==1 and cmd["serial"]==serial
+    assert cmd["op"]=="text" and bytes.fromhex(cmd["hex"]).decode()==" " and cmd["mods"]==0
     for char in "абвгдеєжзийклмноп":
         cmd=receive()
         assert cmd["epoch"]==1 and cmd["serial"]==serial
@@ -67,9 +76,22 @@ with s.makefile("rb") as stream:
         assert count>=2
         break
     state(serial+1,2,8)
+    for name in ("→","←"):
+        cmd=receive()
+        assert cmd["epoch"]==2 and cmd["serial"]==serial+1
+        assert cmd["op"]=="key" and bytes.fromhex(cmd["hex"]).decode()==name and cmd["mods"]==0
     second=receive()
     assert second["epoch"]==2 and second["serial"]==serial+1 and second["active"]==1
     assert second["op"]=="text" and second["hex"]=="fixture-secret".encode().hex() and second["mods"]==0
+    state(serial+2,3,9)
+    cmd=receive()
+    assert cmd["epoch"]==3 and cmd["serial"]==serial+2
+    assert cmd["op"]=="key" and bytes.fromhex(cmd["hex"]).decode()=="←" and cmd["mods"]==0
+    # Wait until QML releases the pad and explicitly hides it.
+    while True:
+        focus=json.loads(stream.readline())
+        assert focus["op"]=="focus"
+        if not focus["con"]:break
     sys.exit(17)
 '''
 
@@ -109,6 +131,36 @@ def wait(predicate):
 def items(parent):
     yield parent
     for child in parent.childItems():yield from items(child)
+def find(window,name,pred=lambda i:True):
+    return next(i for i in items(window.contentItem()) if i.objectName()==name and pred(i))
+def center(key):
+    point=key.mapToScene(key.boundingRect().center())
+    return QPoint(round(point.x()),round(point.y()))
+def tap_key(window,key):
+    QTest.mouseClick(window,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,center(key))
+def gesture(window,helper,offsets,*,numeric_pin=False):
+    panel=find(window,"shellKeyboard")
+    area=find(window,"shellKeyArea")
+    pad=find(window,"shellTrackpad")
+    space=find(window,"shellKey",lambda i:i.property("actionKey")=="trackpad" if numeric_pin
+               else i.property("actionKey")=="text" and i.property("label")=="")
+    point=center(space)
+    QTest.mousePress(window,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
+    wait(lambda:panel.property("trackpadActive"))
+    assert area.opacity()==0 and pad.isVisible() and pad.height()>panel.height()*.9
+    origin=space.mapToItem(panel,space.boundingRect().center())
+    def drag_point(x,y):
+        pos=panel.mapToScene(origin+QPointF(x,y))
+        return QPoint(round(pos.x()),round(pos.y()))
+    for x,y in offsets:
+        before=helper._ticket
+        QTest.mouseMove(window,drag_point(x,y))
+        # Wait for each move's fresh check/allow and delivery before moving again.
+        wait(lambda:helper._ticket>before and helper._pending is None and
+             not helper._queue and not helper._drain_timer.isActive())
+        assert helper.visible and panel.property("trackpadActive")
+    QTest.mouseRelease(window,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,drag_point(*offsets[-1]))
+    assert not panel.property("trackpadActive") and area.opacity()==1 and not pad.isVisible()
 with tempfile.TemporaryDirectory() as tmp:
     helper=ExternalKeyboard(view,runtime=tmp,argv=(sys.executable,"-B","-c",sys.argv[1]),log=logs.append,retry_ms=50)
     view.setInitialProperties({"settings":load_config(HERE/"tests/legacy-shell.json"),"keyboardBridge":bridge,
@@ -146,7 +198,20 @@ with tempfile.TemporaryDirectory() as tmp:
         assert window.property("reservedHeight")>0
         assert window.flags() & Qt.WindowType.WindowDoesNotAcceptFocus
         wait(lambda:any(i.objectName()=="shellKey" and i.property("label")=="ї" for i in items(window.contentItem())))
-        key=next(i for i in items(window.contentItem()) if i.objectName()=="shellKey" and i.property("label")=="ї")
+        # Exercise the actual hide button, destroy the surface and reopen
+        # with Menu while the same IM field is still active (no new activate).
+        tap_key(window,find(window,"shellKey",lambda i:i.property("actionKey")=="hide"))
+        wait(lambda:not helper.visible and "keyboard" not in layers.windows)
+        observer.shortcut_requested(OSK_TICK,time.monotonic())
+        wait(lambda:"keyboard" in layers.windows)
+        window=layers.windows["keyboard"]
+        wait(lambda:window.isVisible())
+        # Drag beyond the space row across the full pad. URL has no up/down.
+        gesture(window,helper,[(40,-100),(12,-100)])
+        before=helper._ticket
+        tap_key(window,find(window,"shellKey",lambda i:i.property("actionKey")=="text" and i.property("label")==""))
+        wait(lambda:helper._ticket==before+1 and helper._pending is None and not helper._drain_timer.isActive())
+        key=find(window,"shellKey",lambda i:i.property("label")=="ї")
         # All 17 commands fit (one in flight + 16 waiting). The next
         # press is refused visibly, with no text in logs.
         for char in "абвгдеєжзийклмноп":
@@ -175,10 +240,21 @@ with tempfile.TemporaryDirectory() as tmp:
         window=layers.windows["keyboard"]
         panel=next(i for i in items(window.contentItem()) if i.objectName()=="shellKeyboard")
         assert panel.property("language")=="en"
+        gesture(window,helper,[(20,-80),(-2,-80)])
         assert not helper.send("text","fixture-secret",True,False)
         assert helper.send("text","fixture-secret",False,False)
         assert not helper.send("text","x",False,False)
         wait(lambda:any(i.objectName()=="externalInputBusy" and i.isVisible() for i in items(window.contentItem())))
+        wait(lambda:helper.purpose=="pin" and "keyboard" not in layers.windows)
+        observer.shortcut_requested(OSK_TICK,time.monotonic())
+        wait(lambda:"keyboard" in layers.windows)
+        window=layers.windows["keyboard"]
+        wait(lambda:window.isVisible())
+        before=helper._ticket
+        tap_key(window,find(window,"shellKey",lambda i:i.property("actionKey")=="trackpad"))
+        assert helper._ticket==before # numeric PIN cursor key never inserts text
+        gesture(window,helper,[(-20,-80)],numeric_pin=True)
+        tap_key(window,find(window,"shellKey",lambda i:i.property("actionKey")=="hide"))
         wait(lambda:helper.ready and helper.purpose=="url")
         assert not helper.visible
         assert any("завершився" in line for line in logs)
@@ -291,6 +367,65 @@ class ExternalKeyboardTests(unittest.TestCase):
         result=subprocess.run([sys.executable,"-B","-c",DELAY_TEST,FAKE_DELAY],cwd=HERE,
                               env=dict(os.environ,QT_QPA_PLATFORM="offscreen",QT_QUICK_BACKEND="software"),
                               capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+    def test_029zh3_trackpad_stops_both_axes_after_refusal(self):
+        # Actual KeyboardPanel.qml, with a deterministic controller which
+        # records even refused calls. No helper or real external input.
+        script=r"""
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQml import QQmlEngine, QQmlComponent
+from pathlib import Path
+app=QGuiApplication([])
+engine=QQmlEngine()
+component=QQmlComponent(engine)
+component.setData(b'''
+import QtQuick
+import "qml"
+KeyboardPanel {
+    id: panel
+    width: 768
+    theme: QtObject { function colorFor(name) { return "#777777" } }
+    typeface: "sans-serif"
+    purpose: "terminal"
+    externalController: QtObject {
+        property bool visible: true
+        property bool inputBusy: false
+        property string textLanguage: "en"
+        property string terminalLanguage: "en"
+        property var calls: []
+        property int acceptCount: 0
+        signal contextChanged()
+        function suppress_touch() {}
+        function send(action, value, ctrl, alt) {
+            calls.push([action,value,ctrl,alt])
+            return calls.length <= acceptCount
+        }
+    }
+    function runTest(accepted) {
+        externalController.calls=[]
+        externalController.acceptCount=accepted
+        startTrackpad(0,0)
+        moveTrackpad(36,28)
+        finishTrackpad()
+        return JSON.stringify(externalController.calls)
+    }
+}
+''',QUrl.fromLocalFile(str(Path.cwd()/"fixture.qml")))
+assert component.isReady(),component.errors()
+panel=component.create()
+assert panel is not None,component.errors()
+import json
+right=["cursor","→",False,False]
+down=["cursor","↓",False,False]
+assert json.loads(panel.runTest(0))==[right],panel.runTest(0)
+assert json.loads(panel.runTest(1))==[right,right],panel.runTest(1)
+assert json.loads(panel.runTest(3))==[right,right,down],panel.runTest(3)
+"""
+        result=subprocess.run([sys.executable,"-B","-c",script],cwd=HERE,
+                              env=dict(os.environ,QT_QPA_PLATFORM="offscreen",QT_QUICK_BACKEND="software"),
+                              capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
     def test_wire_and_purposes(self):

@@ -181,6 +181,318 @@ class FocusTests(unittest.TestCase):
             helper.stop()
             observer.stopped=True
 
+    def test_029zh_hide_menu_recovers_stale_focus(self):
+        class Executor:
+            def submit(self,fn,*args):fn(*args)
+        now=[1_000_000_000]
+        current=[9]
+        tap=[None]
+        helper=ExternalKeyboard(clock=lambda:now[0],touch_reader=lambda:tap[0])
+        helper._socket=Mock()
+        writes=[]
+        helper._write_frame=lambda line:writes.append(json.loads(line)) or True
+        launcher=SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=lambda:tree(current[0]))
+        observer=WindowObserver(launcher,Executor(),SimpleNamespace(),None,external_keyboard=helper)
+        self.addCleanup(helper.stop)
+        self.addCleanup(setattr,observer,"stopped",True)
+        helper._apply(dict(v=2,type="ready"))
+        helper.set_allowed(True)
+        observer.external_focus_observed(("focus",external_focus_details(tree(9))[0]))
+        now[0]+=100_000_000;tap[0]=TouchIntent(now[0])
+        helper._apply(state(1,1,now[0]));self.app.processEvents()
+        self.assertTrue(helper.visible)
+        now[0]+=100_000_000;tap[0]=TouchIntent(now[0])
+        helper.hide()
+        self.assertEqual(writes[-1]["con"],0)
+        helper._apply(state(2,2,now[0]));self.app.processEvents()
+        self.assertFalse(helper.visible) # own hide tap cannot reopen
+        # The compositor is now in B, but cached A survived a missing event.
+        current[0]=10
+        now[0]+=150_000_000;tap[0]=TouchIntent(now[0])
+        helper._apply(state(3,3,now[0]));self.app.processEvents()
+        self.assertFalse(helper.visible) # no automatic authorization across identities
+        observer.request_external_toggle(None);self.app.processEvents()
+        self.assertTrue(helper.visible) # explicit Menu + fresh GET_TREE must recover
+        self.assertEqual(observer.external_focus,external_focus_details(tree(10))[0])
+        self.assertEqual(writes[-1]["con"],10)
+        helper.hide()
+        now[0]+=150_000_000;tap[0]=TouchIntent(now[0])
+        helper._apply(state(4,4,now[0]));self.app.processEvents()
+        self.assertTrue(helper.visible)
+
+    def test_029zh_cancelled_auto_and_menu_release_gates(self):
+        from concurrent.futures import Future
+        class Executor:
+            def __init__(self):self.cancel=False
+            def submit(self,fn,*args):
+                f=Future()
+                if self.cancel:f.cancel()
+                else:fn(*args);f.set_result(None)
+                return f
+        now=[1_000_000_000];tap=[None]
+        helper=ExternalKeyboard(clock=lambda:now[0],touch_reader=lambda:tap[0])
+        helper._socket=Mock();helper._write_frame=lambda line:True
+        executor=Executor()
+        observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=tree),
+                                executor,SimpleNamespace(),None,external_keyboard=helper)
+        self.addCleanup(helper.stop)
+        self.addCleanup(setattr,observer,"stopped",True)
+        helper._apply(dict(v=2,type="ready"));helper.set_allowed(True)
+        observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
+        now[0]+=100_000_000;tap[0]=TouchIntent(now[0])
+        helper._apply(state(1,1,now[0]));self.app.processEvents()
+        self.assertTrue(helper.visible);helper.hide()
+        executor.cancel=True
+        now[0]+=150_000_000;tap[0]=TouchIntent(now[0])
+        helper._apply(state(2,2,now[0]));self.app.processEvents()
+        self.assertFalse(observer._auto_inflight)
+        self.assertIsNone(observer.external_pending)
+        observer.request_external_toggle(None);self.app.processEvents()
+        self.assertIsNone(observer.external_pending)
+        executor.cancel=False
+        now[0]+=150_000_000;tap[0]=TouchIntent(now[0])
+        helper._apply(state(3,3,now[0]));self.app.processEvents()
+        self.assertTrue(helper.visible)
+
+    def test_029zh_manual_recovers_without_activation_and_keeps_notice_gate(self):
+        class Executor:
+            def __init__(self):self.queue=[]
+            def submit(self,fn,*args):self.queue.append(lambda:fn(*args))
+            def run(self):self.queue.pop(0)()
+        now=[1_000_000_000]
+        helper=ExternalKeyboard(clock=lambda:now[0])
+        helper._socket=Mock();helper._write_frame=lambda line:True
+        current=[9];executor=Executor()
+        observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=lambda:tree(current[0])),
+                                executor,SimpleNamespace(),None,external_keyboard=helper)
+        self.addCleanup(helper.stop)
+        self.addCleanup(setattr,observer,"stopped",True)
+        helper._apply(dict(v=2,type="ready"));helper._apply(state(1,1))
+        helper.set_allowed(True)
+        observer.external_focus_observed(("focus",external_focus_details(tree(9))[0]))
+        self.assertTrue(helper.show_manual(observer.external_focus))
+        helper.hide()
+        current[0]=10
+        observer.request_external_toggle(None)
+        executor.run();self.app.processEvents()
+        self.assertTrue(helper.visible)
+        self.assertEqual(helper._target,external_focus_details(tree(10))[0])
+        helper.hide()
+        observer.request_external_toggle(None)
+        executor.run()  # queued result, but focus event arrives before delivery
+        current[0]=9
+        observer.external_focus_observed(("focus",external_focus_details(tree(9))[0]))
+        self.app.processEvents()
+        self.assertFalse(helper.visible)
+        observer.request_external_toggle(None)
+        executor.run();self.app.processEvents()
+        self.assertTrue(helper.visible)
+
+    def test_029zh_obsolete_auto_completion_keeps_new_token(self):
+        class Executor:
+            def __init__(self):self.queue=[]
+            def submit(self,fn,*args):self.queue.append(lambda:fn(*args))
+            def run(self):self.queue.pop(0)()
+        now=[1_000_000_000];tap=[None]
+        helper=ExternalKeyboard(clock=lambda:now[0],touch_reader=lambda:tap[0])
+        helper._socket=Mock();helper._write_frame=lambda line:True
+        executor=Executor()
+        observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=tree),
+                                executor,SimpleNamespace(),None,external_keyboard=helper)
+        self.addCleanup(helper.stop);self.addCleanup(setattr,observer,"stopped",True)
+        helper._apply(dict(v=2,type="ready"));helper.set_allowed(True)
+        observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
+        now[0]+=150_000_000;tap[0]=TouchIntent(now[0])
+        helper._apply(state(1,1,now[0]))
+        old=observer._auto_inflight
+        observer.invalidate_external()
+        self.assertIsNone(observer._auto_inflight)
+        now[0]+=150_000_000;tap[0]=TouchIntent(now[0])
+        helper._apply(state(2,2,now[0]))
+        latest=observer._auto_inflight
+        self.assertNotEqual(old,latest)
+        executor.run();self.app.processEvents()
+        self.assertEqual(observer._auto_inflight,latest)
+        self.assertFalse(helper.visible)
+        executor.run();self.app.processEvents()
+        self.assertIsNone(observer._auto_inflight)
+        self.assertTrue(helper.visible)
+
+    def test_029zh3_new_context_supersedes_queued_or_running_auto(self):
+        from concurrent.futures import Future
+        class Executor:
+            def __init__(self):self.queue=[]
+            def submit(self,job):
+                future=Future()
+                self.queue.append((future,job))
+                return future
+            def run(self):
+                future,job=self.queue.pop(0)
+                if future.running() or future.set_running_or_notify_cancel():
+                    job();future.set_result(None)
+        for running in (False,True):
+            with self.subTest(running=running):
+                now=[1_000_000_000];tap=[None];reads=[]
+                helper=ExternalKeyboard(clock=lambda:now[0],touch_reader=lambda:tap[0])
+                helper._socket=Mock();helper._write_frame=lambda line:True
+                executor=Executor()
+                def checked_tree():reads.append(True);return tree()
+                observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=checked_tree),
+                                        executor,SimpleNamespace(),None,external_keyboard=helper)
+                try:
+                    helper._apply(dict(v=2,type="ready"));helper.set_allowed(True)
+                    observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
+                    now[0]+=100_000_000;tap[0]=TouchIntent(now[0])
+                    helper._apply(state(1,1,now[0]))
+                    first=observer._show_future
+                    old=observer._auto_inflight
+                    if running:first.set_running_or_notify_cancel()
+                    # Single worker occupied: neither confirmation delivered yet.
+                    now[0]+=1_000_000
+                    helper._apply(state(2,2,active=False))
+                    self.assertIsNone(observer._auto_inflight)
+                    self.assertIsNone(observer.external_pending)
+                    self.assertEqual(first.cancelled(),not running)
+                    now[0]+=1_000_000
+                    helper._apply(state(3,3,now[0]))
+                    latest=observer._auto_inflight
+                    self.assertIsNotNone(latest)
+                    self.assertNotEqual(old,latest)
+                    self.assertEqual(observer.external_pending_kind,"auto")
+                    self.assertEqual(len(executor.queue),2)
+                    self.assertFalse(helper.visible)
+                    executor.run();self.app.processEvents()
+                    self.assertEqual(observer._auto_inflight,latest)
+                    self.assertFalse(helper.visible)
+                    executor.run();self.app.processEvents()
+                    self.assertTrue(helper.visible)
+                    self.assertEqual(len(reads),2 if running else 1)
+                    self.assertIsNone(observer._auto_inflight)
+                    self.assertIsNone(observer.external_pending)
+                finally:
+                    observer.stopped=True;helper.stop()
+
+    def test_029zh3_context_cancellation_preserves_menu_and_touch_floor(self):
+        from concurrent.futures import Future
+        class Executor:
+            def __init__(self):self.queue=[]
+            def submit(self,job):
+                f=Future();self.queue.append((f,job));return f
+            def run(self):
+                f,job=self.queue.pop(0)
+                if f.set_running_or_notify_cancel():job();f.set_result(None)
+        now=[1_000_000_000];tap=[None]
+        helper=ExternalKeyboard(clock=lambda:now[0],touch_reader=lambda:tap[0])
+        helper._socket=Mock();helper._write_frame=lambda line:True
+        executor=Executor()
+        observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=tree),
+                                executor,SimpleNamespace(),None,external_keyboard=helper)
+        self.addCleanup(helper.stop);self.addCleanup(setattr,observer,"stopped",True)
+        helper._apply(dict(v=2,type="ready"));helper.set_allowed(True)
+        observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
+        now[0]+=100_000_000;tap[0]=TouchIntent(now[0])
+        helper._apply(state(1,1,now[0]));executor.run();self.app.processEvents()
+        self.assertTrue(helper.visible)
+        now[0]+=100_000_000;tap[0]=TouchIntent(now[0]);helper.hide()
+        helper._apply(state(2,2,now[0]))
+        helper._apply(state(3,3,active=False))
+        helper._apply(state(4,4,now[0]))
+        while executor.queue:executor.run();self.app.processEvents()
+        self.assertFalse(helper.visible) # own hide tap remains consumed
+        observer.request_external_toggle(None)
+        menu=observer.external_pending
+        future=observer._show_future
+        helper._apply(state(5,5,active=False))
+        helper._apply(state(6,6,now[0]))
+        self.assertEqual(observer.external_pending,menu)
+        self.assertFalse(future.cancelled())
+        executor.run();self.app.processEvents()
+        self.assertTrue(helper.visible)
+
+    def test_029zh_late_notice_cannot_relock_menu(self):
+        class Executor:
+            def submit(self,fn,*args):fn(*args)
+        now=[1_000_000_000]
+        helper=ExternalKeyboard(clock=lambda:now[0])
+        helper._socket=Mock();helper._write_frame=lambda line:True
+        current=[10]
+        observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=lambda:tree(current[0])),
+                                Executor(),SimpleNamespace(),None,external_keyboard=helper)
+        self.addCleanup(helper.stop);self.addCleanup(setattr,observer,"stopped",True)
+        helper._apply(dict(v=2,type="ready"));helper._apply(state(1,1))
+        helper.set_allowed(True)
+        observer.external_focus_observed(("focus",external_focus_details(tree(9))[0]))
+        self.assertTrue(helper.show_manual(observer.external_focus))
+        helper.hide()
+        # Synthetic out-of-order delivery: the watcher has already counted
+        # both notices. An old callback must not restore A or reopen the gate.
+        observer._focus_notice=3
+        observer.external_focus_observed(("focus",external_focus_details(tree(10))[0],3))
+        observer.external_focus_observed(("focus",external_focus_details(tree(9))[0],2))
+        observer.request_external_toggle(None);self.app.processEvents()
+        self.assertTrue(helper.visible)
+        self.assertEqual(observer._processed_notice,3)
+        self.assertEqual(helper._target,external_focus_details(tree(10))[0])
+
+    def test_029zh_failed_submission_releases_show_gates(self):
+        from concurrent.futures import Future
+        class Executor:
+            mode="normal"
+            def submit(self,fn,*args):
+                if self.mode=="raise":raise RuntimeError("synthetic executor failure")
+                f=Future()
+                if self.mode=="failed":f.set_exception(RuntimeError("synthetic worker failure"))
+                else:fn(*args);f.set_result(None)
+                return f
+        now=[1_000_000_000];tap=[None]
+        helper=ExternalKeyboard(clock=lambda:now[0],touch_reader=lambda:tap[0])
+        helper._socket=Mock();helper._write_frame=lambda line:True
+        executor=Executor()
+        observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=tree),
+                                executor,SimpleNamespace(),None,external_keyboard=helper)
+        self.addCleanup(helper.stop);self.addCleanup(setattr,observer,"stopped",True)
+        helper._apply(dict(v=2,type="ready"));helper.set_allowed(True)
+        observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
+        serial=1
+        for mode in ("raise","failed"):
+            with self.subTest(mode=mode):
+                executor.mode=mode
+                now[0]+=150_000_000;tap[0]=TouchIntent(now[0])
+                helper._apply(state(serial,serial,now[0]));serial+=1
+                self.app.processEvents()
+                self.assertFalse(helper.visible)
+                self.assertIsNone(observer._auto_inflight)
+                self.assertIsNone(observer.external_pending)
+                observer.request_external_toggle(None);self.app.processEvents()
+                self.assertFalse(helper.visible)
+                self.assertIsNone(observer.external_pending)
+                self.assertIsNone(observer.external_pending_kind)
+                executor.mode="normal"
+                observer.request_external_toggle(None);self.app.processEvents()
+                self.assertTrue(helper.visible)
+                helper.hide()
+
+    def test_029zh_refusal_diagnostics_bounded_and_no_payload(self):
+        now=[1_000_000_000];logs=[]
+        helper=ExternalKeyboard(clock=lambda:now[0],log=logs.append)
+        helper._socket=Mock();helper._write_frame=lambda line:True
+        self.addCleanup(helper.stop)
+        helper._apply(dict(v=2,type="ready"));helper._apply(state(1,1))
+        helper.set_allowed(True)
+        observer=WindowObserver(SimpleNamespace(clock=lambda:now[0]/1e9,checked_tree=tree),
+                                Mock(),SimpleNamespace(),None,external_keyboard=helper)
+        self.addCleanup(setattr,observer,"stopped",True)
+        observer._focus_notice=1
+        for _ in range(20):
+            observer.request_external_toggle(None)
+            observer.request_external_auto((1,now[0]))
+        self.assertEqual(logs.count("Системна клавіатура: menu notice"),1)
+        self.assertEqual(logs.count("Системна клавіатура: auto notice"),1)
+        now[0]+=5_000_000_000
+        observer.request_external_toggle(None)
+        self.assertEqual(logs.count("Системна клавіатура: menu notice"),2)
+        self.assertTrue(all(line.split()[-1] in ("blocked","notice") for line in logs))
+
     def _own_touch_fixture(self):
         now=[1_000_000_000]
         helper=ExternalKeyboard(clock=lambda:now[0])

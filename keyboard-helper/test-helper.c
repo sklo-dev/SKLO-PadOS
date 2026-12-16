@@ -11,10 +11,12 @@
 /* Intercept only the Wayland boundary, not the helper's real state
  * machine, IPC, ticket checks, execution or acknowledgement. */
 static int test_peer, flush_error, flush_calls, key_calls;
+static uint32_t expected_key;
 static void test_key(struct zwp_virtual_keyboard_v1 *vk, uint32_t time,
                      uint32_t key, uint32_t state) {
     (void)vk; (void)time;
     assert(key > 0);
+    if (expected_key) assert(key == expected_key);
     assert(state == (key_calls == 0 ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED));
     assert(flush_calls == 0);
     key_calls++;
@@ -84,8 +86,64 @@ static void test_receive_cleanup(void) {
         close(fds[1]); close(fds[0]);
     }
 }
+static void expect_state(int fd, const struct helper *h, bool active) {
+    char actual[320] = {0}, prefix[100], stamp[64];
+    ssize_t got = recv(fd, actual, sizeof(actual)-1, MSG_DONTWAIT);
+    assert(got > 0 && actual[got-1] == '\n');
+    snprintf(prefix, sizeof(prefix), "{\"v\":2,\"type\":\"state\",\"serial\":%u,\"epoch\":%u,\"active\":%s,",
+             h->state.serial, h->state.epoch, active ? "true" : "false");
+    snprintf(stamp, sizeof(stamp), "\"activation_ns\":%llu}\n",
+             (unsigned long long)(active ? h->activation_ns : 0));
+    assert(!strncmp(actual, prefix, strlen(prefix)) && strstr(actual, stamp));
+}
+
+static void test_revoke_reactivate_and_cursor(void) {
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+    struct helper h = {.ipc=sockets[0], .ready=true};
+    int peer=sockets[1];
+    struct command grant={.op=OP_FOCUS,.focus={.generation=1,.con=11,.pid=101,.app="a"}};
+    assert(handle_command(&h,&grant));
+    activate(&h,NULL); done(&h,NULL);
+    assert(h.activation_ns && h.state.epoch==1);
+    expect_state(peer,&h,true);
+    uint64_t first=h.activation_ns;
+    struct command revoke={.op=OP_FOCUS,.focus={.generation=2}};
+    assert(handle_command(&h,&revoke));
+    assert(!h.focus.con && h.state.current.active && h.state.epoch==1);
+    expect_empty(peer);
+    deactivate(&h,NULL); done(&h,NULL);
+    assert(!h.activation_ns && h.state.epoch==2);
+    expect_state(peer,&h,false);
+    activate(&h,NULL); h.state.pending.purpose=8; done(&h,NULL);
+    assert(h.activation_ns>=first && h.state.epoch==3 && !h.focus.con);
+    expect_state(peer,&h,true); /* IM state continues even with con=0 */
+    grant.focus.generation=3;
+    assert(handle_command(&h,&grant));
+    test_peer=peer;
+    flush_error=0;
+    for (unsigned i=0;i<2;++i) {
+        if (i) {
+            deactivate(&h,NULL); done(&h,NULL); expect_state(peer,&h,false);
+            activate(&h,NULL); h.state.pending.purpose=9; done(&h,NULL); expect_state(peer,&h,true);
+        }
+        struct command key={.op=OP_KEY,.ticket=i+1,.epoch=h.state.epoch,
+                            .serial=h.state.serial,.active=true,.focus=grant.focus};
+        strcpy(key.text,i?"←":"→");
+        expected_key=sklo_special_code(key.text)-8;
+        key_calls=flush_calls=0;
+        assert(handle_command(&h,&key)); expect_ticket(peer,"check",key.ticket);
+        struct command allow=key;allow.op=OP_ALLOW;allow.checked_ns=boot_ns();
+        assert(handle_command(&h,&allow)); assert(finish_pending(&h));
+        assert(key_calls==2 && flush_calls==1 && !h.waiting);
+        expect_ticket(peer,"accepted",key.ticket);
+    }
+    expected_key=0;
+    close(peer);close(h.ipc);
+}
 int main(void) {
     test_receive_cleanup();
+    test_revoke_reactivate_and_cursor();
     int sockets[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
     struct helper h = {.ipc = sockets[0]};

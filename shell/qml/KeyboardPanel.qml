@@ -35,27 +35,42 @@ Item {
     property real trackX:0
     property real trackY:0
     property int trackRevision:-1
+    function trackpadAvailable(){
+        return opened&&(externalController!==null||!!field&&field.activeFocus)
+    }
     function startTrackpad(x,y){
-        if(!opened||!field||!field.activeFocus)return
+        if(!trackpadAvailable())return false
         trackX=x;trackY=y;trackRevision=serial;trackpadActive=true
-        ctrl=false;alt=false;shift=false;shiftWindow.stop();domainOpen=false;alternateValues=[]
+        ctrl=false;alt=false;shift=false;shiftWindow.stop();repeatTimer.stop();domainOpen=false;alternateValues=[]
+        if(externalController)externalController.suppress_touch()
+        return true
+    }
+    function finishTrackpad(){
+        if(trackpadActive&&opened&&externalController)externalController.suppress_touch()
+        trackpadActive=false;trackRevision=-1
     }
     function moveTrackpad(x,y){
-        if(!trackpadActive||trackRevision!==serial||!opened||!field||!field.activeFocus)return
-        // Fixed logical step; cap work per pointer event. No modifiers on gestures.
+        if(!trackpadActive||trackRevision!==serial||!trackpadAvailable())return
+        // Fixed logical step; bounded work per event. No text or modifiers.
         const horizontal=18,vertical=28
+        const verticalAllowed=purpose==="multiline"&&!terminalTarget||
+            !!externalController&&(purpose==="text"||purpose==="terminal")
         let dx=Math.max(-32,Math.min(32,Math.trunc((x-trackX)/horizontal)))
-        let dy=purpose==="multiline"&&!terminalTarget?Math.max(-16,Math.min(16,Math.trunc((y-trackY)/vertical))):0
+        let dy=verticalAllowed?Math.max(-16,Math.min(16,Math.trunc((y-trackY)/vertical))):0
+        // Consume this movement once. Do not retry commands refused or
+        // invalidated by the helper, in particular in password/PIN/terminal.
         trackX+=dx*horizontal;trackY+=dy*vertical
-        if(!dy&&purpose!=="multiline")trackY=y
+        if(!verticalAllowed)trackY=y
         function arrow(name){
-            if(!panel.trackpadActive||panel.trackRevision!==panel.serial||!panel.field)return
-            if(panel.terminalTarget)panel.terminalTarget.key(name,false,false)
-            else if(panel.bridge)panel.bridge.send(panel.field,"cursor",name)
+            if(!panel.trackpadActive||panel.trackRevision!==panel.serial||!panel.trackpadAvailable())return false
+            if(panel.externalController)return panel.externalController.send("cursor",name,false,false)
+            if(panel.terminalTarget){panel.terminalTarget.key(name,false,false);return true}
+            return !!panel.bridge&&panel.bridge.send(panel.field,"cursor",name)
         }
-        for(let i=0;i<Math.abs(dx);i++)arrow(dx<0?"←":"→")
-        for(let i=0;i<Math.abs(dy);i++)arrow(dy<0?"↑":"↓")
-        queueEnsureVisible()
+        let ok=true
+        for(let i=0;i<Math.abs(dx);i++)if(!arrow(dx<0?"←":"→")){ok=false;break}
+        if(ok)for(let i=0;i<Math.abs(dy);i++)if(!arrow(dy<0?"↑":"↓"))break
+        if(!externalController)queueEnsureVisible()
     }
     property bool pinAlpha:false
     property bool blocked:false
@@ -64,7 +79,18 @@ Item {
     readonly property bool dark:purpose==="terminal"
     readonly property var keyRows: {
         const count=enabledLanguages.length
-        return bridge&&count?bridge.keys(effectivePurpose,language,layoutPage):[]
+        if(!bridge||!count)return []
+        const rows=bridge.keys(effectivePurpose,language,layoutPage)
+        // The numeric PIN layout has no literal space. Give it a hold-only
+        // cursor key without introducing a character into numeric input.
+        if(effectivePurpose==="pin"&&rows.length){
+            const result=rows.slice()
+            const bottom=result[result.length-1].slice()
+            bottom.splice(1,0,{action:"trackpad",value:"",weight:1.6,alternatives:[],inset:0})
+            result[result.length-1]=bottom
+            return result
+        }
+        return rows
     }
     readonly property real keyHeight:52
     readonly property real panelHeight:18+keyRows.length*(keyHeight+5)
@@ -117,7 +143,7 @@ Item {
         Qt.callLater(function(){if(panel.serial===revision&&panel.opened)panel.hide(true)})
     }
     onBlockedChanged:if(blocked&&repeatTimer)hide()
-    onOpenedChanged:if(!opened&&repeatTimer)repeatTimer.stop()
+    onOpenedChanged:if(!opened&&repeatTimer){repeatTimer.stop();finishTrackpad()}
     Connections {
         target:panel.externalController
         function onContextChanged(){panel.serial++;panel.layoutPage="letters";panel.pinAlpha=false;panel.resetModifiers()}
@@ -137,6 +163,7 @@ Item {
         case "shift":return caps?"⇪":"⇧"
         case "backspace":return "⌫"
         case "hide":return "⌄"
+        case "trackpad":return "↔"
         case "enter":return enterLabel
         case "language":return "🌐"
         case "layer":return purpose==="terminal"?"Fn":key.value==="letters"?(language==="uk"||language==="ru"?"АБВ":"ABC"):key.value
@@ -175,7 +202,7 @@ Item {
         if(opened&&field)queueEnsureVisible()
     }
     function activate(key){
-        if(!opened)return
+        if(!opened||trackpadActive||key.action==="trackpad")return
         if(key.action!=="domain"){domainOpen=false;alternateValues=[]}
         if(key.action==="hide"){hide();return}
         if(key.action==="pinAlpha"||key.action==="pinDigits"){pinAlpha=key.action==="pinAlpha";layoutPage="letters";resetModifiers();return}
@@ -230,6 +257,10 @@ Item {
     }
     Item{
         id:keyArea
+        objectName:"shellKeyArea"
+        // Keep the initiating MouseArea alive and enabled while its
+        // exclusive grab follows the finger across the whole panel.
+        opacity:panel.trackpadActive?0:1
         x:10;y:6;width:parent.width-20;height:panel.keyRows.length*(panel.keyHeight+5)
         Repeater{
             model:panel.keyRows
@@ -255,7 +286,8 @@ Item {
                         property string label:panel.label(modelData)
                         property string actionKey:modelData.action
                         property bool filled:panel.lit(modelData)
-                        readonly property bool trackKey:!panel.externalController&&!panel.numeric&&modelData.action==="text"&&modelData.value===" "
+                        readonly property bool trackKey:modelData.action==="trackpad"||
+                            modelData.action==="text"&&modelData.value===" "
                         width:row.unitWidth*modelData.weight
                         height:panel.keyHeight;radius:9
                         color:hit.pressed||spaceHit.pressed||filled?panel.theme.colorFor("accentSoft"):panel.dark?"#353D49":panel.theme.colorFor("card")
@@ -285,9 +317,9 @@ Item {
                             color:panel.dark?"#F4F6FA":panel.theme.colorFor("muted")
                         }
                         Accessible.role:Accessible.Button
-                        Accessible.name:k.actionKey==="language"?"Наступна мова":k.modelData.value===" "&&!panel.numeric?"Пробіл · "+panel.languageLabel:label
+                        Accessible.name:k.actionKey==="language"?"Наступна мова":k.actionKey==="trackpad"?"Трекпад — утримуйте":k.modelData.value===" "&&!panel.numeric?"Пробіл · "+panel.languageLabel:label
                         MouseArea {
-                            id:spaceHit;anchors.fill:parent;enabled:k.trackKey
+                            id:spaceHit;anchors.fill:parent;enabled:k.trackKey&&(!panel.trackpadActive||held)
                             preventStealing:true
                             property bool held:false
                             property bool moved:false
@@ -304,11 +336,11 @@ Item {
                                 if(held)panel.moveTrackpad(pos.x,pos.y)
                                 else if(Math.abs(pos.x-origin.x)>12||Math.abs(pos.y-origin.y)>12)moved=true
                             }
-                            onReleased:{panel.trackpadActive=false;if(!held&&!moved)panel.activate(k.modelData)}
-                            onCanceled:{panel.trackpadActive=false;held=false;moved=true}
+                            onReleased:{panel.finishTrackpad();if(!held&&!moved)panel.activate(k.modelData)}
+                            onCanceled:{panel.finishTrackpad();held=false;moved=true}
                         }
                         TapHandler{
-                            id:hit;enabled:!k.trackKey;gesturePolicy:TapHandler.DragThreshold;longPressThreshold:.45
+                            id:hit;enabled:!k.trackKey&&!panel.trackpadActive;gesturePolicy:TapHandler.DragThreshold;longPressThreshold:.45
                             property bool held:false
                             onPressedChanged:{
                                 if(pressed){held=false;if(k.actionKey==="backspace"){panel.repeatCount=0;repeatTimer.interval=420;repeatTimer.start()}}
@@ -332,6 +364,20 @@ Item {
                     }
                 }
             }
+        }
+    }
+    Rectangle {
+        objectName:"shellTrackpad"
+        anchors.fill:parent;anchors.margins:6;radius:12
+        visible:panel.trackpadActive&&panel.opened
+        enabled:false;z:4
+        color:panel.dark?"#252D39":panel.theme.colorFor("card")
+        border.color:panel.theme.colorFor("line")
+        Text {
+            anchors.centerIn:parent
+            text:"↔  Переміщення курсора"
+            font.family:panel.typeface;font.pixelSize:24
+            color:panel.dark?"#F4F6FA":panel.theme.colorFor("muted")
         }
     }
     Rectangle{
