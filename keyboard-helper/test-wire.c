@@ -6,29 +6,39 @@
 #include <stdio.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 #include <linux/input-event-codes.h>
-#define HEADER "{\"v\":2,\"op\":\"text\",\"ticket\":1,\"epoch\":2,\"serial\":3,\"active\":1,\"generation\":4,\"con\":9,\"pid\":42,\"app\":\"61\","
+#define HEADER "{\"v\":3,\"op\":\"text\",\"ticket\":1,\"epoch\":2,\"serial\":3,\"active\":1,\"generation\":4,\"con\":9,\"pid\":42,\"app\":\"61\","
+#define KEY_HEADER "{\"v\":3,\"op\":\"key\",\"ticket\":1,\"epoch\":2,\"serial\":3,\"active\":1,\"generation\":4,\"con\":9,\"pid\":42,\"app\":\"61\","
 int main(void) {
     struct command c;
     assert(parse_command(HEADER "\"hex\":\"d197\",\"mods\":0}", &c));
     assert(c.epoch == 2 && c.serial == 3 && c.active && c.op == OP_TEXT && !strcmp(c.text, "ї"));
     assert(c.focus.generation == 4 && c.focus.con == 9 && c.focus.pid == 42 && !strcmp(c.focus.app, "a"));
-    assert(parse_command("{\"v\":2,\"op\":\"allow\",\"ticket\":1,\"epoch\":2,\"serial\":3,\"active\":1,\"generation\":4,\"con\":9,\"pid\":42,\"app\":\"61\",\"checked_ns\":1234567890123}", &c));
+    assert(parse_command("{\"v\":3,\"op\":\"allow\",\"ticket\":1,\"epoch\":2,\"serial\":3,\"active\":1,\"generation\":4,\"con\":9,\"pid\":42,\"app\":\"61\",\"checked_ns\":1234567890123}", &c));
     assert(c.op == OP_ALLOW && c.checked_ns == UINT64_C(1234567890123));
+    assert(parse_command(KEY_HEADER "\"hex\":\"e28692\",\"mods\":0,\"repeat\":32}", &c) && c.repeat == 32);
     const char *bad[] = {
+        "{\"v\":2,\"op\":\"focus\",\"generation\":1,\"con\":9,\"pid\":42,\"app\":\"61\"}",
+        KEY_HEADER "\"hex\":\"e28692\",\"mods\":0,\"repeat\":0}",
+        KEY_HEADER "\"hex\":\"e28692\",\"mods\":0,\"repeat\":33}",
+        KEY_HEADER "\"hex\":\"e28692\",\"mods\":0,\"repeat\":true}",
+        KEY_HEADER "\"hex\":\"e28692\",\"mods\":1,\"repeat\":2}",
+        KEY_HEADER "\"hex\":\"456e746572\",\"mods\":0,\"repeat\":2}",
+        HEADER "\"hex\":\"e28692\",\"mods\":0,\"repeat\":2}",
+
         "", "{}", "{\"v\":1,\"epoch\":2,\"op\":\"text\",\"hex\":\"61\",\"mods\":0}",
         HEADER "\"hex\":\"c080\",\"mods\":0}", HEADER "\"hex\":\"00\",\"mods\":0}",
         HEADER "\"hex\":\"0a\",\"mods\":0}", HEADER "\"hex\":\"d1\",\"mods\":0}",
         HEADER "\"hex\":\"a\",\"mods\":0}", HEADER "\"hex\":\"61\",\"mods\":4}",
         HEADER "\"hex\":\"61\",\"mods\":0,\"x\":0}",
-        "{\"v\":2,\"op\":\"focus\",\"generation\":0,\"con\":9,\"pid\":42,\"app\":\"61\"}",
-        "{\"v\":2,\"op\":\"focus\",\"generation\":1,\"con\":0,\"pid\":42,\"app\":\"61\"}",
-        "{\"v\":2,\"op\":\"focus\",\"generation\":4294967296,\"con\":0,\"pid\":0,\"app\":\"\"}",
-        "{\"v\":2,\"op\":\"focus\",\"generation\":01,\"con\":0,\"pid\":0,\"app\":\"\"}",
-        "{\"v\":2,\"op\":\"text\",\"ticket\":1,\"epoch\":1,\"serial\":1,\"active\":2,\"generation\":4,\"con\":9,\"pid\":42,\"app\":\"61\",\"hex\":\"61\",\"mods\":0}",
-        "{\"v\":2,\"op\":\"delete\",\"ticket\":1,\"epoch\":1,\"serial\":1,\"active\":1,\"generation\":4,\"con\":9,\"pid\":42,\"app\":\"61\",\"before\":4001,\"after\":0}",
+        "{\"v\":3,\"op\":\"focus\",\"generation\":0,\"con\":9,\"pid\":42,\"app\":\"61\"}",
+        "{\"v\":3,\"op\":\"focus\",\"generation\":1,\"con\":0,\"pid\":42,\"app\":\"61\"}",
+        "{\"v\":3,\"op\":\"focus\",\"generation\":4294967296,\"con\":0,\"pid\":0,\"app\":\"\"}",
+        "{\"v\":3,\"op\":\"focus\",\"generation\":01,\"con\":0,\"pid\":0,\"app\":\"\"}",
+        "{\"v\":3,\"op\":\"text\",\"ticket\":1,\"epoch\":1,\"serial\":1,\"active\":2,\"generation\":4,\"con\":9,\"pid\":42,\"app\":\"61\",\"hex\":\"61\",\"mods\":0}",
+        "{\"v\":3,\"op\":\"delete\",\"ticket\":1,\"epoch\":1,\"serial\":1,\"active\":1,\"generation\":4,\"con\":9,\"pid\":42,\"app\":\"61\",\"before\":4001,\"after\":0}",
     };
     for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); ++i) assert(!parse_command(bad[i], &c));
-    assert(parse_command("{\"v\":2,\"op\":\"focus\",\"generation\":1,\"con\":9,\"pid\":42,\"app\":\"61\"}", &c));
+    assert(parse_command("{\"v\":3,\"op\":\"focus\",\"generation\":1,\"con\":9,\"pid\":42,\"app\":\"61\"}", &c));
     struct focus focus = {0};
     assert(focus_update(&focus, &c.focus));
     assert(!focus_update(&focus, &c.focus)); /* replay */

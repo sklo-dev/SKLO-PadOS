@@ -13,7 +13,7 @@ struct focus {
 };
 struct command {
     enum operation op;
-    uint32_t epoch, serial, mods, before, after, ticket;
+    uint32_t epoch, serial, mods, repeat, before, after, ticket;
     bool active;
     uint64_t checked_ns;
     struct focus focus;

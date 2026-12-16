@@ -61,7 +61,7 @@ static void state_line(struct helper *h) {
     bool surrounding = c->active && c->surrounding && !ime_sensitive(c);
     char line[320];
     int n = snprintf(line, sizeof(line),
-        "{\"v\":2,\"type\":\"state\",\"serial\":%u,\"epoch\":%u,\"active\":%s,"
+        "{\"v\":3,\"type\":\"state\",\"serial\":%u,\"epoch\":%u,\"active\":%s,"
         "\"purpose\":%u,\"hint\":%u,\"surrounding\":%s,\"length\":%u,\"cursor\":%u,\"anchor\":%u,\"activation_ns\":%llu}\n",
         h->state.serial, h->state.epoch, c->active ? "true" : "false",
         c->purpose, c->hint, surrounding ? "true" : "false",
@@ -243,7 +243,7 @@ static uint64_t boot_ns(void) {
 }
 static bool ticket_line(struct helper *h, const char *type, uint32_t ticket) {
     char line[96];
-    int n = snprintf(line, sizeof(line), "{\"v\":2,\"type\":\"%s\",\"ticket\":%u}\n", type, ticket);
+    int n = snprintf(line, sizeof(line), "{\"v\":3,\"type\":\"%s\",\"ticket\":%u}\n", type, ticket);
     return n > 0 && (size_t)n < sizeof(line) && send_line(h, line);
 }
 static bool handle_command(struct helper *h, const struct command *c) {
@@ -321,14 +321,21 @@ static bool finish_pending(struct helper *h) {
     bool fresh = h->checked_ns && now >= h->checked_ns
         && now - h->checked_ns <= UINT64_C(100000000);
     bool ok = !expired && fresh && execute(h, &h->pending);
-    clear_pending(h);
     /* Flush the edit to Wayland before acknowledging it over IPC.
      * EAGAIN may mean a partial write: fail closed, do not claim delivery
      * or retry an uncertain edit. Disconnect drops the shell FIFO. */
     if (ok && wl_display_flush(h->display) < 0) {
+        clear_pending(h);
         h->status = 4;
         return false;
     }
+    /* One press/release per nonblocking poll turn. Drain Wayland and IPC
+     * revocations before the next pair, keeping the original grant/deadline. */
+    if (ok && h->pending.repeat > 1) {
+        h->pending.repeat--;
+        return true;
+    }
+    clear_pending(h);
     return ticket_line(h, ok ? "accepted" : "rejected", ticket);
 }
 static int connect_ipc(const char *path) {
@@ -362,6 +369,7 @@ static int run(struct helper *h) {
         struct pollfd fds[2] = {{.fd = fd, .events = POLLIN},
                                 {.fd = h->ipc, .events = POLLIN}};
         int wait_ms = h->waiting ? 50 : -1;
+        if (h->authorized && !h->frame.used) wait_ms = 0;
         if (wl_display_flush(h->display) < 0) {
             if (errno != EAGAIN) { wl_display_cancel_read(h->display); return 4; }
             fds[0].events |= POLLOUT;
@@ -417,7 +425,7 @@ int main(int argc, char **argv) {
     }
     if (h.status) goto out;
     h.ready = true;
-    if (!send_line(&h, "{\"v\":2,\"type\":\"ready\"}\n")) goto out;
+    if (!send_line(&h, "{\"v\":3,\"type\":\"ready\"}\n")) goto out;
     state_line(&h);
     h.status = run(&h);
 out:

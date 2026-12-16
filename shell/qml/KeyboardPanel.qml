@@ -61,15 +61,16 @@ Item {
         // invalidated by the helper, in particular in password/PIN/terminal.
         trackX+=dx*horizontal;trackY+=dy*vertical
         if(!verticalAllowed)trackY=y
-        function arrow(name){
-            if(!panel.trackpadActive||panel.trackRevision!==panel.serial||!panel.trackpadAvailable())return false
-            if(panel.externalController)return panel.externalController.send("cursor",name,false,false)
-            if(panel.terminalTarget){panel.terminalTarget.key(name,false,false);return true}
-            return !!panel.bridge&&panel.bridge.send(panel.field,"cursor",name)
+        function arrows(name,count){
+            for(let i=0;i<count;i++){
+                if(!panel.trackpadActive||panel.trackRevision!==panel.serial||!panel.trackpadAvailable())return false
+                if(panel.externalController)return panel.externalController.send("cursor",name,false,false,count)
+                if(panel.terminalTarget)panel.terminalTarget.key(name,false,false)
+                else if(!panel.bridge||!panel.bridge.send(panel.field,"cursor",name))return false
+            }
+            return true
         }
-        let ok=true
-        for(let i=0;i<Math.abs(dx);i++)if(!arrow(dx<0?"←":"→")){ok=false;break}
-        if(ok)for(let i=0;i<Math.abs(dy);i++)if(!arrow(dy<0?"↑":"↓"))break
+        if(arrows(dx<0?"←":"→",Math.abs(dx)))arrows(dy<0?"↑":"↓",Math.abs(dy))
         if(!externalController)queueEnsureVisible()
     }
     property bool pinAlpha:false
@@ -93,7 +94,8 @@ Item {
         return rows
     }
     readonly property real keyHeight:52
-    readonly property real panelHeight:18+keyRows.length*(keyHeight+5)
+    readonly property real rowGap:5
+    readonly property real panelHeight:keyRows.length*keyHeight+Math.max(0,keyRows.length-1)*rowGap
     readonly property real reservedHeight:opened?panelHeight:0
     height:panelHeight
     visible:opened||opacity>0
@@ -240,7 +242,7 @@ Item {
             interval=panel.bridge?panel.bridge.repeatInterval(panel.repeatCount):80
         }
     }
-    Rectangle{anchors.fill:parent;color:panel.dark?"#161B24":panel.theme.colorFor("backdrop");border.color:panel.theme.colorFor("line");radius:14}
+    Rectangle{anchors.fill:parent;color:panel.dark?"#161B24":panel.theme.colorFor("backdrop")}
     Rectangle {
         objectName:"externalInputBusy"
         visible:panel.opened&&!!panel.externalController&&panel.externalController.inputBusy
@@ -261,20 +263,19 @@ Item {
         // Keep the initiating MouseArea alive and enabled while its
         // exclusive grab follows the finger across the whole panel.
         opacity:panel.trackpadActive?0:1
-        x:10;y:6;width:parent.width-20;height:panel.keyRows.length*(panel.keyHeight+5)
+        anchors.fill:parent
         Repeater{
             model:panel.keyRows
             delegate:Item{
                 id:row
                 required property var modelData
                 required property int index
-                x:0;y:index*(panel.keyHeight+5)
+                x:0;y:index*(panel.keyHeight+panel.rowGap)
                 width:keyArea.width;height:panel.keyHeight
                 readonly property real spacing:5
                 readonly property real units:{let n=0;for(let i=0;i<modelData.length;i++)n+=modelData[i].weight;return Math.max(1,n)}
-                readonly property real inset:modelData.length?modelData[0].inset:0
-                readonly property real unitWidth:(width-(modelData.length-1+(inset>0?1:0))*spacing)/(units+2*inset)
-                function keyX(index){let x=index*spacing+inset*unitWidth+(inset>0?spacing/2:0);for(let i=0;i<index;i++)x+=modelData[i].weight*unitWidth;return x}
+                readonly property real unitWidth:(width-(modelData.length-1)*spacing)/units
+                function keyX(index){let x=index*spacing;for(let i=0;i<index;i++)x+=modelData[i].weight*unitWidth;return x}
                 Repeater{
                     model:row.modelData
                     delegate:Rectangle{
