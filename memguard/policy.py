@@ -14,6 +14,10 @@ DEFAULTS = {
     "psi_full": 10, "psi_full_recover": 5,
     "whitelist": ["python3", "squeekboard"],
     "sigterm_app_ids": [], "notify": True,
+    "reclaim_enabled": True, "reclaim_after_s": 180, "reclaim_repeat_s": 300,
+    "reclaim_percent": 50, "reclaim_max_mib": 128, "session_low_mib": 400,
+    "reclaim_resume_s": 30, "reclaim_exclude": [],
+    "reclaim_global_interval_s": 60, "reclaim_budget_mib": 256,
 }
 BOUNDS = {
     "interval_s": (1, 60), "cooldown_s": (15, 3600), "grace_s": (10, 300),
@@ -21,6 +25,10 @@ BOUNDS = {
     "swap_free_percent": (1, 99), "swap_recover_percent": (2, 100),
     "psi_some": (1, 100), "psi_some_recover": (0, 99),
     "psi_full": (1, 100), "psi_full_recover": (0, 99),
+    "reclaim_after_s": (180, 86400), "reclaim_repeat_s": (300, 86400),
+    "reclaim_percent": (1, 50), "reclaim_max_mib": (1, 128),
+    "reclaim_global_interval_s": (60, 1800), "reclaim_budget_mib": (1, 256),
+    "session_low_mib": (0, 768), "reclaim_resume_s": (30, 600),
 }
 PROTECTED = frozenset(("python3", "sklo-shell", "squeekboard", "sm.puri.squeekboard",
                        "sm.puri.osk0", "org.gnome.squeekboard"))
@@ -75,9 +83,9 @@ def validate_config(obj):
                       ("psi_some_recover", "psi_some"), ("psi_full_recover", "psi_full")):
         if cfg[low] >= cfg[high]:
             raise ValueError("hysteresis")
-    if type(cfg["notify"]) is not bool:
+    if any(type(cfg[key]) is not bool for key in ("notify", "reclaim_enabled")):
         raise ValueError("notify")
-    for key in ("whitelist", "sigterm_app_ids"):
+    for key in ("whitelist", "sigterm_app_ids", "reclaim_exclude"):
         values = cfg[key]
         if (type(values) is not list or len(values) > 128 or
                 any(type(v) is not str or APP_ID.fullmatch(v) is None for v in values)):
