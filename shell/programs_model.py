@@ -297,14 +297,19 @@ class ProgramsModel(QObject):
 
     @Slot(str, result=bool)
     def open(self, app_id):
-        if self.stopped or self._storage_locked or self._vault_section_active or app_id not in BUILTIN_IDS:
+        if self.stopped or self._storage_locked or app_id not in BUILTIN_IDS:
+            return False
+        if self._vault_section_active and not (app_id == "sklo-vault" and self._app == app_id):
             return False
         if app_id == self._app:
             self.opened.emit(app_id)
             return True
         if self._app:
             return False
-        if app_id == "sklo-files":
+        if app_id == "sklo-vault":
+            if not self._activate_vault():
+                return False
+        elif app_id == "sklo-files":
             if self._files is None:
                 from files_model import FilesModel
                 self._files = FilesModel(self, home=self._files_home, provider=self._files_provider)
@@ -391,8 +396,8 @@ class ProgramsModel(QObject):
     def vault_active(self):
         return self._vault_section_active
 
-    @Slot(result=bool)
-    def openVaultSection(self):
+    def _activate_vault(self):
+        # Лише з open("sklo-vault"): сховище живе рівно стільки, скільки програма.
         if self.stopped or self._app or self._storage_locked or not self._vault_can_open():
             return False
         if self._vault_section_active:
@@ -402,16 +407,13 @@ class ProgramsModel(QObject):
             self._vault = VaultModel(self, home=self._vault_home, screen_on=self._vault_screen_on, auth=self._vault_auth,screen_generation=self._vault_screen_generation)
         self._vault_section_active = True
         self._vault.activate()
-        self.changed.emit()
         return True
 
-    @Slot()
-    def closeVaultSection(self):
+    def _deactivate_vault(self):
         if not self._vault_section_active:
             return
         self._vault.deactivate()
         self._vault_section_active = False
-        self.changed.emit()
 
     @Slot(result=bool)
     def prepareClose(self):
@@ -422,6 +424,8 @@ class ProgramsModel(QObject):
             return self._games.prepare_close()
         if self._app == "sklo-scanner":
             return self._scanner.prepare_close()
+        if self._app == "sklo-vault":
+            return True
         if self._app == "sklo-files":
             return True
         if self._app == "sklo-terminal" and self._terminal is not None:
@@ -468,6 +472,7 @@ class ProgramsModel(QObject):
             self._files.deactivate()
         if self._app == "sklo-converter":
             self._converter.deactivate()
+        self._deactivate_vault()
         if self._app == "sklo-terminal" and self._terminal is not None:
             self._terminal.deactivate()
         self._autosave.stop()
@@ -1438,7 +1443,7 @@ class ProgramsModel(QObject):
         self._alarm_player.stop()
         self._release_alarm_keys()
         if self._vault is not None:
-            self.closeVaultSection()
+            self._deactivate_vault()
             self._vault.stop()
         if self._files is not None:
             self._files.stop()

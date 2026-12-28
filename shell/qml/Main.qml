@@ -64,7 +64,8 @@ Item {
     property string presentedScreen: ""
     property bool animateDesktop: false
     onScreenNameChanged: {
-        if (screenName !== "settings" && vaultSectionOpen) programModel.closeVaultSection()
+        // Сховище не переживає відхід з екрана програми.
+        if (screenName !== "program" && vaultSectionOpen) programModel.close()
         closeDockOverlay(); presentScreen()
     }
     Component.onCompleted: {
@@ -669,8 +670,7 @@ Item {
             id: settingsLoader
             objectName: "settingsLoader"
             active: root.screenName === "settings"
-            enabled: !root.shadeOpen && !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen) &&
-                     (!root.vaultSectionOpen || (root.homeWorkspace && !root.oskBlocked))
+            enabled: !root.shadeOpen && !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             sourceComponent: Component {
                 SettingsPanel {
                     settings: root.settings; theme: shellTheme
@@ -684,6 +684,10 @@ Item {
                     iconSources:root.iconSources
                     renderScale:root.rasterScale
                     onOpenApp: function(appId) {root.openManagedApp(appId)}
+                    onOpenVaultRequested: {
+                        keyboard.hide()
+                        root.openProgram("sklo-vault", true)
+                    }
                     onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { if(!root.oskBlocked)keyboard.request(field,purpose,enterLabel,terminalTarget) }
                     onKeyboardHideRequested: keyboard.hide()
                     onCloseRequested: {
@@ -701,7 +705,8 @@ Item {
             objectName: "programLoader"
             active: root.screenName === "program" && !!root.programModel
             visible: !root.layered || root.homeWorkspace
-            enabled: visible && !root.oskBlocked
+            // Сховище блокується й тоді, коли оболонку перекрито чужим робочим простором.
+            enabled: visible && !root.oskBlocked && (!root.vaultSectionOpen || root.homeWorkspace)
             sourceComponent: Component {
                 ProgramPanel {
                     settings: root.settings; theme: shellTheme

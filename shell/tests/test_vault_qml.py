@@ -86,10 +86,21 @@ with tempfile.TemporaryDirectory() as tmp:
         def one(name):
             until(lambda:named(name))
             return named(name)[0]
+        def settled(item):
+            last=None
+            def same():
+                nonlocal last
+                QTest.qWait(30)
+                now=(item.mapToScene(item.boundingRect().center()).toPoint(),item.width(),item.height())
+                stable,last=now==last,now
+                return stable
+            until(same)
         def tap(item):
+            settled(item)
             p=item.mapToScene(item.boundingRect().center()).toPoint()
             QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,p)
         def hold(item):
+            settled(item)
             p=item.mapToScene(item.boundingRect().center()).toPoint()
             QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,p)
             QTest.qWait(650)
@@ -115,10 +126,10 @@ with tempfile.TemporaryDirectory() as tmp:
                 if hasattr(d,"toVariant"):d=d.toVariant()
                 result.append(d["app_id"])
             return result
-        assert tile_ids() and "sklo-vault" not in tile_ids()
-        one("appsSearch").setProperty("text","Сховище")
-        until(lambda:not tile_ids())
-        assert not programs.open("sklo-vault")
+        assert "sklo-vault" in tile_ids()
+        one("appsSearch").setProperty("text","Паролі")
+        until(lambda:tile_ids()==["sklo-vault"])
+        one("appsSearch").setProperty("text","")
         opened=[];programs.opened.connect(opened.append)
         root.showSettings()
         for row_id in ("airplane","wifi","bluetooth","power","programs","datetime","keyboard","volume","status","gestures"):
@@ -127,17 +138,19 @@ with tempfile.TemporaryDirectory() as tmp:
         def open_section():
             row=one("settingRow-vault")
             assert row.height()>=48 and named("settingsLockIcon")
+            opened.clear()
             tap(row)
             one("vaultProgram")
-            assert root.property("screenName")=="settings"
-            assert one("settingsPanel").property("page")=="vault"
+            assert root.property("screenName")=="program"
+            assert not named("settingsPanel")
             assert root.property("vaultSectionOpen") and programs.vault_active()
-            assert root.property("programId")=="" and not opened
+            assert root.property("programId")=="sklo-vault" and opened==["sklo-vault"]
         capture_release.clear()
         shot.request()
         assert shot.busy and shot.delay.isActive()
         tap(one("settingRow-vault"))
         assert not programs.vault_active()
+        assert root.property("screenName")=="settings"
         until(lambda:shot.job is not None and capture_started.is_set())
         assert shot.busy and not shot.delay.isActive()
         tap(one("settingRow-vault"))
@@ -152,7 +165,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert named("vaultCreationDescription") and not named("vaultStrength")
         advice=one("vaultMasterAdvice")
         assert "Радимо щонайменше 12 символів" in advice.property("text")
-        assert advice.property("role")=="muted"
+        assert not advice.property("shortPassword")
         assert not one("vaultUnlock").isEnabled()
         master.setProperty("text","1")
         one("vaultConfirm").setProperty("text","2")
@@ -160,13 +173,12 @@ with tempfile.TemporaryDirectory() as tmp:
         one("vaultConfirm").setProperty("text","1")
         until(lambda:one("vaultUnlock").isEnabled())
         assert advice.isVisible() and advice.property("shortPassword")
-        assert advice.property("role")=="lowFill"
         assert "Короткий пароль" in advice.property("text")
         # Twelve Unicode code points, even when represented by surrogate pairs.
         master.setProperty("text","🙂"*11)
         assert advice.property("shortPassword")
         master.setProperty("text","🙂"*12)
-        assert not advice.property("shortPassword") and advice.property("role")=="muted"
+        assert not advice.property("shortPassword")
         master.setProperty("text","x"*257)
         one("vaultConfirm").setProperty("text","x"*257)
         assert master.property("text")=="x"*257
@@ -175,7 +187,7 @@ with tempfile.TemporaryDirectory() as tmp:
         one("vaultConfirm").setProperty("text","")
         assert not named("vaultStrength")
         assert not one("vaultUnlock").isEnabled()
-        assert advice.property("role")=="muted"
+        assert not advice.property("shortPassword")
         assert not master.property("passwordRevealed")
         tap(one("vaultMasterEye"))
         assert master.property("passwordRevealed")
@@ -200,7 +212,11 @@ with tempfile.TemporaryDirectory() as tmp:
         until(lambda:not vault.busy and len(vault.rows)==1 and named("vaultEntry"))
         hold(one("vaultEntry"));menu("secret")
         assert app.clipboard().text()=="synthetic value"
+        # Дотик відкриває картку, редактор — лише з «Редагувати».
         tap(one("vaultEntry"))
+        until(lambda:not vault.busy and named("vaultCard"))
+        assert not named("vaultEditor") and "secret" not in vault.card
+        tap(one("vaultCardEdit"))
         until(lambda:not vault.busy and named("vaultPassword"))
         assert not one("vaultPassword").property("passwordRevealed")
         tap(one("vaultPasswordEye"))
@@ -218,9 +234,9 @@ with tempfile.TemporaryDirectory() as tmp:
         vault.resetRequested.disconnect(observe_reset)
         assert cleared==[("",False)],cleared
         until(lambda:not named("shellKeyboard"))
-        assert not one("settingsPanel").property("keyboardController").property("field")
+        assert not one("programPanel").property("keyboardController").property("field")
         until(lambda:not vault.unlocked and named("vaultMaster"))
-        assert not named("vaultPassword") and not vault.draft
+        assert not named("vaultPassword") and not vault.draft and not vault.card
         unlock()
         vault.newEntry("key")
         key=one("vaultKeyEye")
@@ -244,7 +260,8 @@ with tempfile.TemporaryDirectory() as tmp:
         tap(one("vaultTab-trash"))
         until(lambda:not vault.busy and named("vaultEntry"))
         hold(one("vaultEntry"));menu("delete")
-        tap(one("vaultDeleteForever"))
+        dialog=one("vaultDeleteDialog")
+        tap(next(x for x in items(dialog) if x.property("label")=="Видалити" and x.isVisible()))
         until(lambda:not vault.busy and not vault.rows)
         tap(one("vaultTab-totp"))
         until(lambda:not vault.busy)
@@ -253,7 +270,7 @@ with tempfile.TemporaryDirectory() as tmp:
         one("vaultOtpSecret").setProperty("text","GEZDGNBVGY3TQOJQ")
         tap(one("vaultSave"))
         until(lambda:not vault.busy and named("vaultEntry"))
-        until(lambda:named("vaultCode") and one("vaultCode").property("text")=="123456")
+        until(lambda:named("vaultCode") and one("vaultCode").property("text")=="123 456")
         # Verify the explicit URI mode survives the real QML/Python boundary.
         # The fake store records the exact submitted fields.
         ident=vault.rows[0]["id"]
@@ -301,10 +318,12 @@ with tempfile.TemporaryDirectory() as tmp:
         until(lambda:not vault.unlocked)
         root.setProperty("homeWorkspace",True)
         unlock()
+        # Назад: з вкладки «Коди» спершу нічого не відкрите — програма закривається.
         root.back()
-        until(lambda:one("settingsPanel").property("page")=="root")
+        until(lambda:root.property("screenName")=="apps")
         assert not programs.vault_active() and not vault.unlocked and not vault.rows
         assert not root.property("vaultSectionOpen")
+        root.showSettings()
         root.setProperty("shadeOpen",True)
         one("shadeScreenshot")
         root.setProperty("shadeOpen",False)
@@ -322,7 +341,7 @@ with tempfile.TemporaryDirectory() as tmp:
         shot.request();until(lambda:not shot.busy and len(calls)==1)
         shot.dismiss()
         open_section();unlock()
-        tap(one("settingsClose"))
+        root.back()
         until(lambda:root.property("screenName")=="apps")
         assert not programs.vault_active() and not vault.unlocked and not vault.draft
         root.showSettings();open_section();unlock()

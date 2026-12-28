@@ -29,6 +29,14 @@ Item {
         return false
     }
     property string fieldName: ""
+    property string placeholder: ""
+    property bool mono: false
+    readonly property real boxTop: label ? 34 : 0
+    function dismissMenu(){
+        if(!hold.opened)return false
+        hold.dismiss()
+        return true
+    }
     signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal activity()
     signal accepted()
@@ -43,20 +51,22 @@ Item {
         clearing=false
     }
     width: parent ? parent.width : 720
-    height: tooLong ? 132 : 96
-    SettingText {
-        width: parent.width; height: 34
-        theme: vaultField.theme; typeface: vaultField.typeface; text: vaultField.label; role: "muted"
-        metric: vaultField.theme.typeScale.callout
+    height: boxTop + (tooLong ? 92 : 56)
+    TnText {
+        width: parent.width; height: 30; visible: vaultField.label.length > 0
+        theme: vaultField.theme; text: vaultField.label; color: vaultField.theme.inkMuted
+        size: 15; weight: Font.DemiBold
     }
-    SettingText {
-        y:96;width:parent.width;height:36;visible:vaultField.tooLong
-        theme:vaultField.theme;typeface:vaultField.typeface;role:"criticalFill"
+    TnText {
+        y:vaultField.boxTop+58;width:parent.width;height:32;visible:vaultField.tooLong
+        theme:vaultField.theme;color:vaultField.theme.danger;size:15
         text:"Перевищено межу: "+vaultField.limit+" символів"
     }
     Rectangle {
-        y: 34; width: parent.width; height: 56; radius: 12
-        color: vaultField.theme.colorFor("card"); border.color: vaultField.theme.colorFor(vaultField.tooLong?"criticalFill":"line")
+        y: vaultField.boxTop; width: parent.width; height: 56; radius: vaultField.theme.radiusControl
+        color: vaultField.theme.surfaceAlt
+        border.width: 1
+        border.color: vaultField.tooLong ? vaultField.theme.danger : input.activeFocus ? vaultField.theme.accent : vaultField.theme.borderStrong
         TextInput {
             id: input
             objectName: vaultField.fieldName
@@ -65,8 +75,11 @@ Item {
             property var keyboardCompanion: eye
             anchors.fill: parent; anchors.rightMargin: vaultField.secret ? 58 : 0
             padding: 12; verticalAlignment: TextInput.AlignVCenter
-            color: vaultField.theme.colorFor("primary")
-            font.family: vaultField.typeface; font.pixelSize: 22
+            color: vaultField.theme.ink
+            selectionColor: vaultField.theme.accent
+            selectedTextColor: vaultField.theme.accentInk
+            font.family: vaultField.mono || vaultField.secret && vaultField.revealed ? vaultField.theme.monoFamily : vaultField.typeface
+            font.pixelSize: 20
             maximumLength: 2147483647; clip: true
             echoMode: vaultField.secret && !vaultField.revealed ? TextInput.Password : TextInput.Normal
             readonly property bool passwordRevealed: echoMode === TextInput.Normal
@@ -88,19 +101,24 @@ Item {
                 sensitive: vaultField.sensitive
                 onKeyboardRequested: function(f,p,e,t) { vaultField.keyboardRequested(f,p,e,t) }
             }
+            TnText {
+                anchors.fill: parent; anchors.leftMargin: 14; anchors.rightMargin: 14
+                theme: vaultField.theme; color: vaultField.theme.inkSubtle; size: 16
+                visible: !input.text && !input.activeFocus; text: vaultField.placeholder
+            }
         }
         Rectangle {
             id: eye
             objectName: vaultField.fieldName+"Eye"
             anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
             width: 56; height: 56; radius: 10; visible: vaultField.secret
-            color: eyeTap.pressed ? vaultField.theme.colorFor("accentSoft") : "transparent"
+            color: eyeTap.pressed ? vaultField.theme.accentSoft : "transparent"
             Canvas {
                 id: eyeCanvas
                 anchors.centerIn: parent; width: 30; height: 24
                 onPaint: {
                     const ctx=getContext("2d"); ctx.clearRect(0,0,width,height)
-                    ctx.strokeStyle=vaultField.theme.colorFor("primary"); ctx.lineWidth=2
+                    ctx.strokeStyle=vaultField.theme.ink; ctx.lineWidth=2
                     ctx.beginPath(); ctx.moveTo(2,12);ctx.quadraticCurveTo(15,-3,28,12)
                     ctx.quadraticCurveTo(15,27,2,12);ctx.stroke()
                     ctx.beginPath();ctx.arc(15,12,4,0,Math.PI*2);ctx.stroke()
