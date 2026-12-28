@@ -125,6 +125,7 @@ class FilesModel(QObject):
     noteRequested = Signal(str)
     printRequested = Signal(str, object)
     restorePlanChanged = Signal()
+    foldersChanged = Signal()
     _finished = Signal(object)
     _progress = Signal(object)
 
@@ -141,6 +142,8 @@ class FilesModel(QObject):
         self._path = str(self.store.home)
         self._rows, self._places, self.history, self._selected = [], [], [], []
         self._hidden, self._sort = False, 'name'
+        self._reverse = False
+        self._trash_badge, self._folders = 0, []
         self._query, self._total = '', 0
         self._trash_count, self._trash_snapshot = 0, None
         self._trash_revision = 0
@@ -172,8 +175,18 @@ class FilesModel(QObject):
     def hidden(self): return self._hidden
     @Property(str, notify=stateChanged)
     def sort(self): return self._sort
+    @Property(bool, notify=stateChanged)
+    def reverse(self): return self._reverse
     @Property(str, notify=stateChanged)
     def query(self): return self._query
+    @Property(int, notify=rowsChanged)
+    def trashBadge(self): return self._trash_badge
+    @Property('QVariantList', notify=foldersChanged)
+    def folders(self): return self._folders
+    @Property(int, notify=stateChanged)
+    def clipCount(self): return len(self.clip[1]) if self.clip else 0
+    @Property(bool, notify=stateChanged)
+    def clipMove(self): return bool(self.clip and self.clip[2])
     @Property(int, notify=rowsChanged)
     def total(self): return self._total
     @Property(int, notify=rowsChanged)
@@ -226,6 +239,7 @@ class FilesModel(QObject):
         self.cancel()
         self._rows, self._places, self._selected, self.history = [], [], [], []
         self.clip = None
+        self._folders = []
         self.clearRestorePlan()
         self.provider.clear_rows()
         self.closePreview()
@@ -300,7 +314,7 @@ class FilesModel(QObject):
                 if mode in ('push','external') and path_changed: self.history.append(self._path)
                 elif mode=='back' and self.history: self.history.pop()
                 self._path = path
-                self._rows, places = result
+                self._rows, places, self._trash_badge = result
                 self._total = getattr(self._rows,'total',len(self._rows))
                 self._trash_count=getattr(self._rows,'all_count',0)
                 self._trash_snapshot=getattr(self._rows,'snapshot',None)
@@ -339,6 +353,9 @@ class FilesModel(QObject):
                 self.provider.set(key, image)
                 self._source = 'image://sklo-files/' + key
                 self.previewChanged.emit()
+            elif kind=='folders':
+                self._folders=result
+                self.foldersChanged.emit()
             elif kind=='restorePlan':
                 self._restore_plan=result
                 self.restorePlanChanged.emit()
@@ -382,13 +399,13 @@ class FilesModel(QObject):
             return False
         target, self._pending_screenshot = self._pending_screenshot, None
         path, name = str(target.parent), target.name
-        hidden, sort, store = self._hidden, self._sort, self.store
+        hidden, sort, reverse, store = self._hidden, self._sort, self._reverse, self.store
         def work(cancel, progress):
             query=''
-            rows = store.listing(path, hidden, sort, cancel)
+            rows = store.listing(path, hidden, sort, cancel, reverse=reverse)
             if not any(r['name']==name for r in rows):
                 query=name
-                rows = store.listing(path, hidden, sort, cancel, query=query)
+                rows = store.listing(path, hidden, sort, cancel, query=query, reverse=reverse)
             row = next((r for r in rows if r['name'] == name and r['kind'] == 'image'), None)
             if row is None:
                 raise FilesError('Знімок недоступний')
@@ -398,10 +415,16 @@ class FilesModel(QObject):
         return self._submit('screenshot', work)
 
     def _scan(self, path, mode='same', *, clear_status=True, query=None):
-        hidden,sort=self._hidden,self._sort
+        hidden,sort,reverse=self._hidden,self._sort,self._reverse
         query = (self._query if path==self._path else '') if query is None else query
-        return self._submit('scan',lambda c,p:(self.store.listing(path,hidden,sort,c,query=query),self.store.places()),
-                            (path,mode,query),clear_status=clear_status)
+        def work(cancel, progress):
+            rows = self.store.listing(path,hidden,sort,cancel,query=query,reverse=reverse)
+            if path != TRASH_PLACE:
+                try: self.store.count_children(path,rows,hidden,cancel)
+                except Cancelled: raise
+                except (OSError,ValueError): pass
+            return rows, self.store.places(), self.store.trash_count()
+        return self._submit('scan',work,(path,mode,query),clear_status=clear_status)
 
     @Slot(str, result=bool)
     def openDirectory(self,path):
@@ -451,7 +474,16 @@ class FilesModel(QObject):
     @Slot(str)
     def setSort(self,sort):
         if not self.busy and sort in ('name','date','size'):
-            self._sort=sort; self.refresh()
+            self._sort=sort; self._reverse=False; self.refresh()
+    @Slot()
+    def cycleSort(self):
+        """Назва ↓ → Назва ↑ → Дата ↓ → Дата ↑ → Розмір ↓ → Розмір ↑."""
+        if self.busy: return
+        if self._reverse:
+            order=('name','date','size')
+            self._sort=order[(order.index(self._sort)+1)%3]
+        self._reverse=not self._reverse
+        self.refresh()
     def _row(self,name): return next((r for r in self._rows if r['name']==name),None)
     def _selection(self): return [r.copy() for r in self._rows if r['name'] in self._selected]
     @Slot(str)
@@ -498,6 +530,40 @@ class FilesModel(QObject):
         elif row['kind']=='image':
             self._submit('image', lambda c,p:decode_image(self.store.image_data(path,row)), (name,row['size']))
         else: self._submit('open',lambda c,p:self.store.open_external(path,row,c))
+    @Slot(str, result='QVariantMap')
+    def describe(self,name):
+        """Дані для діалогу «Відкрити у програмі…»; без читання файла."""
+        row=self._row(name)
+        if row is None or self.inTrash: return {}
+        category, suffix = row['kind'], Path(name).suffix.lower()
+        size=int(row['size'] or 0)
+        full=Path(self._path)/name
+        app=label=reason=''
+        if category=='text':
+            if (full.parent==self.store.home/'Документи/Нотатки' and re.fullmatch('[0-9a-f]{32}\\.txt',name)):
+                app,label='note','Нотатки'
+            elif size>65536: reason='Перегляд тексту — лише до 64 КіБ'
+            else: app,label='viewer','Перегляд'
+        elif category=='image' and suffix in IMAGE_SUFFIXES:
+            if size>16*1024*1024: reason='Перегляд зображень — лише до 16 МіБ'
+            else: app,label='viewer','Перегляд'
+        elif category in ('media','pdf','file'):
+            program,installed=self.store.external_app(self._path,name)
+            if program and installed: app,label='external',program
+            elif program: reason=f'Програму «{program}» не встановлено'
+            else: reason='Немає програми для цього типу файлу'
+        elif category=='image': reason='Немає програми для цього типу файлу'
+        else: reason='Посилання та спеціальні файли не відкриваються'
+        types=dict(text='Текстовий файл',image='Зображення',media='Відео або аудіо',pdf='Документ PDF',
+                   link='Посилання',special='Спеціальний файл',file='Файл')
+        return dict(name=name,path=str(full),kind=category,size=row['size'],thumb=row.get('thumb',''),
+                    typeLabel=types.get(category,'Файл'),app=app,appLabel=label,reason=reason,
+                    printable=bool(row['size']) and suffix in ('.pdf','.jpg','.jpeg','.png'))
+    @Slot(str)
+    def copyPath(self,name):
+        if self.inTrash or self.busy or not self._row(name): return
+        QGuiApplication.clipboard().setText(str(Path(self._path)/name))
+        self._status='Шлях скопійовано'; self.statusChanged.emit()
     @Slot(int)
     def stepImage(self,delta):
         if self._preview!='image' or self.busy: return
@@ -519,10 +585,7 @@ class FilesModel(QObject):
         self._status='Виберіть теку призначення'
         self.statusChanged.emit()
         self.stateChanged.emit()
-    @Slot(str)
-    def paste(self,policy):
-        if self.busy or not self.clip or not self.writable: return
-        source,rows,move=self.clip; destination=self._path
+    def _transfer(self,source,rows,destination,move,policy):
         def run(c,p):
             done=skipped=0; base=0
             for row in rows:
@@ -533,10 +596,50 @@ class FilesModel(QObject):
                 else: skipped+=1
                 base+=latest[0]
             return f'Завершено: {done}; пропущено: {skipped}'
-        if self._submit('mutation',run):
+        return self._submit('mutation',run)
+    @Slot(str)
+    def paste(self,policy):
+        if self.busy or not self.clip or not self.writable: return
+        source,rows,move=self.clip
+        if self._transfer(source,rows,self._path,move,policy):
             self.clip = None
             self.clearSelection()
             self.stateChanged.emit()
+    @Slot()
+    def cancelClip(self):
+        if self.clip:
+            self.clip=None
+            self._status=''
+            self.statusChanged.emit()
+            self.stateChanged.emit()
+    @Slot()
+    def requestFolders(self):
+        if self.busy: return
+        self._folders=[]
+        self.foldersChanged.emit()
+        self._submit('folders',lambda c,p:self.store.folders(c),clear_status=False)
+    @Slot(str,str)
+    def moveTo(self,destination,policy):
+        rows=self._selection()
+        if self.busy or not rows or not self.writable or destination==self._path: return
+        self._transfer(self._path,rows,destination,True,policy)
+    @Slot(str)
+    def restoreMany(self,policy):
+        """Кілька записів — лише у вихідні теки; відсутні теки не створюються."""
+        rows=self._selection()
+        if self.busy or not self.inTrash or not rows: return
+        def run(c,p):
+            done=skipped=left=0
+            for row in rows:
+                checkpoint(c)
+                if not row.get('restorable'): left+=1; continue
+                try:
+                    if self.store.restore(row,policy,'',False,c): done+=1
+                    else: skipped+=1
+                except FileNotFoundError: left+=1
+            return (f'Відновлено: {done}; пропущено: {skipped}' +
+                    (f'; лишилося в кошику (немає вихідної теки чи походження): {left}' if left else ''))
+        self._submit('mutation',run)
     @Slot(str)
     def mkdir(self,name):
         path=self._path

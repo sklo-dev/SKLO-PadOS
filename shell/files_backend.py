@@ -7,6 +7,7 @@ import errno
 import configparser
 import hashlib
 import heapq
+from itertools import islice
 import mimetypes
 import os
 from pathlib import Path
@@ -140,10 +141,19 @@ def name_filter(query):
     return query.casefold()
 
 
-def sort_key(sort):
+class Reverse:
+    """Обернений порядок порівняння для напрямку сортування."""
+    def __init__(self, value): self.value = value
+    def __lt__(self, other): return other.value < self.value
+    def __eq__(self, other): return other.value == self.value
+
+
+def sort_key(sort, reverse=False):
     key = {'name':lambda r:r.get('label',r['name']).casefold(), 'date':lambda r:-r['mtime'],
            'size':lambda r:-int(r['size'] or 0)}.get(sort)
     if key is None: raise FilesError('Невідоме сортування')
+    if reverse:  # теки лишаються першими
+        return lambda r:(r['kind']!='folder', Reverse((key(r),r['name'])))
     return lambda r:(r['kind']!='folder', key(r),r['name'])
 
 
@@ -232,10 +242,68 @@ class FileStore:
         except (OSError, ValueError): pass
         return rows
 
-    def listing(self, path, hidden=False, sort='name', cancel=lambda: False, query=''):
-        if path == TRASH_PLACE: return self.trash_listing(sort,cancel,query)
+    def count_children(self, path, rows, hidden=False, cancel=lambda: False):
+        """Кількість записів у теках списку; обмежено, без переходу за посиланнями."""
+        budget, counted = 20000, 0
+        with self.directory(path) as d:
+            for row in rows:
+                if row['kind'] != 'folder': continue
+                if budget <= 0 or counted >= 200: break
+                checkpoint(cancel)
+                try:
+                    fd = os.open(name_ok(row['name'], existing=True), DIR, dir_fd=d)
+                    try:
+                        total = 0
+                        with os.scandir(fd) as entries:
+                            for e in entries:
+                                checkpoint(cancel)
+                                budget -= 1
+                                if hidden or not e.name.startswith('.'): total += 1
+                                if total >= 1000 or budget <= 0: break
+                    finally:
+                        os.close(fd)
+                except Cancelled: raise
+                except (OSError, ValueError): continue
+                counted += 1
+                if budget > 0: row['items'] = total
+
+    def trash_count(self):
+        """Лише для позначки біля місця «Кошик»; не підстава для очищення."""
+        try:
+            with self.trash_dirs(False) as (data, _), os.scandir(data) as entries:
+                return sum(1 for _ in islice(entries, LIMIT))
+        except (OSError, ValueError):
+            return 0
+
+    def folders(self, cancel=lambda: False, limit=200):
+        """Теки призначення для переміщення: домівка й два рівні всередині."""
+        rows = [dict(name='Домівка', path=str(self.home), depth=0)]
+        def visit(parent, depth):
+            try:
+                with self.directory(parent) as d, os.scandir(d) as entries:
+                    names = heapq.nsmallest(limit, (e.name for e in entries
+                        if not e.name.startswith('.') and e.is_dir(follow_symlinks=False)), key=str.casefold)
+            except (OSError, ValueError):
+                return
+            for name in names:
+                checkpoint(cancel)
+                if len(rows) >= limit: return
+                child = parent / name
+                try:
+                    name_ok(name)
+                    if child.is_relative_to(self.trash_root): continue
+                    with self.directory(child, True): pass
+                except (OSError, ValueError):
+                    continue
+                rows.append(dict(name=name, path=str(child), depth=depth))
+                if depth < 2: visit(child, depth + 1)
+        visit(self.home, 1)
+        return rows
+
+    def listing(self, path, hidden=False, sort='name', cancel=lambda: False, query='', reverse=False):
+        if path == TRASH_PLACE: return self.trash_listing(sort,cancel,query,reverse)
         query = name_filter(query)
-        key = sort_key(sort)
+        key = sort_key(sort, reverse)
         total = 0
 
         def candidates(entries):
@@ -445,9 +513,9 @@ class FileStore:
             raise FilesError('Спеціальний файл у кошику')
         return identity(old),children
 
-    def trash_listing(self, sort='name', cancel=lambda:False, query=''):
+    def trash_listing(self, sort='name', cancel=lambda:False, query='', reverse=False):
         query=name_filter(query)
-        key=sort_key(sort)
+        key=sort_key(sort, reverse)
         total=all_count=0
         try:
             with self.trash_dirs(False) as (data,meta), os.scandir(data) as entries:
@@ -830,15 +898,31 @@ class FileStore:
                 if len(data)>maximum or identity(os.fstat(f.fileno()))!=identity(s): raise FilesError('Файл змінився')
                 return data
 
+    @staticmethod
+    def _viewer(full):
+        """Єдиний дозволений перелік зовнішніх програм."""
+        mime = mimetypes.guess_type(full.name)[0] or ''
+        if mime.startswith(('video/','audio/')) and full.suffix.lower() in ('.mp4','.mkv','.webm','.mov','.avi','.mp3','.m4a','.flac','.wav','.ogg','.opus','.aac'):
+            return mime, ['/usr/bin/mpv','--no-config','--load-scripts=no','--ytdl=no','--force-window=yes','--',str(full)]
+        if mime in ('application/pdf','text/html'):
+            return mime, ['/usr/bin/google-chrome','--new-window','--',full.as_uri()]
+        return mime, None
+
+    def external_app(self, path, name):
+        """(назва програми, чи встановлена) для підказки; нічого не запускає."""
+        argv = self._viewer(Path(path)/name)[1]
+        if argv is None: return '', False
+        if argv[0].endswith('mpv'): return 'Медіаплеєр', os.access(argv[0], os.X_OK)
+        return 'Браузер', os.access(argv[0], os.X_OK) or os.access('/usr/bin/firefox-esr', os.X_OK)
+
     def open_external(self,path,row,cancel=lambda:False):
         # MIME association is a hint, never a command. No arbitrary Exec or shell.
         with self.directory(path) as d:
             n,s=self.selected(d,row)
             if not regular(s): raise FilesError('Не звичайний файл')
-            full=Path(path)/n; mime=mimetypes.guess_type(n)[0] or ''
-            if mime.startswith(('video/','audio/')) and full.suffix.lower() in ('.mp4','.mkv','.webm','.mov','.avi','.mp3','.m4a','.flac','.wav','.ogg','.opus','.aac'): argv=['/usr/bin/mpv','--no-config','--load-scripts=no','--ytdl=no','--force-window=yes','--',str(full)]
-            elif mime in ('application/pdf','text/html'): argv=['/usr/bin/google-chrome','--new-window','--',full.as_uri()]
-            else: raise FilesError('Немає дозволеної програми для цього типу')
+            full=Path(path)/n
+            mime,argv=self._viewer(full)
+            if argv is None: raise FilesError('Немає дозволеної програми для цього типу')
             # The default association may be inspected but cannot override the allowlist.
             if os.path.isfile('/usr/bin/xdg-mime'):
                 try:
