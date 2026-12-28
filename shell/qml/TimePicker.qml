@@ -1,31 +1,40 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import QtQuick
 
-Column {
+Rectangle {
     id: picker
     required property var theme
-    required property string typeface
     required property string caption
     property int value: 0
     property int maximum: 59
-    width: 190; spacing: 4
-    SettingButton {
-        width: picker.width; height: 52; theme: picker.theme; typeface: picker.typeface
-        label: "+"; filled: true; metric: theme.typeScale.title2
-        onClicked: picker.value = (picker.value + 1) % (picker.maximum + 1)
-    }
-    SettingText {
-        width: picker.width; height: 44; theme: picker.theme; typeface: picker.typeface
-        text: String(picker.value).padStart(2, "0"); metric: theme.typeScale.largeTitle
-        horizontalAlignment: Text.AlignHCenter
-    }
-    SettingButton {
-        width: picker.width; height: 52; theme: picker.theme; typeface: picker.typeface
-        label: "−"; filled: true; metric: theme.typeScale.title2
-        onClicked: picker.value = (picker.value + picker.maximum) % (picker.maximum + 1)
-    }
-    SettingText {
-        width: picker.width; height: 24; theme: picker.theme; typeface: picker.typeface
-        text: picker.caption; role: "muted"; horizontalAlignment: Text.AlignHCenter
+    property int buttonHeight: 52
+    width: 190
+    height: column.height + 24
+    radius: theme.radiusPanel
+    color: theme.canvas
+    border.width: 1
+    border.color: theme.border
+    Column {
+        id: column
+        x: 12; y: 12; width: parent.width - 24; spacing: 8
+        TnButton {
+            width: parent.width; height: picker.buttonHeight; theme: picker.theme
+            kind: "alt"; icon: "plus"; accessibleName: "Збільшити: " + picker.caption
+            onClicked: picker.value = (picker.value + 1) % (picker.maximum + 1)
+        }
+        TnText {
+            width: parent.width; height: 60; theme: picker.theme; mono: true; size: 46; weight: Font.Bold
+            text: String(picker.value).padStart(2, "0")
+            horizontalAlignment: Text.AlignHCenter
+        }
+        TnButton {
+            width: parent.width; height: picker.buttonHeight; theme: picker.theme
+            kind: "alt"; icon: "minus"; accessibleName: "Зменшити: " + picker.caption
+            onClicked: picker.value = (picker.value + picker.maximum) % (picker.maximum + 1)
+        }
+        TnText {
+            width: parent.width; height: 22; theme: picker.theme; color: picker.theme.inkMuted
+            text: picker.caption; horizontalAlignment: Text.AlignHCenter
+        }
     }
 }

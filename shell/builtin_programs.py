@@ -226,9 +226,17 @@ class Notes:
 
     def _summary(self, name, info, text, query):
         title = next((line.strip() for line in text.splitlines() if line.strip()), "Без назви")
-        row = dict(id=name[:-4], title=title[:100], preview=text[:150])
+        row = dict(id=name[:-4], title=title[:100], preview=text[:150], updated=info.st_mtime_ns // 1000000)
         matches = query in title.casefold() or query in text.casefold()
         return self._file_key(info), row, matches
+
+    def trash_count(self):
+        """Кількість файлів у «Нещодавно видалених» (без читання вмісту)."""
+        try:
+            with directory(self.home, self.parts + (".Trash",)) as fd:
+                return sum(name.endswith(".txt") for name in os.listdir(fd))
+        except (OSError, ValueError):
+            return 0
 
     def listing(self, query):
         warning=self.purge_expired()
@@ -634,6 +642,17 @@ class Countdown:
 
     def remaining(self):
         return self.left if self.deadline is None else max(0.0, self.deadline - self.clock())
+
+    def extend(self, seconds):
+        """Add time to an active or paused countdown, within the start limit."""
+        if self.remaining() <= 0:
+            return 0
+        added = min(seconds, max(0, 86399 - self.remaining()))
+        if self.deadline is not None:
+            self.deadline += added
+        else:
+            self.left += added
+        return added
 
     def toggle(self):
         if self.deadline is not None:

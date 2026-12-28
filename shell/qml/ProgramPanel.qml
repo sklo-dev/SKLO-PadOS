@@ -25,6 +25,12 @@ FocusScope {
         "sklo-calculator",
         "sklo-converter",
         "sklo-scanner",
+        "sklo-stopwatch",
+        "sklo-timer",
+        "sklo-alarm",
+        "sklo-calendar",
+        "sklo-reminders",
+        "sklo-notes",
     ]
     readonly property bool ownHeader: redesigned.includes(appId)
     readonly property var titles: ({

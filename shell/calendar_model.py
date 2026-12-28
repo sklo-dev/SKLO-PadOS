@@ -123,6 +123,34 @@ class CalendarModel(QObject):
     @Property("QVariantList",notify=viewChanged)
     def cells(self):return self._cells
 
+    @Property("QVariantList",notify=viewChanged)
+    def timeline(self):
+        """Події тижня чи дня з хвилиною початку та колонкою серед одночасних."""
+        if self._mode=="month":return []
+        blocks=[]
+        cluster=[];ends=[];limit=0;day=None
+        def close():
+            for block in cluster:block["lanes"]=len(ends)
+            cluster.clear();ends.clear()
+        for row in self._view[:200]:
+            if row.get("allDay"):
+                blocks.append(dict(row,startMinute=-1,endMinute=-1,lane=0,lanes=1))
+                continue
+            start=int(row["time"][:2])*60+int(row["time"][3:5])
+            end=min(1440,start+row["minutes"])
+            # Коротка подія однаково займає висоту однієї цілі дотику.
+            shown=max(end,start+52)
+            if row["date"]!=day or start>=limit:
+                close();day=row["date"];limit=0
+            lane=next((i for i,busy in enumerate(ends) if busy<=start),len(ends))
+            if lane==len(ends):ends.append(shown)
+            else:ends[lane]=shown
+            limit=max(limit,shown)
+            block=dict(row,startMinute=start,endMinute=end,lane=lane,lanes=1)
+            cluster.append(block);blocks.append(block)
+        close()
+        return blocks
+
     @Property(str,notify=viewChanged)
     def heading(self):
         d=date.fromisoformat(self._day)
