@@ -3,8 +3,9 @@
 # SKLO Pad OS: автояскравість за датчиком освітленості.
 # Що світліше в кімнаті, то яскравіший екран. Крива — /etc/sklo/autobright.conf
 # (рядки "люкси рівень", рівень 1..255). Коли екран згашено кнопкою — нічого не робить.
-# Рівень, обраний людиною (повзунок шторки), стає поправкою до кривої: далі екран
-# змінюється за освітленням відносно нього. Поправка діє до перезапуску служби.
+# Рівень, обраний людиною (повзунок шторки), лишається незмінним, поки світло в кімнаті
+# те саме; коли воно помітно зміниться, рівень стає поправкою до кривої. Діє до
+# перезапуску служби.
 import glob, math, os, time, syslog
 
 BL = '/sys/class/backlight/lcd-backlight'
@@ -58,7 +59,8 @@ def keys_for(bl):
     # кнопки йдуть за екраном: та сама частка від максимуму, але не менше 1
     return max(1, min(255, round(bl * KEYS_FACTOR)))
 
-BIAS_LIMIT = math.log(16)  # поправка не більша за 16 разів у кожен бік
+BIAS_LIMIT = math.log(4)   # поправка до кривої не більша за 4 рази в кожен бік
+HOLD = 0.9                 # доки ln(люкси+1) змінився менше, обраний рівень незмінний
 
 def bias_for(level, base):
     # різниця між обраним рівнем і кривою в логарифмі
@@ -89,6 +91,7 @@ def main():
     raw_p, scale = als + '/in_illuminance_raw', float(rd(als + '/in_illuminance_scale', '0.001') or 0.001)
     pts, conf_m = load_curve(), 0
     smooth, pending, since = None, None, 0
+    chosen = None                   # (обраний рівень, ln(люкси+1) тоді)
     expected, bias = None, 0.0      # expected None: рівень після вмикання екрана не вважати вибором
     syslog.syslog(f'start, curve {pts}')
     while True:
@@ -110,10 +113,12 @@ def main():
             wr(KEYS_LED + '/brightness', keys); wr(KEYS_STATE, keys)
         base = target(slux, pts)
         if expected is not None and cur != expected:
-            bias, pending = bias_for(cur, base), None
+            bias, pending, chosen = bias_for(cur, base), None, (cur, math.log(slux + 1))
             syslog.syslog(f'manual {cur} at lux {slux:.1f}, bias {bias:+.2f}')
         expected = cur
-        want = biased(base, bias)
+        if chosen and abs(math.log(slux + 1) - chosen[1]) >= HOLD:
+            chosen = None
+        want = chosen[0] if chosen else biased(base, bias)
         wr(STATE, f'lux={slux:.1f} want={want} cur={cur}\n')
         if abs(want - cur) <= max(1, cur * DEADBAND): pending = None; continue
         d = 'up' if want > cur else 'down'

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Яскравість екрана: читання з sysfs, запис через systemd-logind (без root)."""
+"""Яскравість екрана: читання з sysfs; запис — sysfs (група video, 60-sklo-backlight.rules)
+або systemd-logind, коли програма належить до сеансу з екраном."""
 from pathlib import Path
 import time
 
@@ -15,8 +16,14 @@ class BacklightError(Exception):
     pass
 
 
-def set_brightness(raw):
-    """Session.SetBrightness дозволено власникові сеансу."""
+def set_brightness(raw, node=Path("/sys/class/backlight") / DEVICE / "brightness"):
+    """Служба sklo-shell не має seat, тож logind їй відмовляє: спершу sysfs."""
+    try:
+        with open(node, "r+b", buffering=0) as stream:
+            stream.write(str(int(raw)).encode("ascii"))
+        return
+    except OSError:
+        pass
     try:
         import gi
         gi.require_version("Gio", "2.0")

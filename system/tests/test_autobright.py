@@ -74,6 +74,15 @@ class AutobrightTests(unittest.TestCase):
         self.assertEqual(seen, [70])
         self.assertAlmostEqual(self.level(), 128, delta=16)   # half of 255
 
+    def test_choice_in_the_dark_is_kept_exactly(self):
+        seen = []
+        self.light(0)
+        self.put("bl/brightness", 1)
+        self.run_steps({5: lambda: self.put("bl/brightness", 76), 20: lambda: self.light(1),
+                        40: lambda: seen.append(self.level()), 41: lambda: self.light(100)}, 90)
+        self.assertEqual(seen, [76])
+        self.assertGreater(self.level(), 200)
+
     def test_wake_level_is_not_a_choice(self):
         def off():
             self.put("bl/brightness", 0); self.put("bl/bl_power", 4)
@@ -88,8 +97,8 @@ class AutobrightTests(unittest.TestCase):
         self.assertLess(self.level(), 70)
 
     def test_bias_is_limited(self):
-        self.assertEqual(self.m.biased(255, self.m.bias_for(255, 1)), 255)
-        self.assertEqual(self.m.biased(1, self.m.bias_for(1, 255)), 1)
+        self.assertEqual(self.m.biased(10, self.m.bias_for(255, 1)), 40)
+        self.assertEqual(self.m.biased(40, self.m.bias_for(1, 255)), 10)
 
 
 if __name__ == "__main__":
