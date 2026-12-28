@@ -22,6 +22,7 @@ FocusScope {
     // Новий вигляд: програма займає все місце під смугою стану (768 завширшки),
     // сама малює заголовок і поля; верхньої «‹ Назад» немає.
     readonly property var redesigned: [
+        "sklo-vault",
         "sklo-calculator",
         "sklo-converter",
         "sklo-scanner",
@@ -91,7 +92,8 @@ FocusScope {
         width: panel.ownHeader ? panel.width : 720
         height: panel.ownHeader ? Math.max(220, panel.availableHeight-y) :
                 Math.max(220, Math.min(945-y, panel.availableHeight-y-15))
-        sourceComponent: panel.appId === "sklo-notes" ? notesPage :
+        sourceComponent: panel.appId === "sklo-vault" ? vaultPage :
+                         panel.appId === "sklo-notes" ? notesPage :
                          panel.appId === "sklo-calculator" ? calcPage :
                          panel.appId === "sklo-converter" ? converterPage :
                          ["sklo-stopwatch", "sklo-timer", "sklo-alarm"].includes(panel.appId) ? clockPage :
@@ -99,6 +101,14 @@ FocusScope {
                          panel.terminalOpen ? terminalPage : panel.appId === "sklo-calendar" ? calendarPage :
                          panel.appId === "sklo-reminders" ? remindersPage :
                          panel.appId === "sklo-games" ? gamesPage : panel.appId === "sklo-scanner" ? scannerPage : null
+    }
+    Component {
+        id: vaultPage
+        VaultProgram {
+            theme: panel.theme; controller: panel.controller.vault
+            onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.showKeyboard(field,purpose,enterLabel,terminalTarget) }
+            onKeyboardHideRequested: panel.hideKeyboard()
+        }
     }
     Component {
         id: scannerPage

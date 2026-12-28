@@ -30,6 +30,7 @@ TILES = (
     dict(name="Нагадування", color="#F6F4EF", icon="sklo-reminders", app_id="sklo-reminders"),
     dict(name="Ігри", color="#345663", icon="sklo-games", app_id="sklo-games"),
     dict(name="Сканер", color="#345663", icon="sklo-scanner", app_id="sklo-scanner"),
+    dict(name="Паролі й ключі", color="#1C3942", icon="sklo-vault", app_id="sklo-vault"),
     dict(name="Файли", color="#327AA7", icon="folder", app_id="sklo-files"),
     dict(name="Термінал", color="#313C48", icon="prompt", app_id="sklo-terminal"),
 )
@@ -44,7 +45,7 @@ def migrate_app_ids(ids, allowed):
         if (target := (old if old in allowed else LEGACY_FILE_APPS.get(old,old))) in allowed))
 
 CLOCK_IDS = frozenset({"sklo-stopwatch", "sklo-timer", "sklo-alarm"})
-RETIRED_IDS = frozenset({"sklo-clock", "sklo-vault"})
+RETIRED_IDS = frozenset({"sklo-clock"})
 MAX_TEXT = 64 * 1024
 MAX_NOTES = 256
 MAX_TRASH = 64
