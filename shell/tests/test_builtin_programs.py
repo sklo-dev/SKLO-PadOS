@@ -54,8 +54,8 @@ class CalculatorTests(unittest.TestCase):
         self.assertEqual(BUILTIN_IDS, {"sklo-notes", "sklo-calculator", "sklo-stopwatch",
                                       "sklo-timer", "sklo-alarm", "sklo-calendar", "sklo-files", "sklo-terminal",
                                       "sklo-reminders", "sklo-merge", "sklo-mines", "sklo-cards", "sklo-snake",
-                                      "sklo-scanner", "sklo-converter", "sklo-vault"})
-        self.assertEqual(len({t["icon"] for t in TILES}), 16)
+                                      "sklo-scanner", "sklo-converter", "sklo-vault", "sklo-viewer"})
+        self.assertEqual(len({t["icon"] for t in TILES}), 17)
         self.assertTrue(all("command" not in t for t in TILES))
 
 

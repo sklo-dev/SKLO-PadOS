@@ -27,7 +27,6 @@ Item {
     readonly property bool hasSelection: count > 0
     readonly property var crumbs: controller ? controller.crumbs : []
     readonly property string folderName: crumbs.length ? crumbs[crumbs.length - 1].name : "Домівка"
-    readonly property bool viewingDocument: !!controller && controller.preview !== ""
     readonly property var rows: controller ? controller.rows : []
     readonly property var selectedRows: controller ? rows.filter(row => controller.selected.includes(row.name)) : []
     readonly property var singleRow: count === 1 && selectedRows.length === 1 ? selectedRows[0] : null
@@ -146,7 +145,7 @@ Item {
         if (menuName !== "") { menuName = ""; return true }
         if (dialog !== "") { closeDialog(); return true }
         if (!controller) return false
-        if (viewingDocument || controller.busy) return controller.back()
+        if (controller.busy) return controller.back()
         if (choosing || hasSelection) { endSelection(); return true }
         if (searchField.text !== "" || controller.query !== "") { clearSearch(); return true }
         return controller.back()
@@ -197,7 +196,6 @@ Item {
     Item {
         id: content
         x: 24; width: page.width - 48; height: page.height - 16
-        visible: !page.viewingDocument
         enabled: page.dialog === "" && !!page.controller
         TnText {
             objectName: "filesTitle"
@@ -626,11 +624,6 @@ Item {
         }
     }
 
-    Loader {
-        anchors.fill: parent
-        active: page.viewingDocument
-        sourceComponent: FileViewer { theme: page.theme; controller: page.controller }
-    }
     Loader {
         anchors.fill: parent; z: 2
         active: page.menuName !== "" && page.ready && page.count === 1 && page.controller.selected[0] === page.menuName

@@ -144,7 +144,7 @@ Item {
     function continueScreenshot() {
         if (!pendingScreenshot || !homeWorkspace || oskBlocked || programCloseTarget !== "") return
         screenshotNavigationDeadline.stop()
-        if (screenName === "program" && programId !== "sklo-files") {
+        if (screenName === "program" && programId !== "sklo-files" && programId !== "sklo-viewer") {
             closeProgram("apps")
             return
         }
@@ -152,15 +152,13 @@ Item {
             const previous = screenName === "settings" ? returnScreen : screenName
             keyboard.hide()
             screenName = "apps"
-            showProgram("sklo-files")
-            if (programId === "sklo-files") returnScreen = previous === "home" ? "home" : "apps"
+            showProgram("sklo-viewer")
+            if (programId === "sklo-viewer") returnScreen = previous === "home" ? "home" : "apps"
         }
-        if (programId === "sklo-files" && programLoader.item)
-            programLoader.item.prepareScreenshot()
+        if (programLoader.item) programLoader.item.prepareScreenshot()
         const path = pendingScreenshot
         pendingScreenshot = ""
-        if (programId !== "sklo-files" || !programModel.files ||
-                !programModel.files.openScreenshot(path)) {
+        if (!programModel.viewScreenshot(path)) {
             if (screenshotModel) screenshotModel.openFailed()
         }
     }
@@ -510,6 +508,12 @@ Item {
         function onCloseReady(success) { root.finishProgramClose(success) }
         function onFileNoteRequested(ident) { Qt.callLater(root.openNoteFromFiles, ident) }
         function onScanFolderRequested(path) { Qt.callLater(root.openExternalFolder, path) }
+        function onProgramSwitched(appId) {
+            if (root.screenName !== "program") return
+            keyboard.hide()
+            root.programId = appId
+            root.restoreFocus()
+        }
     }
     Connections {
         target:root.programModel?root.programModel.calendar:null

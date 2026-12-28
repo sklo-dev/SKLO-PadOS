@@ -19,6 +19,11 @@ FocusScope {
     readonly property string typeface: settings.font
     readonly property bool filesOpen: appId === "sklo-files"
     readonly property bool terminalOpen: appId === "sklo-terminal"
+    readonly property bool viewerOpen: appId === "sklo-viewer"
+    // «Файли» під «Переглядом» лишаються: тека, сортування, пошук і прокрутка не губляться.
+    // Напряму від appId: проміжні filesOpen/viewerOpen оновлюються по черзі й знищили б сторінку.
+    readonly property bool filesKept: appId === "sklo-files" ||
+        (appId === "sklo-viewer" && !!controller && controller.viewerFromFiles)
     // Новий вигляд: програма займає все місце під смугою стану (768 завширшки),
     // сама малює заголовок і поля; верхньої «‹ Назад» немає.
     readonly property var redesigned: [
@@ -33,6 +38,8 @@ FocusScope {
         "sklo-reminders",
         "sklo-notes",
         "sklo-files",
+        "sklo-viewer",
+        "sklo-terminal",
         "sklo-merge",
         "sklo-mines",
         "sklo-cards",
@@ -42,7 +49,7 @@ FocusScope {
     readonly property bool ownHeader: redesigned.includes(appId)
     readonly property var titles: ({
         "sklo-notes": "Нотатки", "sklo-calculator": "Калькулятор", "sklo-stopwatch": "Секундомір",
-        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-reminders": "Нагадування", "sklo-scanner": "Сканер",
+        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-calendar": "Календар", "sklo-reminders": "Нагадування", "sklo-scanner": "Сканер",
         "sklo-merge": "Злиття", "sklo-mines": "Сапер", "sklo-cards": "Пасьянс", "sklo-snake": "Змійка",
         "sklo-converter": "Конвертер"
     })
@@ -52,12 +59,17 @@ FocusScope {
     function prepareScreenshot() {
         if (filesOpen && page.item) page.item.prepareScreenshot()
     }
+    function leaveViewer() {
+        if (!controller.returnToFiles()) closeRequested()
+        else restoreFocus()
+    }
     function restoreFocus() {
         panel.forceActiveFocus()
     }
     function back() {
         if (controller && controller.printing && controller.printing.active) { controller.printing.dismiss(); return }
         if (keyboardController && keyboardController.opened) {keyboardController.hide();return}
+        if (viewerOpen) { leaveViewer(); return }
         if (page.item && page.item.back && page.item.back()) return
         closeRequested()
     }
@@ -77,24 +89,24 @@ FocusScope {
     Rectangle { anchors.fill: parent; color: panel.ownHeader ? panel.theme.canvas : panel.theme.colorFor("backdrop") }
     SettingButton {
         x: 24; y: panel.theme.statusHeight + 8
-        visible: !panel.ownHeader && !panel.filesOpen && !panel.terminalOpen
+        visible: !panel.ownHeader
         height: 44
         theme: panel.theme; typeface: panel.typeface; label: "‹ Назад"
         onClicked: panel.back()
     }
     SettingText {
         x: 24; y: panel.theme.statusHeight + 60; width: 720; height: 48
-        visible: !panel.ownHeader && !panel.filesOpen && !panel.terminalOpen
+        visible: !panel.ownHeader
         theme: panel.theme; typeface: panel.typeface; metric: theme.typeScale.largeTitle
         text: panel.titles[panel.appId] || ""
     }
     Loader {
         id: page
-        enabled: !panel.controller || !panel.controller.printing || !panel.controller.printing.active
+        enabled: !panel.viewerOpen && (!panel.controller || !panel.controller.printing || !panel.controller.printing.active)
+        visible: !panel.viewerOpen
         objectName: "programPageLoader"
         x: panel.ownHeader ? 0 : 24
-        y: panel.ownHeader ? panel.theme.statusHeight :
-           (panel.filesOpen || panel.terminalOpen) ? panel.theme.statusHeight + 8 : 145
+        y: panel.ownHeader ? panel.theme.statusHeight : 145
         width: panel.ownHeader ? panel.width : 720
         height: panel.ownHeader ? Math.max(220, panel.availableHeight-y) :
                 Math.max(220, Math.min(945-y, panel.availableHeight-y-15))
@@ -103,7 +115,7 @@ FocusScope {
                          panel.appId === "sklo-calculator" ? calcPage :
                          panel.appId === "sklo-converter" ? converterPage :
                          ["sklo-stopwatch", "sklo-timer", "sklo-alarm"].includes(panel.appId) ? clockPage :
-                         panel.filesOpen ? filesPage :
+                         panel.filesKept ? filesPage :
                          panel.terminalOpen ? terminalPage : panel.appId === "sklo-calendar" ? calendarPage :
                          panel.appId === "sklo-reminders" ? remindersPage :
                          panel.gameOpen ? gamesPage : panel.appId === "sklo-scanner" ? scannerPage : null
@@ -121,6 +133,18 @@ FocusScope {
         ScannerProgram {
             theme: panel.theme; typeface: panel.typeface
             controller: panel.controller.scanner
+        }
+    }
+    Loader {
+        objectName: "viewerPageLoader"
+        x: 0; y: panel.theme.statusHeight
+        width: panel.width; height: Math.max(220, panel.availableHeight-y)
+        active: panel.viewerOpen
+        enabled: !panel.controller || !panel.controller.printing || !panel.controller.printing.active
+        sourceComponent: FileViewer {
+            theme: panel.theme; controller: panel.controller ? panel.controller.files : null
+            onCloseRequested: panel.back()
+            onOpenFilesRequested: panel.controller.openFilesFromViewer()
         }
     }
     Loader {
@@ -203,7 +227,6 @@ FocusScope {
         TerminalProgram {
             theme: panel.theme; typeface: panel.typeface; controller: panel.controller ? panel.controller.terminal : null
             keyboardController: panel.keyboardController
-            onBackRequested: panel.back()
             onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.showKeyboard(field,purpose,enterLabel,terminalTarget) }
             onKeyboardHideRequested: panel.hideKeyboard()
         }
