@@ -599,6 +599,95 @@ def scan_page(device, dpi, mode, path, cancel=lambda: False):
         raise
 
 
+# EXIF orientation after one more clockwise quarter turn.
+TURNED = {1: 6, 6: 3, 3: 8, 8: 1}
+MAX_PREVIEW = 8 * 1024 * 1024
+
+
+def orientation_field(raw):
+    """Offset and byte order of the EXIF orientation value in a JPEG header."""
+    pos = 2
+    while pos + 4 <= len(raw) and raw[pos] == 0xff and raw[pos+1] not in (0xda, 0xd9):
+        size = int.from_bytes(raw[pos+2:pos+4], "big")
+        if size < 2:
+            break
+        if raw[pos+1] == 0xe1 and raw[pos+4:pos+10] == b"Exif\0\0":
+            tiff = pos + 10
+            order = {b"II": "little", b"MM": "big"}.get(bytes(raw[tiff:tiff+2]))
+            if order:
+                ifd = tiff + int.from_bytes(raw[tiff+4:tiff+8], order)
+                for n in range(min(int.from_bytes(raw[ifd:ifd+2], order), 256)):
+                    entry = ifd + 2 + 12*n
+                    if int.from_bytes(raw[entry:entry+2], order) == 0x0112:
+                        return entry + 8, order
+            raise PrintError("Цю сторінку не вдалося повернути")
+        pos += 2 + size
+    return None
+
+
+def rotate_jpeg(path, cancel=lambda: False):
+    """Turn a page 90° clockwise without recompressing: only the EXIF mark."""
+    if shutil.disk_usage(path.parent).free < 300*1024*1024 + path.stat().st_size:
+        raise PrintError("Недостатньо місця для повороту сторінки")
+    checkpoint(cancel)
+    raw = bytearray(path.read_bytes())
+    if raw[:2] != b"\xff\xd8":
+        raise PrintError("Некоректний JPEG")
+    found = orientation_field(raw)
+    if found:
+        at, order = found
+        raw[at:at+2] = TURNED.get(int.from_bytes(raw[at:at+2], order), 6).to_bytes(2, order)
+    else:
+        # APP1 after APP0 (JFIF keeps the resolution): one-entry TIFF directory.
+        at = 2
+        if raw[2:4] == b"\xff\xe0":
+            at = 4 + int.from_bytes(raw[4:6], "big")
+        body = (b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0"
+                b"\0\0\0\0")
+        raw[at:at] = b"\xff\xe1" + (len(body)+2).to_bytes(2, "big") + body
+    temporary = path.with_name("turn-" + uuid.uuid4().hex)
+    try:
+        with private_file(temporary) as stream:
+            stream.write(raw)
+        checkpoint(cancel)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def scan_pdf(paths, folder, cancel=lambda: False):
+    """Private printable copy of the scanned pages."""
+    total = sum(p.stat().st_size for p in paths)
+    if not 1 <= len(paths) <= MAX_PAGES or total > MAX_SCAN_TOTAL:
+        raise PrintError("Забагато сторінок або даних")
+    if shutil.disk_usage(folder).free < 300*1024*1024 + total:
+        raise PrintError("Недостатньо місця для друку сканів")
+    result = folder / "scan.pdf"
+    run(["img2pdf", *map(str, paths)], cancel, timeout=60, output=result, maximum=total+1024*1024)
+    with open(result, "rb") as stream:
+        if stream.read(5) != b"%PDF-":
+            raise PrintError("PDF не створено")
+    return result, pdf_pages(result, cancel)
+
+
+def page_preview(path, cancel=lambda: False):
+    """Picture of the first page, or None: the dialog works without it."""
+    if path.suffix in (".jpg", ".jpeg"):
+        return path
+    if path.suffix != ".pdf":
+        return None
+    stem = path.with_name("preview-" + uuid.uuid4().hex)
+    result = stem.with_suffix(".png")
+    try:
+        run(["pdftoppm", "-png", "-singlefile", "-f", "1", "-l", "1", "-scale-to", "480",
+             str(path), str(stem)], cancel, timeout=20)
+        return result if 0 < result.stat().st_size <= MAX_PREVIEW else None
+    except Cancelled:
+        raise
+    except (PrintError, OSError):
+        return None
+
+
 def jpeg_dimensions(path, dpi):
     sof = {0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf}
     with open(path, "rb") as stream:

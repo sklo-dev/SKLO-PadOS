@@ -22,11 +22,15 @@ FocusScope {
     // Новий вигляд: програма займає все місце під смугою стану (768 завширшки),
     // сама малює заголовок і поля; верхньої «‹ Назад» немає.
     readonly property var redesigned: [
+        "sklo-calculator",
+        "sklo-converter",
+        "sklo-scanner",
     ]
     readonly property bool ownHeader: redesigned.includes(appId)
     readonly property var titles: ({
         "sklo-notes": "Нотатки", "sklo-calculator": "Калькулятор", "sklo-stopwatch": "Секундомір",
-        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-reminders": "Нагадування", "sklo-games": "Ігри", "sklo-scanner": "Сканер"
+        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-reminders": "Нагадування", "sklo-games": "Ігри", "sklo-scanner": "Сканер",
+        "sklo-converter": "Конвертер"
     })
     function openCalendarEvent(ident,day) {
         if(panel.appId==="sklo-calendar" && page.item)page.item.openEvent(ident,day)
@@ -82,6 +86,7 @@ FocusScope {
                 Math.max(220, Math.min(945-y, panel.availableHeight-y-15))
         sourceComponent: panel.appId === "sklo-notes" ? notesPage :
                          panel.appId === "sklo-calculator" ? calcPage :
+                         panel.appId === "sklo-converter" ? converterPage :
                          ["sklo-stopwatch", "sklo-timer", "sklo-alarm"].includes(panel.appId) ? clockPage :
                          panel.filesOpen ? filesPage :
                          panel.terminalOpen ? terminalPage : panel.appId === "sklo-calendar" ? calendarPage :
@@ -125,6 +130,12 @@ FocusScope {
         id: calcPage
         CalculatorProgram {
             theme: panel.theme; typeface: panel.typeface; controller: panel.controller
+        }
+    }
+    Component {
+        id: converterPage
+        ConverterProgram {
+            theme: panel.theme; typeface: panel.typeface; controller: panel.controller.converter
             onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.showKeyboard(field,purpose,enterLabel,terminalTarget) }
             onKeyboardHideRequested: panel.hideKeyboard()
         }
@@ -177,7 +188,7 @@ FocusScope {
     SettingText {
         x: 24; y: Math.min(950,panel.height-52); width: 720; height: 52
         theme: panel.theme; typeface: panel.typeface; role: "criticalFill"; metric: theme.typeScale.callout
-        text: controller ? controller.error : ""; visible: text.length > 0
+        text: controller ? controller.error : ""; visible: text.length > 0 && panel.appId !== "sklo-calculator"
         elide: Text.ElideRight; maximumLineCount: 2
     }
     Component.onCompleted: restoreFocus()

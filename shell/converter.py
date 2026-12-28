@@ -88,6 +88,17 @@ def formatted(value):
         return format(value, 'f' if -8 <= value.adjusted() <= 24 else 'E')
 
 
+def short(text, digits=6):
+    """Коротка форма вже порахованого результату для підказок на екрані."""
+    with localcontext() as ctx:
+        ctx.prec = digits
+        ctx.Emin, ctx.Emax = -200, 200
+        value = (+D(text)).normalize()
+        if not value:
+            return '0'
+        return format(value, 'f' if -8 <= value.adjusted() <= 12 else 'E')
+
+
 def convert(text, category, source, target, rates=None):
     value = number(text)
     try:

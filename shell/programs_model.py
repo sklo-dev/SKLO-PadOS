@@ -276,7 +276,7 @@ class ProgramsModel(QObject):
         if app_id=="sklo-notes":
             if self._note_job is not None or self._note_request is not None or self._dirty or self._save_requested:
                 return False
-        elif app_id=="sklo-calculator":
+        elif app_id=="sklo-converter":
             if self._converter.active or self._converter.busy:
                 return False
         else:return False
@@ -285,7 +285,7 @@ class ProgramsModel(QObject):
 
     def end_storage(self):
         # Cleared rate cache must not survive in memory; converter is idle while locked.
-        if self._storage_locked=="sklo-calculator":
+        if self._storage_locked=="sklo-converter":
             self._converter.clear_rates()
         self._storage_locked=False
 
@@ -316,6 +316,7 @@ class ProgramsModel(QObject):
                 from print_model import ScanModel
                 self._scanner = ScanModel(self, self._files_home)
                 self._scanner.folderRequested.connect(self.scanFolderRequested.emit)
+                self._scanner.printRequested.connect(self._print_scan)
                 self._scanner.exitReady.connect(self.closeReady.emit)
             self._scanner.activate()
         elif app_id == "sklo-games":
@@ -355,6 +356,11 @@ class ProgramsModel(QObject):
     def _print_file(self, folder, row):
         if self._app == "sklo-files" and self._files and not self.stopped:
             self._ensure_printing().begin_file(self._files.store, folder, row)
+
+    @Slot(object)
+    def _print_scan(self, paths):
+        if self._app == "sklo-scanner" and not self.stopped:
+            self._ensure_printing().begin_scan(paths)
 
     @Property(QObject, notify=changed)
     def games(self):
@@ -454,7 +460,7 @@ class ProgramsModel(QObject):
         if self._app=="sklo-reminders":self._reminders.set_active(False)
         if self._app == "sklo-files" and self._files is not None:
             self._files.deactivate()
-        if self._app == "sklo-calculator":
+        if self._app == "sklo-converter":
             self._converter.deactivate()
         if self._app == "sklo-terminal" and self._terminal is not None:
             self._terminal.deactivate()
@@ -711,6 +717,24 @@ class ProgramsModel(QObject):
     @Property("QVariantList", notify=changed)
     def history(self):
         return self.calc.history
+
+    @Property(str, notify=changed)
+    def preview(self):
+        if self._result or not self._expression:
+            return ""
+        return self.calc.preview(self._expression)
+
+    @Slot(result=bool)
+    def copyResult(self):
+        value = self._result or self.preview or self._expression
+        if value:
+            QGuiApplication.clipboard().setText(value)
+        return bool(value)
+
+    @Slot()
+    def clearHistory(self):
+        self.calc.history = []
+        self.changed.emit()
 
     @Slot(str)
     def calcKey(self, key):

@@ -40,7 +40,8 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(by_id["sklo-notes"]["kind"],"Вбудована")
         self.assertFalse(by_id["chrome"]["canData"])
         self.assertTrue(by_id["sklo-notes"]["canData"])
-        self.assertTrue(by_id["sklo-calculator"]["canCache"])
+        self.assertTrue(by_id["sklo-converter"]["canCache"])
+        self.assertFalse(by_id["sklo-calculator"]["canCache"])
         self.assertFalse(by_id["custom"]["package"])
 
     def test_visibility_preserves_user_pins(self):
@@ -121,15 +122,15 @@ class StorageTests(unittest.TestCase):
         path=self.write(RATES,b"rates")
         unrelated=self.write(RATES[:-1]+("other.json",),b"keep")
         alarms=self.write(ALARMS,b"alarms")
-        self.assertEqual(self.storage.size("sklo-calculator","cache"),5)
+        self.assertEqual(self.storage.size("sklo-converter","cache"),5)
         self.assertEqual(self.storage.size("sklo-alarm","data"),6)
-        plan=self.storage.plan("sklo-calculator","cache")
-        self.assertEqual(self.storage.apply("sklo-calculator","cache",plan),1)
+        plan=self.storage.plan("sklo-converter","cache")
+        self.assertEqual(self.storage.apply("sklo-converter","cache",plan),1)
         self.assertFalse(path.exists())
         self.assertEqual(unrelated.read_bytes(),b"keep")
         self.assertEqual(alarms.read_bytes(),b"alarms")
         for app,kind in (("sklo-alarm","data"),("chrome","data"),("keepassxc","data"),
-                         ("sklo-files","data"),("sklo-notes","cache"),("../","cache")):
+                         ("sklo-files","data"),("sklo-notes","cache"),("sklo-calculator","cache"),("../","cache")):
             with self.assertRaises(ValueError):self.storage.plan(app,kind)
 
     def test_changed_plan_rejected(self):

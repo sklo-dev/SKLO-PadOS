@@ -356,9 +356,8 @@ with tempfile.TemporaryDirectory() as temp:
         assert not alarm_page.property("editing")
         close_program()
 
-        root.showProgram("sklo-calculator")
-        until(lambda: named("calculatorProgram"))
-        click("Конвертер")
+        root.showProgram("sklo-converter")
+        until(lambda: named("converterProgram"))
         amount = find("converterAmount")
         model.converter.setAmount("12")
         hold(amount, "textContextMenu")
