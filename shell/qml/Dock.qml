@@ -224,7 +224,7 @@ Item {
         x: panel.tileX(0) - 4*panel.fitScale; y: panel.iconY - 4*panel.fitScale
         width: 64*panel.fitScale; height: 72*panel.fitScale
         activeFocusOnTab: true
-        TapHandler { onTapped: panel.toggleRequested() }
+        TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; onTapped: panel.toggleRequested() }
         Keys.onPressed: function(event) {
             if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
                 panel.toggleRequested()

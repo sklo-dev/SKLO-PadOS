@@ -110,6 +110,7 @@ FocusScope {
                         font.pixelSize: menu.theme.fontBadge; color: menu.theme.warning
                     }
                     TapHandler {
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
                         id: tap
                         onTapped: menu.controller.select(row.modelData.app_id, row.modelData.conId, false)
                     }

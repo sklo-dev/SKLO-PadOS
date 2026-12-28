@@ -22,7 +22,7 @@ DATA={"sklo-notes":((NOTES,"notes"),),"sklo-alarm":((ALARMS,"file"),),
 CACHE={"sklo-converter":((RATES,"file"),)}
 PACKAGES={"chrome":"google-chrome-stable","google-chrome":"google-chrome-stable",
           "google-chrome-stable":"google-chrome-stable","keepassxc":"keepassxc"}
-EPHEMERAL=frozenset(("sklo-stopwatch","sklo-timer"))
+EPHEMERAL=frozenset(("sklo-stopwatch","sklo-timer","sklo-viewer"))
 HIDDEN_NAME="hidden-apps.json"
 HIDDEN_PARTS=(".config","sklo-shell")
 MAX_SCAN=10000

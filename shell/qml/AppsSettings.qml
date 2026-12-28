@@ -74,7 +74,7 @@ Item {
             TnText {x:80;y:40;width:parent.width-280;height:26;theme:page.theme;size:14;color:page.theme.inkMuted;text:modelData.kind+(modelData.pinned?" · Dock":"")+(modelData.hidden?" · приховано":"")}
             TnText {x:parent.width-196;width:156;height:76;theme:page.theme;size:13;mono:true;color:page.theme.inkMuted;text:page.bytesText(modelData,"dataBytes");horizontalAlignment:Text.AlignRight}
             TnText {x:parent.width-30;width:20;height:76;theme:page.theme;size:20;text:"›";color:page.theme.inkSubtle}
-            TapHandler {id:hit;enabled:!!page.manager&&!page.manager.destructiveBusy;onTapped:page.manager.select(modelData.app_id)}
+            TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds;id:hit;enabled:!!page.manager&&!page.manager.destructiveBusy;onTapped:page.manager.select(modelData.app_id)}
             Accessible.role:Accessible.Button
             Accessible.name:modelData.name
         }

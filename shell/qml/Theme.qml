@@ -181,7 +181,7 @@ QtObject {
 
     // Старі ролі colorFor() та dock*/search*: поки legacyRoles, наявні
     // екрани мають попередні кольори; false переводить їх на нові токени.
-    property bool legacyRoles: true
+    property bool legacyRoles: false
     readonly property var roleTokens: ({
         primary: "ink", date: "inkMuted", muted: "inkMuted", search: "inkMuted",
         overlay: "surface", backdrop: "canvas", status: "ink",

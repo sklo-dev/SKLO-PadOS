@@ -97,7 +97,7 @@ Item {
         width: row.width-(row.hasToggle ? 92 : 0)-(extra.visible ? extra.width+12 : 0)-(info.visible ? info.width+12 : 0)
         height: parent.height
         activeFocusOnTab: row.actionable && row.usable
-        TapHandler { id: mainHit; enabled: row.actionable && row.usable; onTapped: row.activated(row.spec) }
+        TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; id: mainHit; enabled: row.actionable && row.usable; onTapped: row.activated(row.spec) }
         Keys.onPressed: function(event) {
             row.press(event, () => { if (row.actionable && row.usable) row.activated(row.spec) })
         }
@@ -138,7 +138,7 @@ Item {
                 color: row.spec.toggle ? row.theme.accentInk : row.theme.ink
             }
         }
-        TapHandler { enabled: toggle.enabled; onTapped: row.toggled(row.spec,!row.spec.toggle) }
+        TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; enabled: toggle.enabled; onTapped: row.toggled(row.spec,!row.spec.toggle) }
         Keys.onPressed: function(event) { row.press(event, () => row.toggled(row.spec,!row.spec.toggle)) }
         Accessible.role: Accessible.CheckBox
         Accessible.name: row.spec.label

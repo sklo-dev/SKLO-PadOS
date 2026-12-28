@@ -28,7 +28,7 @@ Rectangle {
         horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.NoWrap
     }
-    TapHandler { id: hit; enabled: control.enabled; onTapped: control.clicked() }
+    TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; id: hit; enabled: control.enabled; onTapped: control.clicked() }
     Keys.onPressed: function(event) {
         if (event.key===Qt.Key_Return || event.key===Qt.Key_Enter || event.key===Qt.Key_Space) {
             control.clicked(); event.accepted=true

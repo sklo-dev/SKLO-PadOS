@@ -99,6 +99,9 @@ def shell_path():
 
 
 def child_shell():
+    # Ігноровані сигнали успадковуються через exec: без цього ^C у вкладці міг би не діяти.
+    for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
+        signal.signal(number, signal.SIG_DFL)
     os.setsid()
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
     os.tcsetpgrp(0, os.getpgrp())

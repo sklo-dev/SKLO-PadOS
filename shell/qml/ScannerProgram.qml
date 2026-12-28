@@ -187,7 +187,7 @@ Item {
                                     color: thumb.index === page.selected ? page.theme.accentInk : page.theme.ink
                                 }
                             }
-                            TapHandler { onTapped: page.selected = thumb.index }
+                            TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; onTapped: page.selected = thumb.index }
                             Accessible.role: Accessible.Button
                             Accessible.name: "Сторінка " + (index + 1)
                         }

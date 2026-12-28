@@ -225,7 +225,7 @@ Item {
                             theme: page.theme; size: 14; weight: Font.DemiBold; color: page.theme.accent; text: crumb.label
                         }
                         TnText { x: crumbName.width + 6; height: 44; theme: page.theme; size: 14; color: page.theme.inkSubtle; text: "›" }
-                        TapHandler { onTapped: { page.endSelection(); page.controller.navigate(crumb.modelData.path) } }
+                        TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; onTapped: { page.endSelection(); page.controller.navigate(crumb.modelData.path) } }
                         Accessible.role: Accessible.Button; Accessible.name: label
                     }
                 }
@@ -393,6 +393,7 @@ Item {
                             text: page.controller ? page.controller.trashBadge : ""
                         }
                         TapHandler {
+                            gesturePolicy: TapHandler.ReleaseWithinBounds
                             id: placeTap; enabled: page.ready
                             onTapped: { page.endSelection(); page.controller.navigate(place.modelData.path) }
                         }
@@ -810,7 +811,7 @@ Item {
                                 color: target.current ? page.theme.accent : page.theme.ink
                                 weight: target.current ? Font.Bold : Font.Medium
                             }
-                            TapHandler { enabled: target.enabled; onTapped: page.moveTarget = target.modelData.path }
+                            TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; enabled: target.enabled; onTapped: page.moveTarget = target.modelData.path }
                         }
                     }
                 }

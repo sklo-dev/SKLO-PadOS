@@ -158,7 +158,7 @@ Item {
                             theme:terminal.theme;size:11;color:chip.modelData.alive?terminal.theme.accent:terminal.theme.inkMuted
                             text:chip.mark
                         }
-                        TapHandler { onTapped: terminal.chooseTab(chip.index) }
+                        TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; onTapped: terminal.chooseTab(chip.index) }
                         Accessible.role:Accessible.Button; Accessible.name:"Вкладка "+chip.title
                     }
                     TnButton {

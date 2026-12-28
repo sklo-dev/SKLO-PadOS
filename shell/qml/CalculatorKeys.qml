@@ -142,7 +142,7 @@ Item {
                     color: calc.theme.ink
                     font.family: calc.theme.monoFamily; font.pixelSize: calc.theme.fontTitle; font.weight: Font.Bold
                 }
-                TapHandler { onTapped: calc.controller.recall(historyRow.modelData.result) }
+                TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; onTapped: calc.controller.recall(historyRow.modelData.result) }
                 Accessible.role: Accessible.Button
                 Accessible.name: historyRow.modelData.expression + " = " + historyRow.modelData.result
             }

@@ -213,7 +213,7 @@ Item {
                                         anchors.horizontalCenter: parent.horizontalCenter; y: 33; width: 6; height: 6; radius: 3
                                         visible: cell.modelData.hasEvents; color: cell.chosen ? page.theme.accentInk : page.theme.accent
                                     }
-                                    TapHandler { onTapped: page.choose(cell.modelData.date) }
+                                    TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; onTapped: page.choose(cell.modelData.date) }
                                     Accessible.role: Accessible.Button
                                     Accessible.name: page.longDate(modelData.date)
                                 }
@@ -312,7 +312,7 @@ Item {
                                 color: chosen ? page.theme.accent : "transparent"
                                 TnText { y: 4; width: parent.width; height: 18; theme: page.theme; size: 12; horizontalAlignment: Text.AlignHCenter; text: page.weekdays[weekDay.index]; color: weekDay.chosen ? page.theme.accentInk : page.theme.inkMuted }
                                 TnText { y: 24; width: parent.width; height: 22; theme: page.theme; mono: true; weight: Font.Bold; horizontalAlignment: Text.AlignHCenter; text: weekDay.modelData.day; color: weekDay.chosen ? page.theme.accentInk : page.theme.ink }
-                                TapHandler { onTapped: page.choose(weekDay.modelData.date) }
+                                TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; onTapped: page.choose(weekDay.modelData.date) }
                             }
                         }
                     }

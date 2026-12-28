@@ -127,7 +127,7 @@ Item {
                 Connections {target:vaultField; function onRevealedChanged(){eyeCanvas.requestPaint()}}
                 Connections {target:vaultField.theme; function onBlendChanged(){eyeCanvas.requestPaint()}}
             }
-            TapHandler {id:eyeTap; onTapped: {vaultField.revealed=!vaultField.revealed;vaultField.activity()}}
+            TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds;id:eyeTap; onTapped: {vaultField.revealed=!vaultField.revealed;vaultField.activity()}}
             Accessible.role: Accessible.Button
             Accessible.name: vaultField.revealed ? "Приховати" : "Показати"
         }

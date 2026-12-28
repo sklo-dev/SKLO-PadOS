@@ -22,7 +22,7 @@ Item {
             color: toggle.checked ? toggle.theme.accentInk : toggle.theme.inkMuted
         }
     }
-    TapHandler { onTapped: toggle.toggled() }
+    TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; onTapped: toggle.toggled() }
     Keys.onPressed: function(e) {
         if (e.key === Qt.Key_Space || e.key === Qt.Key_Return || e.key === Qt.Key_Enter) { toggle.toggled(); e.accepted = true }
     }

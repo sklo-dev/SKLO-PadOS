@@ -117,7 +117,9 @@ with tempfile.TemporaryDirectory() as tmp:
     roles = theme.property("nightPalette")
     if hasattr(roles, "toVariant"):
         roles = roles.toVariant()
-    assert theme.property("legacyRoles")
+    # Після перенесення всіх екранів старі ролі типово дають нову палітру.
+    assert not theme.property("legacyRoles")
+    theme.setProperty("legacyRoles", True)
     close(root.role("primary"), "#f2f6f5")
     old_dock = color("dockFill")
     theme.setProperty("legacyRoles", False)

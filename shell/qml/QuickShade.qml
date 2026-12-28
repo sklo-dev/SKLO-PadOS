@@ -76,7 +76,7 @@ FocusScope {
             text: tile.detail; color: tile.ink; opacity: .8
             font.pixelSize: shade.theme.fontCaption
         }
-        TapHandler { id: hit; enabled: tile.enabled; onTapped: tile.clicked() }
+        TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; id: hit; enabled: tile.enabled; onTapped: tile.clicked() }
         Keys.onPressed: function(event) {
             if (event.key===Qt.Key_Return || event.key===Qt.Key_Enter || event.key===Qt.Key_Space) {
                 tile.clicked(); event.accepted=true

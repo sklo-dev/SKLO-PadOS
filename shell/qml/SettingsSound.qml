@@ -51,7 +51,7 @@ Item {
                         color: page.controller.muted ? page.theme.accentInk : page.theme.ink
                     }
                 }
-                TapHandler { id: muteTap; onTapped: parent.toggle() }
+                TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; id: muteTap; onTapped: parent.toggle() }
                 Keys.onPressed: function(event) {
                     if (event.key===Qt.Key_Return || event.key===Qt.Key_Enter || event.key===Qt.Key_Space) {
                         toggle(); event.accepted=true

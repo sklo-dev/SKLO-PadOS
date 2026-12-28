@@ -103,7 +103,7 @@ Item {
                         Connections {target:box;function onSecretVisibleChanged(){eyeCanvas.requestPaint()}}
                         Connections {target:box.theme;function onBlendChanged(){eyeCanvas.requestPaint()}}
                     }
-                    TapHandler{id:eyeTap;onTapped:box.secretVisible=!box.secretVisible}
+                    TapHandler{ gesturePolicy: TapHandler.ReleaseWithinBounds;id:eyeTap;onTapped:box.secretVisible=!box.secretVisible}
                     Accessible.role:Accessible.Button
                     Accessible.name:box.secretVisible?"Приховати пароль":"Показати пароль"
                 }

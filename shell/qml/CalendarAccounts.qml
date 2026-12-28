@@ -234,6 +234,7 @@ Column {
                                     width:44;height:44;radius:22;color:modelData
                                     border.width:calendarRow.modelData.color===modelData?3:0;border.color:accountsPage.theme.ink
                                     TapHandler {
+                                        gesturePolicy: TapHandler.ReleaseWithinBounds
                                         onTapped:{
                                             accountsPage.picking=""
                                             controller.selectCalendar(accountRow.modelData.id,calendarRow.modelData.id,calendarRow.modelData.selected,swatch.modelData)

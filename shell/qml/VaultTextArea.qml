@@ -72,7 +72,7 @@ Item {
             Connections{target:area;function onRevealedChanged(){eye.requestPaint()}}
             Connections{target:area.theme;function onBlendChanged(){eye.requestPaint()}}
         }
-        TapHandler{onTapped:{area.revealed=!area.revealed;area.activity()}}
+        TapHandler{ gesturePolicy: TapHandler.ReleaseWithinBounds;onTapped:{area.revealed=!area.revealed;area.activity()}}
         Accessible.role:Accessible.Button
         Accessible.name:area.revealed?"Приховати ключ":"Показати ключ"
     }

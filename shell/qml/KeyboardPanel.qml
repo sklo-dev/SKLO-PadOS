@@ -77,7 +77,6 @@ Item {
     property bool blocked:false
     property int serial:0
     readonly property bool opened:externalController?externalController.visible&&!blocked:!!field&&!blocked
-    readonly property bool dark:purpose==="terminal"
     readonly property var keyRows: {
         const count=enabledLanguages.length
         if(!bridge||!count)return []
@@ -174,12 +173,8 @@ Item {
         default:return key.value
         }
     }
-    // Кольори нової палітри; клавіатура Термінала завжди темна (нічні токени).
-    function tone(name){
-        if(!dark)return theme[name]
-        const c=theme.rgbaOf(theme.nightTokens[name])
-        return Qt.rgba(c[0],c[1],c[2],c[3])
-    }
+    // Кольори нової палітри, однакові з програмою: Термінал теж має денну тему.
+    function tone(name){return theme[name]}
     function keyFace(key){
         if(key.action==="enter")return tone("accent")
         return key.action==="text"||key.action==="domain"||key.action==="trackpad"?tone("keyBg"):tone("keyAlt")

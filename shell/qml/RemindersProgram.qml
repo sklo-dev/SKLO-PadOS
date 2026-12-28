@@ -92,7 +92,7 @@ Item {
             anchors.right:parent.right;anchors.rightMargin:14;height:parent.height;theme:page.theme;mono:true;size:13
             color:entry.current?page.theme.accentInk:page.theme.inkMuted;text:entry.modelData.count
         }
-        TapHandler {onTapped:page.controller.select(entry.modelData.id)}
+        TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds;onTapped:page.controller.select(entry.modelData.id)}
         Accessible.role:Accessible.Button
         Accessible.name:modelData.name
     }
@@ -180,7 +180,7 @@ Item {
                             border.color:row.modelData.done?page.theme.accent:page.theme.borderStrong;border.width:2
                             TnIcon {anchors.centerIn:parent;width:18;name:"check";ink:page.theme.accentInk;visible:row.modelData.done}
                         }
-                        TapHandler {onTapped:page.controller.toggle(row.modelData.id)}
+                        TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds;onTapped:page.controller.toggle(row.modelData.id)}
                         Accessible.role:Accessible.CheckBox
                         Accessible.name:row.modelData.title
                         Accessible.checkable:true
