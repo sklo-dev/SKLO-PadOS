@@ -218,7 +218,7 @@ tap(one("shadeSwitcher"))
 assert switcher.calls==1
 root.setProperty("shadeOpen",False)
 
-# Power menu: card inside a scrim; taps outside the buttons are swallowed.
+# Power menu: card inside a scrim; gaps are swallowed, a tap outside closes it.
 root.setProperty("screenName","home")
 def power():
     model.desktopSample(dict(volume=11,event=dict(seq=power.seq,event="open"),
@@ -234,8 +234,13 @@ power()
 card=rect(one("powerCard"))
 click(card[0]+8,card[1]+8)
 assert model.menuOpen
+model._menu_running=True;model._menu_changed(True)
 click(20,500)
-assert model.menuOpen and root.property("screenName")=="home"
+assert model.menuOpen
+model._menu_running=False;model._menu_changed(True)
+click(20,500)
+assert not model.menuOpen and root.property("screenName")=="home"
+power()
 for name in ("powerMenu-poweroff","powerMenu-reboot","powerMenu-cancel"):
     item=one(name)
     assert item.width()>=44 and item.height()>=44

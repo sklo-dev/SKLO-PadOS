@@ -14,8 +14,8 @@ FocusScope {
         if (e.key===Qt.Key_Back || e.key===Qt.Key_Escape) { controller.closeMenu();e.accepted=true }
     }
     Rectangle { objectName: "powerBackdrop"; anchors.fill: parent; color: menu.concealed ? menu.theme.canvasDeep : menu.theme.scrim }
-    // Дотик повз картку поглинається й нічого не робить (як і раніше).
-    MouseArea { objectName: "powerOutside"; anchors.fill: parent }
+    // Дотик повз картку закриває меню; під час виконання дії — лише поглинається.
+    MouseArea { objectName: "powerOutside"; anchors.fill: parent; onClicked: menu.controller.closeMenu() }
     Rectangle {
         objectName: "powerCard"
         anchors.centerIn: parent
@@ -23,6 +23,7 @@ FocusScope {
         radius: menu.theme.radiusDialog
         color: menu.theme.surface
         border.width: 1; border.color: menu.theme.borderStrong
+        MouseArea { anchors.fill: parent }  // проміжки картки нічого не роблять
         Column {
             id: column
             x: 24; y: 24; width: parent.width - 48; spacing: 12

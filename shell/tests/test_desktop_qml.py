@@ -459,11 +459,15 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not one("dockMenuTile").isEnabled()
         check_power_backdrop()
         tap("dockToggle")
-        assert root.property("screenName")=="apps" and controller.menuOpen
-        assert all(not tile.isEnabled() for tile in apps_tiles)
+        # The tap lands outside the card: it closes the menu and never reaches the Dock.
+        assert root.property("screenName")=="apps" and not controller.menuOpen
+        wait(lambda:sway.workspace=="Термінал" and sway.focus==42)
+        sample(0,18,"open")
+        wait(lambda:sway.workspace=="дім")
+        assert controller.menuOpen and all(not tile.isEnabled() for tile in apps_tiles)
         # Another workspace takes focus while the overlay is open.
         sway.workspace,sway.focus="Термінал",43
-        sample(0,18,"open")
+        sample(0,19,"open")
         wait(lambda:sway.workspace=="дім")
         assert controller._menu_timer.isActive() and controller._menu_timer.interval()==20000
         controller._menu_timer.start(30)
@@ -472,7 +476,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert all(tile.isEnabled() for tile in apps_tiles)
         controller._menu_timer.setInterval(20000)
 
-        sample(0,19,"open")
+        sample(0,20,"open")
         wait(lambda:sway.workspace=="дім")
         sway.terminal_windows=()
         tap("powerMenu-cancel")
@@ -482,29 +486,29 @@ with tempfile.TemporaryDirectory() as tmp:
 
         # A physical reboot confirm keeps the same overlay, including on failure.
         sway.workspace,sway.focus="Термінал",42
-        sample(0,20,"open");fail.touch()
+        sample(0,21,"open");fail.touch()
         original=one("powerMenu")
-        sample(0,21,"up")
+        sample(0,22,"up")
         visibility=[]
         controller.desktopChanged.connect(lambda:visibility.append(controller.menuOpen))
-        sample(0,22,"confirm")
+        sample(0,23,"confirm")
         wait(lambda:not controller.busy and bool(controller.menuError) and sway.workspace=="дім")
         assert commands()==before+[["power","reboot"]]
         assert controller.menuOpen and not controller.menuRunning
         assert one("powerMenu") is original and visibility and all(visibility)
         fail.unlink()
-        sample(0,23,"close")
+        sample(0,24,"close")
         wait(lambda:sway.focus==42)
         tap_point(700,20)
         radio.release=threading.Event()
         tap("shadeTile-wifi")
         wait(lambda:radio.entered.is_set() and controller.busy)
-        sample(0,24,"open")
+        sample(0,25,"open")
         original=one("powerMenu")
         visibility.clear()
-        sample(0,25,"down" if power_action=="poweroff" else "up")
+        sample(0,26,"down" if power_action=="poweroff" else "up")
         assert controller.menuSelected==(0 if power_action=="poweroff" else 1)
-        sample(0,26,"confirm")
+        sample(0,27,"confirm")
         expected=before+[["power","reboot"],["power",power_action]]
         wait(lambda:controller._menu_future is None and commands()==expected and sway.workspace=="дім")
         watchdog=controller._menu_watchdog
@@ -513,10 +517,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert one("powerMenu") is original and visibility and all(visibility)
         assert any(item.property("text")=="Виконую…" for item in items(original))
         assert not one("powerMenu-"+power_action).isEnabled()
-        sample(0,26,"confirm")
         sample(0,27,"confirm")
+        sample(0,28,"confirm")
         sway.workspace,sway.focus="Термінал",43
-        sample(0,28,"open")
+        sample(0,29,"open")
         wait(lambda:sway.workspace=="дім")
         assert one("powerMenu") is original and commands()==expected
         assert observer.launcher.power_menu_active
@@ -554,7 +558,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (sway.commands,len(osk_calls))==before_back
 
         sway.workspace,sway.focus="Термінал",42
-        sample(0,29,"open")
+        sample(0,30,"open")
         wait(lambda:sway.workspace=="дім")
         observer.shortcut_requested(SHELL_BACK)
         launch_worker.submit(lambda:None).result(2)
@@ -562,7 +566,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not controller.menuOpen and commands()==expected
 
         watchdog.setInterval(30000)
-        sample(0,30,"open")
+        sample(0,31,"open")
         controller.menuAction(power_action)
         wait(watchdog.isActive)
         observer.shortcut_requested(SHELL_BACK)
