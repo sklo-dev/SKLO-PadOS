@@ -8,58 +8,108 @@ FocusScope {
     required property var theme
     required property string typeface
     required property var controller
+    // Над відкритими «Паролі й ключі» тло суцільне: вміст не просвічує.
+    property bool concealed: false
     Keys.onPressed: function(e) {
         if (e.key===Qt.Key_Back || e.key===Qt.Key_Escape) { controller.closeMenu();e.accepted=true }
     }
-    Rectangle { objectName: "powerBackdrop"; anchors.fill: parent; color: "#000000" }
-    MouseArea { anchors.fill: parent }
-    Item {
+    Rectangle { objectName: "powerBackdrop"; anchors.fill: parent; color: menu.concealed ? menu.theme.canvasDeep : menu.theme.scrim }
+    // Дотик повз картку поглинається й нічого не робить (як і раніше).
+    MouseArea { objectName: "powerOutside"; anchors.fill: parent }
+    Rectangle {
+        objectName: "powerCard"
         anchors.centerIn: parent
-        width: 560; height: 492
-        SettingText {
-            objectName: "powerTitle"
-            x: 24; y: 32; width: 512; height: 60
-            theme: menu.theme; typeface: menu.typeface
-            metric: ({size: 36, line: 44, tracking: theme.typeScale.title1.tracking, weight: 600})
-            color: "#FFFFFF"
-            horizontalAlignment: Text.AlignHCenter
-            text: menu.controller.menuRunning ? "Виконую…" : "Живлення"
-        }
+        width: 420; height: column.height + 48
+        radius: menu.theme.radiusDialog
+        color: menu.theme.surface
+        border.width: 1; border.color: menu.theme.borderStrong
         Column {
-            x: 24; y: 116; width: 512; spacing: 16
+            id: column
+            x: 24; y: 24; width: parent.width - 48; spacing: 12
+            Text {
+                objectName: "powerTitle"
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                textFormat: Text.PlainText
+                text: menu.controller.menuRunning ? "Виконую…" : "Живлення"
+                color: menu.theme.ink
+                font.family: menu.theme.fontFamily; font.pixelSize: menu.theme.fontHeading; font.weight: Font.Bold
+            }
+            Text {
+                width: parent.width; bottomPadding: 8
+                horizontalAlignment: Text.AlignHCenter
+                textFormat: Text.PlainText
+                text: "Оберіть дію для планшета SKLO Pad"
+                color: menu.theme.inkMuted
+                font.family: menu.theme.fontFamily; font.pixelSize: menu.theme.fontSecondary
+            }
             Repeater {
-                model: [{id:"poweroff",label:"Вимкнути",ink:"#B4232D"},
-                        {id:"reboot",label:"Перезапустити",ink:"#1754AA"},
-                        {id:"cancel",label:"Скасувати",ink:"#111827"}]
-                SettingButton {
+                model: [{id:"poweroff",label:"Вимкнути",glyph:"power"},
+                        {id:"reboot",label:"Перезапустити",glyph:"restart"},
+                        {id:"cancel",label:"Скасувати",glyph:""}]
+                Rectangle {
                     id: button
                     required property var modelData
                     required property int index
+                    readonly property string label: modelData.label
+                    readonly property bool danger: modelData.id === "poweroff"
+                    readonly property bool quiet: modelData.id === "cancel"
+                    readonly property alias pressed: hit.pressed
+                    readonly property color textColor: danger ? menu.theme.danger :
+                        quiet ? menu.theme.inkMuted : menu.theme.ink
                     objectName: "powerMenu-"+modelData.id
-                    width: parent.width; height: 94
-                    theme: menu.theme; typeface: menu.typeface; label: modelData.label
-                    metric: ({size: 32, line: 39, tracking: theme.typeScale.title1.tracking, weight: 600})
-                    color: "#FFFFFF"
-                    border.width: pressed ? 2 : 1
-                    border.color: "#CBD5E1"
-                    opacity: 1
-                    textColor: modelData.ink
+                    width: column.width; height: quiet ? 48 : menu.theme.controlHeightLarge + 4
+                    radius: menu.theme.radiusPanel
+                    color: danger ? menu.theme.dangerSoft : quiet ? "transparent" : menu.theme.surfaceAlt
+                    border.width: quiet ? 0 : 1
+                    border.color: danger ? menu.theme.danger : menu.theme.border
                     enabled: !menu.controller.menuRunning
+                    opacity: enabled ? 1 : .45
+                    Rectangle {
+                        anchors.fill: parent; radius: parent.radius
+                        color: menu.theme.accentSoft; visible: button.pressed
+                    }
+                    Row {
+                        anchors.centerIn: parent
+                        spacing: 10
+                        UiGlyph {
+                            visible: button.modelData.glyph !== ""
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 20; name: button.modelData.glyph
+                            ink: button.danger ? menu.theme.danger : menu.theme.accent
+                        }
+                        Text {
+                            textFormat: Text.PlainText
+                            text: button.label; color: button.textColor
+                            font.family: menu.theme.fontFamily; font.pixelSize: menu.theme.fontBody; font.weight: Font.Bold
+                        }
+                    }
+                    // Вибір апаратними кнопками гучності.
                     Rectangle {
                         objectName: "powerSelection-"+button.modelData.id
-                        anchors.fill: parent; anchors.margins: 6
-                        radius: 8; color: "transparent"
-                        border.width: 4; border.color: "#111827"
+                        anchors.fill: parent; anchors.margins: -4
+                        radius: button.radius + 4; color: "transparent"
+                        border.width: 3; border.color: menu.theme.accent
                         visible: menu.controller.menuSelected===button.index
                     }
-                    onClicked: menu.controller.menuAction(modelData.id)
+                    TapHandler {
+                        id: hit
+                        enabled: button.enabled
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                        onTapped: menu.controller.menuAction(button.modelData.id)
+                    }
+                    Accessible.role: Accessible.Button
+                    Accessible.name: label
                 }
             }
-        }
-        SettingText {
-            x: 24; y: 448; width: 512; height: 44
-            theme: menu.theme; typeface: menu.typeface; color: "#D1D5DB"
-            horizontalAlignment: Text.AlignHCenter; text: menu.controller.menuError
+            Text {
+                width: parent.width; height: text === "" ? 0 : 40
+                horizontalAlignment: Text.AlignHCenter
+                textFormat: Text.PlainText; wrapMode: Text.Wrap
+                text: menu.controller.menuError
+                color: menu.theme.danger
+                font.family: menu.theme.fontFamily; font.pixelSize: menu.theme.fontSecondary
+            }
         }
     }
 }

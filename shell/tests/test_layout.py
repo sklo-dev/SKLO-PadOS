@@ -247,21 +247,20 @@ for n in (0,1,2,5):
     menu=named("dockMenuTile")
     tiles=named("dockAppTile")
     assert len(menu)==1 and len(tiles)==n,(n,len(menu),len(tiles))
-    width=105.6+89.6*n
+    width=84+68*n+(13 if n else 0)
     left=(768-width)/2
-    expected=[(round(left+16+89.6*i,6),914.4,73.6,16.4864) for i in range(n+1)]
+    expected=[(round(left+14+68*i+(13 if i else 0),6),928,56,14) for i in range(n+1)]
     actual=[geom(menu[0]),*sorted((geom(t) for t in tiles))]
     assert actual==expected,(n,actual,expected)
     panel=named("compactDockPanel")[0]
     assert panel.isVisible()
-    assert rectangle(panel)==(round(left,6),898.4,round(width,6),105.6)
-    assert near(panel.property("radius"),16.4864+16)
+    assert rectangle(panel)==(round(left,6),918,round(width,6),86)
+    assert near(panel.property("radius"),24)
     assert near(panel.y()+panel.height(),1004)
     toggle=named("dockToggle")[0]
     assert toggle.width()>=44 and toggle.height()>=44
     assert near(toggle.y()+toggle.height(),996)
-    divider=next(o for o in named("svgAsset") if o.property("artwork")=="dock-divider")
-    assert not divider.isVisible()
+    assert not named("dockDivider")[0].isVisible()
     assert not any(o.isVisible() for o in named("runningDot"))
 
 # Four pinned and one unpinned: preserve divider and single running dot.
@@ -274,12 +273,12 @@ assert root.setProperty("settings",config)
 assert root.setProperty("dockModel",dock_entries(config,[original[-1]["app_id"]]))
 wait_ready()
 assert [geom(named("dockMenuTile")[0]),*sorted(geom(t) for t in named("dockAppTile"))]==[
-    (x,914.4,73.6,16.4864) for x in (120,209.6,299.2,388.8,478.4,574.4)]
-divider=next(o for o in named("svgAsset") if o.property("artwork")=="dock-divider")
-assert divider.isVisible() and position(divider)==(558.4,922.4)
+    (x,928,56,14) for x in (173,254,322,390,458,539)]
+divider=named("dockDivider")[0]
+assert divider.isVisible() and position(divider)==(526,936)
 assert named("compactDockPanel")[0].isVisible()
 assert sum(o.isVisible() for o in named("runningDot"))==1
-print("PASS Dock layout 0/1/2/5, full geometry with 4 pinned + 1 extra, concentric radius and lower 20pt inset")
+print("PASS Dock layout 0/1/2/5, full geometry with 4 pinned + 1 extra, panel radius and lower 20pt inset")
 
 # The full Dock includes the catalog plus eight app tiles, with no overflow.
 config=copy.deepcopy(full)
@@ -295,7 +294,7 @@ panel=named("compactDockPanel")[0]
 assert panel.x()>=16-.001 and panel.x()+panel.width()<=752+.001
 assert all(t.width()>=44 for t in tiles)
 assert sum(o.isVisible() for o in named("runningDot"))==3
-assert next(o for o in named("svgAsset") if o.property("artwork")=="dock-divider").isVisible()
+assert named("dockDivider")[0].isVisible()
 print("PASS Dock 5+3")
 
 screen("apps")

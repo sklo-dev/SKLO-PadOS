@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import QtQuick
-import QtQuick.Shapes
 
 Rectangle {
     id: popup
@@ -11,53 +10,16 @@ Rectangle {
     property bool muted: false
     readonly property real fraction: muted ? 0 : Math.max(0, Math.min(16, level)) / 16
     visible: level >= 0
-    radius: 20
-    color: theme.colorFor("card")
+    radius: 24
+    color: theme.surface
     border.width: 1
-    border.color: theme.colorFor("line")
+    border.color: theme.borderStrong
 
-    component Cone: Shape {
-        id: cone
-        required property color ink
-        ShapePath {
-            strokeWidth: -1
-            fillColor: cone.ink
-            startX: 0; startY: 0
-            PathLine { x: cone.width; y: 0 }
-            PathLine { x: cone.width / 2; y: cone.height }
-            PathLine { x: 0; y: 0 }
-        }
-    }
-
-    Item {
-        id: gauge
-        objectName: "volumeGauge"
-        anchors.centerIn: parent
-        anchors.verticalCenterOffset: 10
-        width: 44; height: 188
-        visible: popup.fraction > 0 || fill.scale > 0
-        Cone { anchors.fill: parent; ink: popup.theme.colorFor("line") }
-        Cone {
-            id: fill
-            objectName: "volumeFill"
-            anchors.fill: parent
-            ink: popup.theme.colorFor("accent")
-            // The part below a horizontal level is a similar triangle.
-            transformOrigin: Item.Bottom
-            scale: popup.fraction
-            visible: scale > 0
-            Behavior on scale {
-                NumberAnimation { duration: 120; easing.type: Easing.OutQuad }
-            }
-        }
-    }
     Item {
         objectName: "volumeMuted"
-        anchors.centerIn: parent
-        anchors.verticalCenterOffset: -34
-        width: gauge.width
-        height: width * 23 / 25
-        visible: (popup.muted || popup.level === 0) && !gauge.visible
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: 14; width: 24; height: width * 23 / 25
+        visible: popup.muted || popup.level === 0
         SoundGlyph {
             anchors.fill: parent
             level: popup.level; muted: true
@@ -68,21 +30,37 @@ Rectangle {
     SoundGlyph {
         objectName: "volumeSoundGlyph"
         anchors.horizontalCenter: parent.horizontalCenter
-        y: 4; width: 22
+        y: 14; width: 24
         visible: popup.level > 0 && !popup.muted
         level: popup.level; muted: popup.muted
         theme: popup.theme; renderScale: popup.renderScale
     }
-    SettingText {
+    Rectangle {
+        id: gauge
+        objectName: "volumeGauge"
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: 46; width: 24; height: 158; radius: 12
+        color: popup.theme.surfaceAlt
+        Rectangle {
+            id: fill
+            objectName: "volumeFill"
+            width: parent.width; radius: 12
+            height: parent.height * popup.fraction
+            anchors.bottom: parent.bottom
+            color: popup.theme.accent
+            visible: height > 0
+            Behavior on height {
+                NumberAnimation { duration: 120; easing.type: Easing.OutQuad }
+            }
+        }
+    }
+    Text {
         objectName: "volumePercent"
-        z: 1
-        anchors.left: parent.left; anchors.right: parent.right
-        anchors.verticalCenter: parent.verticalCenter
-        height: 32
-        theme: popup.theme; typeface: popup.typeface; metric: theme.typeScale.headline
-        horizontalAlignment: Text.AlignHCenter
-        style: Text.Outline
-        styleColor: theme.colorFor("backdrop")
+        x: 0; y: 208; width: parent.width; height: 16
+        horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+        textFormat: Text.PlainText
+        color: popup.theme.ink
+        font.family: popup.theme.fontFamily; font.pixelSize: popup.theme.fontCaption; font.weight: Font.Bold
         text: popup.level >= 0 ? Math.round(popup.fraction * 100) + " %" : ""
     }
 }

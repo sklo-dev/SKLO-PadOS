@@ -375,7 +375,7 @@ def hold(point):
     QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
     until(visible_menu,2)
     QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
-    QTest.qWait(10)
+    QTest.qWait(80)  # меню розкладається з наступним кадром
     assert visible_menu(),"release dismissed held menu"
 def back():
     QTest.keyClick(view,Qt.Key.Key_Back)
@@ -404,8 +404,8 @@ assert root.property("dockMenuApp")=="qterminal"
 assert len(events)==1
 surface=named("dockMenuSurface")[0]
 assert 0<=surface.x() and surface.x()+surface.width()<=768.000001
-assert 0<=surface.y() and surface.y()+surface.height()<=888.400001
-assert 250<=surface.width()<=320 and surface.property("radius")==26
+assert 0<=surface.y() and surface.y()+surface.height()<=908.000001  # panelY 918 - 10
+assert 250<=surface.width()<=320 and surface.property("radius")==16
 assert all(o.height()>=44 for o in named("dockMenuRow"))
 header=named("dockMenuHeading")[0]
 assert header.property("font").pixelSize()==17 and header.property("font").weight()==600
@@ -469,13 +469,15 @@ wide=copy.deepcopy(config)
 wide["apps"] += [dict(config["apps"][0],app_id="fixture"+str(i),name="Fixture"+str(i)) for i in range(3)]
 wide["dock"]["apps"]=wide["apps"]
 root.setProperty("dockModel",decorated_dock(wide,[],{}))
-for point in (legacy_point(156,593),legacy_point(380,593)):
+QTest.qWait(80)
+tiles=sorted((pos(o) for o in named("dockAppTile")),key=lambda p:p.x())
+for point in (tiles[0],tiles[-1]):
     hold(point)
     surface=named("dockMenuSurface")[0]
     assert 23.999999<=surface.x() and surface.x()+surface.width()<=744.000001
     assert surface.property("color").alphaF()==1.0
     before=len(events)
-    tap(legacy_point(212,593))
+    tap(tiles[len(tiles)//2])
     assert not visible_menu() and len(events)==before
 # Long window lists scroll inside the bounded surface.
 root.setProperty("dockModel",decorated_dock(config,["qterminal"],{"windows":{"qterminal":[{"id":i+1,"title":str(i)} for i in range(20)]}}))

@@ -77,6 +77,7 @@ with tempfile.TemporaryDirectory() as tmp:
             QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,item.mapToScene(item.boundingRect().center()).toPoint())
         root.setProperty("shadeOpen",True)
         until(lambda:named("shadeScreenshot"))
+        QTest.qWait(100)  # ряд плиток розкладається з першим кадром
         tap(named("shadeScreenshot"))
         assert not root.property("shadeOpen")
         assert not calls

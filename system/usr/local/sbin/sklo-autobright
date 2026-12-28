@@ -3,6 +3,8 @@
 # SKLO Pad OS: автояскравість за датчиком освітленості.
 # Що світліше в кімнаті, то яскравіший екран. Крива — /etc/sklo/autobright.conf
 # (рядки "люкси рівень", рівень 1..255). Коли екран згашено кнопкою — нічого не робить.
+# Рівень, обраний людиною (повзунок шторки), стає поправкою до кривої: далі екран
+# змінюється за освітленням відносно нього. Поправка діє до перезапуску служби.
 import glob, math, os, time, syslog
 
 BL = '/sys/class/backlight/lcd-backlight'
@@ -56,14 +58,28 @@ def keys_for(bl):
     # кнопки йдуть за екраном: та сама частка від максимуму, але не менше 1
     return max(1, min(255, round(bl * KEYS_FACTOR)))
 
+BIAS_LIMIT = math.log(16)  # поправка не більша за 16 разів у кожен бік
+
+def bias_for(level, base):
+    # різниця між обраним рівнем і кривою в логарифмі
+    return max(-BIAS_LIMIT, min(BIAS_LIMIT, math.log(max(level, 1)) - math.log(max(base, 1))))
+
+def biased(base, bias):
+    return max(1, min(255, round(math.exp(math.log(max(base, 1)) + bias))))
+
 def ramp(cur, new):
+    # Повертає останній записаний рівень; чужа зміна яскравості зупиняє рух.
     # плавно, ~1 с, рівними кроками в логарифмі
     steps = 12
     a, b = math.log(max(cur, 1)), math.log(max(new, 1))
+    last = cur
     for i in range(1, steps + 1):
-        if rd(BL + '/bl_power', '0') != '0': return
-        wr(BL + '/brightness', max(1, round(math.exp(a + (b - a) * i / steps))))
+        if rd(BL + '/bl_power', '0') != '0' or rd(BL + '/brightness') != str(last): return last
+        level = max(1, round(math.exp(a + (b - a) * i / steps)))
+        if not wr(BL + '/brightness', level): return last
+        last = level
         time.sleep(0.08)
+    return last
 
 def main():
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
@@ -73,6 +89,7 @@ def main():
     raw_p, scale = als + '/in_illuminance_raw', float(rd(als + '/in_illuminance_scale', '0.001') or 0.001)
     pts, conf_m = load_curve(), 0
     smooth, pending, since = None, None, 0
+    expected, bias = None, 0.0      # expected None: рівень після вмикання екрана не вважати вибором
     syslog.syslog(f'start, curve {pts}')
     while True:
         time.sleep(POLL)
@@ -84,21 +101,27 @@ def main():
         lg = math.log(lux + 0.1)
         smooth = lg if smooth is None else smooth + ALPHA * (lg - smooth)
         slux = max(0.0, math.exp(smooth) - 0.1)
-        if os.path.exists(OFF_FLAG) or rd(BL + '/bl_power', '0') != '0': pending = None; continue
+        if os.path.exists(OFF_FLAG) or rd(BL + '/bl_power', '0') != '0': pending = expected = None; continue
         try: cur = int(rd(BL + '/brightness', '0'))
         except ValueError: continue
-        if cur <= 0: pending = None; continue
+        if cur <= 0: pending = expected = None; continue
         keys = keys_for(cur)
         if rd(KEYS_LED + '/brightness') != str(keys):
             wr(KEYS_LED + '/brightness', keys); wr(KEYS_STATE, keys)
-        want = target(slux, pts)
+        base = target(slux, pts)
+        if expected is not None and cur != expected:
+            bias, pending = bias_for(cur, base), None
+            syslog.syslog(f'manual {cur} at lux {slux:.1f}, bias {bias:+.2f}')
+        expected = cur
+        want = biased(base, bias)
         wr(STATE, f'lux={slux:.1f} want={want} cur={cur}\n')
         if abs(want - cur) <= max(1, cur * DEADBAND): pending = None; continue
         d = 'up' if want > cur else 'down'
         now = time.monotonic()
         if pending != d: pending, since = d, now; continue
         if now - since >= (UP_DELAY if d == 'up' else DOWN_DELAY):
-            ramp(cur, want); pending = None
+            expected = ramp(cur, want); pending = None
             syslog.syslog(f'lux {slux:.1f} -> {want} (was {cur})')
 
-main()
+if __name__ == '__main__':
+    main()

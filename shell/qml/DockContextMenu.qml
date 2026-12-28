@@ -30,14 +30,14 @@ Item {
     }
     FontMetrics {
         id: titleMetrics
-        font.family: popup.typeface
+        font.family: popup.theme.fontFamily
         font.pixelSize: popup.theme.typeScale.headline.size
         font.weight: popup.theme.typeScale.headline.weight
         font.letterSpacing: popup.theme.typeScale.headline.tracking
     }
     FontMetrics {
         id: bodyMetrics
-        font.family: popup.typeface
+        font.family: popup.theme.fontFamily
         font.pixelSize: popup.theme.typeScale.body.size
         font.weight: popup.theme.typeScale.body.weight
         font.letterSpacing: popup.theme.typeScale.body.tracking
@@ -65,17 +65,17 @@ Item {
         height: popup.headerHeight + Math.min(popup.maxListHeight, popup.shownRows.length * popup.rowHeight) + 12
         x: Math.max(popup.theme.screenMargin, Math.min(popup.width - width - popup.theme.screenMargin, popup.anchorX - width/2))
         y: Math.max(popup.theme.screenMargin, popup.bottomLimit-height)
-        radius: popup.theme.cardRadius
-        color: popup.theme.colorFor("card")
-        border.color: popup.theme.colorFor("line")
+        radius: popup.theme.radiusPanel
+        color: popup.theme.surface
+        border.color: popup.theme.borderStrong
         border.width: 1
         MouseArea { anchors.fill: parent }
         Text {
             objectName: "dockMenuHeading"
             x: 16; y: 6; width: surface.width-32; height: popup.headerHeight-12
             text: popup.heading
-            color: popup.theme.colorFor("primary")
-            font.family: popup.typeface
+            color: popup.theme.ink
+            font.family: popup.theme.fontFamily
             font.pixelSize: popup.theme.typeScale.headline.size
             font.weight: popup.theme.typeScale.headline.weight
             font.letterSpacing: popup.theme.typeScale.headline.tracking
@@ -105,17 +105,18 @@ Item {
                         objectName: "dockMenuRow"
                         readonly property string actionKey: modelData.action
                         readonly property bool actionEnabled: modelData.enabled
-                        width: column.width; height: popup.rowHeight; radius: 10
-                        color: hit.pressed && modelData.enabled ? popup.theme.colorFor("accentSoft") : "transparent"
+                        width: column.width; height: popup.rowHeight; radius: popup.theme.radiusControl
+                        color: hit.pressed && modelData.enabled ? popup.theme.accentSoft : "transparent"
                         Text {
                             objectName: "dockMenuRowText"
                             anchors.fill: parent
                             anchors.leftMargin: 8; anchors.rightMargin: 8
                             text: modelData.label
-                            color: popup.theme.colorFor(!modelData.enabled ? "muted" :
-                                ["trash", "force", "confirm", "manageDelete"].includes(modelData.action) ? "criticalFill" : "primary")
+                            color: !modelData.enabled ? popup.theme.inkMuted :
+                                ["trash", "force", "confirm", "manageDelete"].includes(modelData.action) ?
+                                popup.theme.danger : popup.theme.ink
                             opacity: modelData.enabled ? 1 : .65
-                            font.family: popup.typeface
+                            font.family: popup.theme.fontFamily
                             font.pixelSize: popup.theme.typeScale.body.size
                             font.weight: popup.theme.typeScale.body.weight
                             font.letterSpacing: popup.theme.typeScale.body.tracking

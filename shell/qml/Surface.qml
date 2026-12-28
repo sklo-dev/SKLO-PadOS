@@ -137,6 +137,7 @@ Window {
             PowerMenu {
                 theme: surfaceTheme; typeface: surface.host.settings.font
                 controller: surface.host.settingsModel
+                concealed: surface.host.vaultSectionOpen
             }
         }
         Component {
@@ -144,6 +145,7 @@ Window {
             AppSwitcher {
                 theme: surfaceTheme; typeface: surface.host.settings.font
                 controller: surface.host.switcherModel
+                concealed: surface.host.vaultSectionOpen
                 renderScale: surface.unit * surface.screen.devicePixelRatio
                 iconSources: surface.host.iconSources
             }
@@ -157,6 +159,9 @@ Window {
                 screenshotAvailable: !!surface.host.screenshotModel && !surface.host.vaultSectionOpen
                 screenshotBusy: !!surface.host.screenshotModel && surface.host.screenshotModel.busy
                 onScreenshotRequested: surface.host.screenshotFromShade()
+                switcherAvailable: !!surface.host.switcherModel
+                onSwitcherRequested: surface.host.switcherModel.toggle()
+                onSettingsRequested: surface.host.openSettingsFromShade()
                 onCloseRequested: surface.host.shadeOpen = false
             }
         }

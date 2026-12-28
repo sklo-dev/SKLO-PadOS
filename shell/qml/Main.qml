@@ -121,6 +121,12 @@ Item {
         shadeOpen = false
         screenshotModel.request()
     }
+    function openSettingsFromShade() {
+        shadeOpen = false
+        if (oskBlocked || pendingDockAction || pendingScreenshot || programCloseTarget !== "") return
+        pendingDockAction = {kind:"launch", appId:"sklo-settings", conId:""}
+        Qt.callLater(root.continueDockSelection)
+    }
     function openScreenshot(path) {
         closeDockOverlay()
         cancelDockSelection()
@@ -765,6 +771,8 @@ Item {
             renderScale: root.rasterScale
             height: root.screenName==="apps" && keyboard.opened ? root.keyboardAvailableHeight : 1024
             visible: root.screenName !== "settings" && root.screenName !== "program"
+            pageName: root.screenName === "home" || root.screenName === "apps" ? root.screenName : ""
+            onPageRequested: function(name) { appsPanel.finishSearch(); root.screenName = name }
             onLaunchRequested: function(appId) {
                 appsPanel.finishSearch()
                 if (appId === "sklo-settings") root.showSettings()
@@ -805,6 +813,9 @@ Item {
                     screenshotAvailable: !!root.screenshotModel && !root.vaultSectionOpen
                     screenshotBusy: !!root.screenshotModel && root.screenshotModel.busy
                     onScreenshotRequested: root.screenshotFromShade()
+                    switcherAvailable: !!root.switcherModel
+                    onSwitcherRequested: root.switcherModel.toggle()
+                    onSettingsRequested: root.openSettingsFromShade()
                     onCloseRequested: root.shadeOpen = false
                 }
             }
@@ -819,6 +830,7 @@ Item {
                 AppSwitcher {
                     theme: shellTheme; typeface: root.settings.font
                     controller: root.switcherModel; renderScale: root.rasterScale
+                    concealed: root.vaultSectionOpen
                     iconSources: root.iconSources
                 }
             }
@@ -830,7 +842,7 @@ Item {
             onLoaded: root.restoreFocus()
             onActiveChanged: if (!active) Qt.callLater(root.restoreFocus)
             sourceComponent: Component {
-                PowerMenu { theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel }
+                PowerMenu { theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel; concealed: root.vaultSectionOpen }
             }
         }
         Loader {

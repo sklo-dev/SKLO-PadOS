@@ -174,6 +174,16 @@ Item {
         default:return key.value
         }
     }
+    // Кольори нової палітри; клавіатура Термінала завжди темна (нічні токени).
+    function tone(name){
+        if(!dark)return theme[name]
+        const c=theme.rgbaOf(theme.nightTokens[name])
+        return Qt.rgba(c[0],c[1],c[2],c[3])
+    }
+    function keyFace(key){
+        if(key.action==="enter")return tone("accent")
+        return key.action==="text"||key.action==="domain"||key.action==="trackpad"?tone("keyBg"):tone("keyAlt")
+    }
     function lit(key){return (purpose==="terminal"&&key.action==="layer"&&layoutPage==="fn")||key.action==="shift"&&(shift||caps)||key.action==="modifier"&&(key.value==="Ctrl"?ctrl:alt)}
     function send(action,value){
         if(externalController){
@@ -242,19 +252,20 @@ Item {
             interval=panel.bridge?panel.bridge.repeatInterval(panel.repeatCount):80
         }
     }
-    Rectangle{anchors.fill:parent;color:panel.dark?"#161B24":panel.theme.colorFor("backdrop")}
+    Rectangle{anchors.fill:parent;color:panel.tone("canvasDeep")}
+    Rectangle{width:parent.width;height:1;color:panel.tone("borderStrong")}
     Rectangle {
         objectName:"externalInputBusy"
         visible:panel.opened&&!!panel.externalController&&panel.externalController.inputBusy
         z:5;enabled:false
         anchors.horizontalCenter:parent.horizontalCenter;y:6
         width:180;height:48;radius:9
-        color:panel.dark?"#353D49":panel.theme.colorFor("card")
-        border.color:panel.theme.colorFor("line")
+        color:panel.tone("surfaceRaised")
+        border.color:panel.tone("borderStrong")
         Text {
             anchors.centerIn:parent;text:"Зайнято"
-            font.family:panel.typeface;font.pixelSize:20
-            color:panel.dark?"#F4F6FA":panel.theme.colorFor("primary")
+            font.family:panel.theme.fontFamily;font.pixelSize:20
+            color:panel.tone("ink")
         }
     }
     Item{
@@ -290,19 +301,26 @@ Item {
                         readonly property bool trackKey:modelData.action==="trackpad"||
                             modelData.action==="text"&&modelData.value===" "
                         width:row.unitWidth*modelData.weight
-                        height:panel.keyHeight;radius:9
-                        color:hit.pressed||spaceHit.pressed||filled?panel.theme.colorFor("accentSoft"):panel.dark?"#353D49":panel.theme.colorFor("card")
+                        height:panel.keyHeight;radius:panel.theme.radiusControl
+                        readonly property bool down:hit.pressed||spaceHit.pressed
+                        readonly property bool solid:filled||modelData.action==="enter"
+                        readonly property color face:filled?panel.tone("accent"):panel.keyFace(modelData)
+                        readonly property color ink:solid?panel.tone("accentInk"):panel.tone("ink")
+                        color:down?(solid?panel.tone("accentHover"):Qt.tint(face,panel.tone("accentSoft"))):face
+                        border.width:down?2:1
+                        border.color:down?panel.tone("accent"):solid?face:panel.tone("keyBorder")
                         Text{
                             anchors.centerIn:parent;text:k.label;visible:k.actionKey!=="language"
-                            color:k.filled||hit.pressed?panel.theme.colorFor("primary"):panel.dark?"#F4F6FA":panel.theme.colorFor("primary")
-                            font.family:panel.typeface;font.pixelSize:k.label.length>3?17:24
+                            color:k.ink
+                            font.family:panel.theme.fontFamily;font.pixelSize:k.label.length>3?17:24
+                            font.weight:Font.Medium
                         }
                         // Vector globe: no emoji font dependency on the tablet.
                         Loader {
                             anchors.centerIn:parent;width:28;height:28
                             active:k.actionKey==="language"
                             sourceComponent:Item {
-                                readonly property color ink:panel.dark?"#F4F6FA":panel.theme.colorFor("primary")
+                                readonly property color ink:k.ink
                                 Rectangle{anchors.fill:parent;radius:14;color:"transparent";border.width:2;border.color:parent.ink}
                                 Rectangle{anchors.centerIn:parent;width:12;height:28;radius:6;color:"transparent";border.width:1.5;border.color:parent.ink}
                                 Rectangle{anchors.centerIn:parent;width:26;height:2;color:parent.ink}
@@ -314,8 +332,8 @@ Item {
                             objectName:"shellSpaceLanguage"
                             visible:!panel.numeric&&k.modelData.action==="text"&&k.modelData.value===" "
                             anchors.right:parent.right;anchors.bottom:parent.bottom;anchors.margins:6
-                            text:panel.trackpadActive?"↔":panel.languageLabel;font.pixelSize:13;font.family:panel.typeface
-                            color:panel.dark?"#F4F6FA":panel.theme.colorFor("muted")
+                            text:panel.trackpadActive?"↔":panel.languageLabel;font.pixelSize:13;font.family:panel.theme.fontFamily
+                            color:panel.tone("inkMuted")
                         }
                         Accessible.role:Accessible.Button
                         Accessible.name:k.actionKey==="language"?"Наступна мова":k.actionKey==="trackpad"?"Трекпад — утримуйте":k.modelData.value===" "&&!panel.numeric?"Пробіл · "+panel.languageLabel:label
@@ -372,19 +390,20 @@ Item {
         anchors.fill:parent;anchors.margins:6;radius:12
         visible:panel.trackpadActive&&panel.opened
         enabled:false;z:4
-        color:panel.dark?"#252D39":panel.theme.colorFor("card")
-        border.color:panel.theme.colorFor("line")
+        color:panel.tone("surface")
+        border.color:panel.tone("borderStrong")
         Text {
             anchors.centerIn:parent
             text:"↔  Переміщення курсора"
-            font.family:panel.typeface;font.pixelSize:24
-            color:panel.dark?"#F4F6FA":panel.theme.colorFor("muted")
+            font.family:panel.theme.fontFamily;font.pixelSize:24
+            color:panel.tone("inkMuted")
         }
     }
     Rectangle{
         visible:panel.domainOpen&&panel.opened
         z:3;anchors.horizontalCenter:parent.horizontalCenter;y:4
-        width:parent.width-40;height:64;radius:12;color:panel.theme.colorFor("card")
+        width:parent.width-40;height:64;radius:panel.theme.radiusPanel;color:panel.tone("surfaceRaised")
+        border.width:1;border.color:panel.tone("borderStrong")
         MouseArea{anchors.fill:parent}
         Item{
             id:domainArea
@@ -395,8 +414,8 @@ Item {
                     required property string modelData
                     required property int index
                     objectName:"shellDomain"
-                    x:index*(width+5);y:0;width:(domainArea.width-5*Math.max(0,panel.alternateValues.length-1))/Math.max(1,panel.alternateValues.length);height:56;radius:8;color:panel.theme.colorFor("accentSoft")
-                    Text{anchors.centerIn:parent;text:parent.modelData;color:panel.theme.colorFor("primary");font.pixelSize:20}
+                    x:index*(width+5);y:0;width:(domainArea.width-5*Math.max(0,panel.alternateValues.length-1))/Math.max(1,panel.alternateValues.length);height:56;radius:panel.theme.radiusSmall;color:panel.tone("accentSoft")
+                    Text{anchors.centerIn:parent;text:parent.modelData;color:panel.tone("ink");font.family:panel.theme.fontFamily;font.pixelSize:20}
                     // MouseArea accepts the press, so the key under the popup never sees it.
                     MouseArea{anchors.fill:parent;onClicked:{const value=parent.modelData;panel.domainOpen=false;panel.send("text",value);panel.alternateValues=[]}}
                 }

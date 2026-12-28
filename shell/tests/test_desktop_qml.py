@@ -9,7 +9,7 @@ import json,os,sys,tempfile,threading,time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from PySide6.QtCore import QPointF,QPoint,QUrl,Qt
+from PySide6.QtCore import QObject,QPointF,QPoint,QUrl,Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
@@ -173,16 +173,18 @@ with tempfile.TemporaryDirectory() as tmp:
         def check_percent(text):
             percent=one("volumePercent")
             center=percent.mapToItem(popup,QPointF(percent.width()/2,percent.height()/2))
-            assert center==QPointF(popup.width()/2,popup.height()/2)
-            assert percent.parentItem() is gauge.parentItem() and percent.z()>gauge.z()
+            # 1б: відсоток під шкалою, як у прототипі, а не поверх неї.
+            assert center.x()==popup.width()/2 and center.y()>gauge.y()+gauge.height()
+            assert percent.parentItem() is gauge.parentItem()
             assert percent.property("text")==text
-            assert abs(percent.property("color").lightness()-percent.property("styleColor").lightness())>150
+            assert abs(percent.property("color").lightness()-gauge.parentItem().property("color").lightness())>120
         def fill_top():
             return fill.mapToItem(gauge,QPointF(fill.width()/2,0)).y()
         assert 0<fill_top()<gauge.height(),"the first decrease should animate downward"
         check_percent("0 %")
         wait(lambda:bool(named("volumeMuted")))
-        assert fill.scale()==0 and not named("volumeGauge") and not fill.isVisible()
+        wait(lambda:fill.height()==0)
+        assert named("volumeGauge") and not fill.isVisible()
         muted=one("volumeMuted")
         assert muted.parentItem() is gauge.parentItem() and muted.z()==gauge.z()
         assert muted.width()==gauge.width()
@@ -198,7 +200,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for level,text,artwork in ((1,"6 %","status-sound-low"),(8,"50 %","status-sound-medium"),
                                    (16,"100 %","status-sound")):
             sample(level)
-            wait(lambda:fill.scale()==level/16)
+            wait(lambda:abs(fill.height()-gauge.height()*level/16)<.01)
             assert one("volumeGauge") is gauge and not named("volumeMuted")
             glyph=one("volumeSoundGlyph")
             assert glyph.property("currentArtwork")==artwork
@@ -218,7 +220,7 @@ with tempfile.TemporaryDirectory() as tmp:
             p=gauge.mapToItem(root,QPointF(x,y))
             return image.pixelColor(round(p.x()),round(p.y()))
         assert gauge_pixel(gauge.width()/2,20)!=gauge_pixel(gauge.width()/2,145)
-        assert gauge_pixel(gauge.width()/2,145)!=gauge_pixel(5,145)
+        assert gauge_pixel(gauge.width()/2,145)!=gauge_pixel(-6,145)
         QTest.qWait(650)
         assert named("volumePopup"),"last change did not extend popup"
         sample(-1)
@@ -236,8 +238,7 @@ with tempfile.TemporaryDirectory() as tmp:
         shade_executor=controller._executor
         shade=one("quickShade")
         assert not any(item.objectName().startswith("settingToggle-") or
-                       item.objectName() in ("volumeSlider","shadeTile-airplane") or
-                       item.property("text")=="Авіарежим" for item in items(shade))
+                       item.objectName()=="volumeSlider" for item in items(shade))
         assert one("shadeNotifications").property("text")=="Немає сповіщень"
         for name in ("wifi","bluetooth"):
             item=one("shadeTile-"+name)
@@ -276,7 +277,7 @@ with tempfile.TemporaryDirectory() as tmp:
         wait(lambda:not controller.busy)
         assert controller._executor is shade_executor and bus.unwatched==0
         assert bus.callback is not None and controller._fallback.isActive()
-        tap_point(760,850)
+        tap("shadeClose")
         assert not named("quickShade")
         wait(lambda:controller._executor is None)
         assert bus.callback is None and not controller._fallback.isActive()
@@ -288,11 +289,13 @@ with tempfile.TemporaryDirectory() as tmp:
         wait(lambda:not named("volumePopup"))
         tap_point(700,20)
         wait(lambda:bool(named("quickShade")))
-        swipe(384,740,384,600)
+        handle=one("shadeSwipeTarget")
+        start=handle.mapToItem(root,QPointF(handle.width()/2,handle.height()/2)).toPoint()
+        swipe(start.x(),start.y(),start.x(),start.y()-140)
         assert not named("quickShade")
         swipe(700,20,700,160)
         assert named("quickShade")
-        tap_point(760,850)
+        tap("shadeSwipeTarget")
         assert not named("quickShade")
         tap_point(700,20);assert named("quickShade")
         back();assert not named("quickShade")
@@ -399,28 +402,25 @@ with tempfile.TemporaryDirectory() as tmp:
         dock=one("shellDock")
         def check_power_backdrop():
             QTest.qWait(20)
-            image=view.grabWindow()
-            assert image.pixelColor(20,20).name()=="#000000"
-            assert image.pixelColor(384,940).name()=="#000000", "Dock showed through the power menu"
+            backdrop=one("powerBackdrop")
+            assert (backdrop.width(),backdrop.height())==(768,1024)
+            assert backdrop.property("color").alphaF()>=.5
         check_power_backdrop()
         assert not dock.isEnabled()
         assert one("powerMenu").parentItem().z()>dock.z()
-        assert one("powerTitle").property("font").pixelSize()==36
-        power_colors={"poweroff":"#b4232d","reboot":"#1754aa","cancel":"#111827"}
-        def button_pixel(image, button, x):
-            point=button.mapToItem(root,QPointF(x,button.height()/2))
-            return image.pixelColor(round(point.x()),round(point.y())).name()
+        assert one("powerTitle").property("font").pixelSize()==22
+        theme=next(o for o in root.findChildren(QObject) if o.metaObject().indexOfProperty("dangerSoft")>=0)
+        power_colors={"poweroff":"danger","reboot":"ink","cancel":"inkMuted"}
         for tone in ("night","day"):
             root.setProperty("live",{**live,"tone":tone})
-            image=view.grabWindow()
-            for action,text_color in power_colors.items():
+            QTest.qWait(250)
+            for action,token in power_colors.items():
                 button=one("powerMenu-"+action)
-                assert button.property("color").name()=="#ffffff"
-                assert button_pixel(image,button,0)=="#cbd5e1"
-                assert button.property("textColor").name()==text_color
-                assert button.height()==94
+                assert button.property("textColor")==theme.property(token)
+                assert button.width()>=44 and button.height()>=44
                 assert any(item.property("text")==button.property("label") and
-                           item.property("font").pixelSize()==32 for item in items(button))
+                           item.property("font").pixelSize()==16 for item in items(button))
+            assert one("powerMenu-poweroff").property("color")==theme.property("dangerSoft")
             check_power_backdrop()
         root.setProperty("live",live)
         assert controller.menuSelected==2
@@ -428,11 +428,9 @@ with tempfile.TemporaryDirectory() as tmp:
         assert controller.menuOpen and controller.menuSelected==2
         selection=one("powerSelection-cancel")
         assert selection.property("color").alpha()==0
-        assert button_pixel(view.grabWindow(),one("powerMenu-cancel"),7)=="#111827"
         sample(0,13,"up");assert controller.menuSelected==1
         selection=one("powerSelection-reboot")
         assert selection.property("color").alpha()==0
-        assert button_pixel(view.grabWindow(),one("powerMenu-reboot"),7)=="#111827"
         assert not named("powerSelection-cancel")
         sample(0,13,"up");assert controller.menuSelected==1
         sample(0,14,"down");assert controller.menuSelected==2

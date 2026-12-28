@@ -340,9 +340,9 @@ class DesignTests(unittest.TestCase):
         # Original app/dock SVG paths and colours are still tested
         # separately; only the baked outline rx changes (test_outline).
         dock=qml("Dock")
-        self.assertIn("iconSize: 73.6",dock)
-        self.assertIn("iconRadius: iconSize * theme.iconCornerFraction",dock)
-        self.assertIn("radius: panel.iconRadius + panel.field",dock)
+        self.assertIn("iconSize: 56*fitScale",dock)
+        self.assertIn("iconRadius: iconSize * 0.25",dock)
+        self.assertIn("radius: panel.iconRadius+3",dock)
         self.assertIn("panelY: height - theme.gestureInset - panelHeight",dock)
         self.assertIn("visible: panel.hasExtra",dock)
         self.assertEqual(dock.count("tileSize: panel.iconSize; corner: panel.iconRadius"),2)
@@ -357,7 +357,7 @@ class DesignTests(unittest.TestCase):
         self.assertEqual(qml("Main").count("Background {"),1)
         self.assertNotIn('colorFor("overlay")',qml("Apps"))
         self.assertNotIn("overlayOpacity",qml("Theme"))
-        self.assertIn("width: 83.2*panel.fitScale; height: 89.6*panel.fitScale",qml("Dock"))  # 045: same size at fitScale 1
+        self.assertIn("width: 64*panel.fitScale; height: 72*panel.fitScale",qml("Dock"))  # 1б: ціль кнопки сітки, не менша за 44
         self.assertIn('root.screenName === "home" ? "apps" : "home"',qml("Main"))
 
     def test_artwork_no_text_or_external_resources(self):

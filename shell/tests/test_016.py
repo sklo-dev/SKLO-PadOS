@@ -273,19 +273,22 @@ try:
     assert not root.property("shadeOpen")
     switcher_window=layers.windows["modal"]
     assert switcher_window is shade_window
+    # 1б: панель перемикача біля нижнього краю екрана 768×1024.
+    switcher_window.resize(768,1024)
+    QTest.qWait(60)
     assert named(switcher_window.contentItem(),"appSwitcher")
     assert len(named(switcher_window.contentItem(),"switcherRow"))==2
     assert not named(switcher_window.contentItem(),"quickShade")
     switcher_item=named(switcher_window.contentItem(),"appSwitcher")[0]
-    click(switcher_item,switcher_window,384,395)  # heading
-    click(named(switcher_window.contentItem(),"switcherList")[0],switcher_window,288,101)  # row gap
+    click(switcher_item,switcher_window,384,760)  # heading
+    click(named(switcher_window.contentItem(),"switcherList")[0],switcher_window,20,20)  # порожнє поле біля кнопки закриття
     assert switcher.opened and len(switcher.rows)==2
     click(named(switcher_window.contentItem(),"switcherCloseWindow")[0],switcher_window)
     assert "[con_id=11] kill" in fake.calls
     assert len(switcher.rows)==1 and switcher.opened
     switcher.select("qterminal","11",False)
     assert switcher.opened
-    click(named(switcher_window.contentItem(),"switcherRow")[0],switcher_window,180)
+    click(named(switcher_window.contentItem(),"switcherRow")[0],switcher_window)
     assert fake.calls[-2:]==[("clear",),"[con_id=12] focus"]
     assert not switcher.opened and not fake.power_menu_active
     assert not root.property("oskBlocked")
