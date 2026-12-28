@@ -28,7 +28,10 @@ TILES = (
     dict(name="Будильник", color="#895247", icon="sklo-alarm", app_id="sklo-alarm"),
     dict(name="Календар", color="#F6F4EF", icon="sklo-calendar", app_id="sklo-calendar"),
     dict(name="Нагадування", color="#F6F4EF", icon="sklo-reminders", app_id="sklo-reminders"),
-    dict(name="Ігри", color="#345663", icon="sklo-games", app_id="sklo-games"),
+    dict(name="Злиття", color="#2A6D67", icon="sklo-merge", app_id="sklo-merge"),
+    dict(name="Сапер", color="#1B313D", icon="sklo-mines", app_id="sklo-mines"),
+    dict(name="Пасьянс", color="#1B5E63", icon="sklo-cards", app_id="sklo-cards"),
+    dict(name="Змійка", color="#14303A", icon="sklo-snake", app_id="sklo-snake"),
     dict(name="Сканер", color="#345663", icon="sklo-scanner", app_id="sklo-scanner"),
     dict(name="Паролі й ключі", color="#1C3942", icon="sklo-vault", app_id="sklo-vault"),
     dict(name="Файли", color="#327AA7", icon="folder", app_id="sklo-files"),
@@ -37,15 +40,21 @@ TILES = (
 BUILTIN_IDS = frozenset(t["app_id"] for t in TILES)
 # 058: retired external applications are only migration inputs.
 LEGACY_FILE_APPS = {"pcmanfm-qt":"sklo-files", "qterminal":"sklo-terminal"}
+# Чотири ігри замість спільної «Ігри»: app_id -> вид партії в games.json.
+GAME_APPS = {"sklo-merge":"merge", "sklo-mines":"mines",
+             "sklo-cards":"cards", "sklo-snake":"snake"}
+# Старе закріплення чи запис нещодавніх займає те саме місце плиткою «Злиття».
+LEGACY_GAME_APPS = {"sklo-games": "sklo-merge"}
+LEGACY_APPS = {**LEGACY_FILE_APPS, **LEGACY_GAME_APPS}
 
 
 def migrate_app_ids(ids, allowed):
     """Keep actual pin/history order, never add an unpinned application."""
     return list(dict.fromkeys(target for old in ids
-        if (target := (old if old in allowed else LEGACY_FILE_APPS.get(old,old))) in allowed))
+        if (target := (old if old in allowed else LEGACY_APPS.get(old,old))) in allowed))
 
 CLOCK_IDS = frozenset({"sklo-stopwatch", "sklo-timer", "sklo-alarm"})
-RETIRED_IDS = frozenset({"sklo-clock"})
+RETIRED_IDS = frozenset({"sklo-clock", "sklo-games"})
 MAX_TEXT = 64 * 1024
 MAX_NOTES = 256
 MAX_TRASH = 64

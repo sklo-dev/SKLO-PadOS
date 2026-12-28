@@ -22,7 +22,8 @@ from launcher import Launcher, app_workspace, installed_settings
 from dock_model import RunningOrder, dock_entries, decorated_dock, app_menus
 from user_dock import UserDock
 from recent_apps import RecentApps
-from builtin_programs import BUILTIN_IDS, RETIRED_IDS, TILES, LEGACY_FILE_APPS
+from builtin_programs import (BUILTIN_IDS, RETIRED_IDS, TILES, LEGACY_FILE_APPS,
+                              LEGACY_GAME_APPS)
 
 HERE = Path(__file__).resolve().parent
 from app_icons import BUILTIN_ICONS as APP_ICONS, valid_icon, icon_sources
@@ -86,7 +87,8 @@ def _app_list(value, path, limit, icons, *, builtin_pins=False):
     ids = set()
     for i, app in enumerate(value):
         if (builtin_pins and isinstance(app,dict) and isinstance(app.get("app_id"),str)
-                and app["app_id"] in BUILTIN_IDS and "command" not in app):
+                and (app["app_id"] in BUILTIN_IDS or app["app_id"] in LEGACY_GAME_APPS)
+                and "command" not in app):
             _object(app,f"{path}[{i}]",("app_id",),("name","icon","color"))
             for k in ("name","icon","color"):
                 if k in app: _text(app[k],f"{path}[{i}].{k}")
@@ -271,10 +273,17 @@ def external_settings(config):
     result["apps"] = [item for item in result["apps"] if external(item)]
     # A pin-only built-in identity is accepted; its appearance comes from TILES.
     tiles={tile["app_id"]:tile for tile in TILES}
-    result["dock"]["apps"] = [
-        deepcopy(tiles[item["app_id"]]) if item["app_id"] in tiles and "command" not in item else item
-        for item in result["dock"]["apps"]
-        if (item["app_id"] in tiles and "command" not in item) or external(item)]
+    pins=[]
+    for item in result["dock"]["apps"]:
+        ident=item["app_id"]
+        if "command" not in item:
+            ident=LEGACY_GAME_APPS.get(ident,ident)
+        if ident in tiles and "command" not in item:
+            if all(pin["app_id"]!=ident for pin in pins):
+                pins.append(deepcopy(tiles[ident]))
+        elif external(item):
+            pins.append(item)
+    result["dock"]["apps"] = pins
     return result
 
 

@@ -18,6 +18,7 @@ from PySide6.QtTest import QTest
 from main import load_config,HERE
 from builtin_programs import TILES
 from programs_model import ProgramsModel
+from time import monotonic
 
 app=QGuiApplication([])
 # Use an injected monotonic clock to prove active elapsed time, not just tick count.
@@ -188,24 +189,24 @@ with TemporaryDirectory() as h:
         click(next(i for i in buttons() if i.property("label")==label))
 
     def menu_back():
+        # «Назад» у грі виходить із програми; партія зберігається.
         root.back()
+        end=monotonic()+10
+        while not (model.games is None and root.property("screenName")=="apps"):
+            assert monotonic()<end;QTest.qWait(20)
         QTest.qWait(40)
-        assert model.games.kind==""
-        assert not model.games.timerRunning
-        assert len(named("gamesTile"))==4
 
     def choose(kind):
-        click(next(i for i in named("gamesTile") if i.property("modelData")==kind))
-        assert model.games.kind==kind,model.games.kind
+        root.showProgram("sklo-"+kind)
+        end=monotonic()+10
+        while model.games is None or model.games.kind!=kind or not named("gamesBoard"):
+            assert monotonic()<end;QTest.qWait(20)
+        QTest.qWait(80)
+        assert not named("gamesTile")
         assert all(i.height()>=48 and i.width()>=48 for i in buttons())
         assert not view.grabWindow().isNull()
 
     assert model.games is None
-    root.showProgram("sklo-games");QTest.qWait(100)
-    assert model.games is not None
-    assert len(named("gamesTile"))==4
-    assert all(i.height()>=48 and i.width()>=48 for i in named("gamesTile"))
-
     choose("merge")
     g=model.games.games["merge"];g.board=[2,2]+[0]*14
     model.games.changed.emit();QTest.qWait(30)
@@ -316,14 +317,11 @@ with TemporaryDirectory() as h:
     root.setProperty("switcherModel",None);root.setProperty("layered",False);QTest.qWait(40)
     assert not model.games.timerRunning and g.paused
     menu_back()
-    root.closeProgram("apps");QTest.qWait(80)
-    assert model.games is None
     assert (Path(h)/".config/sklo-shell/games.json").is_file()
-    root.showProgram("sklo-games");QTest.qWait(80)
     choose("merge")
     assert model.games.games["merge"].board==[2,2]+[0]*14
     assert model.games.records["merge"]==4
-    root.back();QTest.qWait(30);root.closeProgram("apps");QTest.qWait(40)
+    menu_back()
     view.close();model.stop()
     assert not warnings,warnings
     print("QML smoke passed")
