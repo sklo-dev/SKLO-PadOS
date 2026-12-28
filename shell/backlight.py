@@ -6,6 +6,8 @@ import time
 DEVICE = "lcd-backlight"
 AUTO_STATE = "run/sklo-autobright/state"
 AUTO_FRESH_S = 10
+IDLE_CONFIG = "etc/sklo/power.conf"
+IDLE_DEFAULTS = {"SCREEN_OFF_AFTER": 120, "SLEEP_AFTER": 300}
 MINIMUM_PERCENT = 5
 
 
@@ -60,3 +62,30 @@ class Backlight:
         except (OSError, ValueError) as error:
             raise BacklightError("Підсвітка недоступна") from error
         self.setter(max(1, round(maximum * percent / 100)))
+
+    def timeouts(self):
+        """Чинні таймери sklo-powerkey; лише читання. {} — прочитати не вдалося.
+
+        Ті самі правила, що в службі: немає файла чи значення — типове.
+        """
+        try:
+            text = (self.root / IDLE_CONFIG).read_text()
+        except FileNotFoundError:
+            text = ""
+        except (OSError, UnicodeError):
+            return {}
+        raw = {}
+        for line in text.splitlines():
+            key, separator, value = line.split("#", 1)[0].strip().partition("=")
+            if separator:
+                raw[key.strip()] = value.strip()
+        values = {}
+        for key, default in IDLE_DEFAULTS.items():
+            try:
+                value = int(raw[key])
+                if value < 0 or (key == "SLEEP_AFTER" and value == 0):
+                    raise ValueError(key)
+            except (KeyError, ValueError):
+                value = default
+            values[key] = value
+        return {"off": values["SCREEN_OFF_AFTER"], "sleep": values["SLEEP_AFTER"]}

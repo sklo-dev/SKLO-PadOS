@@ -349,10 +349,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert commands()[-1]==["volume","0"]
         fail.unlink()
         gesture=one("statusGestureTarget")
-        for name in ("settingsBack","settingsClose"):
-            button=one(name)
-            assert button.width()>=44 and button.height()>=44
-            assert gesture.y()+gesture.height() <= button.y()
+        # Кнопок «‹ Назад» і «Закрити» немає; крихти не перетинаються з жестом шторки.
+        assert not named("settingsBack") and not named("settingsClose")
+        crumbs=one("settingsCrumbs")
+        assert gesture.y()+gesture.height() <= crumbs.mapToScene(QPointF()).y()
         tap_point(700,20)
         assert one("quickShade").hasActiveFocus()
         assert not one("settingsPanel").isEnabled()
@@ -372,7 +372,7 @@ with tempfile.TemporaryDirectory() as tmp:
         tap("volumeSlider",5)
         wait(lambda:controller.volume==0 and not controller.busy)
         assert commands()[-1]==["volume","0"]
-        tap("settingsBack",localy=2)
+        back()
         wait(lambda:named("settingRow-status") and not controller.busy)
         tap("settingRow-status",80)
         wait(lambda:named("settingToggle-volume") and not controller.busy)
@@ -383,7 +383,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert not named(name),name
         wait(lambda:named("batteryFrame") and named("statusClock"))
         back();wait(lambda:named("settingRow-status") and not controller.busy)
-        tap("settingsClose",localy=2)
+        back()
         wait(lambda:root.property("screenName")=="home")
         launch_worker.submit(lambda:None).result(2)
         assert osk_calls[-1][0][-1]=="boolean:false"

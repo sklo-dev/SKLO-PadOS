@@ -398,10 +398,8 @@ assert root.property("screenName")=="apps" and root.property("shadeOpen")
 root.setProperty("shadeOpen",False)
 tap(476,169,native=True)
 assert root.property("screenName")=="settings"
-close=named("settingsClose")[0]
-cx,cy=position(close)
-assert close.width()>=44 and close.height()>=44
-tap(cx+close.width()/2,cy+close.height()/2,native=True)
+assert not named("settingsClose")
+QTest.keyClick(view,Qt.Key.Key_Back)
 assert root.property("screenName")=="apps"
 tap(476,169,native=True)
 assert root.property("screenName")=="settings"
@@ -411,10 +409,8 @@ assert root.property("screenName")=="apps"
 set_config(full)
 tap(476,445,native=True)
 assert root.property("screenName")=="settings"
-close=named("settingsClose")[0]
-cx,cy=position(close)
-assert close.width()>=44 and close.height()>=44
-tap(cx+close.width()/2,cy+close.height()/2,native=True)
+assert not named("settingsClose")
+QTest.keyClick(view,Qt.Key.Key_Back)
 assert root.property("screenName")=="apps"
 set_config(example)
 tap(182,593)

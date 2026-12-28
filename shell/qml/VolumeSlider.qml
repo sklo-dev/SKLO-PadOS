@@ -4,7 +4,6 @@ import QtQuick
 Item {
     id: control
     required property var theme
-    required property string typeface
     property int level: -1
     property bool muted: false
     property int preview: 0
@@ -12,31 +11,31 @@ Item {
     signal committed(int value)
     height: 88
     implicitWidth: 360
-    SettingText {
-        x: 0; y: 0; width: parent.width; height: 28
-        theme: control.theme; typeface: control.typeface
+    TnText {
+        width: parent.width; height: 28
+        theme: control.theme; size: 17; weight: Font.DemiBold
         text: "Гучність · " + (control.level < 0 ? "Невідомо" : Math.round(control.shownLevel*100/16)+" %")
-        metric: theme.typeScale.headline
     }
     Item {
         x: 0; y: 32; width: parent.width; height: 48
         objectName: "volumeSlider"
         activeFocusOnTab: enabled
         enabled: control.enabled && control.level >= 0
+        opacity: enabled ? 1 : .45
         Rectangle {
             x: 14; y: 20; width: parent.width-28; height: 8; radius: 4
-            color: control.theme.colorFor("line")
+            color: control.theme.surfaceAlt
             Rectangle {
                 width: thumb.x; height: parent.height; radius: 4
-                color: control.theme.colorFor("accent")
+                color: control.theme.accent
             }
         }
         Rectangle {
             id: thumb
             x: control.shownLevel/16*(parent.width-width); y: 10
             width: 28; height: 28; radius: 14
-            color: control.theme.colorFor("primary")
-            border.width: 1; border.color: control.theme.colorFor("line")
+            color: control.theme.ink
+            border.width: 1; border.color: control.theme.borderStrong
         }
         MouseArea {
             id: hit

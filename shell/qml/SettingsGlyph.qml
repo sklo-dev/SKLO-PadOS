@@ -12,7 +12,7 @@ Canvas {
         const c=getContext("2d")
         c.clearRect(0,0,width,height)
         c.save();c.scale(width/32,height/36)
-        c.strokeStyle=theme.colorFor("accent");c.fillStyle=theme.colorFor("accent")
+        c.strokeStyle=theme.accent;c.fillStyle=theme.accent
         c.lineWidth=2.2;c.lineCap="round";c.lineJoin="round"
         function line(points){c.beginPath();c.moveTo(points[0][0],points[0][1]);for(let i=1;i<points.length;i++)c.lineTo(points[i][0],points[i][1]);c.stroke()}
         function arc(x,y,r,start,end){c.beginPath();c.arc(x,y,r,start,end);c.stroke()}
@@ -47,7 +47,7 @@ Canvas {
         case "lock":
             arc(16,14,8,Math.PI,0);line([[8,14],[8,17]]);line([[24,14],[24,17]])
             c.fillRect(4,17,24,16)
-            c.fillStyle=theme.colorFor("card");c.fillRect(15,22,3,7)
+            c.fillStyle=theme.surface;c.fillRect(15,22,3,7)
             break
         case "volume":
             line([[4,14],[10,14],[17,7],[17,29],[10,22],[4,22],[4,14]])
@@ -56,6 +56,13 @@ Canvas {
         case "status":
             c.strokeRect(3,7,26,22);line([[4,14],[28,14]])
             dot(8,10.5,1.1);dot(12,10.5,1.1);line([[20,10.5],[25,10.5]])
+            break
+        case "display":
+            arc(16,18,6,0,Math.PI*2)
+            for(let a=0;a<8;a++){const x=Math.cos(a*Math.PI/4),y=Math.sin(a*Math.PI/4);line([[16+x*10,18+y*10],[16+x*13,18+y*13]])}
+            break
+        case "battery":
+            c.strokeRect(6,8,20,24);line([[12,5],[20,5]]);c.fillRect(10,19,12,9)
             break
         case "gestures":
             arc(15,10,6,Math.PI,Math.PI*2)

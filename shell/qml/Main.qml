@@ -674,6 +674,7 @@ Item {
             sourceComponent: Component {
                 SettingsPanel {
                     settings: root.settings; theme: shellTheme
+                    live: root.live
                     availableHeight:root.keyboardAvailableHeight
                     keyboardController:keyboard
                     controller: root.settingsModel

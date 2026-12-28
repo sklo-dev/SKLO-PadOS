@@ -7,8 +7,8 @@ FocusScope {
     width: 768; height: availableHeight
     property real availableHeight:1024
     property var keyboardController:null
+    property var live:({})
     readonly property var keyboardBridge:keyboardController?keyboardController.bridge:null
-    property bool secretVisible:false
     required property var settings
     required property var theme
     property var controller: null
@@ -28,7 +28,13 @@ FocusScope {
     signal closeRequested()
     signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
-    readonly property string typeface: settings.font
+    readonly property string typeface: theme.fontFamily
+    property alias secretVisible: prompt.secretVisible
+    // Локальне підтвердження дій, для яких модель не має власного запиту.
+    property var confirmation: null
+    property string query: ""
+    property string anchor: ""
+    property string notice: ""
     readonly property var emptyData: ({
         radio:{airplane:false,airplaneAvailable:false,wifi:false,wifiAvailable:false,wifiHard:false,bluetooth:false,bluetoothAvailable:false,bluetoothHard:false},
         wifi:{available:false,message:"NetworkManager не запущено; мережами керує система",networks:[],saved:[],current:"Невідомо",ip:""},
@@ -41,15 +47,34 @@ FocusScope {
     readonly property bool modal: !!dialog.source
     readonly property var calibration: controller ? controller.calibration : null
     readonly property bool chargeLocked: !!calibration && calibration.locked
-    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",calibration:"Калібрування батареї",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести",programs:"Програми",datetime:"Дата й час",keyboard:"Клавіатура",wifiDetail:"Відомості про мережу",wifiProfiles:"Профілі мережі"})
+    readonly property var titles: ({root:"Налаштування",wifi:"Wi-Fi",bluetooth:"Bluetooth",power:"Живлення",battery:"Акумулятор",calibration:"Калібрування батареї",shutdown:"Вимкнення",advanced:"Додатково",volume:controller && controller.audioEnabled ? "Звук" : "Гучність",status:"Смуга стану",gestures:"Жести",programs:"Програми",datetime:"Дата й час",keyboard:"Клавіатура",wifiDetail:"Відомості про мережу",wifiProfiles:"Профілі мережі",display:"Екран і тема"})
+    function stackFor(name) {
+        if (name==="root") return ["root"]
+        if (name==="wifiProfiles") return ["root","wifi",name]
+        if (name==="wifiDetail") return ["root","wifi"].concat(wifiGroupId?["wifiProfiles",name]:[name])
+        if (name==="battery"||name==="shutdown") return ["root","power",name]
+        if (name==="calibration") return ["root","power","battery",name]
+        if (name==="advanced") return ["root","power","shutdown",name]
+        return ["root",name]
+    }
+    // Будь-який перехід скасовує незавершене підтвердження чи запит.
+    function cancelPrompts() {
+        confirmation=null
+        if (modal) answer(false)
+        searchHold.dismiss()
+    }
     function navigate(target) {
         if (target==="vault") {
             // «Паролі й ключі» — окрема програма; рядок лише переходить до неї.
-            if (!modal && programController) openVaultRequested()
+            cancelPrompts()
+            if (programController) openVaultRequested()
             return
         }
-        if (!titles[target] || modal) return
-        if (page==="datetime") { keyboardHideRequested() }
+        if (!titles[target]) return
+        cancelPrompts()
+        keyboardHideRequested()
+        scrollTimer.stop(); anchor=""; notice=""
+        search.clear()
         // Explicit deactivation destroys the old page, including delegates.
         pageLoader.active=false
         page=target
@@ -66,15 +91,19 @@ FocusScope {
     }
     function back() {
         if (keyboardController && keyboardController.opened) {keyboardController.hide();return}
+        if (confirmation) { confirmation=null; panel.restoreFocus(); return }
+        if (prompt.menuOpen) { prompt.dismissMenu(); return }
+        if (searchHold.opened) { searchHold.dismiss(); return }
         if (page==="programs" && manager) {
             if (manager.destructiveBusy) return
             if (manager.confirmation.kind) {manager.cancel();return}
-            if (manager.selected.app_id) {manager.select("");return}
+            if (!modal && manager.selected.app_id) {manager.select("");return}
         }
-        if (secretHold.opened) { secretHold.dismiss(); return }
         if (modal) { answer(false); return }
+        if (page==="datetime" && pageLoader.item && pageLoader.item.back()) return
+        if (page==="root" && query) { search.clear(); panel.forceActiveFocus(); return }
         if (page==="root") closeRequested()
-        else navigate(page==="wifiDetail" ? (wifiGroupId?"wifiProfiles":"wifi") : page==="wifiProfiles" ? "wifi" : page==="calibration" ? "battery" : page==="advanced" ? "shutdown" : page==="battery" || page==="shutdown" ? "power" : "root")
+        else { const stack=stackFor(page); navigate(stack[stack.length-2]) }
     }
     function restoreFocus() {
         if (!panel.enabled) return
@@ -82,14 +111,120 @@ FocusScope {
         panel.forceActiveFocus()
     }
     function answer(accepted) {
-        const value=accepted ? secret.text : ""
+        const value=accepted ? prompt.takeValue() : ""
         keyboardHideRequested()
-        secretVisible=false
-        secret.text=""
+        prompt.reset()
         if (controller) controller.respond(accepted,value)
         panel.restoreFocus()
     }
+    function accept() {
+        const asked=confirmation
+        confirmation=null
+        if (asked && controller) {
+            if (asked.kind==="btForget") controller.bluetoothAction("forget",asked.id)
+            else controller.calibrationCommand(asked.kind)
+        }
+        panel.restoreFocus()
+    }
+    function calibrationAsk(command) {
+        if (command==="start") confirmation={kind:command,title:"Почати калібрування?",
+            message:"Процедура триває понад добу: повний заряд, розряд до захисного вимкнення й ще один повний заряд. Режим зарядки на цей час зміниться.",accept:"Почати",destructive:false}
+        else if (command==="cancel") confirmation={kind:command,title:"Перервати калібрування?",
+            message:"Пройдені кроки доведеться почати спочатку. Попередній режим зарядки буде повернуто.",accept:"Перервати",destructive:true}
+        else if (controller) controller.calibrationCommand(command)
+    }
+
+    // --- Пошук: лише те, що справді є на сторінках цього сеансу. ---
+    function searchIndex() {
+        const entries=[]
+        function add(key,label,target,anchorName,words,when) {
+            if (when===false) return
+            entries.push({key:key,label:label,target:target,anchor:anchorName,
+                          path:stackFor(target).map(n=>titles[n]).join(" › "),words:words||""})
+        }
+        const r=snapshot.radio
+        const sound=!!controller && controller.audioEnabled
+        add("airplane","Авіарежим","root","settingRow-airplane","літак літака airplane")
+        add("wifi","Wi-Fi","wifi","settingRow-wifi","вайфай бездротова мережа інтернет")
+        add("wifiScan","Оновити список мереж Wi-Fi","wifi","settingRow-scan","доступні мережі пошук пароль підключення",r.wifiAvailable)
+        add("wifiSaved","Збережені мережі","wifi","settingRow-scan","забути мережу профілі автопідключення ip dns mac шлюз відомості",r.wifiAvailable)
+        add("bluetooth","Bluetooth","bluetooth","settingRow-bluetooth","блютуз")
+        add("btScan","Пошук пристроїв Bluetooth","bluetooth","settingRow-scan","спарити навушники динамік клавіатура миша забути мої пристрої",r.bluetoothAvailable)
+        add("display","Екран і тема","display","","дисплей")
+        add("brightness","Яскравість","display","displayBrightness","підсвітка екран",!!controller && controller.brightness>=0)
+        add("tone","Тема: авто, денна, нічна","display","displayTone","ніч день темна світла",!!controller && !!controller.data.toneAvailable)
+        add("clockSize","Розмір годинника на Домівці","display","displayClock","великий маленький",!!controller)
+        add("idle","Вимкнення екрана без дотиків","display","displayIdle","час гасне сон таймаут",!!controller)
+        add("volume",sound?"Гучність і звук":"Гучність","volume","","звук тихіше гучніше")
+        add("mute","Без звуку","volume","audioMute","тиша вимкнути звук",sound)
+        add("output","Вихід звуку","volume","audioOutputList","динаміки навушники аудіо",sound)
+        add("status","Смуга стану","status","","значки іконки панель зверху")
+        add("percent","Відсоток батареї в смузі стану","status","settingRow-percent","заряд значок")
+        add("statusIcons","Значки гучності, Bluetooth і Wi-Fi","status","settingRow-volume","іконки смуга показувати")
+        add("gestures","Жести","gestures","","пальці")
+        add("tap2","Дотик двома пальцями","gestures","settingRow-tap2","правий клік жест")
+        add("swipe3","Три пальці вліво чи вправо","gestures","settingRow-swipe3_left","наступна попередня програма жест")
+        add("swipe4","Чотири пальці вгору","gestures","settingRow-swipe4_up","додому жест")
+        add("power","Живлення","power","","")
+        add("perm","Постійно на зарядці","power","settingRow-perm","тримати 60 зарядка")
+        add("battery","Здоров’я батареї","battery","settingRow-health","акумулятор ємність цикли")
+        add("charge","Режим зарядки","battery","settingRow-default","80 100 швидка перед дорогою акумулятор заряд")
+        add("calibration","Калібрування батареї","calibration","","акумулятор майстер датчик",!!calibration)
+        add("poweroff","Вимкнути","shutdown","settingRow-poweroff","вимкнення планшет живлення")
+        add("reboot","Перезапустити","shutdown","settingRow-reboot","перезавантаження рестарт")
+        add("rebootFull","Повний перезапуск","advanced","settingRow-reboot-full","перезавантаження")
+        add("firmware","UEFI","advanced","settingRow-firmware","прошивка bios")
+        add("kernel","Інше ядро (разово)","advanced","settingRow-currentKernel","kernel debian cp1 версія")
+        add("programs","Програми","programs","","додатки dock док приховати")
+        add("appData","Дані та кеш програм","programs","appsRefresh","розмір очистити видалити сховище",!!manager)
+        add("ntp","Автоматичний час","datetime","timeNtp","дата годинник вручну синхронізація")
+        add("zone","Часовий пояс","datetime","timeZoneSearch","місто зона київ берлін")
+        add("format","24 чи 12 годин","datetime","timeFormat","формат годинника")
+        add("oskEngine","Клавіатура для програм","keyboard","settingRow-external-sklo","sklo squeekboard екранна")
+        add("languages","Мови клавіатури","keyboard","settingRow-uk","українська english deutsch русский розкладка")
+        add("vault","Паролі й ключі","vault","","сховище секрети",!!programController)
+        return entries
+    }
+    function searchResults() {
+        const plain=v=>v.toLowerCase().replace(/[’']/g,"ʼ")
+        const words=plain(query).split(/\s+/).filter(w=>w)
+        return searchIndex().filter(e=>{
+            const text=plain(e.label+" "+e.words+" "+(e.target==="vault"?"":titles[e.target]))
+            return words.every(w=>text.includes(w))
+        })
+    }
+    function openResult(entry) {
+        navigate(entry.target)
+        if (entry.target==="vault" || !entry.anchor) return
+        anchor=entry.anchor
+        scrollTimer.tries=0
+        scrollTimer.restart()
+    }
+    function findItem(item,name) {
+        if (!item) return null
+        if (item.objectName===name && item.visible) return item
+        for (let i=0;i<item.children.length;++i) {
+            const found=findItem(item.children[i],name)
+            if (found) return found
+        }
+        return null
+    }
+    // Дані сторінки можуть прийти пізніше, ніж вона відкрилася.
+    Timer {
+        id: scrollTimer
+        property int tries: 0
+        interval: 60; repeat: true
+        onTriggered: {
+            const view=pageLoader.item, target=panel.findItem(view,panel.anchor)
+            if (target && view.contentY!==undefined) {
+                const top=target.mapToItem(view.contentItem,0,0).y
+                view.contentY=Math.max(0,Math.min(top-48,view.contentHeight-view.height))
+            }
+            if (target || ++tries>=50) stop()
+        }
+    }
     function action(entry) {
+        if (entry.action==="search") { openResult(entry); return }
         if (entry.action==="page") { navigate(entry.target); return }
         if(entry.action==="wifiProfiles"){wifiGroupId=entry.detailId||entry.id;navigate("wifiProfiles");return}
         if (!controller) return
@@ -119,14 +254,55 @@ FocusScope {
     function extra(entry) {
         if(entry.profileGroup){wifiGroupId=entry.detailId||entry.id;navigate("wifiProfiles");return}
         if(entry.info){wifiDetailId=entry.detailId||entry.id;navigate("wifiDetail");return}
-        if (controller && entry.extra==="Забути") controller.bluetoothAction("forget",entry.id)
+        if (entry.copy) { clipboard.text=entry.copy; clipboard.selectAll(); clipboard.copy(); clipboard.text=""; notice="Скопійовано: "+entry.copy; return }
+        if (controller && entry.extra==="Забути") confirmation={kind:"btForget",id:entry.id,title:"Забути пристрій?",
+            message:"«"+entry.label+"» буде видалено зі спарених. Щоб користуватися ним знову, доведеться спарити його ще раз.",accept:"Забути",destructive:true}
     }
-    function group(rows,title) { return {title:title || "",rows:rows} }
+    function group(rows,title,note) { return {title:title || "",rows:rows,note:note || ""} }
     function radioRow(id,label,detail,target) {
         const r=snapshot.radio
         return {id:id,label:label,icon:page==="root"?id:"",detail:detail || "",toggle:!!r[id],
                 toggleEnabled:!!r[id+"Available"] && !r[id+"Hard"],
                 action:target?"page":"",target:target || "",chevron:!!target}
+    }
+    // Підписи стану в корені — лише з уже прочитаних даних.
+    function radioState(id) {
+        const r=snapshot.radio
+        if (r[id+"Hard"]) return "Апаратно заблоковано"
+        if (!r[id+"Available"]) return "Недоступно"
+        if (!r[id]) return "Вимкнено"
+        if (id==="wifi" && live.wifi && live.wifi.state==="up")
+            return "Під’єднано"+(live.wifiBand?" · "+String(live.wifiBand).replace(/\s*ГГц$/,"")+" ГГц":"")
+        if (id==="bluetooth") {
+            const count=(live.bluetoothDevices||[]).length+(live.bluetoothExtra||0)
+            if (count) return "Під’єднано пристроїв: "+count
+        }
+        return "Увімкнено"
+    }
+    function batteryText() {
+        const b=live.battery
+        return b && b.percent>=0 ? b.percent+" %" : ""
+    }
+    function displayText() {
+        if (!controller) return ""
+        const mode=({auto:"Авто",day:"Денна",night:"Нічна"})[controller.data.toneMode] || ""
+        return [controller.brightness>=0?controller.brightness+" %":"",mode].filter(v=>v).join(" · ")
+    }
+    function volumeText() {
+        if (!controller || controller.volume<0) return ""
+        return controller.audioEnabled && controller.muted ? "Без звуку" : Math.round(controller.volume*100/16)+" %"
+    }
+    function countText(values) {
+        const all=Object.keys(values||{})
+        return all.length ? all.filter(k=>values[k]).length+" з "+all.length : ""
+    }
+    function clockText() {
+        const prefs=controller?controller.data.timePrefs:null
+        return prefs ? (prefs.format24?"24 год":"12 год") : ""
+    }
+    function languageText() {
+        const names={uk:"УК",en:"EN",de:"DE",ru:"РУ"}
+        return keyboardBridge ? keyboardBridge.enabledLanguages.map(c=>names[c]||c).join(", ") : ""
     }
     function frequencyLabel(f){
         const band=f>=2400&&f<=2500?"2,4 ГГц":f>=4900&&f<5925?"5 ГГц":f>=5925&&f<=7125?"6 ГГц":""
@@ -134,18 +310,25 @@ FocusScope {
     }
     function groupsForPage() {
         const w=snapshot.wifi, b=snapshot.bluetooth, p=snapshot.power
+        if (page==="root" && query) {
+            const found=searchResults()
+            return [group(found.length ? found.map(e=>({id:"search-"+e.key,label:e.label,detail:e.path,
+                        action:"search",target:e.target,anchor:e.anchor,chevron:true}))
+                    : [{id:"searchEmpty",label:"Нічого не знайдено"}], "Результати пошуку")]
+        }
         if (page==="root") return [
             group([radioRow("airplane","Авіарежим"),
-                   radioRow("wifi","Wi-Fi",snapshot.radio.wifiHard?"Апаратно заблоковано":"","wifi"),
-                   radioRow("bluetooth","Bluetooth",snapshot.radio.bluetoothHard?"Апаратно заблоковано":"","bluetooth")]),
-            group([{id:"power",icon:"power",label:"Живлення",action:"page",target:"power",chevron:true},
-                   {id:"programs",icon:"programs",label:"Програми",action:"page",target:"programs",chevron:true},
-                   {id:"datetime",icon:"datetime",label:"Дата й час",action:"page",target:"datetime",chevron:true},
-                    {id:"keyboard",icon:"keyboard",label:"Клавіатура",action:"page",target:"keyboard",chevron:true}]),
-            group([{id:"vault",label:"Паролі й ключі",icon:"lock",action:"page",target:"vault",chevron:true,enabled:!!programController}]),
-            group([{id:"volume",icon:"volume",label:controller && controller.audioEnabled ? "Звук" : "Гучність",action:"page",target:"volume",chevron:true},
-                   {id:"status",icon:"status",label:"Смуга стану",action:"page",target:"status",chevron:true},
-                   {id:"gestures",icon:"gestures",label:"Жести",action:"page",target:"gestures",chevron:true}])]
+                   Object.assign(radioRow("wifi","Wi-Fi","","wifi"),{value:radioState("wifi")}),
+                   Object.assign(radioRow("bluetooth","Bluetooth","","bluetooth"),{value:radioState("bluetooth")})]),
+            group([{id:"power",icon:"power",label:"Живлення",value:batteryText(),action:"page",target:"power",chevron:true},
+                   {id:"programs",icon:"programs",label:"Програми",value:"Dock і дані",action:"page",target:"programs",chevron:true},
+                   {id:"datetime",icon:"datetime",label:"Дата й час",value:clockText(),action:"page",target:"datetime",chevron:true},
+                   {id:"keyboard",icon:"keyboard",label:"Клавіатура",value:languageText(),action:"page",target:"keyboard",chevron:true}]),
+            group([{id:"vault",label:"Паролі й ключі",icon:"lock",value:"Окрема програма",action:"page",target:"vault",chevron:true,enabled:!!programController}]),
+            group([{id:"display",icon:"display",label:"Екран і тема",value:displayText(),action:"page",target:"display",chevron:true},
+                   {id:"volume",icon:"volume",label:controller && controller.audioEnabled ? "Звук" : "Гучність",value:volumeText(),action:"page",target:"volume",chevron:true},
+                   {id:"status",icon:"status",label:"Смуга стану",value:countText(controller?controller.icons:null),action:"page",target:"status",chevron:true},
+                   {id:"gestures",icon:"gestures",label:"Жести",value:countText(controller?controller.gestures:null),action:"page",target:"gestures",chevron:true}])]
         if (page==="keyboard") {
             const enabled=keyboardBridge?keyboardBridge.enabledLanguages:[]
             const selected=snapshot.externalKeyboard||"squeekboard"
@@ -154,9 +337,8 @@ FocusScope {
                            {id:"external-squeekboard",label:"Squeekboard",mode:"squeekboard"}]
             return [group(choices.map(n=>({id:n.id,label:n.label,mode:n.mode,action:"externalKeyboard",
                        selected:selected===n.mode,enabled:!!snapshot.externalKeyboardAvailable,
-                       detail:active===n.mode?"Поточний сеанс":selected===n.mode?"Після перезапуску оболонки":""})).concat([
-                       {id:"external-keyboard-restart",label:"Діє після перезапуску оболонки (усього сеансу sway)"}]),
-                       "Клавіатура для програм"),
+                       detail:active===n.mode?"Поточний сеанс":selected===n.mode?"Після перезапуску оболонки":""})),
+                       "Клавіатура для програм","Діє після перезапуску оболонки (усього сеансу sway)"),
                 group([{id:"uk",label:"Українська"},{id:"en",label:"English"},{id:"de",label:"Deutsch"},{id:"ru",label:"Русский"}].map(
                 n=>({id:n.id,label:n.label,toggle:enabled.includes(n.id),toggleEnabled:!!keyboardBridge&&(!enabled.includes(n.id)||enabled.length>1)})),
                 "Мови клавіатури · щонайменше одна")]
@@ -171,7 +353,7 @@ FocusScope {
             const saved = w.saved.filter(n=>!n.connected)
             groups.push(group(available.length ? available.map(n=>({id:n.id,label:n.label,
                 detail:(n.connected?"Під’єднано · ":"")+n.strength+" % · "+(n.secure?"Захищена":"Відкрита"),
-                info:!!n.saved||!!n.connected,profileGroup:!!n.profileGroupId,detailId:n.profileGroupId||n.savedId||n.id,
+                signal:n.strength,info:!!n.saved||!!n.connected,profileGroup:!!n.profileGroupId,detailId:n.profileGroupId||n.savedId||n.id,
                 action:n.profileGroupId?"wifiProfiles":"wifiConnect",chevron:!n.connected,enabled:!n.connected && n.connectable!==false && snapshot.radio.wifi})) :
                 [{id:"none",label:"Мереж не знайдено"}],"Доступні мережі"))
             const groupsSaved=w.savedGroups
@@ -202,15 +384,17 @@ FocusScope {
             const frequency=frequencyLabel(n.frequency)
             const known=v=>v===undefined||v===null||v===""?"Невідомо":String(v)
             const strength=n.activeStrength===undefined?n.strength:n.activeStrength
+            const address=(id,label,v)=>({id:id,label:label,detail:known(v),mono:true,
+                extra:v?"Копіювати":"",copy:v?String(v):""})
             return [group([{id:"networkName",label:n.label,detail:n.connected?"Під’єднано":saved||n.saved?"Збережено":"Не під’єднано"},
-                {id:"networkSignal",label:"Рівень сигналу",detail:strength===undefined?"Невідомо":strength+" %"},
+                {id:"networkSignal",label:"Рівень сигналу",detail:strength===undefined?"Невідомо":strength+" %",signal:strength},
                 {id:"networkFrequency",label:"Частота",detail:frequency},
                 {id:"networkSecurity",label:"Безпека",detail:known(n.protection)},
-                {id:"networkIP",label:"IP-адреса (IPv4)",detail:known(n.ip)},
-                {id:"networkGateway",label:"Шлюз",detail:known(n.gateway)},
-                {id:"networkDNS",label:"DNS",detail:known(n.dns)},
-                {id:"networkMAC",label:"MAC пристрою",detail:known(n.mac)},
-                {id:"networkBSSID",label:"MAC точки доступу",detail:known(n.bssid)},
+                address("networkIP","IP-адреса (IPv4)",n.ip),
+                {id:"networkGateway",label:"Шлюз",detail:known(n.gateway),mono:true},
+                {id:"networkDNS",label:"DNS",detail:known(n.dns),mono:true},
+                address("networkMAC","MAC пристрою",n.mac),
+                {id:"networkBSSID",label:"MAC точки доступу",detail:known(n.bssid),mono:true},
                 {id:"networkAuto",label:"Підключатися автоматично",profileId:saved?saved.id:"",profileUuid:saved&&saved.uuid?saved.uuid:"",
                  detail:saved&&saved.canAuto?"":n.autoconnect===undefined?"Невідомо":"Лише перегляд",
                  toggle:saved&&saved.autoconnect!==undefined?saved.autoconnect:undefined,
@@ -248,10 +432,15 @@ FocusScope {
                 {id:"swipe4_up",label:"Чотири пальці вгору",detail:"Додому"}
             ].map(n=>({id:n.id,label:n.label,detail:n.detail,toggle:values[n.id],toggleEnabled:!!controller})))]
         }
-        if (page==="power") return [group([
-            {id:"battery",label:"Акумулятор",action:"page",target:"battery",chevron:true},
-            {id:"shutdown",label:"Вимкнення",action:"page",target:"shutdown",chevron:true},
-            {id:"perm",label:"Постійно на зарядці",toggle:p.mode==="perm",toggleEnabled:p.available && !panel.chargeLocked}])]
+        if (page==="power") {
+            const mode=(controller?controller.modes:[]).find(m=>m.id===p.mode)
+            const summary=batteryText()||mode ? [group([{id:"chargeSummary",icon:"battery",
+                label:batteryText()?"Заряд "+batteryText():"Заряд невідомий",detail:mode?mode.label:""}])] : []
+            return summary.concat([group([
+                {id:"battery",label:"Акумулятор",action:"page",target:"battery",chevron:true},
+                {id:"shutdown",label:"Вимкнення",action:"page",target:"shutdown",chevron:true},
+                {id:"perm",label:"Постійно на зарядці",detail:"Тримати заряд біля 60 %",toggle:p.mode==="perm",toggleEnabled:p.available && !panel.chargeLocked}])])
+        }
         if (page==="battery") {
             let modes=controller?controller.modes:[]
             const d=panel.calibration ? panel.calibration.data : null
@@ -271,8 +460,8 @@ FocusScope {
         }
         if (page==="shutdown") return [
             group([{id:"poweroff",label:"Вимкнути",action:"power",danger:true,enabled:p.available},
-                {id:"reboot",label:"Перезапустити",action:"power",enabled:p.available},
-                {id:"advanced",label:"Додатково",action:"page",target:"advanced",chevron:true}])]
+                {id:"reboot",label:"Перезапустити",action:"power",enabled:p.available}]),
+            group([{id:"advanced",label:"Додатково",action:"page",target:"advanced",chevron:true}])]
         if (page==="advanced") return [
             group([{id:"reboot-full",label:"Повний перезапуск",action:"power",danger:true,enabled:p.available},
                 {id:"firmware",label:"UEFI",action:"power",enabled:p.available}],
@@ -285,6 +474,7 @@ FocusScope {
     Component.onCompleted: {
         if (controller) controller.openPage(page)
         if (manager && page==="programs") {manager.visible(true);if(initialApp)manager.select(initialApp)}
+        search.field.objectName="settingsSearch"
         panel.forceActiveFocus()
     }
     Component.onDestruction: {
@@ -296,67 +486,95 @@ FocusScope {
             panel.back();event.accepted=true
         }
     }
-    Rectangle { anchors.fill: parent; color: panel.theme.colorFor("backdrop") }
-    SettingButton {
-        objectName: "settingsBack"
-        x: 24; y: panel.theme.touchTarget
-        theme: panel.theme; typeface: panel.typeface
-        label: "‹ Назад"; visible: panel.page!=="root"
-        onClicked: panel.back()
-    }
-    SettingButton {
-        objectName: "settingsClose"
-        anchors.right: parent.right; anchors.rightMargin: 24; y: panel.theme.touchTarget
-        theme: panel.theme; typeface: panel.typeface; label: "Закрити"
-        onClicked: { if (panel.modal) panel.answer(false); panel.closeRequested() }
-    }
-    SettingText {
-        x: 24; y: 96; width: 720; height: 44
-        theme: panel.theme; typeface: panel.typeface
-        metric: theme.typeScale.largeTitle; text: panel.titles[panel.page]
-    }
-    SettingText {
-        objectName: "settingsError"
-        x: 24; y: 142; width: 680; height: 44
-        theme: panel.theme; typeface: panel.typeface
-        metric: theme.typeScale.footnote; role: "muted"
-        text: {
-            if(panel.page==="keyboard")return [panel.snapshot.externalKeyboardError||"",panel.keyboardBridge?panel.keyboardBridge.error:""].filter(Boolean).join("\n")
-            if (!panel.controller) return ""
-            if (panel.page==="calibration") return ""
-            if ((panel.page==="battery" || panel.page==="power") && panel.calibration)
-                return panel.calibration.data.powerError
-            if (panel.page==="gestures") return panel.controller.gestureError
-            if (panel.page==="volume" && panel.controller.audioEnabled) return panel.controller.audioError
-            if (panel.page==="volume" || panel.page==="status") return panel.controller.desktopError
-            const radioError = ["root","wifi","wifiDetail","bluetooth"].includes(panel.page) ? panel.controller.radioError : ""
-            return [radioError,panel.controller.error].filter(Boolean).join("\n")
+    Rectangle { anchors.fill: parent; color: panel.theme.canvas }
+    TextInput { id: clipboard; visible: false }
+    Column {
+        id: header
+        x: 24; y: panel.theme.touchTarget; width: 720
+        spacing: 4
+        UiBreadcrumbs {
+            objectName: "settingsCrumbs"
+            visible: panel.page!=="root"
+            theme: panel.theme
+            model: panel.stackFor(panel.page).map(n=>panel.titles[n])
+            onActivated: function(index) { panel.navigate(panel.stackFor(panel.page)[index]) }
         }
-    }
-    Loader {
-        x: 712; y: 150; width: 24; height: 24
-        active: panel.busy
-        sourceComponent: Component { WaitIndicator { theme: panel.theme } }
+        Item {
+            width: parent.width; height: 44
+            TnText {
+                objectName: "settingsTitle"
+                width: parent.width-140; height: parent.height
+                theme: panel.theme; size: 28; weight: Font.Bold; text: panel.titles[panel.page]
+            }
+            TnText {
+                objectName: "settingsBusy"
+                visible: panel.busy
+                anchors.right: parent.right; height: parent.height
+                theme: panel.theme; size: 14; color: panel.theme.inkMuted; text: "Зачекайте…"
+            }
+        }
+        UiSearchField {
+            id: search
+            objectName: "settingsSearchBox"
+            visible: panel.page==="root"
+            width: parent.width
+            theme: panel.theme
+            placeholder: "Пошук налаштувань"
+            onTextChanged: { panel.query=text.trim(); if (pageLoader.item && pageLoader.item.contentY!==undefined) pageLoader.item.contentY=0 }
+            TextHold {
+                id: searchHold
+                parent: search.field
+                field: search.field; host: panel; theme: panel.theme; typeface: panel.typeface
+                onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.keyboardRequested(field,purpose,enterLabel,terminalTarget) }
+            }
+        }
+        Item {
+            width: parent.width; height: errorText.text ? errorText.implicitHeight+8 : 0
+            TnText {
+                id: errorText
+                objectName: "settingsError"
+                width: parent.width
+                theme: panel.theme; size: 14; color: panel.theme.danger; wrapMode: Text.Wrap; maximumLineCount: 3
+                text: {
+                    if(panel.page==="keyboard")return [panel.snapshot.externalKeyboardError||"",panel.keyboardBridge?panel.keyboardBridge.error:""].filter(Boolean).join("\n")
+                    if (!panel.controller) return ""
+                    if (panel.page==="calibration" || panel.page==="display") return ""
+                    if ((panel.page==="battery" || panel.page==="power") && panel.calibration)
+                        return panel.calibration.data.powerError
+                    if (panel.page==="gestures") return panel.controller.gestureError
+                    if (panel.page==="volume" && panel.controller.audioEnabled) return panel.controller.audioError
+                    if (panel.page==="volume" || panel.page==="status") return panel.controller.desktopError
+                    const radioError = ["root","wifi","wifiDetail","bluetooth"].includes(panel.page) ? panel.controller.radioError : ""
+                    return [radioError,panel.controller.error].filter(Boolean).join("\n")
+                }
+            }
+        }
+        TnText {
+            objectName: "settingsNotice"
+            width: parent.width; height: text ? 24 : 0
+            theme: panel.theme; size: 14; color: panel.theme.accent; text: panel.notice
+        }
     }
     Loader {
         id: pageLoader
         objectName: "settingsPageLoader"
-        x: 24; y: 190; width: 720; height: Math.max(120,panel.height-y-20)
-        sourceComponent: panel.page==="volume" ? volumeComponent : panel.page==="calibration" ? calibrationComponent : panel.page==="programs" ? appsComponent : panel.page==="datetime" ? timeComponent : listComponent
+        x: 24; y: header.y+header.height+12; width: 720
+        height: Math.max(120,panel.height-y-panel.theme.gestureInset)
+        sourceComponent: panel.page==="volume" ? volumeComponent : panel.page==="calibration" ? calibrationComponent : panel.page==="programs" ? appsComponent : panel.page==="datetime" ? timeComponent : panel.page==="display" ? displayComponent : listComponent
     }
     Component {
         id: calibrationComponent
         BatteryCalibration {
-            theme: panel.theme; typeface: panel.typeface
+            theme: panel.theme
             controller: panel.calibration
             settingsBusy: panel.busy || panel.modal
-            onCommand: function(action) { if (panel.controller) panel.controller.calibrationCommand(action) }
+            onCommand: function(action) { panel.calibrationAsk(action) }
         }
     }
     Component {
         id: appsComponent
         AppsSettings {
-            theme:panel.theme;typeface:panel.typeface;manager:panel.manager
+            theme:panel.theme;manager:panel.manager
             iconSources:panel.iconSources;renderScale:panel.renderScale
             onOpenApp:function(appId){panel.openApp(appId)}
         }
@@ -364,173 +582,67 @@ FocusScope {
     Component {
         id: timeComponent
         TimeSettings {
-            theme:panel.theme;typeface:panel.typeface;controller:panel.controller;blocked:panel.modal
+            theme:panel.theme;controller:panel.controller;blocked:panel.modal
             onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.keyboardRequested(field,purpose,enterLabel,terminalTarget) }
             onKeyboardHideRequested:panel.keyboardHideRequested()
+            onDisplayRequested:panel.openResult({target:"display",anchor:"displayClock"})
+        }
+    }
+    Component {
+        id: displayComponent
+        SettingsDisplay {
+            theme: panel.theme; controller: panel.controller
+            busy: panel.busy || panel.modal
         }
     }
     Component {
         id: volumeComponent
-        Item {
-            VolumeSlider {
-                x: 16; y: 16; width: parent.width-32
-                theme: panel.theme; typeface: panel.typeface; level: panel.controller ? panel.controller.volume : -1
-                muted: !!panel.controller && panel.controller.audioEnabled && panel.controller.muted
-                enabled: !!panel.controller && !panel.busy
-                onCommitted: function(value) { panel.controller.setVolume(value) }
-            }
-            Loader {
-                active: !!panel.controller && panel.controller.audioEnabled
-                x: 16; y: 120; width: parent.width-32; height: parent.height-132
-                sourceComponent: Item {
-                    SettingButton {
-                        objectName: "audioMute"
-                        x: 0; y: 0; width: parent.width; height: 56
-                        theme: panel.theme; typeface: panel.typeface
-                        label: panel.controller.muted ? "Без звуку · увімкнено" : "Без звуку · вимкнено"
-                        enabled: panel.controller.volume >= 0
-                        Accessible.role: Accessible.CheckBox
-                        Accessible.checked: panel.controller.muted
-                        onClicked: panel.controller.setMute(!panel.controller.muted)
-                    }
-                    SettingText {
-                        x: 0; y: 76; width: parent.width; height: 42
-                        theme: panel.theme; typeface: panel.typeface
-                        metric: theme.typeScale.title2; text: "Вихід звуку"
-                    }
-                    ListView {
-                        objectName: "audioOutputList"
-                        x: 0; y: 126; width: parent.width; height: parent.height-126
-                        clip: true; spacing: 8
-                        model: panel.controller.audioOutputs
-                        delegate: SettingButton {
-                            required property var modelData
-                            width: ListView.view ? ListView.view.width : 0; height: 60
-                            theme: panel.theme; typeface: panel.typeface
-                            label: (panel.controller.audioActive === modelData.name ? "✓  " : "") + modelData.label
-                            elide: Text.ElideRight
-                            onClicked: panel.controller.setOutput(modelData.name)
-                            Accessible.role: Accessible.RadioButton
-                            Accessible.checked: panel.controller.audioActive === modelData.name
-                        }
-                    }
-                }
-            }
-        }
+        SettingsSound { theme: panel.theme; controller: panel.controller; busy: panel.busy }
     }
     Component {
         id: listComponent
-            SettingsList {
-                theme: panel.theme; typeface: panel.typeface
-                groups: panel.groupsForPage()
-                busy: panel.busy || panel.modal ||
-                      (panel.page === "status" && !!panel.controller && panel.controller.iconsPending) ||
-                      (panel.page === "gestures" && !!panel.controller && panel.controller.gesturesPending)
-                onActivated: function(entry) { panel.action(entry) }
-                onToggled: function(entry,value) { panel.toggle(entry,value) }
-                onExtraActivated: function(entry) { panel.extra(entry) }
-            }
+        SettingsList {
+            theme: panel.theme
+            groups: panel.groupsForPage()
+            highlight: panel.anchor
+            busy: panel.busy || panel.modal ||
+                  (panel.page === "status" && !!panel.controller && panel.controller.iconsPending) ||
+                  (panel.page === "gestures" && !!panel.controller && panel.controller.gesturesPending)
+            onActivated: function(entry) { panel.action(entry) }
+            onToggled: function(entry,value) { panel.toggle(entry,value) }
+            onExtraActivated: function(entry) { panel.extra(entry) }
+        }
     }
-    Rectangle {
+    SettingsDialog {
+        id: prompt
         objectName: "settingsDialog"
         visible: panel.modal
         anchors.fill: parent
-        color: "#99000000"
-        MouseArea { anchors.fill: parent }
-        Rectangle {
-            x:124; y: Math.max(8,Math.min(290,(panel.height-height)/2)); width:520; height:content.height+48
-            radius: panel.theme.cardRadius
-            color: panel.theme.colorFor("card")
-            border.width: 1; border.color: panel.theme.colorFor("line")
-            Column {
-                id: content
-                x: 24; y: 24; width: parent.width-48; spacing: 16
-                SettingText {
-                    width: parent.width
-                    theme: panel.theme; typeface: panel.typeface; metric: theme.typeScale.headline
-                    text: panel.dialog.message || ""
-                }
-                Rectangle {
-                    width: parent.width; height: 48; radius: 12
-                    visible: ["password","pin","passkey"].includes(panel.dialog.kind)
-                    color: panel.theme.colorFor("accentSoft")
-                    border.color: panel.theme.colorFor("line")
-                    TextInput {
-                        id: secret; property string keyboardPurpose: panel.dialog.kind==="passkey"?"passkey":panel.dialog.kind==="pin"?"pin":"password"; property string keyboardEnter:"Готово"
-                        property var keyboardCompanion:eyeButton
-                        objectName: "settingsSecret"
-                        anchors.fill: parent; anchors.rightMargin:56; padding:12
-                        color: panel.theme.colorFor("primary")
-                        font.family: panel.typeface; font.pixelSize: 17
-                        echoMode: panel.secretVisible ? TextInput.Normal : TextInput.Password
-                        // Expose the actual enum comparison inside QML, not just the requested eye state.
-                        readonly property bool passwordRevealed: echoMode === TextInput.Normal
-                        onEchoModeChanged:if(typeof shellKeyboardBridge!=="undefined"&&shellKeyboardBridge)shellKeyboardBridge.disableIme(secret)
-                        Keys.priority:Keys.BeforeItem
-                        Keys.onPressed:function(event){
-                            const ctrl=!!(event.modifiers&Qt.ControlModifier),shift=!!(event.modifiers&Qt.ShiftModifier)
-                            if(ctrl&&[Qt.Key_C,Qt.Key_X,Qt.Key_Insert].includes(event.key)||shift&&event.key===Qt.Key_Delete)event.accepted=true
-                        }
-                        inputMethodHints: Qt.ImhHiddenText | Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
-                        maximumLength: panel.dialog.kind==="passkey" ? 6 : panel.dialog.kind==="pin" ? 16 : 256
-                        selectByMouse: true
-                        onAccepted: if (secret.text.length > 0) panel.answer(true)
-                    }
-                    TextHold { id: secretHold; field: secret; host: panel; theme: panel.theme; typeface: panel.typeface; sensitive: true; onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.keyboardRequested(field,purpose,enterLabel,terminalTarget) } }
-                    Rectangle {
-                        id:eyeButton;objectName:"settingsSecretEye"
-                        anchors.right:parent.right;anchors.verticalCenter:parent.verticalCenter
-                        width:54;height:48;radius:10;color:eyeTap.pressed?panel.theme.colorFor("accentSoft"):"transparent"
-                        Canvas {
-                            id:eyeCanvas
-                            anchors.centerIn:parent;width:30;height:24
-                            onPaint:{
-                                const ctx=getContext("2d");ctx.clearRect(0,0,width,height)
-                                ctx.strokeStyle=panel.theme.colorFor("primary");ctx.lineWidth=2
-                                ctx.beginPath();ctx.moveTo(2,12);ctx.quadraticCurveTo(15,-3,28,12)
-                                ctx.quadraticCurveTo(15,27,2,12);ctx.stroke()
-                                ctx.beginPath();ctx.arc(15,12,4,0,Math.PI*2);ctx.stroke()
-                                if(!panel.secretVisible){ctx.beginPath();ctx.moveTo(4,22);ctx.lineTo(26,2);ctx.stroke()}
-                            }
-                            Connections {target:panel;function onSecretVisibleChanged(){eyeCanvas.requestPaint()}}
-                            Connections {target:panel.theme;function onBlendChanged(){eyeCanvas.requestPaint()}}
-                        }
-                        TapHandler{id:eyeTap;onTapped:panel.secretVisible=!panel.secretVisible}
-                        Accessible.role:Accessible.Button
-                        Accessible.name:panel.secretVisible?"Приховати пароль":"Показати пароль"
-                    }
-                }
-                Row {
-                    width: parent.width; spacing: 16
-                    SettingButton {
-                        objectName: "settingsCancel"
-                        width: (parent.width-16)/2
-                        theme: panel.theme; typeface: panel.typeface; label: "Скасувати"
-                        onClicked: panel.answer(false)
-                    }
-                    SettingButton {
-                        objectName: "settingsConfirm"
-                        width: (parent.width-16)/2
-                        theme: panel.theme; typeface: panel.typeface
-                        label: panel.dialog.source==="wifi-forget"?"Забути":panel.dialog.kind==="display"?"Готово":"Підтвердити"
-                        role:panel.dialog.source==="wifi-forget"?"criticalFill":"accent"
-                        filled: true
-                        enabled: !["password","pin","passkey"].includes(panel.dialog.kind) || secret.text.length>0
-                        onClicked: panel.answer(true)
-                    }
-                }
+        theme: panel.theme; host: panel; request: panel.dialog
+        keyboardController: panel.keyboardController
+        onAnswered: function(accepted) { panel.answer(accepted) }
+        onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.keyboardRequested(field,purpose,enterLabel,terminalTarget) }
+    }
+    Loader {
+        anchors.fill: parent
+        active: !!panel.confirmation
+        sourceComponent: Component {
+            UiConfirmDialog {
+                objectName: "settingsLocalConfirm"
+                theme: panel.theme
+                title: panel.confirmation ? panel.confirmation.title : ""
+                message: panel.confirmation ? panel.confirmation.message : ""
+                acceptText: panel.confirmation ? panel.confirmation.accept : ""
+                destructive: !!panel.confirmation && panel.confirmation.destructive
+                onAccepted: panel.accept()
+                onRejected: { panel.confirmation=null; panel.restoreFocus() }
             }
         }
     }
-    Connections {
-        target:panel.keyboardController
-        function onOpenedChanged(){if(panel.keyboardController&&!panel.keyboardController.opened)panel.secretVisible=false}
-    }
     onDialogChanged: {
         keyboardHideRequested()
-        secretVisible=false
-        secretHold.dismiss()
-        secret.text=""
+        prompt.reset()
+        if (modal) confirmation=null
         panel.restoreFocus()
     }
 }
