@@ -22,6 +22,12 @@ FocusScope {
     // Новий вигляд: програма займає все місце під смугою стану (768 завширшки),
     // сама малює заголовок і поля; верхньої «‹ Назад» немає.
     readonly property var redesigned: [
+        "sklo-stopwatch",
+        "sklo-timer",
+        "sklo-alarm",
+        "sklo-calendar",
+        "sklo-reminders",
+        "sklo-notes",
     ]
     readonly property bool ownHeader: redesigned.includes(appId)
     readonly property var titles: ({

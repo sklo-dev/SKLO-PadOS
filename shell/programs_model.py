@@ -14,7 +14,8 @@ from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer, QProcess, QS
 from PySide6.QtGui import QGuiApplication
 from builtin_programs import (Notes, Calculator, Stopwatch, Countdown, AlarmStore,
                               AlarmScheduler, LocalZone, ProgramError, MAX_ALARMS,
-                              BUILTIN_IDS, CLOCK_IDS, boottime, alarm_occurrences, boot_identity)
+                              BUILTIN_IDS, CLOCK_IDS, boottime, alarm_occurrences, boot_identity,
+                              next_alarm)
 from time_client import WAKE_HORIZON, WAKE_LEAD, occurrence_id
 from calendar_model import CalendarModel
 from vault_auth import UnlockThrottle
@@ -31,6 +32,7 @@ class ProgramsModel(QObject):
     changed = Signal()
     opened = Signal(str)
     noteChanged = Signal()
+    noteStateChanged = Signal()
     closeReady = Signal(bool)
     fileNoteRequested = Signal(str)
     scanFolderRequested = Signal(str)
@@ -70,6 +72,7 @@ class ProgramsModel(QObject):
         self.calc = Calculator()
         self._converter = ConverterModel(self, home=home, service=rate_service)
         self.watch = Stopwatch(**({"clock": monotonic} if monotonic else {}))
+        self._timer_total = 0
         self.countdown = Countdown(**({"clock": countdown_clock} if countdown_clock else {}))
         self._timer_fd = None
         self._timer_notifier = None
@@ -164,6 +167,9 @@ class ProgramsModel(QObject):
         self._notes_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="notes")
         self._note_done.connect(self._complete_note, Qt.ConnectionType.QueuedConnection)
         self._note_job = self._note_request = None
+        self._trash_count = 0
+        self.changed.connect(self.noteStateChanged.emit)
+        self.noteChanged.connect(self.noteStateChanged.emit)
         self._list_requested = self._save_requested = self._closing = False
         self._expression = ""
         self._result = ""
@@ -490,6 +496,19 @@ class ProgramsModel(QObject):
     def noteText(self):
         return self._text
 
+    @Property(bool, notify=noteStateChanged)
+    def noteSaved(self):
+        """Вибрана нотатка збігається із записаною на диск."""
+        return bool(self._selected) and not self._dirty and not (self._note_job and self._note_job[0] == "save")
+
+    @Property(int, notify=changed)
+    def trashCount(self):
+        return self._trash_count
+
+    def _listing(self, query):
+        rows, warning = self.notes.listing(query)
+        return rows, warning, self.notes.trash_count()
+
     @Property(bool, notify=changed)
     def noteBusy(self):
         return self._closing or self._note_request is not None
@@ -521,6 +540,7 @@ class ProgramsModel(QObject):
             return
         self._text = text
         self._autosave.start()
+        self.noteStateChanged.emit()
 
     @Slot()
     def flush(self):
@@ -621,7 +641,7 @@ class ProgramsModel(QObject):
             self.closeReady.emit(True)
         elif self._list_requested:
             self._list_requested = False
-            self._submit_note("list", self.notes.listing, self._query)
+            self._submit_note("list", self._listing, self._query)
 
     def _trash_listing(self):
         rows=self.notes.trash_listing()
@@ -670,7 +690,7 @@ class ProgramsModel(QObject):
                 self.failure(error)
         else:
             if action == "list":
-                self._notes, self._notes_warning = result
+                self._notes, self._notes_warning, self._trash_count = result
             elif action!="trash-list":
                 self._error = (result or "") if action in ("trash","restore","delete-trash","clear") else ""
             if action == "save":
@@ -829,6 +849,7 @@ class ProgramsModel(QObject):
             if self.countdown.tick():
                 self._clock_alert("sklo-timer", "Час вичерпано")
             self.countdown.start(seconds)
+            self._timer_total = seconds
             self._arm_countdown()
             self.clockChanged.emit()
             self._error = ""
@@ -855,6 +876,44 @@ class ProgramsModel(QObject):
         self._clock_alerts["sklo-timer"] = ""
         self.clockChanged.emit()
         self.changed.emit()
+
+    @Property(int, notify=clockChanged)
+    def timerTotal(self):
+        return max(self._timer_total, self.remaining)
+
+    @Slot()
+    def timerAddMinute(self):
+        if self.countdown.tick():
+            self._clock_alert("sklo-timer", "Час вичерпано")
+        else:
+            self._timer_total += math.ceil(self.countdown.extend(60))
+        self._arm_countdown()
+        self.clockChanged.emit()
+        self.changed.emit()
+
+    @Slot(result=str)
+    def timerFinish(self):
+        """Місцевий час завершення запущеного таймера, ГГ:ХХ."""
+        zone = self._calendar.zone()
+        if self.countdown.deadline is None or zone is None:
+            return ""
+        return datetime.fromtimestamp(self._calendar.wall() + self.countdown.remaining(), zone).strftime("%H:%M")
+
+    @Slot(result="QVariantMap")
+    def nextAlarm(self):
+        """Найближчий увімкнений будильник (з відкладенням) і час до нього."""
+        zone = self.scheduler.zone() if self.scheduler else None
+        if zone is None:
+            return {}
+        now = self.scheduler.wall()
+        stamps = [stamp for stamp in (next_alarm(row, now, zone) for row in self.scheduler.rows) if stamp is not None]
+        if not stamps:
+            return {}
+        stamp = min(stamps)
+        total = max(1, math.ceil((stamp - now) / 60))
+        days, hours, minutes = total // 1440, total // 60 % 24, total % 60
+        parts = [f"{value} {unit}" for value, unit in ((days, "дн"), (hours, "год"), (minutes, "хв")) if value]
+        return dict(time=datetime.fromtimestamp(stamp, zone).strftime("%H:%M"), text="через " + " ".join(parts))
 
     @Property("QVariantList", notify=alarmsChanged)
     def alarms(self):

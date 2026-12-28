@@ -30,7 +30,24 @@ Item {
     property bool deleting: false
     property string repeatValue: "none"
     property var repeats: [{id:"none",name:"Без повтору"},{id:"daily",name:"Щодня"},{id:"weekly",name:"Щотижня"},{id:"monthly",name:"Щомісяця"},{id:"yearly",name:"Щороку"}]
+    readonly property bool main: !editor && !guide && !importOpen && !accountsOpen
+    readonly property string mode: controller ? controller.mode : "month"
+    readonly property var months: ["січня","лютого","березня","квітня","травня","червня","липня","серпня","вересня","жовтня","листопада","грудня"]
+    readonly property var weekdays: ["Пн","Вт","Ср","Чт","Пт","Сб","Нд"]
+    function longDate(iso) {
+        const p = String(iso).split("-")
+        return p.length === 3 ? Number(p[2]) + " " + months[Number(p[1]) - 1] + " " + p[0] : ""
+    }
+    readonly property string rangeText: {
+        if (!controller) return ""
+        if (mode === "month") return controller.heading
+        if (mode === "day") return longDate(controller.day)
+        const c = controller.cells
+        return c.length === 7 ? longDate(c[0].date) + " – " + longDate(c[6].date) : ""
+    }
     function back() {
+        if (editor && deleting) { deleting = false; return true }
+        if (accountsOpen && accountsLoader.item && accountsLoader.item.back()) return true
         if (editor || guide || importOpen || accountsOpen) {
             editor=false;guide=false;importOpen=false;accountsOpen=false;deleting=false;keyboardHideRequested();return true
         }
@@ -54,184 +71,483 @@ Item {
         durationInput.text=row ? String(row.minutes) : "60"
         reminderInput.text=row ? String(row.reminder) : "10"
         repeatValue=row ? row.repeat : "none"
-        deleting=false;editor=true
+        deleting=false;editor=true;editorScroll.contentY=0
     }
+    function save() {
+        keyboardHideRequested()
+        controller.saveEvent(editing,nameInput.text,dateInput.text+"T"+timeInput.text,Number(durationInput.text),repeatValue,Number(reminderInput.text))
+    }
+    function choose(day) { page.activity(); page.controller.show(page.controller.mode, day) }
+    function step(direction) { page.activity(); page.controller.move(direction) }
     Connections {
         target: page.controller
         function onSaved() { page.editor=false;page.importOpen=false;page.deleting=false;page.keyboardHideRequested() }
     }
-    Flickable {
-        anchors.fill: parent;clip:true;contentWidth:width;contentHeight:body.height
-        boundsBehavior:Flickable.StopAtBounds
-        onMovementStarted:page.activity()
+
+    Item {
+        x: 24; width: page.width - 48; height: page.height - 16
+        visible: page.main
+        TnText { y: 12; height: 34; theme: page.theme; size: 26; weight: Font.Bold; text: "Календар" }
+        TnText {
+            y: 48; width: 340; height: 24; theme: page.theme; size: 14; color: page.theme.inkMuted
+            text: page.rangeText + (page.controller && page.mode !== "month" ? " · Подій: " + page.controller.eventCount : "")
+        }
+        Row {
+            anchors.right: parent.right; y: 18; spacing: 8
+            TnButton {
+                objectName: "calendarImport"; theme: page.theme; label: "Імпорт .ics"
+                enabled: !!page.controller && page.controller.available && !page.controller.busy
+                onClicked: page.importOpen = true
+            }
+            TnButton { objectName: "calendarAccountsButton"; theme: page.theme; label: "Облікові записи"; onClicked: page.accountsOpen = true }
+        }
         Column {
-            id:body;width:parent.width;spacing:12
-            SettingText {
-                objectName:"calendarAlert";width:parent.width;theme:page.theme;typeface:page.typeface
-                role:"accent";visible:!!page.controller&&!!page.controller.alert
-                text:page.controller?page.controller.alert:""
+            id: notices
+            y: 80; width: parent.width; spacing: 4
+            TnText {
+                objectName: "calendarAlert"; width: parent.width; theme: page.theme; color: page.theme.accent; weight: Font.DemiBold
+                visible: !!page.controller && !!page.controller.alert; wrapMode: Text.Wrap; maximumLineCount: 2
+                text: page.controller ? page.controller.alert : ""
             }
-            SettingText {
-                objectName:"calendarWriteWarning";width:parent.width;theme:page.theme;typeface:page.typeface
-                role:"criticalFill";visible:!!page.controller&&!!page.controller.reminderWriteWarning
-                text:page.controller?page.controller.reminderWriteWarning:""
+            TnText {
+                objectName: "calendarWriteWarning"; width: parent.width; theme: page.theme; color: page.theme.danger
+                visible: !!page.controller && !!page.controller.reminderWriteWarning; wrapMode: Text.Wrap; maximumLineCount: 2
+                text: page.controller ? page.controller.reminderWriteWarning : ""
+            }
+            TnText {
+                objectName: "calendarError"; width: parent.width; theme: page.theme; color: page.theme.danger
+                visible: !!page.controller && !!page.controller.error; wrapMode: Text.Wrap; maximumLineCount: 2
+                text: page.controller ? page.controller.error : ""
             }
             Row {
-                width:parent.width;spacing:8;visible:!page.editor&&!page.guide&&!page.importOpen&&!page.accountsOpen
-                Repeater {
-                    model:[{id:"month",label:"Місяць"},{id:"week",label:"Тиждень"},{id:"day",label:"День"}]
-                    SettingButton {
-                        required property var modelData
-                        width:(body.width-16)/3;height:56;theme:page.theme;typeface:page.typeface
-                        label:modelData.label;filled:!!page.controller&&page.controller.mode===modelData.id
-                        onClicked:{page.activity();page.controller.show(modelData.id,page.controller.day)}
+                width: parent.width; spacing: 12
+                visible: !!page.caldav && page.caldav.accounts.length > 0
+                TnButton {
+                    objectName: "calendarSync"; theme: page.theme; label: "Оновити"; icon: "reset"
+                    enabled: !!page.caldav && !page.caldav.busy
+                    onClicked: { if (page.caldav.unlocked) page.caldav.sync(); else page.accountsOpen = true }
+                }
+                TnText {
+                    width: parent.width - 150; height: 44; theme: page.theme; size: 13; color: page.theme.inkMuted
+                    wrapMode: Text.Wrap; maximumLineCount: 2
+                    text: page.caldav ? [page.caldav.cacheStatus, page.caldav.status].filter(t => t).join("\n") : ""
+                }
+            }
+        }
+        Row {
+            id: modeRow
+            y: notices.y + notices.height + (notices.height ? 8 : 0); spacing: 8
+            Rectangle {
+                width: modeRow.parent.width - todayButton.width - addButton.width - 16; height: 48
+                radius: page.theme.radiusPanel; color: page.theme.surface; border.width: 1; border.color: page.theme.border
+                Row {
+                    x: 2; y: 2; spacing: 2
+                    Repeater {
+                        model: [{id:"month",label:"Місяць"},{id:"week",label:"Тиждень"},{id:"day",label:"День"}]
+                        TnButton {
+                            required property var modelData
+                            width: (parent.parent.width - 8) / 3; height: 44; theme: page.theme
+                            label: modelData.label; kind: page.mode === modelData.id ? "primary" : "plain"
+                            onClicked: { page.activity(); page.controller.show(modelData.id, page.controller.day) }
+                        }
                     }
                 }
             }
-            Row {
-                width:parent.width;spacing:8;visible:!page.editor&&!page.guide&&!page.importOpen&&!page.accountsOpen
-                SettingButton { width:64;height:52;theme:page.theme;typeface:page.typeface;label:"‹";onClicked:{page.activity();page.controller.move(-1)} }
-                SettingText { width:body.width-224;height:52;theme:page.theme;typeface:page.typeface;metric:theme.typeScale.title2;horizontalAlignment:Text.AlignHCenter;text:page.controller?page.controller.heading:"" }
-                SettingButton { width:64;height:52;theme:page.theme;typeface:page.typeface;label:"›";onClicked:{page.activity();page.controller.move(1)} }
-                SettingButton { width:72;height:52;theme:page.theme;typeface:page.typeface;label:"Сьогодні";onClicked:{page.activity();page.controller.today()} }
+            TnButton { id: todayButton; height: 48; theme: page.theme; label: "Сьогодні"; onClicked: { page.activity(); page.controller.today() } }
+            TnButton {
+                id: addButton; objectName: "calendarAdd"; height: 48; theme: page.theme; label: "+ Подія"; kind: "primary"
+                enabled: !!page.controller && page.controller.available && !page.controller.busy
+                onClicked: page.edit(null)
             }
-            Grid {
-                width:parent.width;columns:7;spacing:4
-                visible:!!page.controller&&page.controller.mode!=="day"&&!page.editor&&!page.guide&&!page.importOpen&&!page.accountsOpen
-                Repeater {
-                    model:["Пн","Вт","Ср","Чт","Пт","Сб","Нд"]
-                    SettingText { required property string modelData;width:(body.width-24)/7;height:28;theme:page.theme;typeface:page.typeface;role:"muted";horizontalAlignment:Text.AlignHCenter;text:modelData }
-                }
-                Repeater {
-                    model:page.controller?page.controller.cells:[]
-                    SettingButton {
-                        required property var modelData
-                        width:(body.width-24)/7;height:49;theme:page.theme;typeface:page.typeface
-                        label:String(modelData.day)+(modelData.hasEvents?" •":"");opacity:modelData.inMonth?1:.55
-                        filled:page.controller.day===modelData.date
-                        onClicked:{page.activity();page.controller.show(page.controller.mode,modelData.date)}
-                    }
-                }
-            }
-            Row {
-                width:parent.width;spacing:8;visible:!page.editor&&!page.guide&&!page.importOpen&&!page.accountsOpen
-                SettingButton {objectName:"calendarAdd";width:(body.width-16)/3;height:56;theme:page.theme;typeface:page.typeface;label:"+ Подія";filled:true;enabled:!!page.controller&&page.controller.available&&!page.controller.busy;onClicked:page.edit(null)}
-                SettingButton {width:(body.width-16)/3;height:56;theme:page.theme;typeface:page.typeface;label:"Імпорт .ics";enabled:!!page.controller&&page.controller.available&&!page.controller.busy;onClicked:page.importOpen=true}
-                SettingButton {width:(body.width-16)/3;height:56;theme:page.theme;typeface:page.typeface;label:"Облікові записи";onClicked:page.accountsOpen=true}
-            }
-            Row {
-                width:parent.width;spacing:8;visible:!page.editor&&!page.guide&&!page.importOpen&&!page.accountsOpen&&!!page.caldav&&page.caldav.accounts.length>0
-                SettingButton {
-                    width:160;height:56;theme:page.theme;typeface:page.typeface;label:"Оновити"
-                    enabled:!!page.caldav&&!page.caldav.busy
-                    onClicked:{if(page.caldav.unlocked)page.caldav.sync();else page.accountsOpen=true}
-                }
-                SettingText {width:body.width-168;theme:page.theme;typeface:page.typeface;role:"muted";text:page.caldav?page.caldav.cacheStatus:""}
-            }
-            SettingText {
-                width:parent.width;theme:page.theme;typeface:page.typeface;role:"muted"
-                visible:!page.editor&&!page.guide&&!page.importOpen&&!page.accountsOpen&&!!page.caldav&&page.caldav.accounts.length>0
-                text:page.caldav?page.caldav.status:""
-            }
-            Column {
-                width:parent.width;spacing:8;visible:!page.editor&&!page.guide&&!page.importOpen&&!page.accountsOpen
-                SettingText {width:parent.width;height:32;theme:page.theme;typeface:page.typeface;metric:theme.typeScale.headline;text:"Події "+(page.controller&&page.controller.mode==="week"?"тижня":page.controller?page.controller.day:"")}
-                SettingText {width:parent.width;height:36;theme:page.theme;typeface:page.typeface;role:"muted";visible:!page.controller||page.controller.events.length===0;text:"Немає подій"}
-                Repeater {
-                    model:page.controller&& !page.editor&&!page.guide&&!page.importOpen&&!page.accountsOpen?page.controller.events:[]
-                    Rectangle {
-                        required property var modelData
-                        width:body.width;height:modelData.readonly?100:70;radius:12;color:page.theme.colorFor("card")
-                        SettingText {x:12;width:parent.width-24;height:35;theme:page.theme;typeface:page.typeface;text:modelData.title;elide:Text.ElideRight;wrapMode:Text.NoWrap}
-                        SettingText {x:12;y:35;width:parent.width-24;height:30;theme:page.theme;typeface:page.typeface;role:"muted";objectName:"calendarDisplayTime";text:modelData.date+" · "+(modelData.allDay?"Увесь день":TimeDisplay.format(modelData.time,page.format24)+" · "+modelData.minutes+" хв")+(modelData.reminder>=0?" · нагадування":"")}
-                        Rectangle {x:12;y:68;width:12;height:20;radius:4;visible:!!modelData.readonly;color:modelData.color||"transparent"}
-                        SettingText {x:30;y:65;width:parent.width-42;height:32;visible:!!modelData.readonly;theme:page.theme;typeface:page.typeface;role:"muted";elide:Text.ElideRight;wrapMode:Text.NoWrap;text:modelData.readonly?modelData.calendar+" · лише читання":""}
-                        MouseArea {anchors.fill:parent;enabled:!!page.controller&&!page.controller.busy&&!modelData.readonly;onClicked:page.edit(modelData)}
-                    }
-                }
-            }
-            Row {
-                width:parent.width;spacing:8;visible:!!page.controller&&page.controller.eventCount>40&&!page.editor&&!page.guide&&!page.importOpen&&!page.accountsOpen
-                SettingButton {width:160;height:52;theme:page.theme;typeface:page.typeface;label:"‹ Попередні";enabled:page.controller&&page.controller.eventPage>0;onClicked:{page.activity();page.controller.pageEvents(-1)}}
-                SettingText {width:body.width-336;height:52;theme:page.theme;typeface:page.typeface;horizontalAlignment:Text.AlignHCenter;text:page.controller?(page.controller.eventPage+1)+" / "+Math.ceil(page.controller.eventCount/40):""}
-                SettingButton {width:160;height:52;theme:page.theme;typeface:page.typeface;label:"Наступні ›";enabled:page.controller&&(page.controller.eventPage+1)*40<page.controller.eventCount;onClicked:{page.activity();page.controller.pageEvents(1)}}
-            }
-            Column {
-                width:parent.width;spacing:8;visible:page.editor
-                SettingText {width:parent.width;height:40;theme:page.theme;typeface:page.typeface;metric:theme.typeScale.title2;text:page.editing?"Редагувати подію":"Нова подія"}
-                SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;text:"Назва"}
+        }
+        Item {
+            id: body
+            y: modeRow.y + 60; width: parent.width; height: Math.max(0, parent.height - y)
+
+            // Місяць і події вибраного дня.
+            Item {
+                anchors.fill: parent; visible: page.mode === "month"
                 Rectangle {
-                    width:parent.width;height:54;radius:12;color:page.theme.colorFor("card")
-                    TextInput {id:nameInput; property string keyboardPurpose: "text"; property string keyboardEnter: "Далі";property var keyboardNext:dateInput;objectName:"calendarTitle";anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:160;clip:true;selectByMouse:true}
-                    TextHold {field:nameInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:function(field,purpose,enterLabel,terminalTarget){page.keyboardRequested(field,purpose,enterLabel,terminalTarget)}}
+                    id: monthCard
+                    width: parent.width; height: monthColumn.height + 24
+                    radius: page.theme.cardRadius; color: page.theme.surface; border.width: 1; border.color: page.theme.border
+                    Column {
+                        id: monthColumn
+                        x: 12; y: 12; width: parent.width - 24; spacing: 4
+                        Item {
+                            width: parent.width; height: 44
+                            TnButton { width: 44; theme: page.theme; kind: "plain"; icon: "left"; accessibleName: "Попередній місяць"; onClicked: page.step(-1) }
+                            TnText {
+                                anchors.fill: parent; theme: page.theme; size: 17; weight: Font.Bold
+                                horizontalAlignment: Text.AlignHCenter; text: page.controller ? page.controller.heading : ""
+                            }
+                            TnButton { anchors.right: parent.right; width: 44; theme: page.theme; kind: "plain"; icon: "right"; accessibleName: "Наступний місяць"; onClicked: page.step(1) }
+                        }
+                        Row {
+                            Repeater {
+                                model: page.weekdays
+                                TnText {
+                                    required property string modelData
+                                    width: monthColumn.width / 7; height: 22; theme: page.theme; size: 12; color: page.theme.inkMuted
+                                    horizontalAlignment: Text.AlignHCenter; text: modelData
+                                }
+                            }
+                        }
+                        Grid {
+                            columns: 7
+                            Repeater {
+                                model: page.controller && page.mode === "month" ? page.controller.cells : []
+                                Rectangle {
+                                    id: cell
+                                    required property var modelData
+                                    readonly property bool chosen: page.controller.day === modelData.date
+                                    objectName: "calendarCell"
+                                    width: monthColumn.width / 7; height: 46; radius: page.theme.radiusControl
+                                    color: chosen ? page.theme.accent : "transparent"
+                                    TnText {
+                                        y: 4; width: parent.width; height: 26; theme: page.theme; mono: true; size: 15; weight: Font.DemiBold
+                                        horizontalAlignment: Text.AlignHCenter; text: cell.modelData.day
+                                        color: cell.chosen ? page.theme.accentInk : cell.modelData.inMonth ? page.theme.ink : page.theme.inkSubtle
+                                    }
+                                    Rectangle {
+                                        anchors.horizontalCenter: parent.horizontalCenter; y: 33; width: 6; height: 6; radius: 3
+                                        visible: cell.modelData.hasEvents; color: cell.chosen ? page.theme.accentInk : page.theme.accent
+                                    }
+                                    TapHandler { onTapped: page.choose(cell.modelData.date) }
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: page.longDate(modelData.date)
+                                }
+                            }
+                        }
+                    }
                 }
-                SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;text:"Дата (РРРР-ММ-ДД) та час (ГГ:ХХ)"}
-                SettingText {objectName:"calendarEventZone";width:parent.width;theme:page.theme;typeface:page.typeface;visible:!!page.editingZone;text:"Пояс: "+page.editingZone}
-                Row {
-                    width:parent.width;spacing:8
-                    Rectangle {width:(parent.width-8)/2;height:54;radius:12;color:page.theme.colorFor("card")
-                        TextInput {id:dateInput; property string keyboardPurpose: "date"; property string keyboardEnter: "Далі";property var keyboardNext:timeInput;anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:10;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
-                        TextHold {field:dateInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:function(field,purpose,enterLabel,terminalTarget){page.keyboardRequested(field,purpose,enterLabel,terminalTarget)}}
+                TnText {
+                    y: monthCard.height + 8; width: parent.width; height: 28; theme: page.theme; weight: Font.Bold
+                    text: page.controller ? "Події · " + page.longDate(page.controller.day) : ""
+                }
+                ListView {
+                    id: agenda
+                    objectName: "calendarAgenda"
+                    y: monthCard.height + 40; width: parent.width
+                    height: Math.max(0, parent.height - y - (pager.visible ? 56 : 0))
+                    clip: true; spacing: 8
+                    onMovementStarted: page.activity()
+                    model: page.controller && page.main && page.mode === "month" ? page.controller.events : []
+                    delegate: Rectangle {
+                        id: entry
+                        required property var modelData
+                        width: agenda.width; height: modelData.readonly ? 84 : 64
+                        radius: page.theme.radiusPanel; color: page.theme.surface; border.width: 1; border.color: page.theme.border
+                        Rectangle {
+                            x: 10; y: 10; width: 5; height: parent.height - 20; radius: 2.5
+                            color: entry.modelData.readonly ? (entry.modelData.color || page.theme.accent) : page.theme.accent
+                        }
+                        TnText { x: 26; y: 8; width: parent.width - 40; height: 24; theme: page.theme; weight: Font.Bold; text: entry.modelData.title }
+                        TnText {
+                            objectName: "calendarDisplayTime"
+                            x: 26; y: 34; width: parent.width - 40; height: 22; theme: page.theme; size: 13; color: page.theme.inkMuted
+                            text: entry.modelData.date + " · " + (entry.modelData.allDay ? "Увесь день" : TimeDisplay.format(entry.modelData.time, page.format24) + " · " + entry.modelData.minutes + " хв") + (entry.modelData.reminder >= 0 ? " · нагадування" : "")
+                        }
+                        TnText {
+                            x: 26; y: 56; width: parent.width - 40; height: 22; visible: !!entry.modelData.readonly
+                            theme: page.theme; size: 13; color: page.theme.inkSubtle
+                            text: entry.modelData.readonly ? entry.modelData.calendar + " · лише читання" : ""
+                        }
+                        MouseArea { anchors.fill: parent; enabled: !!page.controller && !page.controller.busy && !entry.modelData.readonly; onClicked: page.edit(entry.modelData) }
                     }
-                    Rectangle {width:(parent.width-8)/2;height:54;radius:12;color:page.theme.colorFor("card")
-                        TextInput {id:timeInput; property string keyboardPurpose: "time"; property string keyboardEnter: "Далі";property var keyboardNext:durationInput;anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:5;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
-                        TextHold {field:timeInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:function(field,purpose,enterLabel,terminalTarget){page.keyboardRequested(field,purpose,enterLabel,terminalTarget)}}
+                    TnText {
+                        anchors.fill: parent; theme: page.theme; color: page.theme.inkMuted
+                        horizontalAlignment: Text.AlignHCenter; visible: agenda.count === 0; text: "Немає подій"
                     }
                 }
-                SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;text:"Тривалість (хв) і нагадування за (хв; −1 — немає)"}
                 Row {
-                    width:parent.width;spacing:8
-                    Rectangle {width:(parent.width-8)/2;height:54;radius:12;color:page.theme.colorFor("card")
-                        TextInput {id:durationInput; property string keyboardPurpose: "integer"; property string keyboardEnter: "Далі";property var keyboardNext:reminderInput;anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:4;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
-                        TextHold {field:durationInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:function(field,purpose,enterLabel,terminalTarget){page.keyboardRequested(field,purpose,enterLabel,terminalTarget)}}
+                    id: pager
+                    y: parent.height - 48; width: parent.width; spacing: 8
+                    visible: !!page.controller && page.controller.eventCount > 40
+                    TnButton { width: 160; theme: page.theme; label: "‹ Попередні"; enabled: !!page.controller && page.controller.eventPage > 0; onClicked: { page.activity(); page.controller.pageEvents(-1) } }
+                    TnText { width: parent.width - 336; height: 44; theme: page.theme; horizontalAlignment: Text.AlignHCenter; text: page.controller ? (page.controller.eventPage + 1) + " / " + Math.ceil(page.controller.eventCount / 40) : "" }
+                    TnButton { width: 160; theme: page.theme; label: "Наступні ›"; enabled: !!page.controller && (page.controller.eventPage + 1) * 40 < page.controller.eventCount; onClicked: { page.activity(); page.controller.pageEvents(1) } }
+                }
+            }
+
+            // Тиждень або день: годинна шкала.
+            Rectangle {
+                id: timeCard
+                anchors.fill: parent; visible: page.mode !== "month"
+                radius: page.theme.cardRadius; color: page.theme.surface; border.width: 1; border.color: page.theme.border
+                readonly property var rows: page.controller && page.main && page.mode !== "month" ? page.controller.timeline : []
+                readonly property var days: !page.controller || page.mode === "month" ? [] :
+                    page.mode === "week" ? page.controller.cells : [{date: page.controller.day, day: 0}]
+                readonly property var allDay: rows.filter(r => r.startMinute < 0)
+                readonly property real gutter: 56
+                readonly property real columnWidth: days.length ? (width - gutter - 12) / days.length : 0
+                readonly property real hourHeight: 52
+                function scrollToFirst() {
+                    const starts = rows.filter(r => r.startMinute >= 0).map(r => r.startMinute)
+                    const first = starts.length ? Math.min(...starts) : 480
+                    hours.contentY = Math.max(0, Math.min(first / 60 * hourHeight - 8, hours.contentHeight - hours.height))
+                }
+                onRowsChanged: Qt.callLater(scrollToFirst)
+                onVisibleChanged: Qt.callLater(scrollToFirst)
+                Item {
+                    id: dayHeader
+                    x: 0; y: 8; width: parent.width; height: 52
+                    TnButton { x: 8; y: 4; width: 44; theme: page.theme; kind: "plain"; icon: "left"; accessibleName: "Назад у часі"; onClicked: page.step(-1) }
+                    TnText {
+                        x: timeCard.gutter; width: parent.width - 2 * x; height: 52; visible: page.mode === "day"
+                        theme: page.theme; weight: Font.Bold; horizontalAlignment: Text.AlignHCenter
+                        text: page.controller ? page.longDate(page.controller.day) + (page.controller.eventCount ? " · подій: " + page.controller.eventCount : " · вільний день") : ""
                     }
-                    Rectangle {width:(parent.width-8)/2;height:54;radius:12;color:page.theme.colorFor("card")
-                        TextInput {id:reminderInput; property string keyboardPurpose: "signed"; property string keyboardEnter: "Готово";anchors.fill:parent;padding:12;font.pixelSize:20;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:5;clip:true;inputMethodHints:Qt.ImhPreferNumbers}
-                        TextHold {field:reminderInput;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:function(field,purpose,enterLabel,terminalTarget){page.keyboardRequested(field,purpose,enterLabel,terminalTarget)}}
+                    Row {
+                        x: timeCard.gutter; visible: page.mode === "week"
+                        Repeater {
+                            model: page.mode === "week" ? timeCard.days : []
+                            Rectangle {
+                                id: weekDay
+                                required property var modelData
+                                required property int index
+                                readonly property bool chosen: !!page.controller && page.controller.day === modelData.date
+                                objectName: "calendarWeekDay"
+                                width: (timeCard.width - timeCard.gutter - 52) / 7; height: 52; radius: page.theme.radiusControl
+                                color: chosen ? page.theme.accent : "transparent"
+                                TnText { y: 4; width: parent.width; height: 18; theme: page.theme; size: 12; horizontalAlignment: Text.AlignHCenter; text: page.weekdays[weekDay.index]; color: weekDay.chosen ? page.theme.accentInk : page.theme.inkMuted }
+                                TnText { y: 24; width: parent.width; height: 22; theme: page.theme; mono: true; weight: Font.Bold; horizontalAlignment: Text.AlignHCenter; text: weekDay.modelData.day; color: weekDay.chosen ? page.theme.accentInk : page.theme.ink }
+                                TapHandler { onTapped: page.choose(weekDay.modelData.date) }
+                            }
+                        }
                     }
+                    TnButton { x: parent.width - 52; y: 4; width: 44; theme: page.theme; kind: "plain"; icon: "right"; accessibleName: "Вперед у часі"; onClicked: page.step(1) }
                 }
                 Flow {
-                    width:parent.width;spacing:8
+                    id: allDayStrip
+                    x: timeCard.gutter; y: 64; width: parent.width - x - 12; spacing: 6
+                    height: timeCard.allDay.length ? Math.min(implicitHeight, 92) : 0
+                    clip: true
                     Repeater {
-                        model:page.repeats
-                        SettingButton {required property var modelData;height:48;theme:page.theme;typeface:page.typeface;label:modelData.name;filled:page.repeatValue===modelData.id;onClicked:page.repeatValue=modelData.id}
+                        model: timeCard.allDay
+                        Rectangle {
+                            id: chip
+                            required property var modelData
+                            width: Math.min(280, allDayStrip.width); height: 40; radius: page.theme.radiusSmall
+                            color: page.theme.accentSoft; border.width: 1; border.color: modelData.color || page.theme.accent
+                            TnText {
+                                objectName: "calendarDisplayTime"
+                                x: 8; width: parent.width - 16; height: parent.height; theme: page.theme; size: 13
+                                text: "Увесь день · " + chip.modelData.title + (chip.modelData.readonly ? " · " + chip.modelData.calendar + " · лише читання" : "")
+                            }
+                            MouseArea { anchors.fill: parent; enabled: !!page.controller && !page.controller.busy && !chip.modelData.readonly; onClicked: page.edit(chip.modelData) }
+                        }
                     }
                 }
-                SettingButton {objectName:"calendarSave";width:parent.width;height:56;theme:page.theme;typeface:page.typeface;filled:true;label:"Зберегти";enabled:!!page.controller&&!page.controller.busy&&nameInput.text.trim().length>0&&/^\d+$/.test(durationInput.text)&&/^-?\d+$/.test(reminderInput.text);onClicked:{page.keyboardHideRequested();page.controller.saveEvent(page.editing,nameInput.text,dateInput.text+"T"+timeInput.text,Number(durationInput.text),page.repeatValue,Number(reminderInput.text))}}
-                SettingButton {width:parent.width;height:52;theme:page.theme;typeface:page.typeface;label:page.deleting?"Так, видалити всю серію":"Видалити подію / серію";role:"criticalFill";visible:!!page.editing;enabled:!!page.controller&&!page.controller.busy;onClicked:{if(page.deleting)page.controller.deleteEvent(page.editing);else page.deleting=true}}
-                SettingButton {width:parent.width;height:52;theme:page.theme;typeface:page.typeface;label:"Скасувати";onClicked:page.back()}
-            }
-            Column {
-                width:parent.width;spacing:12;visible:page.importOpen
-                SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;text:"Збережіть .ics у домашній теці. Введіть шлях до файла, наприклад Downloads/calendar.ics. Імпорт додає локальні копії; це не підписка. Складні повторення й події без часу відхиляються."}
-                Rectangle {width:parent.width;height:56;radius:12;color:page.theme.colorFor("card")
-                    TextInput {id:importPath; property string keyboardPurpose: "path"; property string keyboardEnter: "Готово";anchors.fill:parent;padding:12;font.pixelSize:18;font.family:page.typeface;color:page.theme.colorFor("primary");maximumLength:2048;clip:true}
-                    TextHold {field:importPath;host:page;theme:page.theme;typeface:page.typeface;onKeyboardRequested:function(field,purpose,enterLabel,terminalTarget){page.keyboardRequested(field,purpose,enterLabel,terminalTarget)}}
+                Flickable {
+                    id: hours
+                    objectName: "calendarHours"
+                    x: 0; y: 68 + allDayStrip.height; width: parent.width; height: Math.max(0, parent.height - y - 8)
+                    clip: true; contentWidth: width; contentHeight: 24 * timeCard.hourHeight + 12
+                    boundsBehavior: Flickable.StopAtBounds
+                    onMovementStarted: page.activity()
+                    Repeater {
+                        model: 24
+                        Item {
+                            required property int index
+                            y: index * timeCard.hourHeight; width: hours.width; height: 1
+                            Rectangle { x: timeCard.gutter; width: parent.width - x - 12; height: 1; color: page.theme.border }
+                            TnText { x: 6; y: -2; height: 18; theme: page.theme; mono: true; size: 11; color: page.theme.inkSubtle; text: String(parent.index).padStart(2, "0") + ":00" }
+                        }
+                    }
+                    Repeater {
+                        model: timeCard.rows.filter(r => r.startMinute >= 0)
+                        Rectangle {
+                            id: block
+                            objectName: "calendarBlock"
+                            required property var modelData
+                            readonly property int column: Math.max(0, timeCard.days.findIndex(d => d.date === modelData.date))
+                            readonly property string shownTime: TimeDisplay.format(modelData.time, page.format24)
+                            x: timeCard.gutter + column * timeCard.columnWidth + modelData.lane * (timeCard.columnWidth / modelData.lanes) + 2
+                            y: modelData.startMinute / 60 * timeCard.hourHeight + 2
+                            width: timeCard.columnWidth / modelData.lanes - 4
+                            height: Math.max(44, (modelData.endMinute - modelData.startMinute) / 60 * timeCard.hourHeight - 2)
+                            radius: page.theme.radiusSmall; clip: true
+                            color: page.theme.surfaceAlt
+                            border.width: 2; border.color: modelData.readonly ? (modelData.color || page.theme.accent) : page.theme.accent
+                            Column {
+                                x: 6; y: 4; width: parent.width - 12
+                                TnText {
+                                    width: parent.width; theme: page.theme; size: page.mode === "week" ? 11 : 15; weight: Font.Bold
+                                    text: block.modelData.title
+                                }
+                                TnText {
+                                    objectName: "calendarDisplayTime"
+                                    width: parent.width; theme: page.theme; size: page.mode === "week" ? 11 : 13; color: page.theme.inkMuted
+                                    text: page.mode === "week" ? block.shownTime :
+                                          block.shownTime + " · " + block.modelData.minutes + " хв" +
+                                          (block.modelData.reminder >= 0 ? " · нагадування" : "") +
+                                          (block.modelData.readonly ? " · " + block.modelData.calendar + " · лише читання" : "")
+                                }
+                                TnText {
+                                    width: parent.width; theme: page.theme; size: 11; color: page.theme.inkSubtle
+                                    visible: !!block.modelData.readonly && block.height >= 60
+                                    text: block.modelData.readonly ? "лише читання" : ""
+                                }
+                            }
+                            MouseArea { anchors.fill: parent; enabled: !!page.controller && !page.controller.busy && !block.modelData.readonly; onClicked: page.edit(block.modelData) }
+                        }
+                    }
                 }
-                SettingButton {width:parent.width;height:56;theme:page.theme;typeface:page.typeface;label:"Імпортувати";filled:true;enabled:!!page.controller&&!page.controller.busy&&!!importPath.text;onClicked:{page.keyboardHideRequested();page.controller.importFile(importPath.text)}}
-                SettingButton {width:parent.width;height:52;theme:page.theme;typeface:page.typeface;label:"Назад";onClicked:page.back()}
             }
-            Column {
-                width:parent.width;spacing:14;visible:page.guide
-                SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;metric:theme.typeScale.title2;text:"Google Calendar"}
-                SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;text:"1. На комп’ютері відкрийте calendar.google.com.\n2. Налаштування → Імпорт і експорт → Експорт.\n3. Розпакуйте ZIP, перенесіть потрібний .ics до планшета.\n4. Тут натисніть «Імпорт .ics». Це копія, не синхронізація. Секретну адресу iCal не вставляйте в чат чи відкритий файл."}
-                SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;metric:theme.typeScale.title2;text:"Apple Calendar"}
-                SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;text:"1. На Mac відкрийте Календар і виберіть календар.\n2. Файл → Експорт → Експорт. Збережіть .ics.\n3. Перенесіть файл до домашньої теки планшета й імпортуйте.\nДля підписки CalDAV iCloud відкрийте «Облікові записи». Потрібен пароль застосунку Apple. Google OAuth не реалізовано."}
-                SettingButton {width:parent.width;height:56;theme:page.theme;typeface:page.typeface;label:"Назад";onClicked:page.back()}
+        }
+    }
+
+    Item {
+        x: 24; width: page.width - 48; height: page.height - 16
+        visible: page.editor
+        TnText { y: 16; width: parent.width - 300; height: 48; theme: page.theme; size: 24; weight: Font.Bold; text: page.editing ? "Редагувати подію" : "Нова подія" }
+        Row {
+            anchors.right: parent.right; y: 16; spacing: 12
+            TnButton { objectName: "calendarCancel"; width: 130; height: 48; theme: page.theme; label: "Скасувати"; onClicked: page.back() }
+            TnButton {
+                objectName: "calendarSave"; width: 130; height: 48; theme: page.theme; kind: "primary"; label: "Зберегти"
+                enabled: !!page.controller && !page.controller.busy && nameInput.text.trim().length > 0 && /^\d+$/.test(durationInput.text) && /^-?\d+$/.test(reminderInput.text)
+                onClicked: page.save()
             }
+        }
+        TnScroll {
+            id: editorScroll
+            y: 80; width: parent.width; height: parent.height - y
+            onMovementStarted: page.activity()
+            TnText {
+                width: parent.width; theme: page.theme; color: page.theme.danger; wrapMode: Text.Wrap
+                visible: !!page.controller && !!page.controller.error; text: page.controller ? page.controller.error : ""
+            }
+            TnText { theme: page.theme; size: 13; weight: Font.DemiBold; color: page.theme.inkMuted; text: "Назва" }
+            TnField {
+                id: nameInput; width: parent.width; inputName: "calendarTitle"; theme: page.theme; host: page
+                placeholder: "Наприклад: візит до лікаря"; maximumLength: 160; enterLabel: "Далі"; next: dateInput
+                onKeyboardRequested: function(f,p,e,t) { page.keyboardRequested(f,p,e,t) }
+            }
+            TnText { theme: page.theme; size: 13; weight: Font.DemiBold; color: page.theme.inkMuted; text: "Дата (РРРР-ММ-ДД) та час (ГГ:ХХ)" }
+            TnText {
+                objectName: "calendarEventZone"; width: parent.width; theme: page.theme; size: 13; color: page.theme.inkMuted
+                visible: !!page.editingZone; text: "Пояс: " + page.editingZone
+            }
+            Row {
+                width: parent.width; spacing: 12
+                TnField {
+                    id: dateInput; width: (parent.width - 12) / 2; theme: page.theme; host: page; mono: true
+                    inputName: "calendarDate"; purpose: "date"; enterLabel: "Далі"; next: timeInput; maximumLength: 10; inputMethodHints: Qt.ImhPreferNumbers
+                    onKeyboardRequested: function(f,p,e,t) { page.keyboardRequested(f,p,e,t) }
+                }
+                TnField {
+                    id: timeInput; width: (parent.width - 12) / 2; theme: page.theme; host: page; mono: true
+                    inputName: "calendarTime"; purpose: "time"; enterLabel: "Далі"; next: durationInput; maximumLength: 5; inputMethodHints: Qt.ImhPreferNumbers
+                    onKeyboardRequested: function(f,p,e,t) { page.keyboardRequested(f,p,e,t) }
+                }
+            }
+            TnText { width: parent.width; theme: page.theme; size: 13; weight: Font.DemiBold; color: page.theme.inkMuted; text: "Тривалість (хв) і нагадування за (хв; −1 — немає)" }
+            Row {
+                width: parent.width; spacing: 12
+                TnField {
+                    id: durationInput; width: (parent.width - 12) / 2; theme: page.theme; host: page; mono: true
+                    inputName: "calendarDuration"; purpose: "integer"; enterLabel: "Далі"; next: reminderInput; maximumLength: 4; inputMethodHints: Qt.ImhPreferNumbers
+                    onKeyboardRequested: function(f,p,e,t) { page.keyboardRequested(f,p,e,t) }
+                }
+                TnField {
+                    id: reminderInput; width: (parent.width - 12) / 2; theme: page.theme; host: page; mono: true
+                    inputName: "calendarReminder"; purpose: "signed"; maximumLength: 5; inputMethodHints: Qt.ImhPreferNumbers
+                    onKeyboardRequested: function(f,p,e,t) { page.keyboardRequested(f,p,e,t) }
+                }
+            }
+            TnText { theme: page.theme; size: 13; weight: Font.DemiBold; color: page.theme.inkMuted; text: "Повторення" }
+            Flow {
+                width: parent.width; spacing: 8
+                Repeater {
+                    model: page.repeats
+                    TnButton {
+                        required property var modelData
+                        theme: page.theme; label: modelData.name; kind: page.repeatValue === modelData.id ? "primary" : "alt"
+                        onClicked: page.repeatValue = modelData.id
+                    }
+                }
+            }
+            TnButton {
+                objectName: "calendarDelete"
+                width: parent.width; height: 52; theme: page.theme; icon: "trash"
+                label: page.deleting ? "Так, видалити всю серію" : "Видалити подію / серію"
+                kind: page.deleting ? "danger" : "dangerSoft"; visible: !!page.editing
+                enabled: !!page.controller && !page.controller.busy
+                onClicked: { if (page.deleting) page.controller.deleteEvent(page.editing); else page.deleting = true }
+            }
+        }
+    }
+
+    Item {
+        x: 24; width: page.width - 48; height: page.height - 16
+        visible: page.importOpen
+        TnText { y: 16; height: 48; theme: page.theme; size: 24; weight: Font.Bold; text: "Імпорт .ics" }
+        TnScroll {
+            y: 80; width: parent.width; height: parent.height - y; spacing: 16
+            TnText {
+                width: parent.width; theme: page.theme; color: page.theme.inkMuted; wrapMode: Text.Wrap; elide: Text.ElideNone
+                text: "Збережіть .ics у домашній теці. Введіть шлях до файла, наприклад Downloads/calendar.ics. Імпорт додає локальні копії; це не підписка. Складні повторення й події без часу відхиляються."
+            }
+            TnField {
+                id: importPath; width: parent.width; theme: page.theme; host: page
+                inputName: "calendarImportPath"; purpose: "path"; maximumLength: 2048; placeholder: "Downloads/calendar.ics"
+                onKeyboardRequested: function(f,p,e,t) { page.keyboardRequested(f,p,e,t) }
+            }
+            Row {
+                width: parent.width; spacing: 12
+                TnButton { width: (parent.width - 12) / 2; height: 52; theme: page.theme; label: "Скасувати"; onClicked: page.back() }
+                TnButton {
+                    width: (parent.width - 12) / 2; height: 52; theme: page.theme; kind: "primary"; label: "Імпортувати"
+                    enabled: !!page.controller && !page.controller.busy && !!importPath.text
+                    onClicked: { page.keyboardHideRequested(); page.controller.importFile(importPath.text) }
+                }
+            }
+            TnText {
+                width: parent.width; theme: page.theme; color: page.theme.danger; wrapMode: Text.Wrap
+                visible: !!page.controller && !!page.controller.error; text: page.controller ? page.controller.error : ""
+            }
+        }
+    }
+
+    Item {
+        x: 24; width: page.width - 48; height: page.height - 16
+        visible: page.guide
+        TnText { y: 16; height: 48; theme: page.theme; size: 24; weight: Font.Bold; text: "Імпорт Google / Apple" }
+        TnScroll {
+            y: 80; width: parent.width; height: parent.height - y; spacing: 16
+            TnText { theme: page.theme; size: 19; weight: Font.Bold; text: "Google Calendar" }
+            TnText { width: parent.width; theme: page.theme; wrapMode: Text.Wrap; elide: Text.ElideNone; text: "1. На комп’ютері відкрийте calendar.google.com.\n2. Налаштування → Імпорт і експорт → Експорт.\n3. Розпакуйте ZIP, перенесіть потрібний .ics до планшета.\n4. Тут натисніть «Імпорт .ics». Це копія, не синхронізація. Секретну адресу iCal не вставляйте в чат чи відкритий файл." }
+            TnText { theme: page.theme; size: 19; weight: Font.Bold; text: "Apple Calendar" }
+            TnText { width: parent.width; theme: page.theme; wrapMode: Text.Wrap; elide: Text.ElideNone; text: "1. На Mac відкрийте Календар і виберіть календар.\n2. Файл → Експорт → Експорт. Збережіть .ics.\n3. Перенесіть файл до домашньої теки планшета й імпортуйте.\nДля підписки CalDAV iCloud відкрийте «Облікові записи». Потрібен пароль застосунку Apple. Google OAuth не реалізовано." }
+            TnButton { width: parent.width; height: 52; theme: page.theme; kind: "primary"; label: "Зрозуміло"; onClicked: page.back() }
+        }
+    }
+
+    Item {
+        x: 24; width: page.width - 48; height: page.height - 16
+        visible: page.accountsOpen
+        TnScroll {
+            y: 16; width: parent.width; height: parent.height - y
+            onMovementStarted: page.activity()
             Loader {
-                width:parent.width
-                active:page.accountsOpen&&!!page.caldav
-                sourceComponent:CalendarAccounts {
-                    width:body.width
-                    theme:page.theme;typeface:page.typeface;host:page;controller:page.caldav
-                    onBackRequested:page.back()
-                    onGuideRequested:{page.accountsOpen=false;page.guide=true}
-                    onKeyboardRequested:function(f,p,e,t){page.keyboardRequested(f,p,e,t)}
-                    onKeyboardHideRequested:page.keyboardHideRequested()
+                id: accountsLoader
+                width: parent.width
+                active: page.accountsOpen && !!page.caldav
+                sourceComponent: CalendarAccounts {
+                    width: accountsLoader.width
+                    theme: page.theme; typeface: page.theme.fontFamily; host: page; controller: page.caldav
+                    onGuideRequested: { page.accountsOpen = false; page.guide = true }
+                    onImportRequested: { page.accountsOpen = false; page.importOpen = true }
+                    onKeyboardRequested: function(f,p,e,t) { page.keyboardRequested(f,p,e,t) }
+                    onKeyboardHideRequested: page.keyboardHideRequested()
                 }
             }
-            SettingText {width:parent.width;theme:page.theme;typeface:page.typeface;role:"criticalFill";visible:!!page.controller&&!!page.controller.error;text:page.controller?page.controller.error:""}
+            TnText {
+                width: parent.width; theme: page.theme; color: page.theme.danger; wrapMode: Text.Wrap
+                visible: !!page.controller && !!page.controller.error; text: page.controller ? page.controller.error : ""
+            }
         }
     }
 }

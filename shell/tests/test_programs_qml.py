@@ -212,7 +212,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
     click("Відновити")
     until(lambda:not model.noteBusy and not model.trashRows and any(r["id"]==second for r in model.noteRows))
     assert model.notes.load(second)=="Second note"
-    click("‹ Усі нотатки")
+    click("До списку нотаток")
     until(lambda:row(second) is not None)
     tap(row(second));until(lambda:model.selectedNote==second)
     tap(find("notesTrashButton"));click("Перемістити")
@@ -224,7 +224,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
     click("Видалити назавжди");click("Видалити назавжди")
     until(lambda:not model.noteBusy and not model.trashRows)
     assert not any(p.name.endswith(".txt") for p in (model.notes.home / "Документи/Нотатки/.Trash").iterdir())
-    click("‹ Усі нотатки")
+    click("До списку нотаток")
     click("+ Нова нотатка");until(lambda:model.selectedNote and not model.noteBusy)
     tap(find("notesTrashButton"));click("Перемістити")
     until(lambda:not model.noteBusy and not model.selectedNote)
