@@ -22,6 +22,7 @@ from alarm_ring import DEFAULT_MELODY, MELODIES, SNOOZE_MINUTES
 TILES = (
     dict(name="Нотатки", color="#8A672C", icon="sklo-notes", app_id="sklo-notes"),
     dict(name="Калькулятор", color="#426275", icon="sklo-calculator", app_id="sklo-calculator"),
+    dict(name="Конвертер", color="#1C3942", icon="sklo-converter", app_id="sklo-converter"),
     dict(name="Секундомір", color="#345663", icon="sklo-stopwatch", app_id="sklo-stopwatch"),
     dict(name="Таймер", color="#53636A", icon="sklo-timer", app_id="sklo-timer"),
     dict(name="Будильник", color="#895247", icon="sklo-alarm", app_id="sklo-alarm"),
@@ -493,7 +494,15 @@ class Calculator:
     def __init__(self):
         self.history = []
 
-    def evaluate(self, expression):
+    def preview(self, expression):
+        """Результат незавершеного вводу без запису в історію; "" — ще нема чого показати."""
+        try:
+            value = self.evaluate(expression, remember=False)
+        except ProgramError:
+            return ""
+        return "" if value == expression else value
+
+    def evaluate(self, expression, remember=True):
         if not isinstance(expression, str) or len(expression) > 160:
             raise ProgramError("Вираз завеликий")
         source = expression.translate(str.maketrans({"×": "*", "÷": "/", "−": "-", ",": "."}))
@@ -529,7 +538,8 @@ class Calculator:
             if type(error).__name__ in ("DivisionByZero", "InvalidOperation"):
                 raise ProgramError("Ділення на нуль або невизначений результат") from None
             raise ProgramError("Переповнення") from None
-        self.history = ([dict(expression=expression, result=value)] + self.history)[:30]
+        if remember:
+            self.history = ([dict(expression=expression, result=value)] + self.history)[:30]
         return value
 
     def peek(self):

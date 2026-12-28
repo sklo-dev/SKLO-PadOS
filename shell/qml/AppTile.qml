@@ -10,13 +10,13 @@ Item {
     required property real renderScale
     property bool asyncAssets: true
     property string externalSource: ""
-    readonly property var ownIcons: ["house", "sunburst", "prompt", "shield", "server", "remote", "layers", "folder", "compass", "gear", "sklo-notes", "sklo-calculator", "sklo-clock", "sklo-video", "sklo-stopwatch", "sklo-timer", "sklo-alarm", "sklo-calendar", "sklo-reminders", "sklo-games", "sklo-scanner"]
+    readonly property var ownIcons: ["house", "sunburst", "prompt", "shield", "server", "remote", "layers", "folder", "compass", "gear", "sklo-notes", "sklo-calculator", "sklo-converter", "sklo-clock", "sklo-video", "sklo-stopwatch", "sklo-timer", "sklo-alarm", "sklo-calendar", "sklo-reminders", "sklo-games", "sklo-scanner"]
     readonly property string builtinIcon: tileKind === "dock" && tileData.icon === "grid" ? "grid" :
         ownIcons.includes(tileData.fallback_icon) ? tileData.fallback_icon :
         ownIcons.includes(tileData.icon) ? tileData.icon : "prompt"
     // Shared local artwork and identical geometry in Apps, Dock and switcher.
     readonly property var tilePalette: ({"gear":"#B9C1CA", "sklo-notes":"#F5F0DC",
-        "sklo-calculator":"#343B45", "sklo-clock":"#222831", "folder":"#F5F8FC",
+        "sklo-calculator":"#343B45", "sklo-converter":"#1C3942", "sklo-clock":"#222831", "folder":"#F5F8FC",
         "prompt":"#313C48", "sklo-video":"#305C65",
         "sklo-stopwatch":"#345663", "sklo-timer":"#53636A", "sklo-alarm":"#895247", "sklo-calendar":"#F6F4EF","sklo-reminders":"#F6F4EF","sklo-games":"#345663","sklo-scanner":"#345663"})
     readonly property bool redesigned: tilePalette[builtinIcon] !== undefined

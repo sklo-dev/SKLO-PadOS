@@ -7,78 +7,152 @@ Item {
     required property var theme
     required property string typeface
     required property var controller
-    property bool historyOpen:false
-    function back(){if(historyOpen){historyOpen=false;return true}return false}
+    property bool historyOpen: false
+    property bool copied: false
+    readonly property bool failed: !!controller.error
+    function back() { if (historyOpen) { historyOpen = false; return true } return false }
+    Timer { id: copiedTimer; interval: 1400; onTriggered: calc.copied = false }
     Rectangle {
-        x: 0; y: 0; width: calc.width; height: 154; radius: theme.cardRadius
-        color: theme.colorFor("card")
-        Text {
-            objectName:"calculatorExpression"
-            x:20;y:8;width:parent.width-40;height:calc.controller.result?50:138
-            font.family:calc.typeface;font.pixelSize:calc.controller.result?36:78
-            minimumPixelSize:5;fontSizeMode:Text.Fit
-            color:calc.theme.colorFor(calc.controller.result?"muted":"primary")
-            text:calc.controller.expression||"0";horizontalAlignment:Text.AlignRight
-            verticalAlignment:Text.AlignVCenter;textFormat:Text.PlainText
-            wrapMode:Text.NoWrap
+        id: screen
+        width: calc.width; height: 180; radius: calc.theme.radiusLarge
+        color: calc.theme.surface; border.width: 1; border.color: calc.theme.border
+        ToolKey {
+            id: copy
+            objectName: "calculatorCopy"
+            x: 8; y: 8
+            theme: calc.theme; variant: "ghost"; fontSize: calc.theme.fontSecondary
+            ink: calc.copied ? calc.theme.accent : calc.theme.inkMuted
+            label: calc.copied ? "Скопійовано" : "Копіювати"
+            accessibleName: "Копіювати результат"
+            width: 124
+            enabled: !!(calc.controller.result || calc.controller.expression)
+            onClicked: if (calc.controller.copyResult()) { calc.copied = true; copiedTimer.restart() }
         }
         Text {
-            objectName:"calculatorResult"
-            x:20;y:58;width:parent.width-40;height:88
-            font.family:calc.typeface;font.pixelSize:78;minimumPixelSize:5;fontSizeMode:Text.Fit
-            color:calc.theme.colorFor("primary")
-            text:calc.controller.result||"";horizontalAlignment:Text.AlignRight
-            verticalAlignment:Text.AlignVCenter;textFormat:Text.PlainText
-            wrapMode:Text.NoWrap
+            objectName: "calculatorExpression"
+            x: calc.controller.result ? copy.width + 16 : 20
+            y: calc.controller.result ? 8 : 52
+            width: parent.width - x - 20
+            height: calc.controller.result ? 44 : 84
+            font.family: calc.theme.monoFamily
+            font.pixelSize: calc.controller.result ? calc.theme.fontTitle : 52
+            font.weight: calc.controller.result ? Font.Normal : Font.Bold
+            minimumPixelSize: 5; fontSizeMode: Text.Fit
+            color: calc.controller.result ? calc.theme.inkMuted : calc.theme.ink
+            text: calc.controller.expression || "0"
+            horizontalAlignment: Text.AlignRight; verticalAlignment: Text.AlignVCenter
+            textFormat: Text.PlainText; wrapMode: Text.NoWrap
+        }
+        Text {
+            objectName: "calculatorResult"
+            x: 20; y: 58; width: parent.width - 40; height: 84
+            font.family: calc.theme.monoFamily; font.pixelSize: 56; font.weight: Font.Bold
+            minimumPixelSize: 5; fontSizeMode: Text.Fit
+            color: calc.theme.ink
+            text: calc.controller.result || ""
+            horizontalAlignment: Text.AlignRight; verticalAlignment: Text.AlignVCenter
+            textFormat: Text.PlainText; wrapMode: Text.NoWrap
+        }
+        Text {
+            objectName: calc.failed ? "calculatorError" : "calculatorPreview"
+            x: 20; y: 142; width: parent.width - 40; height: 30
+            visible: text !== ""
+            text: calc.failed ? calc.controller.error
+                : calc.controller.preview ? "= " + calc.controller.preview : ""
+            color: calc.failed ? calc.theme.danger : calc.theme.accent
+            font.family: calc.failed ? calc.theme.fontFamily : calc.theme.monoFamily
+            font.pixelSize: calc.theme.fontSubtitle
+            horizontalAlignment: Text.AlignRight; verticalAlignment: Text.AlignVCenter
+            textFormat: Text.PlainText; elide: Text.ElideLeft
         }
     }
     Item {
         id: keys
-        x:0;y:164;width:calc.historyOpen?Math.floor(calc.width*.61):calc.width
+        x: 0; y: screen.height + 16
+        width: calc.historyOpen ? calc.width - historyPanel.width - 16 : calc.width
         readonly property real spacing: 10
-        readonly property real cellWidth: (width-3*spacing)/4
-        readonly property real cellHeight: Math.max(44,Math.floor((calc.height-y-5*spacing)/6))
-        height: 6*cellHeight+5*spacing
+        readonly property real cellWidth: (width - 3 * spacing) / 4
+        readonly property real cellHeight: Math.max(44, Math.floor((calc.height - y - 5 * spacing) / 6))
+        height: 6 * cellHeight + 5 * spacing
         Repeater {
             model: ["AC","(",")","⌫", "7","8","9","÷", "4","5","6","×", "1","2","3","−", "±","0",".","+", "%","="]
-            SettingButton {
+            ToolKey {
                 required property string modelData
                 required property int index
-                objectName:"calculatorKey-"+modelData
-                x:(index%4)*(keys.cellWidth+keys.spacing); y:Math.floor(index/4)*(keys.cellHeight+keys.spacing)
-                width:modelData==="="?3*keys.cellWidth+2*keys.spacing:keys.cellWidth
-                height:keys.cellHeight; radius:24;filled:true
-                theme: calc.theme; typeface: calc.typeface; label: modelData
-                metric: ({size:calc.historyOpen?28:40,weight:400,tracking:0,line:calc.historyOpen?34:48})
-                role: ["AC","⌫","÷","×","−","+","=","%","±"].includes(modelData) ? "accent" : "primary"
+                readonly property bool operator: ["÷","×","−","+"].includes(modelData)
+                objectName: "calculatorKey-" + modelData
+                x: (index % 4) * (keys.cellWidth + keys.spacing)
+                y: Math.floor(index / 4) * (keys.cellHeight + keys.spacing)
+                width: modelData === "=" ? 3 * keys.cellWidth + 2 * keys.spacing : keys.cellWidth
+                height: keys.cellHeight; radius: calc.theme.radiusPanel
+                theme: calc.theme; label: modelData; mono: modelData !== "AC"
+                variant: modelData === "=" ? "primary"
+                    : operator || ["AC","(",")","⌫","%"].includes(modelData) ? "fn" : "key"
+                ink: modelData === "=" ? calc.theme.accentInk
+                    : modelData === "AC" ? calc.theme.danger
+                    : operator ? calc.theme.accent : calc.theme.ink
+                fontSize: modelData === "AC" ? calc.theme.fontTitle : calc.historyOpen ? 24 : 30
+                accessibleName: modelData === "⌫" ? "Стерти символ" : modelData
                 onClicked: calc.controller.calcKey(modelData)
             }
         }
     }
-    SettingText {
-        x:keys.width+16;y:164;width:Math.max(0,calc.width-x);height:44;visible:calc.historyOpen
-        theme: calc.theme; typeface: calc.typeface; metric: theme.typeScale.title2; text: "Історія"
-    }
-    ListView {
-        id: history
-        objectName:"calculatorHistory"
-        x:keys.width+16;y:214;width:Math.max(0,calc.width-x);height:Math.max(0,calc.height-y);visible:calc.historyOpen
-        model: calc.historyOpen ? calc.controller.history : []; clip: true; spacing: 8
-        delegate: Rectangle {
-            id: historyRow
-            required property var modelData
-            width: history.width; height: 84; radius: 14; color: calc.theme.colorFor("card")
-            SettingText {
-                x: 12; y: 6; width: parent.width - 24; height: 32
-                theme: calc.theme; typeface: calc.typeface; role: "muted"; metric: theme.typeScale.callout
-                text: historyRow.modelData.expression; elide: Text.ElideLeft; wrapMode: Text.NoWrap
+    Rectangle {
+        id: historyPanel
+        x: calc.width - width; y: keys.y; width: 244; height: keys.height
+        visible: calc.historyOpen
+        radius: calc.theme.radiusLarge
+        color: calc.theme.surface; border.width: 1; border.color: calc.theme.border
+        Text {
+            x: 16; y: 8; height: 44; verticalAlignment: Text.AlignVCenter
+            text: "Історія"; color: calc.theme.ink
+            font.family: calc.theme.fontFamily
+            font.pixelSize: calc.theme.fontBody; font.weight: Font.Bold
+        }
+        ToolKey {
+            objectName: "calculatorHistoryClear"
+            anchors.right: parent.right; anchors.rightMargin: 8; y: 8
+            theme: calc.theme; variant: "ghost"; fontSize: calc.theme.fontCaption
+            ink: calc.theme.inkMuted; label: "Очистити"; accessibleName: "Очистити історію"
+            visible: history.count > 0
+            onClicked: calc.controller.clearHistory()
+        }
+        ListView {
+            id: history
+            objectName: "calculatorHistory"
+            x: 12; y: 60; width: parent.width - 24; height: Math.max(0, parent.height - y - 12)
+            model: calc.historyOpen ? calc.controller.history : []; clip: true; spacing: 8
+            boundsBehavior: Flickable.StopAtBounds
+            delegate: Rectangle {
+                id: historyRow
+                required property var modelData
+                width: history.width; height: 76; radius: calc.theme.radiusControl
+                color: calc.theme.surfaceAlt; border.width: 1; border.color: calc.theme.border
+                Text {
+                    x: 12; y: 8; width: parent.width - 24; height: 24
+                    text: historyRow.modelData.expression; textFormat: Text.PlainText
+                    elide: Text.ElideLeft; horizontalAlignment: Text.AlignRight
+                    color: calc.theme.inkMuted
+                    font.family: calc.theme.monoFamily; font.pixelSize: calc.theme.fontCaption
+                }
+                Text {
+                    x: 12; y: 36; width: parent.width - 24; height: 32
+                    text: historyRow.modelData.result; textFormat: Text.PlainText
+                    elide: Text.ElideLeft; horizontalAlignment: Text.AlignRight
+                    color: calc.theme.ink
+                    font.family: calc.theme.monoFamily; font.pixelSize: calc.theme.fontTitle; font.weight: Font.Bold
+                }
+                TapHandler { onTapped: calc.controller.recall(historyRow.modelData.result) }
+                Accessible.role: Accessible.Button
+                Accessible.name: historyRow.modelData.expression + " = " + historyRow.modelData.result
             }
-            SettingText {
-                x: 12; y: 40; width: parent.width - 24; height: 36
-                theme: calc.theme; typeface: calc.typeface; metric: theme.typeScale.title2
-                text: historyRow.modelData.result; elide: Text.ElideLeft; wrapMode: Text.NoWrap
-            }
-            TapHandler { onTapped: calc.controller.recall(historyRow.modelData.result) }
+        }
+        Text {
+            anchors.centerIn: parent; width: parent.width - 32
+            visible: history.count === 0
+            text: "Поки немає збережених обчислень"; wrapMode: Text.WordWrap
+            horizontalAlignment: Text.AlignHCenter; color: calc.theme.inkMuted
+            font.family: calc.theme.fontFamily; font.pixelSize: calc.theme.fontSecondary
         }
     }
 }

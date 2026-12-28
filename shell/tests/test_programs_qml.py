@@ -266,7 +266,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
     assert expression.property("text")=="1234567890"*16
     assert expression.property("contentWidth")<=expression.width()+1
     click("AC")
-    click("‹ Назад")
+    QTest.keyClick(view, Qt.Key.Key_Back)
     closed("calculatorProgram", 1)
     open_program("sklo-calculator", "calculatorProgram")
     assert model.history[0]["result"] == "5"
@@ -320,10 +320,8 @@ def exercise(view, model, launcher, worker, fake, alerts):
             closed("alarmProgram", index, "home")
         assert model.store.load() == before
     root.setProperty("screenName", "apps")
-    open_program("sklo-calculator", "calculatorProgram")
     assert not model.converter.active and not model.converter.busy
-    click("Конвертер")
-    until(lambda: named("converterProgram"))
+    open_program("sklo-converter", "converterProgram")
     until(lambda: not model.converter.busy)
     model.converter.setCategory("Температура")
     model.converter.setAmount("100")
@@ -354,8 +352,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
     until(lambda: find("converterChoices").property("count") > 0)
     root.back()
     root.back()
-    root.back()
-    closed("calculatorProgram", 3)
+    closed("converterProgram", 1)
     assert not model.converter.active
     root.setProperty("screenName", "apps")
     open_program("sklo-notes", "notesProgram")
@@ -375,7 +372,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
     switcher.toggle()
     until(lambda: named("switcherRow") and not switcher.busy)
     root.longBack()
-    closed("calculatorProgram", 4, "home")
+    closed("calculatorProgram", 3, "home")
     assert not switcher.opened and home_moves == [True]
     root.setProperty("screenName", "apps")
     open_program("sklo-calculator", "calculatorProgram")
@@ -387,7 +384,7 @@ def exercise(view, model, launcher, worker, fake, alerts):
     bar.clockAnimatingChanged.connect(lambda: motion.append(bar.property("clockAnimating")))
     root.goHome()
     until(lambda: bar.property("clockAnimating") and compact_scale < transform.scale() < 1)
-    closed("calculatorProgram", 5, "home")
+    closed("calculatorProgram", 4, "home")
     until(lambda: transform.scale() == 1 and not bar.property("clockAnimating"))
     assert motion == [True, False], motion
 

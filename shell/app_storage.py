@@ -19,7 +19,7 @@ KEEPASS=(".config","keepassxc")
 DATA={"sklo-notes":((NOTES,"notes"),),"sklo-alarm":((ALARMS,"file"),),
       "chrome":((CHROME,"tree"),),"google-chrome":((CHROME,"tree"),),
       "google-chrome-stable":((CHROME,"tree"),),"keepassxc":((KEEPASS,"tree"),)}
-CACHE={"sklo-calculator":((RATES,"file"),)}
+CACHE={"sklo-converter":((RATES,"file"),)}
 PACKAGES={"chrome":"google-chrome-stable","google-chrome":"google-chrome-stable",
           "google-chrome-stable":"google-chrome-stable","keepassxc":"keepassxc"}
 EPHEMERAL=frozenset(("sklo-stopwatch","sklo-timer"))
@@ -181,7 +181,7 @@ class AppStorage:
         mapping=DATA if kind=="data" else CACHE
         specs=mapping.get(ident)
         if specs is None:
-            return 0 if (ident in EPHEMERAL or (kind=="data" and ident=="sklo-calculator") or (kind=="cache" and ident in ("sklo-notes","sklo-alarm"))) else None
+            return 0 if (ident in EPHEMERAL or (kind=="data" and ident in ("sklo-calculator","sklo-converter")) or (kind=="cache" and ident in ("sklo-notes","sklo-alarm","sklo-calculator"))) else None
         budget=Budget(seconds,self.clock,cancel)
         total=0
         try:
@@ -198,7 +198,7 @@ class AppStorage:
 
     def plan(self,ident,kind,cancel=lambda:False):
         """Only recognized note files or the exact regenerable rate cache."""
-        if (ident,kind) not in (("sklo-notes","data"),("sklo-calculator","cache")):
+        if (ident,kind) not in (("sklo-notes","data"),("sklo-converter","cache")):
             raise FilesError("Для цих даних немає безпечної операції")
         budget=Budget(2,self.clock,cancel)
         targets=[]

@@ -5,7 +5,11 @@ from threading import Event
 from pathlib import Path
 from PySide6.QtCore import QObject, Property, Signal, Slot, Qt
 from builtin_programs import ProgramError
-from converter import CATEGORIES, CURRENCY, DEFAULTS, UNITS, RateService, convert, currency_rows, pair_status, NAMES
+from converter import CATEGORIES, CURRENCY, DEFAULTS, UNITS, RateService, convert, currency_rows, pair_status, short, NAMES
+
+TEMPERATURE_LINES = {('°C', '°F'): '°F = °C × 9/5 + 32', ('°F', '°C'): '°C = (°F − 32) × 5/9',
+                     ('°C', 'K'): 'K = °C + 273.15', ('K', '°C'): '°C = K − 273.15',
+                     ('°F', 'K'): 'K = (°F − 32) × 5/9 + 273.15', ('K', '°F'): '°F = (K − 273.15) × 9/5 + 32'}
 
 
 class ConverterModel(QObject):
@@ -80,6 +84,44 @@ class ConverterModel(QObject):
 
     @Property(bool, notify=changed)
     def busy(self): return self.job is not None
+
+    def _short(self, amount, source, target):
+        try:
+            return short(convert(amount, self._category, source, target, self._rates))
+        except ProgramError:
+            return ''
+
+    @Property(str, notify=changed)
+    def rateLine(self):
+        source, target = self._source, self._target
+        if self._category == 'Температура':
+            return TEMPERATURE_LINES.get((source, target), '')
+        value = self._short('1', source, target)
+        return '1 ' + source + ' = ' + value + ' ' + target if value else ''
+
+    @Property('QVariantList', notify=changed)
+    def equivalents(self):
+        """До трьох інших одиниць категорії для того самого значення."""
+        if not self._amount.strip():
+            return []
+        rows = []
+        for unit in self.units:
+            key = unit['key']
+            if key in (self._source, self._target):
+                continue
+            value = self._short(self._amount, self._source, key)
+            if value:
+                rows.append({'key': key, 'value': value})
+                if len(rows) == 3:
+                    break
+        return rows
+
+    @Slot(result=bool)
+    def copyResult(self):
+        if self._result:
+            from PySide6.QtGui import QGuiApplication
+            QGuiApplication.clipboard().setText(self._result)
+        return bool(self._result)
 
     def _default_currency_pair(self):
         self._source = self._location[1]
