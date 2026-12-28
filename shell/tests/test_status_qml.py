@@ -63,9 +63,10 @@ group_names=("statusSoundTarget","statusBluetoothTarget","statusWifiTarget","sta
 def positioned_groups(flags):
     targets=[one(n) for n in group_names]
     groups=[target for target in targets if target.isVisible()]
+    # 101: 8 pt between groups, 24 pt right margin.
     return (tuple(target.isVisible() for target in targets)==flags[:3]+(True,)
-            and all(abs(a.x()+a.width()+4-b.x())<.05 for a,b in zip(groups,groups[1:]))
-            and abs(row.x()+row.width()-756)<.05)
+            and all(abs(a.x()+a.width()+8-b.x())<.05 for a,b in zip(groups,groups[1:]))
+            and abs(row.x()+row.width()-744)<.05)
 
 for width,height in ((768,1024),(576,768),(1536,2048)):
     view.resize(width,height)
@@ -73,7 +74,8 @@ for width,height in ((768,1024),(576,768),(1536,2048)):
     for flags in product((False,True),repeat=4):
         bar.setProperty("icons",dict(zip(("volume","bluetooth","wifi","percent"),flags)))
         wait(lambda:positioned_groups(flags))
-        assert row.x()>=516
+        # Only the small clock shares the strip now (it ends before x=420).
+        assert row.x()>=480,row.x()
         assert one("batteryLabel").isVisible()==flags[3]
 view.resize(768,1024)
 bar.setProperty("icons",dict(volume=True,bluetooth=True,wifi=True,percent=True))
@@ -108,17 +110,17 @@ def check_power_ink(tone, symbol, minimum_delta):
     theme=bar.property("theme")
     wait(lambda:theme.property("blend")==int(tone=="day") and not theme.property("preparing"))
     glyph=one(symbol)
-    fill=one("batteryFill")
+    QTest.qWait(30)
     image=view.grabWindow()
     assert not image.isNull()
     pos=glyph.mapToItem(root,QPointF())
     ratio=image.devicePixelRatio()
-    filled_right=fill.mapToItem(root,QPointF(fill.width(),0)).x()
     pixels=[image.pixelColor(x,y).lightness()
-            for x in range(round(pos.x()*ratio),int(min(pos.x()+glyph.width(),filled_right)*ratio))
+            for x in range(round(pos.x()*ratio),int((pos.x()+glyph.width())*ratio))
             for y in range(round(pos.y()*ratio),round((pos.y()+glyph.height())*ratio))]
-    background=fill.property("color").lightness()
-    delta=max(pixels)-background if tone=="day" else background-min(pixels)
+    # 101: the glyph sits beside the capsule, on the screen background.
+    background=image.pixelColor(round((pos.x()-2)*ratio),round(pos.y()*ratio)).lightness()
+    delta=background-min(pixels) if tone=="day" else max(pixels)-background
     assert delta>=minimum_delta,(tone,symbol,delta)
 
 for tone in ("day","night"):

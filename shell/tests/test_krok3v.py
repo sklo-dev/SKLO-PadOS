@@ -450,7 +450,7 @@ back()
 assert root.property("screenName")=="home"
 root.setProperty("screenName","apps")
 until(lambda:named("appsPanel")[0].property("searchOpacity")==1)
-tap(QPoint(384,158))
+tap(QPoint(476,169))  # 101: third tile of the four-column grid
 assert root.property("screenName")=="settings"
 back()
 assert root.property("screenName")=="apps"

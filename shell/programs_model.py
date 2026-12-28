@@ -154,6 +154,7 @@ class ProgramsModel(QObject):
             on_notice=lambda body,sent:self._present_alert("sklo-reminders","Нагадування",body,sent))
         self._reminders.scheduleSaved.connect(self._wake_changed)
         self._app = ""
+        self._hub = None
         self._storage_locked = False
         self._notes, self._query, self._selected, self._text = [], "", "", ""
         self._trash_rows=[]
@@ -186,6 +187,13 @@ class ProgramsModel(QObject):
 
     @Property(QObject, constant=True)
     def calendar(self):return self._calendar
+
+    @Property(QObject, constant=True)
+    def hub(self):
+        if self._hub is None:
+            from home_model import HomeSummary
+            self._hub = HomeSummary(self)
+        return self._hub
 
     @Property(QObject,constant=True)
     def reminders(self):return self._reminders
@@ -1256,7 +1264,8 @@ class ProgramsModel(QObject):
     def tick(self):
         if self._games is not None:
             self._games.refresh_screen()
-        if self.countdown.tick():
+        finished = self.countdown.tick()
+        if finished:
             self._clock_alert("sklo-timer", "Час вичерпано")
         if self.scheduler:
             due = self.scheduler.tick()
@@ -1290,8 +1299,11 @@ class ProgramsModel(QObject):
         if available != self._zone_available:
             self._zone_available = available
             self.alarmsChanged.emit()
-        if self._app in CLOCK_IDS:
+        # Home and the status strip also show a running countdown.
+        if self._app in CLOCK_IDS or finished or self.countdown.deadline is not None:
             self.clockChanged.emit()
+        if self._hub is not None:
+            self._hub.tick()
 
     def _save_after_failed_trash(self, trash, ident, text):
         try:

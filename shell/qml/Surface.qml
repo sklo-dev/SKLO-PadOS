@@ -80,10 +80,13 @@ Window {
             sourceComponent: Component {
                 Rectangle {
                     width: 768; height: surfaceTheme.statusHeight
-                    color: surfaceTheme.colorFor("backdrop")
+                    color: surfaceTheme.canvas
                     StatusBar {
                         settings: surface.host.settings; theme: surfaceTheme; live: surface.host.live
                         timePrefs: surface.host.timePrefs
+                        notificationCount: surface.host.notificationModel && surface.host.notificationModel.items ? surface.host.notificationModel.items.length : 0
+                        timerSeconds: surface.host.programModel && surface.host.programModel.timerRunning === true ? surface.host.programModel.remaining : 0
+                        hintVisible: !clipboardWarning.visible
                         renderScale: surface.unit * surface.screen.devicePixelRatio
                         volume: surface.host.settingsModel.volume; icons: surface.host.settingsModel.icons
                         muted: surface.host.settingsModel.muted
@@ -93,6 +96,7 @@ Window {
                         }
                     }
                     Rectangle {
+                        id: clipboardWarning
                         objectName: "statusClipboardWarning"
                         readonly property var vaultModel: surface.host.programModel && surface.host.programModel.vault !== undefined ? surface.host.programModel.vault : null
                         readonly property string warningText: vaultModel ? vaultModel.clipboardWarning : ""

@@ -26,6 +26,9 @@ Item {
     property bool clickable: false
     signal activated()
     signal held()
+    // Catalog style: a plain thin border instead of the baked outline.
+    property bool framed: false
+    readonly property alias pressed: touch.pressed
     property bool holdEnabled: false
     property bool didHold: false
     activeFocusOnTab: clickable
@@ -66,6 +69,7 @@ Item {
         x: -tile.outlineInset; y: -tile.outlineInset
         width: tile.width + 2 * tile.outlineInset; height: tile.height + 2 * tile.outlineInset
         artwork: tile.tileKind + "-outline"
+        visible: !tile.framed
         renderScale: tile.renderScale
     }
     SvgArt {
@@ -102,6 +106,19 @@ Item {
         fillMode: Image.PreserveAspectFit
         cache: true; smooth: true; asynchronous: tile.asyncAssets
         visible: status === Image.Ready
+    }
+    Rectangle {
+        objectName: "tileFrame"
+        anchors.fill: parent
+        radius: tile.corner
+        visible: tile.framed
+        color: "transparent"
+        border.width: 1
+        border.color: {
+            const base = tile.tileBackground
+            const brightness = 0.2126 * base.r + 0.7152 * base.g + 0.0722 * base.b
+            return brightness > 0.55 ? "#1f14213a" : "#387fe2cc"
+        }
     }
     Rectangle {
         anchors.fill: parent

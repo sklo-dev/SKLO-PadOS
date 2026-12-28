@@ -94,10 +94,10 @@ assert root.width()==768 and root.height()==1024
 for name in ("weatherCard","calendarCard","homeCard","projectsCard","projectCard",
              "statusBellTarget","statusMailTarget"):
     assert not named(name),name
-assert named("homeClock")[0].property("logicalSize")==96
+assert named("homeClock")[0].property("logicalSize")==76
 date=named("homeDate")[0]
-for prop,expected in (("text",live["date"]),("anchorX",384),("baselineY",112),
-                      ("logicalSize",22),("rowHeight",28),("centered",True)):
+for prop,expected in (("text",live["date"]),("anchorX",384),("baselineY",152),
+                      ("logicalSize",17),("rowHeight",22),("centered",True)):
     assert date.property(prop)==expected,prop
 target=named("statusGestureTarget")[0]
 assert target.width()==768 and target.height()==30
@@ -106,16 +106,16 @@ def check_status_row():
     row=named("statusSymbols")[0]
     groups=[named(n)[0] for n in ("statusSoundTarget","statusBluetoothTarget","statusWifiTarget","statusBatteryTarget")
             if named(n)[0].isVisible()]
-    assert groups and abs(position(groups[-1])[0]+groups[-1].width()-756)<.01
+    assert groups and abs(position(groups[-1])[0]+groups[-1].width()-744)<.01
     for a,b in zip(groups,groups[1:]):
-        assert abs(position(b)[0]-position(a)[0]-a.width()-4)<.01
+        assert abs(position(b)[0]-position(a)[0]-a.width()-8)<.01
     assert row.width() <= 240
-    assert position(row)[0]>=516
+    assert position(row)[0]>=480
     for item in groups:
         assert near(position(item)[1]+item.height()/2,15)
 check_status_row()
 frame=named("batteryFrame")[0]
-assert near(frame.y()+frame.height()/2,15)
+assert near(frame.y()+frame.height()/2,15) and frame.width()==30
 small,large=named("statusClock")[0],named("homeClock")[0]
 assert not small.isVisible() and large.isVisible()
 assert near(small.property("anchorX"),384) and near(large.property("anchorX"),384)
@@ -140,14 +140,14 @@ for value in ("11:11","00:00","12:34","20:08",""):
         ink.translate(0,item.property("baselineOffset"))
         placed_ink=item.mapRectToItem(root,ink)
         tops[value].append(placed_ink.top())
-        assert placed_ink.bottom()<120
-# Reference time: small and large share the optical top.
-assert abs(tops["00:00"][0]-tops["00:00"][1])<=0.5,tops
+        assert placed_ink.bottom()<125,(value,placed_ink.bottom())  # date line starts at 135
+# 101: the small clock stays in the strip, the large one hangs below it.
+assert abs(tops["00:00"][1]-62)<=1 and tops["00:00"][0]<16,tops
 # Other times: baselines are fixed (checked above); only natural glyph
 # overshoot differs, never more than 1.5 pt, so the clock does not jump.
-all_tops=[top for pair in tops.values() for top in pair]
-assert max(all_tops)-min(all_tops)<=1.5,tops
-print("PASS fixed clock baselines",reference_baselines,"and shared ink tops",tops)
+for column in zip(*tops.values()):
+    assert max(column)-min(column)<=1.5,tops
+print("PASS fixed clock baselines",reference_baselines,"and ink tops",tops)
 
 # Shape every HH:MM with the label font. Glyph positions include tracking
 # and kerning, and individual bounds include ink past the final advance.
@@ -169,10 +169,10 @@ for hour in range(24):
                 glyph_bounds.append(raw_font.boundingRect(glyph).translated(text_left+point.x(),0))
         left=min(rect.left() for rect in glyph_bounds)
         right=max(rect.right() for rect in glyph_bounds)
-        assert 112<=left<=right<=516,(value,left,right)
+        assert 112<=left<=right<=656,(value,left,right)
         clock_spans[value]=(left,right)
 widest=max(clock_spans,key=lambda value:clock_spans[value][1]-clock_spans[value][0])
-print("PASS clock ink clears status icons for all 1440 times; widest",widest,clock_spans[widest],
+print("PASS large clock stays inside the screen for all 1440 times; widest",widest,clock_spans[widest],
       "extreme edges",min(left for left,right in clock_spans.values()),
       max(right for left,right in clock_spans.values()))
 assert root.setProperty("live",live)
@@ -231,7 +231,7 @@ def check_status_ink(only=None):
 
 assert {"status-muted","status-sound","status-sound-low","status-sound-medium","status-bt","status-bt-off",
         "status-wifi-dot","status-wifi-1","status-wifi-2","status-wifi-3","status-wifi-off",
-        "status-battery-outline","status-battery-low","status-battery-critical","status-bolt"}<=check_status_ink()
+        "status-bolt"}<=check_status_ink()
 for kind in ("earbuds","headset","headphones","neckband","speaker","keyboard","mouse","phone","other"):
     root.setProperty("live",{**live,"bluetoothDevices":[dict(kind=kind,percent=100)]})
     assert check_status_ink("status-device-"+kind)
@@ -315,21 +315,21 @@ for config,external_apps in ((example,example["apps"]),(full,full["apps"][:-1]),
     tiles=sorted(named("appTile"),key=lambda t:(position(t)[1],position(t)[0]))
     labels=sorted(named("appLabel"),key=lambda t:(position(t.parentItem())[1],position(t.parentItem())[0]))
     assert len(tiles)==len(labels)==n,(len(tiles),len(labels),n)
-    assert rectangle(named("searchField")[0])==(24,56,720,36)
+    assert rectangle(named("searchField")[0])==(24,52,720,48)
     for i,(tile,label) in enumerate(zip(tiles,labels)):
-        x=58+(i%5)*144
-        y=120+(i//5)*130
-        assert geom(tile)==(x,y,76,17.024),(i,geom(tile))
+        x=75+(i%4)*184
+        y=136+(i//4)*138
+        assert geom(tile)==(x,y,66,16.5),(i,geom(tile))
         p=label.parentItem().mapToItem(root,QPointF(label.property("anchorX"),label.property("baselineY")))
-        assert (round(p.x(),6),round(p.y(),6))==(x+38,y+100)
-        assert label.property("logicalSize")==12 and label.property("weight")==400
-        assert label.property("rowHeight")==16
+        assert (round(p.x(),6),round(p.y(),6))==(x+33,y+89)
+        assert label.property("logicalSize")==14 and label.property("weight")==500
+        assert label.property("rowHeight")==18
         assert label.property("tracking")==0 and label.property("centered")
         assert label.property("text")==expected_names[i],(i,label.property("text"))
         assert not label.property("truncated")
-        assert label.property("color").name().upper()=="#F2F6F5"
-        assert label.property("typeface")=="Liberation Sans"
-print("PASS five-column Apps grid 1/3/11/13, normalized legacy tile in the middle, settings last")
+        assert label.property("color").name().upper()=="#EAF4F2"
+        assert label.property("typeface")==named("statusClock")[0].property("typeface")
+print("PASS four-column Apps grid 1/3/11/13, normalized legacy tile in the middle, settings last")
 
 long_config=copy.deepcopy(full)
 long_text="Перевірка довгого українського підпису для віджета й програми " * 2
@@ -340,8 +340,8 @@ def long_label(data,key,prefix,left,right):
     data[key]=text
     expected_labels[text]=(left,right)
 
-long_label(long_config["apps"][0],"name","Програма",26,166)
-long_label(long_config,"search","Пошук",64,728)
+long_label(long_config["apps"][0],"name","Програма",26,190)
+long_label(long_config,"search","Пошук",62,699)
 set_config(long_config)
 checked=set()
 for page in ("apps","home"):
@@ -369,7 +369,7 @@ for asset in named("svgAsset"):
 for item in items(root):
     if item.metaObject().indexOfProperty("logicalSize")>=0:
         assert item.property("logicalSize")>=11
-        assert item.property("font").family()=="Liberation Sans"
+        assert item.property("font").family() in ("Liberation Sans",named("statusClock")[0].property("typeface"))
         assert item.property("font").pixelSize()==round(item.property("logicalSize"))
         assert abs(item.property("font").letterSpacing()-item.property("tracking"))<=1/64
         assert near(item.property("lineHeight"),item.property("rowHeight"))
@@ -391,26 +391,26 @@ tap(298,593)
 assert requests==["qterminal","pcmanfm-qt"],requests
 tap(182,593)
 assert root.property("screenName")=="apps"
-tap(96,158,native=True)
-tap(240,158,native=True)
+tap(108,169,native=True)
+tap(292,169,native=True)
 assert requests==["qterminal","pcmanfm-qt","qterminal","pcmanfm-qt"],requests
 tap(451,10)
 assert root.property("screenName")=="apps" and root.property("shadeOpen")
 root.setProperty("shadeOpen",False)
-tap(384,158,native=True)
+tap(476,169,native=True)
 assert root.property("screenName")=="settings"
 close=named("settingsClose")[0]
 cx,cy=position(close)
 assert close.width()>=44 and close.height()>=44
 tap(cx+close.width()/2,cy+close.height()/2,native=True)
 assert root.property("screenName")=="apps"
-tap(384,158,native=True)
+tap(476,169,native=True)
 assert root.property("screenName")=="settings"
 QTest.keyClick(view,Qt.Key.Key_Escape)
 assert root.property("screenName")=="apps"
 # The legacy settings entry is replaced and remains last, not an external launch.
 set_config(full)
-tap(96,418,native=True)
+tap(476,445,native=True)
 assert root.property("screenName")=="settings"
 close=named("settingsClose")[0]
 cx,cy=position(close)
@@ -461,8 +461,8 @@ def check_rasters(tone):
         assert inactive.property("source").isEmpty(),asset.property("artwork")
         assert asset.property("ready"),asset.property("artwork")
         active_names.append(asset.property("artwork"))
-    # BatteryFrame overrides SvgArt.objectName; include it in the checks.
-    expected={"status-sound","status-bt","status-wifi-dot","status-wifi-1","status-wifi-2","status-wifi-3","status-battery-outline"}
+    # 101: the battery capsule is native QML, no themed artwork of its own.
+    expected={"status-sound","status-bt","status-wifi-dot","status-wifi-1","status-wifi-2","status-wifi-3"}
     actual=set(active_names)
     assert expected<=actual,(expected-actual,actual)
 
