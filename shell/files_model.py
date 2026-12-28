@@ -154,6 +154,8 @@ class FilesModel(QObject):
         self._preview_name = self._preview_size = ''
         self._bytes = 0
         self._pending_screenshot = None
+        # (тека, рядки) відкритого документа: перегляд не залежить від місця у «Файлах».
+        self._doc = None
 
     @Property(str, notify=crumbsChanged)
     def path(self): return self._path
@@ -220,7 +222,7 @@ class FilesModel(QObject):
     @Property(str, notify=previewChanged)
     def previewSource(self): return self._source
 
-    def activate(self):
+    def activate(self, scan=True):
         self.active = True
         self.generation += 1
         self._path = str(self.store.home)
@@ -231,7 +233,7 @@ class FilesModel(QObject):
         self.clearRestorePlan()
         self.crumbsChanged.emit()
         self.statusChanged.emit()
-        if not self.job: self._scan(self._path)
+        if scan and not self.job: self._scan(self._path)
 
     def deactivate(self):
         self.active = False
@@ -334,18 +336,8 @@ class FilesModel(QObject):
                 self.clearSelection()
                 self.rowsChanged.emit()
             elif kind == 'screenshot':
-                path, rows, places, name, size, image, query = result
-                if path != self._path:
-                    self.history.append(self._path)
-                self._path, self._rows, self._places = path, rows, places
-                self._total = getattr(rows,'total',len(rows))
-                self._query = query
-                self._trash_count,self._trash_snapshot=0,None
-                self.provider.set_rows(self.store, path, rows)
-                self.clearSelection()
-                self.crumbsChanged.emit()
-                self.rowsChanged.emit()
-                self.placesChanged.emit()
+                path, rows, name, size, image = result
+                self._doc = (path, rows)
                 self._preview = 'image'
                 self._preview_name, self._preview_size = name, size
                 self._text = ''
@@ -361,7 +353,8 @@ class FilesModel(QObject):
                 self.restorePlanChanged.emit()
             elif kind in ('text', 'image'):
                 self._preview = kind
-                self._preview_name, self._preview_size = extra
+                self._preview_name, self._preview_size, folder, rows = extra
+                self._doc = (folder, rows)
                 if kind == 'text':
                     self._text = result
                 else:
@@ -401,17 +394,15 @@ class FilesModel(QObject):
         path, name = str(target.parent), target.name
         hidden, sort, reverse, store = self._hidden, self._sort, self._reverse, self.store
         def work(cancel, progress):
-            query=''
             rows = store.listing(path, hidden, sort, cancel, reverse=reverse)
             if not any(r['name']==name for r in rows):
-                query=name
-                rows = store.listing(path, hidden, sort, cancel, query=query, reverse=reverse)
+                rows = store.listing(path, hidden, sort, cancel, query=name, reverse=reverse)
             row = next((r for r in rows if r['name'] == name and r['kind'] == 'image'), None)
             if row is None:
                 raise FilesError('Знімок недоступний')
             checkpoint(cancel)
             image = decode_image(store.image_data(path, row))
-            return path, rows, store.places(), name, row['size'], image, query
+            return path, rows, name, row['size'], image
         return self._submit('screenshot', work)
 
     def _scan(self, path, mode='same', *, clear_status=True, query=None):
@@ -507,11 +498,16 @@ class FilesModel(QObject):
         return row
     @Slot(str)
     def requestPrint(self, name):
-        if not self.active or self.stopped or self.busy or self.inTrash:
+        if not self.active or self.stopped or self.busy:
             return
-        row = self._action_row(name)
+        if self._preview and name == self._preview_name:
+            row, folder = self._document_row(), self._doc[0] if self._doc else ''
+        elif self.inTrash:
+            return
+        else:
+            row, folder = self._action_row(name), self._path
         if row is not None:
-            self.printRequested.emit(self._path, row.copy())
+            self.printRequested.emit(folder, row.copy())
 
     @Slot(str)
     def open(self,name):
@@ -525,11 +521,17 @@ class FilesModel(QObject):
         if row['kind']=='text':
             if Path(path)==self.store.home/'Документи/Нотатки' and re.fullmatch('[0-9a-f]{32}\\.txt',name):
                 self._submit('note',lambda c,p: (self.store.read_text(path,row), Notes(self.store.home).load(name[:-4]),name[:-4])[2])
-            else:
-                self._submit('text', lambda c,p:self.store.read_text(path,row), (name,row['size']))
-        elif row['kind']=='image':
-            self._submit('image', lambda c,p:decode_image(self.store.image_data(path,row)), (name,row['size']))
+            else: self._load_document(path,row,self._rows)
+        elif row['kind']=='image': self._load_document(path,row,self._rows)
         else: self._submit('open',lambda c,p:self.store.open_external(path,row,c))
+    def _load_document(self,folder,row,rows):
+        extra=(row['name'],row['size'],folder,rows)
+        if row['kind']=='text':
+            return self._submit('text', lambda c,p:self.store.read_text(folder,row), extra)
+        return self._submit('image', lambda c,p:decode_image(self.store.image_data(folder,row)), extra)
+    def _document_row(self):
+        if not self._preview or not self._doc: return None
+        return next((r for r in self._doc[1] if r['name']==self._preview_name),None)
     @Slot(str, result='QVariantMap')
     def describe(self,name):
         """Дані для діалогу «Відкрити у програмі…»; без читання файла."""
@@ -566,15 +568,18 @@ class FilesModel(QObject):
         self._status='Шлях скопійовано'; self.statusChanged.emit()
     @Slot(int)
     def stepImage(self,delta):
-        if self._preview!='image' or self.busy: return
-        names = [r['name'] for r in self._rows
-                 if r['kind'] == 'image' and Path(r['name']).suffix.lower() in IMAGE_SUFFIXES]
+        if self._preview!='image' or self.busy or not self._doc: return
+        folder, rows = self._doc
+        images = [r for r in rows
+                  if r['kind'] == 'image' and Path(r['name']).suffix.lower() in IMAGE_SUFFIXES]
+        names = [r['name'] for r in images]
         if self._preview_name in names:
             i=names.index(self._preview_name)+delta
-            if 0<=i<len(names): self.open(names[i])
+            if 0<=i<len(names): self._load_document(folder,images[i],rows)
     @Slot()
     def closePreview(self):
         self._preview=self._preview_name=self._preview_size=self._text=self._source=''
+        self._doc=None
         self.provider.set('',QImage()); self.previewChanged.emit()
     @Slot(bool)
     def stage(self,move):
@@ -701,7 +706,7 @@ class FilesModel(QObject):
         self._submit('mutation',run)
     @Slot()
     def share(self):
-        if self.inTrash or self.busy: return
-        paths=([str(Path(self._path)/self._preview_name)] if self._preview and self._row(self._preview_name)
+        if (self.inTrash and not self._preview) or self.busy: return
+        paths=([str(Path(self._doc[0])/self._preview_name)] if self._document_row()
                else [str(Path(self._path)/r['name']) for r in self._selection()])
         if paths: QGuiApplication.clipboard().setText('\n'.join(paths)); self._status='Шлях скопійовано'; self.statusChanged.emit()

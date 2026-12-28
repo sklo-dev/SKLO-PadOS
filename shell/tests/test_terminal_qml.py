@@ -131,7 +131,7 @@ with tempfile.TemporaryDirectory() as home:
             QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
             QTest.qWait(30)
         def menu_action(key):
-            row=next(i for i in visible_items('dockMenuRow') if i.property('actionKey')==key)
+            row=next(i for i in visible_items('terminalMenuRow') if i.property('actionKey')==key)
             assert row.property('actionEnabled'),key
             tap(row)
             until(lambda:find('terminalContextMenu') is None)
@@ -167,8 +167,10 @@ with tempfile.TemporaryDirectory() as home:
         assert sum(i.objectName() == 'terminalGrid' for i in items(root)) == 1
         session=terminal.current()
         assert not find('terminalInput').hasActiveFocus()
-        assert find('terminalHeader') and find('terminalBack') and find('terminalAdd')
-        assert find('terminalTabs') is None and not visible_items('terminalTabClose')
+        # Етап 5б: без шапки «‹ Назад»; смуга вкладок і панель клавіш — завжди.
+        assert find('terminalHeader') is None and find('terminalBack') is None
+        assert find('terminalTabs') and find('terminalAdd') and find('terminalKeys')
+        assert len(visible_items('terminalTabClose'))==1
         assert find('terminalKeyboardBar') is None and find('terminalToEnd') is None
         page=find('terminalProgram')
         assert page.property('showHint')
@@ -188,11 +190,11 @@ with tempfile.TemporaryDirectory() as home:
         assert terminal.confirmation=='tab' and terminal.current() is session
         assert terminal.closeLabel==terminal.tabs[1]['label']
         terminal.accept()
-        until(lambda:len(terminal.tabs)==1 and find('terminalTabs') is None)
+        until(lambda:len(terminal.tabs)==1 and len(visible_items('terminalTabClose'))==1)
         assert not second.alive and session.alive and terminal.current() is session
         hold()
         assert not page.property('showHint')
-        assert {i.property('actionKey') for i in visible_items('dockMenuRow')} >= {'rows','all','copy','paste','smaller','larger'}
+        assert {i.property('actionKey') for i in visible_items('terminalMenuRow')} >= {'rows','all','copy','paste','smaller','larger'}
         menu_action('rows')
         assert page.property('firstRow')==0
         # Next tap chooses end of selection; holding again preserves it.
@@ -241,7 +243,7 @@ with tempfile.TemporaryDirectory() as home:
         until(lambda:find('terminalContextMenu') is None)
         assert len(session.sent)==before
         page.clearSelection()
-        tap(find('terminalBack'))
+        root.back()
         until(lambda:not keyboard_open())
         assert session.alive and not terminal.confirmation
         tap(find('terminalDisplay'))

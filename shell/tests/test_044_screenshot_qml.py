@@ -116,14 +116,19 @@ with tempfile.TemporaryDirectory() as tmp:
         assert len(calls)==3,calls
         tap(named("screenshotThumbnail"))
         until(lambda:programs.files is not None and programs.files.preview=="image" and not programs.files.busy)
-        assert root.property("programId")=="sklo-files"
+        # Етап 5б: знімок відкривається в окремому «Перегляді»; «Назад» — туди, звідки прийшли.
+        assert root.property("programId")=="sklo-viewer"
         assert programs.files.previewName==path.name
-        assert programs.files.path==str(folder)
-        assert any(p["path"]==str(folder) for p in programs.files.places)
         programs.files.share()
         assert app.clipboard().text()==str(path)
         root.back()
-        until(lambda:not programs.files.preview)
+        until(lambda:root.property("screenName")=="home")
+        assert not programs.files.preview and not programs.files.active
+        root.setProperty("screenName","apps")
+        root.showProgram("sklo-files")
+        until(lambda:programs.files.active and not programs.files.busy)
+        programs.files.navigate(str(folder))
+        until(lambda:not programs.files.busy and programs.files.path==str(folder))
         programs.files.select(path.name)
         programs.files.trash()
         until(lambda:not programs.files.busy)

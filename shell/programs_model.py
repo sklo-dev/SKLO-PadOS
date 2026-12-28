@@ -34,6 +34,8 @@ class ProgramsModel(QObject):
     noteChanged = Signal()
     noteStateChanged = Signal()
     closeReady = Signal(bool)
+    # «Файли» ↔ «Перегляд»: заміна вбудованої програми без закриття.
+    programSwitched = Signal(str)
     fileNoteRequested = Signal(str)
     scanFolderRequested = Signal(str)
     _note_done = Signal(object)
@@ -55,6 +57,7 @@ class ProgramsModel(QObject):
         self._files_home = home
         self._files_provider = files_provider
         self._files = None
+        self._viewer_from_files = False
         self._printing = None
         self._scanner = None
         self._terminal_home = home
@@ -310,12 +313,9 @@ class ProgramsModel(QObject):
             if not self._activate_vault():
                 return False
         elif app_id == "sklo-files":
-            if self._files is None:
-                from files_model import FilesModel
-                self._files = FilesModel(self, home=self._files_home, provider=self._files_provider)
-                self._files.noteRequested.connect(self.fileNoteRequested.emit)
-                self._files.printRequested.connect(self._print_file)
-            self._files.activate()
+            self._ensure_files().activate()
+        elif app_id == "sklo-viewer":
+            self._viewer_from_files = False
         elif app_id == "sklo-terminal":
             if self._terminal is None:
                 from terminal_model import TerminalModel
@@ -346,6 +346,61 @@ class ProgramsModel(QObject):
         self.opened.emit(app_id)
         return True
 
+    def _ensure_files(self):
+        if self._files is None:
+            from files_model import FilesModel
+            self._files = FilesModel(self, home=self._files_home, provider=self._files_provider)
+            self._files.noteRequested.connect(self.fileNoteRequested.emit)
+            self._files.printRequested.connect(self._print_file)
+            self._files.previewChanged.connect(self._file_previewed)
+        return self._files
+
+    @Slot()
+    def _file_previewed(self):
+        # Документ, відкритий із «Файлів», показує «Перегляд»; стан «Файлів» лишається.
+        if self._app == "sklo-files" and self._files.preview and not self.stopped:
+            self._viewer_from_files = True
+            self._app = "sklo-viewer"
+            self.changed.emit()
+            self.programSwitched.emit(self._app)
+
+    @Property(bool, notify=changed)
+    def viewerFromFiles(self):
+        return self._viewer_from_files
+
+    @Slot(result=bool)
+    def returnToFiles(self):
+        """«Назад» у «Перегляді», відкритому з «Файлів»; False — просто закрити програму."""
+        if self._app != "sklo-viewer" or not self._viewer_from_files:
+            return False
+        if self._files.busy:
+            self._files.cancel()
+        self._files.closePreview()
+        self._app = "sklo-files"
+        self.programSwitched.emit(self._app)
+        self.changed.emit()
+        return True
+
+    @Slot()
+    def openFilesFromViewer(self):
+        if self._app != "sklo-viewer" or self.stopped:
+            return
+        files = self._ensure_files()
+        files.deactivate()
+        files.activate()
+        self._app = "sklo-files"
+        self.programSwitched.emit(self._app)
+        self.changed.emit()
+
+    @Slot(str, result=bool)
+    def viewScreenshot(self, path):
+        if self.stopped or self._app not in ("sklo-files", "sklo-viewer"):
+            return False
+        files = self._ensure_files()
+        if not files.active:
+            files.activate(scan=False)
+        return files.openScreenshot(path)
+
     @Property(QObject, notify=changed)
     def printing(self): return self._printing
 
@@ -366,7 +421,7 @@ class ProgramsModel(QObject):
 
     @Slot(str, object)
     def _print_file(self, folder, row):
-        if self._app == "sklo-files" and self._files and not self.stopped:
+        if self._app in ("sklo-files", "sklo-viewer") and self._files and not self.stopped:
             self._ensure_printing().begin_file(self._files.store, folder, row)
 
     @Slot(object)
@@ -427,7 +482,7 @@ class ProgramsModel(QObject):
             return self._scanner.prepare_close()
         if self._app == "sklo-vault":
             return True
-        if self._app == "sklo-files":
+        if self._app in ("sklo-files", "sklo-viewer"):
             return True
         if self._app == "sklo-terminal" and self._terminal is not None:
             return self._terminal.prepareExit()
@@ -469,8 +524,9 @@ class ProgramsModel(QObject):
         if self._app=="sklo-calendar" and self._calendar._caldav is not None:
             self._calendar._caldav.setActive(False)
         if self._app=="sklo-reminders":self._reminders.set_active(False)
-        if self._app == "sklo-files" and self._files is not None:
+        if self._app in ("sklo-files", "sklo-viewer") and self._files is not None:
             self._files.deactivate()
+        self._viewer_from_files = False
         if self._app == "sklo-converter":
             self._converter.deactivate()
         self._deactivate_vault()
