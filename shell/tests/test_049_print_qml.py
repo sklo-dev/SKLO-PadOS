@@ -240,7 +240,7 @@ def exercise(tmp):
         (tmp/'save-slow').unlink()
         path=Path(scan.result); assert path.is_file() and path.suffix=='.pdf'
         scan.openResult(); until(lambda:root.property('programId')=='sklo-files' and model.files and not model.files.busy and any(r['name']==path.name for r in model.files.rows))
-        model.files.select(path.name); tap(named('filesPrintButton')); until(prepared)
+        model.files.select(path.name); QTest.qWait(80); tap(named('filesPrintButton')); until(prepared)
         assert named('printDialog') and model.printing.pages==2
         assert model.printing.dismiss()
     finally:

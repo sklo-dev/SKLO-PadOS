@@ -31,6 +31,7 @@ FocusScope {
         "sklo-calendar",
         "sklo-reminders",
         "sklo-notes",
+        "sklo-files",
     ]
     readonly property bool ownHeader: redesigned.includes(appId)
     readonly property var titles: ({

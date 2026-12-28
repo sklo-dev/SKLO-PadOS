@@ -56,12 +56,9 @@ with tempfile.TemporaryDirectory() as tmp:
         def tap(item):
             point=item.mapToScene(item.boundingRect().center()).toPoint()
             QTest.mouseClick(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
-        def check_header(title, back_label):
-            assert named('filesTitle')[0].property('text')==title
-            buttons=[x for x in items(root) if x.isVisible() and str(x.property('label')).startswith('‹')
-                     and x.property('label')!='‹ Попереднє']
-            assert buttons==named('filesBack') and len(buttons)==1
-            assert buttons[0].property('label')==back_label
+        def check_header(title):
+            assert [x.property('text') for x in named('filesTitle')]==[title]
+            assert not [x for x in items(root) if x.isVisible() and str(x.property('label')).startswith('‹')]
         def display_dock():
             return root.property('displayDockModel').toVariant()
         assert any(tile['app_id']=='sklo-files' for tile in display_dock()['items'])
@@ -70,12 +67,13 @@ with tempfile.TemporaryDirectory() as tmp:
             root.setProperty('live',dict(live,tone=tone))
             root.showProgram('sklo-files'); until(lambda: named('filesProgram') and model.files and not model.files.busy)
             assert named('filesList') and any(r['name']==folder.name for r in model.files.rows)
-            check_header('Файли','‹ Назад')
+            check_header('Файли')
             page=named('filesProgram')[0]
             if tone=='night':
                 page.beginDialog('mkdir')
                 field=named('filesNameField')[0]
-                assert field.parentItem().parentItem().mapToScene(QPointF()).y()==185
+                # Поле в діалозі по центру й вище місця екранної клавіатури.
+                assert field.mapToScene(QPointF(0,field.height())).y()<1024-223
                 field.setProperty('text','Через Enter')
                 field.forceActiveFocus()
                 QTest.keyClick(view,Qt.Key.Key_Return)
@@ -94,11 +92,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 model.files.open(folder.name)
                 until(lambda:not model.files.busy)
                 page.setProperty('choosing',True)
-                next(x for x in items(page) if x.property('label')=='Домівка ›').clicked.emit()
+                tap(named('filesCrumb')[0])
                 until(lambda:not model.files.busy)
                 assert not page.property('choosing') and model.files.path==str(home)
             model.files.open(folder.name); until(lambda:not model.files.busy)
-            check_header(folder.name,'‹ Назад')
+            check_header(folder.name)
             assert named('filesFolderPathEnd')[0].property('text')==folder.name
             assert named('filesList') and not named('filesDocumentSheet')
             page.setProperty('gridMode',True); until(lambda:named('filesGrid'))
@@ -113,21 +111,21 @@ with tempfile.TemporaryDirectory() as tmp:
                 return False
             until(thumb_hides_icon)
             model.files.open('приклад.txt'); until(lambda:model.files.preview=='text')
-            check_header('приклад.txt','‹ Тест-Файли')
+            check_header('приклад.txt')
             assert named('filesDocumentDetails')[0].property('text')=='Текст · 69 Б'
             assert named('filesDocumentSheet') and not named('filesGrid') and not named('filesFolderPathEnd')
             assert model.files.previewText.startswith('Перший рядок')
-            tap(named('filesBack')[0]); until(lambda:not model.files.preview)
-            check_header(folder.name,'‹ Назад')
+            tap(named('filesViewerClose')[0]); until(lambda:not model.files.preview)
+            check_header(folder.name)
             assert named('filesGrid') and model.files.path==str(folder)
             model.files.open('image.png'); until(lambda:model.files.preview=='image')
             assert model.files.previewSource.startswith('image://sklo-files/')
-            check_header('image.png','‹ Тест-Файли')
+            check_header('image.png')
             assert named('filesDocumentDetails')[0].property('text')==f'Зображення · {(folder/"image.png").stat().st_size} Б'
             QTest.qWait(80); QTest.keyClick(view,Qt.Key.Key_Back); until(lambda:not model.files.preview)
-            check_header(folder.name,'‹ Назад')
+            check_header(folder.name)
             QTest.keyClick(view,Qt.Key.Key_Back); until(lambda:not model.files.busy)
-            check_header('Файли','‹ Назад')
+            check_header('Файли')
             model.files.navigate(str(home/'Документи/Нотатки')); until(lambda:not model.files.busy)
             model.files.open(ident+'.txt'); until(lambda:root.property('programId')=='sklo-notes' and model.selectedNote==ident)
             assert model.noteText=='Стара нотатка'; root.back(); until(lambda:root.property('screenName')=='home')
@@ -168,8 +166,8 @@ with tempfile.TemporaryDirectory() as tmp:
         until(lambda: named('filesProgram') and model.files.path==str(folder) and not model.files.busy)
         page=named('filesProgram')[0]
         field=named('filesSearch')[0]
+        # Пошук застосовується сам після паузи введення, без кнопки «Знайти».
         field.setProperty('text','ПРИКЛАД')
-        tap(named('filesSearchApply')[0])
         until(lambda:not model.files.busy and model.files.query=='ПРИКЛАД')
         assert [r['name'] for r in model.files.rows]==['приклад.txt']
         model.files.setQuery(''); until(lambda:not model.files.busy)
@@ -180,6 +178,7 @@ with tempfile.TemporaryDirectory() as tmp:
         model.files.navigate('trash:'); until(lambda:model.files.inTrash and not model.files.busy)
         row=next(r for r in model.files.rows if r['label']=='приклад.txt')
         model.files.select(row['name'])
+        QTest.qWait(80)  # панель дій з’являється й розкладається в наступному кадрі
         tap(named('filesRestore')[0]); until(lambda:page.property('dialog')=='restore')
         tap(named('filesRestore-skip')[0])
         until(lambda:not model.files.busy and (folder/'приклад.txt').exists())
