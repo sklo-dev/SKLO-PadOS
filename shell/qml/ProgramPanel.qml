@@ -19,6 +19,11 @@ FocusScope {
     readonly property string typeface: settings.font
     readonly property bool filesOpen: appId === "sklo-files"
     readonly property bool terminalOpen: appId === "sklo-terminal"
+    // Новий вигляд: програма займає все місце під смугою стану (768 завширшки),
+    // сама малює заголовок і поля; верхньої «‹ Назад» немає.
+    readonly property var redesigned: [
+    ]
+    readonly property bool ownHeader: redesigned.includes(appId)
     readonly property var titles: ({
         "sklo-notes": "Нотатки", "sklo-calculator": "Калькулятор", "sklo-stopwatch": "Секундомір",
         "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-reminders": "Нагадування", "sklo-games": "Ігри", "sklo-scanner": "Сканер"
@@ -51,17 +56,17 @@ FocusScope {
             event.accepted = true
         }
     }
-    Rectangle { anchors.fill: parent; color: theme.colorFor("backdrop") }
+    Rectangle { anchors.fill: parent; color: panel.ownHeader ? panel.theme.canvas : panel.theme.colorFor("backdrop") }
     SettingButton {
         x: 24; y: panel.theme.statusHeight + 8
-        visible: !panel.filesOpen && !panel.terminalOpen
+        visible: !panel.ownHeader && !panel.filesOpen && !panel.terminalOpen
         height: panel.appId === "sklo-games" ? 48 : 44
         theme: panel.theme; typeface: panel.typeface; label: "‹ Назад"
         onClicked: panel.back()
     }
     SettingText {
         x: 24; y: panel.theme.statusHeight + 60; width: 720; height: 48
-        visible: !panel.filesOpen && !panel.terminalOpen
+        visible: !panel.ownHeader && !panel.filesOpen && !panel.terminalOpen
         theme: panel.theme; typeface: panel.typeface; metric: theme.typeScale.largeTitle
         text: panel.titles[panel.appId] || ""
     }
@@ -69,9 +74,12 @@ FocusScope {
         id: page
         enabled: !panel.controller || !panel.controller.printing || !panel.controller.printing.active
         objectName: "programPageLoader"
-        x: 24; y: (panel.filesOpen || panel.terminalOpen) ? panel.theme.statusHeight + 8 : 145
-        width: 720
-        height: Math.max(220, Math.min(945-y, panel.availableHeight-y-15))
+        x: panel.ownHeader ? 0 : 24
+        y: panel.ownHeader ? panel.theme.statusHeight :
+           (panel.filesOpen || panel.terminalOpen) ? panel.theme.statusHeight + 8 : 145
+        width: panel.ownHeader ? panel.width : 720
+        height: panel.ownHeader ? Math.max(220, panel.availableHeight-y) :
+                Math.max(220, Math.min(945-y, panel.availableHeight-y-15))
         sourceComponent: panel.appId === "sklo-notes" ? notesPage :
                          panel.appId === "sklo-calculator" ? calcPage :
                          ["sklo-stopwatch", "sklo-timer", "sklo-alarm"].includes(panel.appId) ? clockPage :
