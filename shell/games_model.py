@@ -14,12 +14,13 @@ class GamesModel(QObject):
     closeReady = Signal(bool)
     _saved = Signal(object)
 
-    def __init__(self, parent=None, *, home, screen_on=lambda: True, monotonic=time.monotonic):
+    def __init__(self, parent=None, *, home, screen_on=lambda: True, monotonic=time.monotonic, kind=""):
         super().__init__(parent)
         self.store = GamesStore(home)
         self.records, self.games = self.store.load()
         self._warning = self.store.warning
         self._kind = ""
+        self._resumed = False
         self._presented = False
         self._screen = False
         self._screen_on = screen_on
@@ -40,6 +41,30 @@ class GamesModel(QObject):
         self._mine_fraction = 0.0
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._step)
+        if kind:
+            # Окрема програма гри: та сама games.json, партії інших ігор
+            # зберігаються без змін.
+            if kind not in KINDS:
+                raise ValueError("game kind")
+            self._resumed = kind in self.games
+            if not self._resumed:
+                self.games[kind] = ENGINES[kind]()
+                self._dirty = True
+            self._kind = kind
+
+    @Property(bool, notify=changed)
+    def resumed(self):
+        """Відкрито раніше почату партію."""
+        g = self.games.get(self._kind)
+        if not self._resumed or g is None:
+            return False
+        if self._kind == "merge":
+            return g.score > 0 and not g.ended
+        if self._kind == "mines":
+            return g.status == "playing"
+        if self._kind == "cards":
+            return not g.won and (g.previous is not None or bool(g.waste) or any(g.homes))
+        return g.score > 0 and not g.ended
 
     @Property(str, notify=changed)
     def kind(self):
@@ -115,7 +140,7 @@ class GamesModel(QObject):
         self._timer.stop()
         g = self.games.get("snake")
         if g is not None:
-            g.paused, g.pending = True, None
+            g.paused, g.pending = True, []
         # A failed write is a decision point, not permission to retry
         # implicitly while the user is deciding whether to discard.
         if not self._save_failed:self.save()
@@ -204,7 +229,7 @@ class GamesModel(QObject):
         self._stop_mine_clock()
         self._timer.stop()
         g=self.games.get("snake")
-        if g is not None:g.paused,g.pending=True,None
+        if g is not None:g.paused,g.pending=True,[]
         if self.save():return True
         self._closing=True
         self._close_timer.start()
@@ -332,6 +357,7 @@ class GamesModel(QObject):
             self._mine_stamp = None
             self._mine_fraction = 0.0
         self.games[self._kind] = g
+        self._resumed = False
         self._changed()
 
     @Slot(str)
@@ -363,21 +389,24 @@ class GamesModel(QObject):
             if g.all_open and g.finish():
                 g.previous = before
             self._changed()
+        return changed
 
     @Slot()
     def deal(self):
         if self._active() and self._kind == "cards":
             self._card_result(self.games["cards"].deal())
 
-    @Slot(int,int,int)
+    @Slot(int,int,int,result=bool)
     def cardMove(self, source, start, dest):
         if self._active() and self._kind == "cards":
-            self._card_result(self.games["cards"].move(source,start,dest))
+            return self._card_result(self.games["cards"].move(source,start,dest))
+        return False
 
-    @Slot(int,int)
+    @Slot(int,int,result=bool)
     def cardHome(self, source, start):
         if self._active() and self._kind == "cards":
-            self._card_result(self.games["cards"].home(source,start))
+            return self._card_result(self.games["cards"].home(source,start))
+        return False
 
     @Slot()
     def finishCards(self):
@@ -396,6 +425,6 @@ class GamesModel(QObject):
             g = self.games["snake"]
             if not g.ended:
                 g.paused = not g.paused
-                g.pending = None
+                g.pending = []
                 self._update_timer()
                 self.changed.emit()

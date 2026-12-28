@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <rect x="6" y="6" width="52" height="52" rx="9" fill="#1B5E63" stroke="#4E8F86" stroke-width="1.5"/>
+  <rect x="14" y="17" width="25" height="35" rx="4" fill="#13303D" stroke="#7FE2CC" stroke-width="1.5" transform="rotate(-10 26 34)"/>
+  <rect x="25" y="13" width="27" height="38" rx="4" fill="#F4FBFA"/>
+  <path d="M38.5 41C31 35.5 29.5 32 30.5 29C31.8 25.4 36.4 25.4 38.5 28.8C40.6 25.4 45.2 25.4 46.5 29C47.5 32 46 35.5 38.5 41Z" fill="#C92A35"/>
+</svg>

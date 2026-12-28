@@ -12,10 +12,11 @@ from itertools import islice
 BUILTIN_ICONS = frozenset({"house", "sunburst", "prompt", "shield", "server",
                            "remote", "layers", "folder", "compass", "gear",
                            "sklo-notes", "sklo-calculator", "sklo-converter", "sklo-clock", "sklo-video",
-                           "sklo-stopwatch", "sklo-timer", "sklo-alarm", "sklo-calendar", "sklo-reminders", "sklo-games", "sklo-scanner", "sklo-vault"})
+                           "sklo-stopwatch", "sklo-timer", "sklo-alarm", "sklo-calendar", "sklo-reminders", "sklo-merge", "sklo-mines", "sklo-cards", "sklo-snake", "sklo-scanner", "sklo-vault"})
 BUILTIN_IDS = frozenset({"sklo-settings", "sklo-notes", "sklo-calculator", "sklo-converter", "sklo-clock",
                          "design-Налаштування", "sklo-files", "sklo-stopwatch", "sklo-timer",
-                         "sklo-alarm", "sklo-terminal", "sklo-calendar", "sklo-reminders", "sklo-games", "sklo-scanner", "sklo-vault"})
+                         "sklo-alarm", "sklo-terminal", "sklo-calendar", "sklo-reminders",
+                         "sklo-merge", "sklo-mines", "sklo-cards", "sklo-snake", "sklo-scanner", "sklo-vault"})
 SYSTEM_ICON = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 MAX_FILE = 512 * 1024
 MAX_DESKTOP = 64 * 1024

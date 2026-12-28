@@ -387,7 +387,7 @@ class Snake:
         self.speed = speed
         self.body = [SNAKE_W*10+8, SNAKE_W*10+7, SNAKE_W*10+6]
         self.direction = "right"
-        self.pending = None
+        self.pending = []  # черга поворотів: швидкі натиски не губляться
         self.food = self.new_food()
         self.score = 0
         self.paused, self.ended = True, False
@@ -397,19 +397,20 @@ class Snake:
         return self.rng.choice(free) if free else None
 
     def turn(self, direction):
-        if self.paused or self.ended or direction not in DIRECTIONS or self.pending is not None:
+        if self.paused or self.ended or direction not in DIRECTIONS or len(self.pending) >= 2:
             return False
-        a,b = DIRECTIONS[self.direction], DIRECTIONS[direction]
-        if (a[0]+b[0],a[1]+b[1]) == (0,0) or direction == self.direction:
+        last = self.pending[-1] if self.pending else self.direction
+        a,b = DIRECTIONS[last], DIRECTIONS[direction]
+        if (a[0]+b[0],a[1]+b[1]) == (0,0) or direction == last:
             return False
-        self.pending = direction
+        self.pending.append(direction)
         return True
 
     def step(self):
         if self.paused or self.ended:
             return False
         if self.pending:
-            self.direction, self.pending = self.pending, None
+            self.direction = self.pending.pop(0)
         dx,dy = DIRECTIONS[self.direction]
         x,y = self.body[0]%SNAKE_W+dx, self.body[0]//SNAKE_W+dy
         head = y*SNAKE_W+x

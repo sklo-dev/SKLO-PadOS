@@ -170,10 +170,16 @@ class SnakeTests(unittest.TestCase):
         self.assertEqual(len(g.body),4)
         self.assertNotIn(g.food,g.body)
         self.assertTrue(g.turn("up"))
-        self.assertFalse(g.turn("left"))
+        # Черга поворотів: другий натиск чекає свого такту, а не губиться.
+        self.assertFalse(g.turn("down"))
+        self.assertFalse(g.turn("up"))
+        self.assertTrue(g.turn("left"))
+        self.assertFalse(g.turn("down"))  # черга обмежена двома
         head=g.body[0]
         self.assertTrue(g.step())
         self.assertEqual(g.body[0],head-SNAKE_W)
+        self.assertTrue(g.step())
+        self.assertEqual(g.body[0],head-SNAKE_W-1)
         restored=Snake.restore(g.state())
         self.assertTrue(restored.paused)
         self.assertEqual(restored.state(),g.state())

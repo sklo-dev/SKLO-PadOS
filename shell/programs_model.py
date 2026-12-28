@@ -14,7 +14,7 @@ from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer, QProcess, QS
 from PySide6.QtGui import QGuiApplication
 from builtin_programs import (Notes, Calculator, Stopwatch, Countdown, AlarmStore,
                               AlarmScheduler, LocalZone, ProgramError, MAX_ALARMS,
-                              BUILTIN_IDS, CLOCK_IDS, boottime, alarm_occurrences, boot_identity,
+                              BUILTIN_IDS, CLOCK_IDS, GAME_APPS, boottime, alarm_occurrences, boot_identity,
                               next_alarm)
 from time_client import WAKE_HORIZON, WAKE_LEAD, occurrence_id
 from calendar_model import CalendarModel
@@ -330,9 +330,10 @@ class ProgramsModel(QObject):
                 self._scanner.printRequested.connect(self._print_scan)
                 self._scanner.exitReady.connect(self.closeReady.emit)
             self._scanner.activate()
-        elif app_id == "sklo-games":
+        elif app_id in GAME_APPS:
             from games_model import GamesModel
-            self._games = GamesModel(self, home=self._games_home, screen_on=self._vault_screen_on)
+            self._games = GamesModel(self, home=self._games_home, screen_on=self._vault_screen_on,
+                                     kind=GAME_APPS[app_id])
             self._games.closeReady.connect(self.closeReady.emit)
         self._app = app_id
         if app_id=="sklo-reminders":self._reminders.set_active(True)
@@ -420,7 +421,7 @@ class ProgramsModel(QObject):
         if self._printing is not None and self._printing.active and not self._printing.dismiss():
             self.closeReady.emit(False)
             return False
-        if self._app == "sklo-games" and self._games is not None:
+        if self._app in GAME_APPS and self._games is not None:
             return self._games.prepare_close()
         if self._app == "sklo-scanner":
             return self._scanner.prepare_close()
@@ -441,7 +442,7 @@ class ProgramsModel(QObject):
 
     @Slot()
     def cancelClose(self):
-        if self._app == 'sklo-games' and self._games is not None:
+        if self._app in GAME_APPS and self._games is not None:
             self._games.cancel_close()
             return
         if self._app == "sklo-scanner" and self._scanner is not None:

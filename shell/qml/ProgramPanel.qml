@@ -33,11 +33,17 @@ FocusScope {
         "sklo-reminders",
         "sklo-notes",
         "sklo-files",
+        "sklo-merge",
+        "sklo-mines",
+        "sklo-cards",
+        "sklo-snake",
     ]
+    readonly property bool gameOpen: ["sklo-merge","sklo-mines","sklo-cards","sklo-snake"].includes(appId)
     readonly property bool ownHeader: redesigned.includes(appId)
     readonly property var titles: ({
         "sklo-notes": "Нотатки", "sklo-calculator": "Калькулятор", "sklo-stopwatch": "Секундомір",
-        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-reminders": "Нагадування", "sklo-games": "Ігри", "sklo-scanner": "Сканер",
+        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-reminders": "Нагадування", "sklo-scanner": "Сканер",
+        "sklo-merge": "Злиття", "sklo-mines": "Сапер", "sklo-cards": "Пасьянс", "sklo-snake": "Змійка",
         "sklo-converter": "Конвертер"
     })
     function openCalendarEvent(ident,day) {
@@ -72,7 +78,7 @@ FocusScope {
     SettingButton {
         x: 24; y: panel.theme.statusHeight + 8
         visible: !panel.ownHeader && !panel.filesOpen && !panel.terminalOpen
-        height: panel.appId === "sklo-games" ? 48 : 44
+        height: 44
         theme: panel.theme; typeface: panel.typeface; label: "‹ Назад"
         onClicked: panel.back()
     }
@@ -100,7 +106,7 @@ FocusScope {
                          panel.filesOpen ? filesPage :
                          panel.terminalOpen ? terminalPage : panel.appId === "sklo-calendar" ? calendarPage :
                          panel.appId === "sklo-reminders" ? remindersPage :
-                         panel.appId === "sklo-games" ? gamesPage : panel.appId === "sklo-scanner" ? scannerPage : null
+                         panel.gameOpen ? gamesPage : panel.appId === "sklo-scanner" ? scannerPage : null
     }
     Component {
         id: vaultPage
@@ -131,7 +137,7 @@ FocusScope {
         GamesProgram {
             theme: panel.theme; typeface: panel.typeface
             controller: panel.controller ? panel.controller.games : null
-            presented: panel.presented && panel.appId === "sklo-games"
+            presented: panel.presented && panel.gameOpen
             onCloseRequested: panel.closeRequested()
         }
     }
