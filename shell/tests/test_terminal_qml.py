@@ -335,8 +335,7 @@ with tempfile.TemporaryDirectory() as home:
                 assert abs(cursor.x()-6-4*cell)<.001
                 assert abs(cursor.width()-cell)<.001
                 assert abs(canvas.property('step')-cell)<.001
-                QTest.qWait(120)
-                assert session.size[0]==max(10,min(160,int(canvas.width()/cell)))
+                until(lambda:session.size[0]==max(10,min(160,int(canvas.width()/cell))))
         view.resize(768,1024)
         page.setProperty('fontSize',18)
         until(lambda:canvas.property('measuredPixels')==18)

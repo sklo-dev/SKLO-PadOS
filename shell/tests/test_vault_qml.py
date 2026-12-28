@@ -264,8 +264,11 @@ with tempfile.TemporaryDirectory() as tmp:
         tap(next(x for x in items(dialog) if x.property("label")=="Видалити" and x.isVisible()))
         until(lambda:not vault.busy and not vault.rows)
         tap(one("vaultTab-totp"))
-        until(lambda:not vault.busy)
-        tap(one("vaultNew"))
+        # Коди оновлюються щосекунди; на час завдання кнопка вимкнена, тож дотик повторюємо.
+        def new_code():
+            if not vault.draft and not vault.busy:tap(one("vaultNew"))
+            return bool(vault.draft)
+        until(new_code)
         one("vaultTitle").setProperty("text","Synthetic TOTP")
         one("vaultOtpSecret").setProperty("text","GEZDGNBVGY3TQOJQ")
         tap(one("vaultSave"))
