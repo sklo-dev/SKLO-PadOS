@@ -195,7 +195,7 @@ def parser():
     cli = argparse.ArgumentParser(description="SKLO Pad OS — оболонка, крок 3г")
     cli.add_argument("--config", type=Path, required=True, help="файл налаштувань JSON")
     cli.add_argument("--screen", choices=("home", "apps", "settings"), default="home")
-    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown","advanced","volume","status","gestures","programs","datetime","keyboard"), default="root",
+    cli.add_argument("--settings-page", choices=("root","wifi","bluetooth","power","battery","shutdown","advanced","volume","status","gestures","programs","datetime","keyboard","display"), default="root",
                      help="початкова сторінка лише для офлайн-знімка Налаштувань")
     cli.add_argument("--tone", choices=("day", "night"), help="примусовий тон")
     cli.add_argument("--fake-root", type=Path, help="корінь підроблених sys/proc/run для проб")
@@ -391,7 +391,11 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         print(f"Помилка: шрифт {config['font']} не знайдено", file=sys.stderr)
         return 1
     sources = Sources(fake_root if fake_root is not None else Path("/"))
-    tone = Tone(tone_override or config["tone"], config["day_lux"], config["night_lux"], config["hold_s"])
+    from theme_preference import load_tone, save_tone
+    saved_tone, tone_error = load_tone(Path.home(), config["tone"]) if can_launch else (config["tone"], "")
+    from sun import SunClock
+    sun = SunClock(fake_root if fake_root is not None else Path("/"))
+    tone = Tone(tone_override or saved_tone, config["day_lux"], config["night_lux"], config["hold_s"])
     live = {"battery": {"state": "unknown", "percent": -1, "severity": "normal"},
             "wifi": {"state": "unknown", "arcs": 0}, "bluetooth": "absent",
             "bluetoothDevices": [], "bluetoothExtra": 0, "wifiBand": "",
@@ -406,6 +410,9 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                                    external_keyboard_mode=config.get("external_keyboard", "squeekboard"),
                                    external_keyboard_save=save_keyboard,
                                    external_keyboard_error=keyboard_error,
+                                   tone_mode=tone.mode, tone_error=tone_error, sun=sun,
+                                   tone_save=((lambda mode: save_tone(Path.home(), mode))
+                                              if can_launch and not tone_override else None),
                                    audio_enabled=None if can_launch else preview_pipewire,
                                    time_client=TimeClient() if can_launch else None,
                                    time_home=Path.home() if can_launch else None)
@@ -540,11 +547,12 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     readers = {"battery": sources.battery, "wifi": sources.wifi}
     if not can_launch:
         readers["bluetooth"] = sources.bluetooth
-    if tone.mode == "auto":
-        readers["ambient_lux"] = sources.ambient_lux
+    # «Авто» — за сходом і заходом сонця (рішення Андрія 06.12 і 18.12); датчик
+    # світла лише тоді, коли невідомі ні місце, ні часовий пояс.
+    readers["ambient_lux"] = sources.ambient_lux
     poller = SourcePoller(readers, view)
     app.aboutToQuit.connect(poller.stop)
-    initial_pending = set(readers)
+    initial_pending = {name for name in readers if name != "ambient_lux" or (tone.mode == "auto" and sun.tone() is None)}
 
     def update(values):
         if any(live.get(k) != v for k, v in values.items()):
@@ -555,7 +563,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
 
     def received(name, value):
         if name == "ambient_lux":
-            update({"tone": tone.update(value)})
+            if tone.mode != "auto" or sun.tone() is None:
+                update({"tone": tone.update(value)})
         else:
             update({name: value})
         initial_pending.discard(name)
@@ -568,7 +577,28 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
 
     poller.result.connect(received)
     poller.failed.connect(source_failed)
-    poller.request(readers)
+    poller.request(tuple(initial_pending))
+
+    def auto_tone():
+        value = sun.tone()
+        if value is None:
+            poller.request(("ambient_lux",))
+        else:
+            tone.current, tone.since = value, None
+            update({"tone": value})
+
+    def tone_changed(mode):
+        tone.mode, tone.current, tone.since = mode, None, None
+        if mode == "auto":
+            sun.refresh()
+            auto_tone()
+        else:
+            update({"tone": tone.update(None)})
+
+    if tone.mode == "auto" and sun.tone() is not None:
+        auto_tone()
+
+    settings_model.toneModeChanged.connect(tone_changed)
     if runtime is not None:
         runtime.bluetoothDetails.connect(update)
         runtime.wifiBand.connect(lambda value: update({"wifiBand":value}))
@@ -764,8 +794,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
         poll(12000, lambda: poller.request(("battery", "wifi")))
         if not can_launch:
             poll(30000, lambda: poller.request(("bluetooth",)))
-        if tone.mode == "auto":
-            poll(2000, lambda: poller.request(("ambient_lux",)))
+        poll(2000, lambda: tone.mode == "auto" and sun.tone() is None and poller.request(("ambient_lux",)))
+        poll(20000, lambda: tone.mode == "auto" and sun.tone() is not None and auto_tone())
         # A fresh inherited pipe belongs to this supervised process only.
         # Report after Qt actually swaps its first frame, not after loading QML.
         if ready_fd is not None:

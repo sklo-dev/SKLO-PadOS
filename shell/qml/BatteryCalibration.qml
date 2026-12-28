@@ -5,7 +5,6 @@ Flickable {
     id: wizard
     objectName: "batteryCalibration"
     required property var theme
-    required property string typeface
     property var controller: null
     property bool settingsBusy: false
     signal command(string action)
@@ -42,7 +41,7 @@ Flickable {
             error:"Під час перевірки сталася помилка. Попередній режим повернуто."
         })[d.result] || "Попередній режим зарядки повернуто."})
     contentWidth: width
-    contentHeight: body.height
+    contentHeight: body.height+8
     clip: true
     boundsBehavior: Flickable.StopAtBounds
 
@@ -50,9 +49,9 @@ Flickable {
         id: body
         width: wizard.width
         spacing: 16
-        SettingText {
-            width: parent.width; height: 32
-            theme: wizard.theme; typeface: wizard.typeface; role: "muted"
+        TnText {
+            width: parent.width; height: 24
+            theme: wizard.theme; size: 14; color: wizard.theme.inkMuted
             text: "Крок "+wizard.step+" із 6"
         }
         Row {
@@ -62,109 +61,109 @@ Flickable {
                 Rectangle {
                     required property int index
                     width: (wizard.width-40)/6; height: 10; radius: 5
-                    color: wizard.theme.colorFor(index < wizard.step ? "accent" : "line")
+                    color: index < wizard.step ? wizard.theme.accent : wizard.theme.surfaceAlt
                 }
             }
         }
-        SettingText {
+        TnText {
             objectName: "calibrationStep"
-            width: parent.width; height: 56; theme: wizard.theme; typeface: wizard.typeface
-            metric: theme.typeScale.title1; text: wizard.titles[wizard.stage] || ""
+            width: parent.width; bottomPadding: 8; theme: wizard.theme; wrapMode: Text.Wrap
+            size: 22; weight: Font.Bold; text: wizard.titles[wizard.stage] || ""
         }
         Rectangle {
-            width: parent.width; height: 180; radius: wizard.theme.cardRadius
-            color: wizard.theme.colorFor("card")
-            border.color: wizard.theme.colorFor("line"); border.width: 1
+            width: parent.width; height: 180; radius: wizard.theme.radiusLarge
+            color: wizard.theme.surface
+            border.color: wizard.theme.border; border.width: 1
             // A simple original diagram, no external assets or animation.
             Rectangle {
                 x: 70; y: 30; width: 118; height: 120; radius: 18
-                color: "transparent"; border.color: wizard.theme.colorFor("primary"); border.width: 3
+                color: "transparent"; border.color: wizard.theme.ink; border.width: 3
                 Rectangle {
                     x: 7; width: parent.width-14; height: Math.max(0,parent.height-14)*Math.max(0,Math.min(100,wizard.d.capacity))/100
                     anchors.bottom: parent.bottom; anchors.bottomMargin: 7; radius: 10
-                    color: wizard.theme.colorFor("accentSoft")
+                    color: wizard.theme.accentSoft
                 }
-                SettingText {
-                    anchors.fill: parent; theme: wizard.theme; typeface: wizard.typeface; horizontalAlignment: Text.AlignHCenter
-                    metric: theme.typeScale.title1; text: wizard.d.capacity >= 0 ? wizard.d.capacity+" %" : "?"
+                TnText {
+                    anchors.fill: parent; theme: wizard.theme; horizontalAlignment: Text.AlignHCenter
+                    size: 24; weight: Font.Bold; mono: true; text: wizard.d.capacity >= 0 ? wizard.d.capacity+" %" : "?"
                 }
             }
-            Rectangle { x: 104; y: 20; width: 50; height: 10; radius: 4; color: wizard.theme.colorFor("primary") }
-            SettingText {
+            Rectangle { x: 104; y: 20; width: 50; height: 10; radius: 4; color: wizard.theme.ink }
+            TnText {
                 x: 220; y: 16; width: parent.width-240; height: 72
-                theme: wizard.theme; typeface: wizard.typeface; metric: theme.typeScale.title2
+                theme: wizard.theme; size: 20; wrapMode: Text.Wrap
                 text: wizard.stage==="rest" ? "5 год вимкнено" : wizard.stage==="charge" ? "100 % + 2 год" :
                       wizard.stage==="discharge" ? "До захисного вимкнення" :
                       wizard.stage==="done" ? wizard.d.before+" → "+wizard.d.after+" мА·год" :
                       wizard.d.online ? "Кабель підключено" : "Кабель від’єднано"
             }
-            SettingText {
+            TnText {
                 x: 220; y: 96; width: parent.width-240; height: 64
-                theme: wizard.theme; typeface: wizard.typeface; role: "muted"
+                theme: wizard.theme; size: 14; color: wizard.theme.inkMuted; wrapMode: Text.Wrap
                 text: wizard.stage==="charge" ? "Витримка: "+Math.floor(wizard.d.dwell/60)+" / 120 хв" :
                       wizard.stage==="rest" ? "Верхня оцінка: "+Math.floor(wizard.d.restWindow/60)+" хв; це не доказ вимкнення." :
                       wizard.d.health >= 0 ? "Оцінка ємності: "+wizard.d.health+" %" : "Немає показників датчика"
             }
         }
-        SettingText {
+        TnText {
             objectName: "calibrationInstructions"
-            width: parent.width; height: implicitHeight+12; theme: wizard.theme; typeface: wizard.typeface
+            width: parent.width; bottomPadding: 12; theme: wizard.theme; wrapMode: Text.Wrap; lineHeight: 1.2
             text: wizard.instructions[wizard.stage] || ""
         }
-        SettingText {
+        TnText {
             objectName: "calibrationReadings"
             width: parent.width
-            visible: wizard.d.available; theme: wizard.theme; typeface: wizard.typeface
-            role: "muted"
+            visible: wizard.d.available; theme: wizard.theme; wrapMode: Text.Wrap
+            color: wizard.theme.inkMuted
             text: wizard.d.available ? "Температура батареї "+Number(wizard.d.temp).toLocaleString(Qt.locale("uk_UA"),"f",1)
                 +" °C · Напруга "+Number(wizard.d.voltage).toLocaleString(Qt.locale("uk_UA"),"f",3)+" В" : ""
         }
-        SettingText {
+        TnText {
             objectName: "calibrationError"
             width: parent.width
-            visible: !!wizard.d.error; theme: wizard.theme; typeface: wizard.typeface
-            role: "criticalFill"; text: wizard.d.error || ""
+            visible: !!wizard.d.error; theme: wizard.theme; wrapMode: Text.Wrap
+            color: wizard.theme.danger; text: wizard.d.error || ""
         }
-        SettingText {
+        TnText {
             objectName: "calibrationChargeBlock"
             width: parent.width
             visible: (wizard.inactive || wizard.canResume) && !!text && text!==wizard.d.error
-            theme: wizard.theme; typeface: wizard.typeface; role: "muted"
+            theme: wizard.theme; wrapMode: Text.Wrap; color: wizard.theme.inkMuted
             text: wizard.d.chargeBlock
         }
-        SettingButton {
+        TnButton {
             objectName: "calibrationStart"
-            width: parent.width; height: 60; theme: wizard.theme; typeface: wizard.typeface
-            filled: true; label: "Почати калібрування"; visible: wizard.inactive
+            width: parent.width; height: 60; theme: wizard.theme
+            kind: "primary"; label: "Почати калібрування"; visible: wizard.inactive
             enabled: !wizard.busy && !wizard.d.locked && wizard.d.available && !wizard.d.chargeBlock && !!wizard.d.mode
             onClicked: wizard.command("start")
         }
-        SettingButton {
+        TnButton {
             objectName: "calibrationResume"
-            width: parent.width; height: 60; theme: wizard.theme; typeface: wizard.typeface
-            filled: true; visible: wizard.canResume
+            width: parent.width; height: 60; theme: wizard.theme
+            kind: "primary"; visible: wizard.canResume
             label: wizard.stage==="final" ? "Продовжити: кабель не від’єднувався" :
                 wizard.stage==="final_wait" ? "Почати заряд" : "Увімкнути режим до 100 %"
             enabled: !wizard.busy && wizard.d.available && !wizard.d.chargeBlock && !!wizard.d.mode
             onClicked: wizard.command("resume")
         }
-        SettingButton {
+        TnButton {
             objectName: "calibrationRestConfirm"
-            width: parent.width; height: 60; theme: wizard.theme; typeface: wizard.typeface
-            filled: true; visible: wizard.stage==="rest"
+            width: parent.width; height: 60; theme: wizard.theme
+            kind: "primary"; visible: wizard.stage==="rest"
             label: "Підтверджую: вимкнення і 5 год без кабелю"
             enabled: !wizard.busy && wizard.d.available && wizard.d.restWindow>=18000
             onClicked: wizard.command("rest_confirm")
         }
-        SettingButton {
+        TnButton {
             objectName: "calibrationCancel"
-            width: parent.width; height: 60; theme: wizard.theme; typeface: wizard.typeface
-            role: "criticalFill"; label: "Скасувати та повернути режим"
+            width: parent.width; height: 60; theme: wizard.theme
+            kind: "dangerSoft"; label: "Скасувати та повернути режим"
             visible: !wizard.inactive; enabled: !wizard.busy
             onClicked: wizard.command("cancel")
         }
-        SettingText {
-            width: parent.width; height: implicitHeight+12; theme: wizard.theme; typeface: wizard.typeface; role: "muted"
+        TnText {
+            width: parent.width; bottomPadding: 12; theme: wizard.theme; wrapMode: Text.Wrap; size: 14; color: wizard.theme.inkMuted
             text: "Відсоток на малюнку — показник датчика, а не шкала SKLO. Захист батареї завжди діє. Майстер не змінює автосон. Можна закрити Налаштування — стан збережеться."
         }
     }
