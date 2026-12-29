@@ -20,6 +20,11 @@ RuntimeDirectoryMode=0700
 WorkingDirectory=/opt/sklo-shell
 Environment=LIBSEAT_BACKEND=seatd XDG_RUNTIME_DIR=/run/sklo-shell HOME=/home/andriy LANG=uk_UA.UTF-8 LANGUAGE=uk:en
 Environment=XCURSOR_PATH=/opt/sklo-shell/shell/cursors:/home/andriy/.local/share/icons:/home/andriy/.icons:/usr/local/share/icons:/usr/share/icons:/usr/share/pixmaps
+# tty1 becomes visible for a moment when sway exits: send kernel messages to the
+# unallocated tty12 (journal, netconsole and pstore keep them) and clear tty1.
+# Must precede "plymouth deactivate". The trailing exit keeps sh, a session leader,
+# from opening tty1 itself and making it a controlling terminal.
+ExecStartPre=-+/bin/sh -c '/usr/bin/timeout -k 1s 2s /usr/bin/setlogcons 12; TERM=linux /usr/bin/timeout -k 1s 2s /usr/bin/setterm --clear all > /dev/tty1; exit 0'
 # Release Plymouth's DRM before sway. Arm an independent guard only if plymouthd is alive.
 ExecStartPre=-+/bin/sh -c 'if /usr/bin/timeout -k 1s 2s /usr/bin/plymouth --ping; then if /usr/bin/timeout -k 1s 2s /usr/bin/systemctl --job-mode=fail start sklo-splash-guard.timer; then /usr/bin/timeout -k 1s 3s /usr/bin/plymouth deactivate || /usr/bin/timeout -k 1s 3s /usr/bin/plymouth quit; else /usr/bin/timeout -k 1s 3s /usr/bin/plymouth quit; fi; fi'
 ExecStart=/usr/bin/dbus-run-session -- /usr/bin/sway -c /opt/sklo-shell/sway.conf
