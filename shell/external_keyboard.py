@@ -34,6 +34,9 @@ CHECK_WINDOW_NS = 400_000_000
 # Wait for the page to take focus away (tap outside the field), then show.
 TAP_SETTLE_MS = 350
 TAP_WINDOW_NS = 1_300_000_000  # tap, settling and GET_TREE together
+# "touch" and "tap" map the same contact to BOOTTIME separately; on the tablet
+# the two stamps differ by several milliseconds.
+SAME_CONTACT_NS = 50_000_000
 
 
 def boot_ns():
@@ -634,7 +637,7 @@ class ExternalKeyboard(QObject):
         if pending is None or not self._tap_wanted() or self._state["epoch"] != pending[0]:
             return
         touch = self.touch_reader()
-        if touch is not None and touch.stamp > pending[1].stamp:
+        if touch is not None and touch.stamp > pending[1].stamp + SAME_CONTACT_NS:
             return  # already scrolling or tapping elsewhere
         self.tapRequested.emit(pending)
 

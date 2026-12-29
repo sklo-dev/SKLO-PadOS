@@ -282,7 +282,7 @@ class FocusTests(unittest.TestCase):
         self.assertFalse(helper.visible)
         def tap(settle=True):
             env.now+=1_000_000_000
-            env.touch,env.tap=TouchIntent(env.now),TapIntent(env.now)
+            env.touch,env.tap=TouchIntent(env.now+7_000_000),TapIntent(env.now)  # as measured
             env.now+=90_000_000
             helper._tap_changed()
             if settle:self.settle(env,helper)
