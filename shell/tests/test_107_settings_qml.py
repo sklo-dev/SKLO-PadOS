@@ -122,6 +122,14 @@ with TemporaryDirectory() as tmp:
         assert row("power").property("spec").toVariant()["value"]=="84 %"
         assert row("display").property("spec").toVariant()["value"]=="80 % · Авто"
         assert row("status").property("spec").toVariant()["value"]=="4 з 4"
+        # Порядок кореня: зв'язок, екран і звук, введення, програми, система.
+        order=[i.objectName() for i in sorted((row(n) for n in ("airplane","wifi","bluetooth","display","volume",
+            "status","keyboard","gestures","programs","vault","power","datetime")),
+            key=lambda i:i.mapToScene(QPointF()).y())]
+        assert order==[row(n).objectName() for n in ("airplane","wifi","bluetooth","display","volume",
+            "status","keyboard","gestures","programs","vault","power","datetime")],order
+        last=row("datetime")
+        assert last.mapToScene(QPointF(0,last.height())).y()<=1004   # усе видно без гортання
         shot("root")
 
         # Кожен розділ відкривається, має крихти й закривається «Назад».

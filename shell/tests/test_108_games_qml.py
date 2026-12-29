@@ -134,6 +134,14 @@ with TemporaryDirectory() as tmp:
     assert f.property("cell") * 4 >= .95 * one("gamesBoardScroll").height()
     pad = one("gamesDpad-left")
     assert pad.width() >= 64 and point(pad).y() > 30 + program.height() * .66, (pad.width(), point(pad).y())
+    # Хрестовина під правою рукою, кнопки гри — ліворуч від неї.
+    def right_handed():
+        cross = min(point(i, 0).x() for i in items(root) if i.isVisible() and i.objectName().startswith("gamesDpad-"))
+        assert cross > 384, cross
+        for label in ("Нова гра",):
+            b = button(label)
+            assert point(b, b.width()).x() <= cross, label
+    right_handed()
     shot("merge-start")
     tap(pad)
     assert game.board[0] == 4 and game.score == 12, game.state()
@@ -288,6 +296,7 @@ with TemporaryDirectory() as tmp:
     assert f.property("cell") * 20 >= .96 * scroll.width(), (f.property("cell"), scroll.width())
     assert f.property("cell") * 16 >= .96 * scroll.height(), (f.property("cell"), scroll.height())
     assert len(list(items(f))) <= 4
+    right_handed()
     shot("snake-start")
     tap(button("Швидка")); assert game.speed == 0
     tap(button("Почати"))

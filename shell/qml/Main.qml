@@ -782,7 +782,6 @@ Item {
             height: root.screenName==="apps" && keyboard.opened ? root.keyboardAvailableHeight : 1024
             visible: root.screenName !== "settings" && root.screenName !== "program"
             pageName: root.screenName === "home" || root.screenName === "apps" ? root.screenName : ""
-            onPageRequested: function(name) { appsPanel.finishSearch(); root.screenName = name }
             onLaunchRequested: function(appId) {
                 appsPanel.finishSearch()
                 if (appId === "sklo-settings") root.showSettings()

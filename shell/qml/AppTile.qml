@@ -15,8 +15,8 @@ Item {
         ownIcons.includes(tileData.fallback_icon) ? tileData.fallback_icon :
         ownIcons.includes(tileData.icon) ? tileData.icon : "prompt"
     // Shared local artwork and identical geometry in Apps, Dock and switcher.
-    readonly property var tilePalette: ({"gear":"#B9C1CA", "sklo-notes":"#F5F0DC",
-        "sklo-calculator":"#343B45", "sklo-converter":"#1C3942", "sklo-clock":"#222831", "folder":"#F5F8FC",
+    readonly property var tilePalette: ({"gear":"#1C3942", "sklo-notes":"#F5F0DC",
+        "sklo-calculator":"#343B45", "sklo-converter":"#1C3942", "sklo-clock":"#222831", "folder":"#1C3942",
         "prompt":"#313C48", "sklo-video":"#305C65",
         "sklo-stopwatch":"#345663", "sklo-timer":"#53636A", "sklo-alarm":"#895247", "sklo-calendar":"#F6F4EF","sklo-reminders":"#F6F4EF","sklo-merge":"#2A6D67","sklo-mines":"#1B313D","sklo-cards":"#1B5E63","sklo-snake":"#14303A","sklo-scanner":"#345663","sklo-vault":"#1C3942","sklo-viewer":"#1C3942"})
     readonly property bool redesigned: tilePalette[builtinIcon] !== undefined

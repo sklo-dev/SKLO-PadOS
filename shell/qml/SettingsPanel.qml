@@ -316,19 +316,20 @@ FocusScope {
                         action:"search",target:e.target,anchor:e.anchor,chevron:true}))
                     : [{id:"searchEmpty",label:"Нічого не знайдено"}], "Результати пошуку")]
         }
+        // Зв’язок; екран і звук; введення; програми й захист; система. Без підписів: усе на одному екрані.
         if (page==="root") return [
             group([radioRow("airplane","Авіарежим"),
                    Object.assign(radioRow("wifi","Wi-Fi","","wifi"),{value:radioState("wifi")}),
                    Object.assign(radioRow("bluetooth","Bluetooth","","bluetooth"),{value:radioState("bluetooth")})]),
-            group([{id:"power",icon:"power",label:"Живлення",value:batteryText(),action:"page",target:"power",chevron:true},
-                   {id:"programs",icon:"programs",label:"Програми",value:"Dock і дані",action:"page",target:"programs",chevron:true},
-                   {id:"datetime",icon:"datetime",label:"Дата й час",value:clockText(),action:"page",target:"datetime",chevron:true},
-                   {id:"keyboard",icon:"keyboard",label:"Клавіатура",value:languageText(),action:"page",target:"keyboard",chevron:true}]),
-            group([{id:"vault",label:"Паролі й ключі",icon:"lock",value:"Окрема програма",action:"page",target:"vault",chevron:true,enabled:!!programController}]),
             group([{id:"display",icon:"display",label:"Екран і тема",value:displayText(),action:"page",target:"display",chevron:true},
                    {id:"volume",icon:"volume",label:controller && controller.audioEnabled ? "Звук" : "Гучність",value:volumeText(),action:"page",target:"volume",chevron:true},
-                   {id:"status",icon:"status",label:"Смуга стану",value:countText(controller?controller.icons:null),action:"page",target:"status",chevron:true},
-                   {id:"gestures",icon:"gestures",label:"Жести",value:countText(controller?controller.gestures:null),action:"page",target:"gestures",chevron:true}])]
+                   {id:"status",icon:"status",label:"Смуга стану",value:countText(controller?controller.icons:null),action:"page",target:"status",chevron:true}]),
+            group([{id:"keyboard",icon:"keyboard",label:"Клавіатура",value:languageText(),action:"page",target:"keyboard",chevron:true},
+                   {id:"gestures",icon:"gestures",label:"Жести",value:countText(controller?controller.gestures:null),action:"page",target:"gestures",chevron:true}]),
+            group([{id:"programs",icon:"programs",label:"Програми",value:"Dock і дані",action:"page",target:"programs",chevron:true},
+                   {id:"vault",label:"Паролі й ключі",icon:"lock",value:"Окрема програма",action:"page",target:"vault",chevron:true,enabled:!!programController}]),
+            group([{id:"power",icon:"power",label:"Живлення",value:batteryText(),action:"page",target:"power",chevron:true},
+                   {id:"datetime",icon:"datetime",label:"Дата й час",value:clockText(),action:"page",target:"datetime",chevron:true}])]
         if (page==="keyboard") {
             const enabled=keyboardBridge?keyboardBridge.enabledLanguages:[]
             const selected=snapshot.externalKeyboard||"squeekboard"

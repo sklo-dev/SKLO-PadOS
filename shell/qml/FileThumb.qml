@@ -19,7 +19,7 @@ Rectangle {
         return tail.length <= 4 ? tail.toUpperCase() : ""
     }
     function artwork(value) {
-        if (value === "folder") return "tile-folder.svg"
+        if (value === "folder") return "file-folder.svg"
         if (["text", "image", "media", "pdf", "link"].includes(value)) return "file-" + value + ".svg"
         return "file-generic.svg"
     }

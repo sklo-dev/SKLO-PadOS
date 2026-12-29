@@ -54,10 +54,9 @@ Item {
     readonly property int appCount: model.items.length
     readonly property int pinnedCount: model.pinnedCount
     readonly property bool hasExtra: model.hasExtra
-    // Відкрита на цьому екрані програма (локальна) та сторінка Домівка/Програми.
+    // Відкрита на цьому екрані програма (локальна) та показана сторінка (home / apps).
     property string currentAppId: ""
     property string pageName: ""
-    signal pageRequested(string name)
     // Геометрія прототипу: значки 56, проміжок 12, бічні поля 14, риска 1.
     // fitScale лише страхує від переповнення вузького екрана.
     readonly property real fitScale: Math.min(1, (width-32)/(28+56*(appCount+1)+12*appCount+
@@ -81,35 +80,6 @@ Item {
             (hasExtra && index > pinnedCount ? dividerGap : 0)
     }
 
-    // Крапки Домівка/Програми. Оголошені перед плитками: значки Dock мають перевагу.
-    Repeater {
-        model: !panel.overlay && panel.pageName !== "" && panel.menuAppId === "" ?
-            [{page:"home",label:"Домівка"},{page:"apps",label:"Усі програми"}] : []
-        Item {
-            required property int index
-            required property var modelData
-            readonly property bool current: panel.pageName === modelData.page
-            objectName: "dockPage-" + modelData.page
-            x: panel.width/2 - panel.theme.touchTarget + index*panel.theme.touchTarget
-            y: panel.panelY - 32
-            width: panel.theme.touchTarget; height: panel.theme.touchTarget
-            activeFocusOnTab: true
-            Rectangle {
-                anchors.horizontalCenter: parent.horizontalCenter
-                anchors.horizontalCenterOffset: parent.index === 0 ? 14 : -14
-                y: 16
-                width: parent.current ? 20 : 7; height: 7; radius: 3.5
-                color: parent.current ? panel.theme.accent : panel.theme.borderStrong
-            }
-            TapHandler {
-                gesturePolicy: TapHandler.ReleaseWithinBounds
-                onTapped: panel.pageRequested(parent.modelData.page)
-            }
-            Keys.onReturnPressed: panel.pageRequested(modelData.page)
-            Accessible.role: Accessible.Button
-            Accessible.name: modelData.label
-        }
-    }
     Rectangle {
         objectName: "compactDockPanel"
         x: panel.dockX; y: panel.panelY; width: panel.dockWidth; height: panel.panelHeight

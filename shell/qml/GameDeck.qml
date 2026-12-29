@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import QtQuick
 
-// Нижня панель «консолі»: хрестовина під лівим пальцем, дії під правим.
+// Нижня панель «консолі» для ігор із самою хрестовиною: вона під правою рукою, дії ліворуч.
 // Кожна кнопка має власний TapHandler і спрацьовує на натиск.
 Rectangle {
     id: deck
@@ -17,7 +17,7 @@ Rectangle {
     readonly property real keySize: (padSize - 2 * gap) / 3
     Item {
         id: cross
-        x: deck.theme.spaceXxl; y: deck.theme.spaceMd
+        x: deck.width - width - deck.theme.spaceXxl; y: deck.theme.spaceMd
         width: deck.padSize; height: deck.padSize
         Rectangle {
             x: deck.keySize + deck.gap; y: x; width: deck.keySize; height: width
@@ -57,8 +57,8 @@ Rectangle {
     // Перша дія на всю ширину; коли дій три, дві останні ділять рядок.
     Item {
         id: side
-        x: cross.x + cross.width + deck.theme.spaceXxl
-        width: deck.width - x - deck.theme.spaceXxl
+        x: deck.theme.spaceXxl
+        width: cross.x - 2 * deck.theme.spaceXxl
         y: cross.y; height: cross.height
         readonly property real buttonHeight: Math.max(deck.theme.touchTarget + 4, Math.min(68, (height - deck.theme.spaceMd) / 2))
         Repeater {

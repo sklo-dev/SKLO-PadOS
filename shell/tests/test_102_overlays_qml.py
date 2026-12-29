@@ -147,16 +147,14 @@ def click(x,y):
 def tap(item):
     x,y,w,h=rect(item);click(x+w/2,y+h/2)
 
-# Dock: compact panel, page dots switch Home and the catalog.
+# Dock: compact panel, no page dots; the grid button switches Home and the catalog.
 panel=rect(one("compactDockPanel"))
 assert panel[1]+panel[3]==1004 and panel[3]==86,panel
 for tile in named("dockAppTile"):assert tile.width()==56
-for name in ("dockPage-home","dockPage-apps"):
-    x,y,w,h=rect(one(name))
-    assert w>=44 and h>=44
-tap(one("dockPage-apps"))
+assert not [i for i in items(root) if i.objectName().startswith("dockPage")]
+tap(one("dockToggle"))
 assert root.property("screenName")=="apps" and one("dockMenuOutline")
-tap(one("dockPage-home"))
+tap(one("dockToggle"))
 assert root.property("screenName")=="home"
 assert not named("dockCloseBadge")
 
