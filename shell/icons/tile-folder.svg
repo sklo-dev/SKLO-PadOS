@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <rect x="6" y="6" width="52" height="52" rx="9" fill="#1C3942" stroke="#4E8F86" stroke-width="1.5"/>
+  <path d="M15 24V21a4 4 0 0 1 4-4H27L32 22H45a4 4 0 0 1 4 4V36H15Z" fill="#EAF4F2"/>
+  <path d="M15 32a4 4 0 0 1 4-4H45a4 4 0 0 1 4 4V43a4 4 0 0 1-4 4H19a4 4 0 0 1-4-4Z" fill="#7FE2CC"/>
+</svg>

@@ -10,6 +10,8 @@ Item {
     required property var theme
     required property string typeface
     property bool confirming: false
+    property bool takeFocus: true
+    property var outsideAction: null
     signal dismissed()
     signal chosen(string action, string conId)
     readonly property var shownRows: confirming ? [
@@ -19,7 +21,7 @@ Item {
     readonly property string heading: confirming ? "Незбережені дані може бути втрачено" : title
     readonly property real headerHeight: confirming ? 66 : 48
     readonly property real rowHeight: theme.touchTarget
-    readonly property real maxListHeight: Math.min(704,bottomLimit-theme.screenMargin-headerHeight-12)
+    readonly property real maxListHeight: Math.max(rowHeight, Math.min(704,bottomLimit-theme.screenMargin-headerHeight-12))
     readonly property real preferredWidth: {
         let widest = titleMetrics.advanceWidth(heading)
         for (let i=0; i<shownRows.length; ++i)
@@ -28,14 +30,14 @@ Item {
     }
     FontMetrics {
         id: titleMetrics
-        font.family: popup.typeface
+        font.family: popup.theme.fontFamily
         font.pixelSize: popup.theme.typeScale.headline.size
         font.weight: popup.theme.typeScale.headline.weight
         font.letterSpacing: popup.theme.typeScale.headline.tracking
     }
     FontMetrics {
         id: bodyMetrics
-        font.family: popup.typeface
+        font.family: popup.theme.fontFamily
         font.pixelSize: popup.theme.typeScale.body.size
         font.weight: popup.theme.typeScale.body.weight
         font.letterSpacing: popup.theme.typeScale.body.tracking
@@ -45,29 +47,35 @@ Item {
         confirming = false
         if (visible) {
             list.contentY = 0
-            popup.forceActiveFocus()
+            if (popup.takeFocus) popup.forceActiveFocus()
         }
     }
     // Consume outside press/release, so it cannot activate the tile below.
-    MouseArea { anchors.fill: parent; onClicked: popup.dismissed() }
+    MouseArea {
+        anchors.fill: parent
+        onClicked: function(m) {
+            if (popup.outsideAction) popup.outsideAction(m.x,m.y)
+            else popup.dismissed()
+        }
+    }
     Rectangle {
         id: surface
         objectName: "dockMenuSurface"
         width: popup.preferredWidth
         height: popup.headerHeight + Math.min(popup.maxListHeight, popup.shownRows.length * popup.rowHeight) + 12
-        x: Math.max(popup.theme.screenMargin, Math.min(768 - width - popup.theme.screenMargin, popup.anchorX - width/2))
+        x: Math.max(popup.theme.screenMargin, Math.min(popup.width - width - popup.theme.screenMargin, popup.anchorX - width/2))
         y: Math.max(popup.theme.screenMargin, popup.bottomLimit-height)
-        radius: popup.theme.cardRadius
-        color: popup.theme.colorFor("card")
-        border.color: popup.theme.colorFor("line")
+        radius: popup.theme.radiusPanel
+        color: popup.theme.surface
+        border.color: popup.theme.borderStrong
         border.width: 1
         MouseArea { anchors.fill: parent }
         Text {
             objectName: "dockMenuHeading"
             x: 16; y: 6; width: surface.width-32; height: popup.headerHeight-12
             text: popup.heading
-            color: popup.theme.colorFor("primary")
-            font.family: popup.typeface
+            color: popup.theme.ink
+            font.family: popup.theme.fontFamily
             font.pixelSize: popup.theme.typeScale.headline.size
             font.weight: popup.theme.typeScale.headline.weight
             font.letterSpacing: popup.theme.typeScale.headline.tracking
@@ -96,16 +104,19 @@ Item {
                         required property var modelData
                         objectName: "dockMenuRow"
                         readonly property string actionKey: modelData.action
-                        width: column.width; height: popup.rowHeight; radius: 10
-                        color: hit.pressed && modelData.enabled ? popup.theme.colorFor("accentSoft") : "transparent"
+                        readonly property bool actionEnabled: modelData.enabled
+                        width: column.width; height: popup.rowHeight; radius: popup.theme.radiusControl
+                        color: hit.pressed && modelData.enabled ? popup.theme.accentSoft : "transparent"
                         Text {
                             objectName: "dockMenuRowText"
                             anchors.fill: parent
                             anchors.leftMargin: 8; anchors.rightMargin: 8
                             text: modelData.label
-                            color: popup.theme.colorFor(modelData.enabled ? "primary" : "muted")
+                            color: !modelData.enabled ? popup.theme.inkMuted :
+                                ["trash", "force", "confirm", "manageDelete"].includes(modelData.action) ?
+                                popup.theme.danger : popup.theme.ink
                             opacity: modelData.enabled ? 1 : .65
-                            font.family: popup.typeface
+                            font.family: popup.theme.fontFamily
                             font.pixelSize: popup.theme.typeScale.body.size
                             font.weight: popup.theme.typeScale.body.weight
                             font.letterSpacing: popup.theme.typeScale.body.tracking
@@ -118,6 +129,8 @@ Item {
                         TapHandler {
                             id: hit
                             enabled: modelData.enabled
+                            // Grab the press before a control behind the menu can handle it.
+                            gesturePolicy: TapHandler.ReleaseWithinBounds
                             onTapped: {
                                 if (modelData.action === "force") popup.confirming = true
                                 else if (modelData.action === "cancel") popup.dismissed()

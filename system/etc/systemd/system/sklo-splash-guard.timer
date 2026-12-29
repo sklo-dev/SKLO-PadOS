@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS: bound Plymouth boot handoff
+Conflicts=plymouth-poweroff.service plymouth-reboot.service plymouth-halt.service plymouth-kexec.service
+Before=plymouth-poweroff.service plymouth-reboot.service plymouth-halt.service plymouth-kexec.service
+
+[Timer]
+OnActiveSec=35s
+AccuracySec=1s
+RemainAfterElapse=no
+Unit=sklo-splash-guard.service

@@ -82,7 +82,11 @@ class DesignTests(unittest.TestCase):
         self.assertEqual([tree(x) for x in artwork(name)], [tree(x) for x in expected], name)
 
     def test_background_and_status(self):
-        self.assert_art("background", H[1:4], H[0])
+        background=artwork("background")
+        self.assertEqual(tree(background[0]),tree(H[0]))
+        self.assertEqual(background[1].get("fill"),H[1].get("fill"))
+        self.assertEqual(background[1].get("d"),"M0 0 H480 V632 A8 8 0 0 1 472 640 H8 A8 8 0 0 1 0 632 Z")
+        self.assertEqual([tree(x) for x in background[2:]], [tree(x) for x in H[2:4]])
         # The shell's status-symbols SVG owns the revised Wi-Fi, battery
         # terminal and fill. The rest still matches the archived concept.
         original_group = copy.deepcopy(H[4])
@@ -92,18 +96,21 @@ class DesignTests(unittest.TestCase):
             del revised_group[index]
         self.assertEqual(tree(revised_group), tree(original_group))
 
-    def test_home_art(self):
-        for name, indices, defs in (
-            ("weather-card", [2], H[0]), ("weather-symbol", [5], None),
-            ("calendar-card", [7], H[0]), ("calendar-details", [12, 13], None),
-            ("home-card", [15], H[0]), ("home-chevron", [17], None),
-            ("indicator-1", [18], None), ("indicator-2", [21], None),
-            ("indicator-3", [24], None), ("indicator-4", [27], None),
-            ("projects-card", [30], H[0]), ("projects-chevron", [32], None),
-            ("project-tile-1", [33], None), ("project-tile-2", [37], None),
-            ("project-tile-3", [41], None), ("project-tile-4", [45], None),
-        ):
-            self.assert_art(name, [HOME[i] for i in indices], defs)
+    def test_removed_widget_assets(self):
+        for pattern in ("weather-*","calendar-*","home-card*","home-chevron*","indicator-*","project-tile-*","projects-*","status-bell*","status-notification*","status-mail*"):
+            self.assertFalse(list((SHELL/"icons").glob(pattern)),pattern)
+        self.assertFalse((SHELL/"qml/WidgetCard.qml").exists())
+        # 101: Home is a hub with its own cards, so repeaters and rectangles
+        # are expected; the removed widget artwork must stay removed.
+        for term in ("WidgetCard","SvgArt"):
+            self.assertNotIn(term,qml("Home"))
+        self.assertEqual(qml("Home").count("SvgLabel"),1)
+        for term in ("widgetStart","widgetEnd","widgetLine","projectFill","projectColor"):
+            self.assertNotIn(term,qml("Theme"))
+        for tone in ("day","night"):
+            self.assertFalse({"city","amber","body"} & palette(tone).keys())
+        self.assertEqual(palette("day")["date"],"#49596B")
+        self.assertEqual(palette("night")["date"],"#C5D5DA")
 
     def test_apps_art(self):
         self.assert_art("search-field", APPS[2:5])
@@ -142,9 +149,9 @@ class DesignTests(unittest.TestCase):
             for name in re.findall(r'artwork: "([a-z0-9-]+)"\s*;', qml(component)):
                 self.assertTrue((SHELL/"icons"/(name+".svg")).is_file(), name)
         for name in ("weatherCard","calendarCard","homeCard","projectsCard"):
-            self.assertIn(f'WidgetCard {{ objectName: "{name}"',qml("Home"))
+            self.assertNotIn(name,qml("Home"))
         self.assertNotIn('artwork: "dock-panel"',qml("Dock"))
-        self.assertIn('artwork: "search-glyph"',qml("Apps"))
+        self.assertIn('UiSearchField {',qml("Apps"))
 
     def test_text_geometry(self):
         source=qml("Theme")
@@ -163,34 +170,28 @@ class DesignTests(unittest.TestCase):
         self.assertIn('lineHeight: rowHeight',label)
         self.assertIn('font.pixelSize: Math.round(logicalSize)',label)
         self.assertNotIn('text: panel.live.clock',qml("Home"))
-        self.assertIn('text: panel.live.date',qml("Home"))
-        self.assertIn('text: panel.live.clock; shown: panel.isApps',qml("StatusBar"))
-        self.assertIn('text: panel.live.clock; shown: !panel.isApps',qml("StatusBar"))
+        self.assertIn("panel.live.date",qml("Home"))
+        self.assertEqual(qml("StatusBar").count('text: panel.live.clock'),2)
         self.assertNotIn('objectName: "settingsGear"',qml("StatusBar"))
-        for key in ("weather.city","weather.temperature","weather.description","today.heading","today.description","home.heading","projects.heading"):
-            self.assertIn("panel.settings."+key,qml("Home"))
-        for key in ("day","month","weekday"):
-            self.assertIn("panel.live.today."+key,qml("Home"))
-        for key in ("label","value","name","status"):
-            self.assertIn("modelData."+key,qml("Home"))
+        for key in ("weather","today","projects","home.heading"):
+            self.assertNotIn("panel.settings."+key,qml("Home"))
         self.assertIn("battery.labelText",qml("Battery"))
         self.assertIn("font.letterSpacing: popup.theme.typeScale.body.tracking",qml("DockContextMenu"))
 
     def test_day_variants_geometry(self):
         names = json.loads(re.search(r"readonly property var dayAssets: (\[.*?\])", qml("Theme")).group(1))
         self.assertEqual(len(names), len(set(names)))
-        self.assertGreater(len(names), 30)
+        self.assertEqual(len(names),31)
         for name in names:
             self.assertEqual(geometry(artwork(name)), geometry(artwork(name+"-day")), name)
-        for name in ("background", "weather-card", "calendar-card", "home-card", "projects-card",
-                     "dock-panel", "search-field", "status-battery-outline", "status-bolt",
+        for name in ("background", "dock-panel", "search-field", "status-battery-outline", "status-bolt",
                      "status-battery-low", "status-battery-critical", "status-wifi-dot",
                      "status-wifi-1", "status-wifi-2", "status-wifi-3", "status-wifi-off"):
             self.assertIn(name, names)
         self.assertFalse(any(n.startswith(("app-", "dock-grid", "dock-house", "dock-sunburst",
                                            "dock-prompt", "dock-folder", "dock-compass")) for n in names))
 
-    def test_day_battery_contrast_and_bolt_theme(self):
+    def test_battery_glyph_contrast_in_both_themes(self):
         def luminance(color):
             rgb = [int(color[i:i+2], 16)/255 for i in (1, 3, 5)]
             linear = [c/12.92 if c <= .04045 else ((c+.055)/1.055)**2.4 for c in rgb]
@@ -198,46 +199,49 @@ class DesignTests(unittest.TestCase):
         def contrast(a, b):
             lo, hi = sorted((luminance(a), luminance(b)))
             return (hi+.05)/(lo+.05)
+        roles = ("batteryFill", "lowFill", "criticalFill", "plug")
+        for tone, suffix, inverse, background in (("day", "-day", "", "#C3DDD9"),
+                                                   ("night", "", "-day", "#153541")):
+            colors = palette(tone)
+            bolt = artwork("status-bolt"+suffix)[0]
+            filled_bolt = artwork("status-bolt"+inverse)[0]
+            plug = artwork("status-plug"+inverse)[0]
+            self.assertGreaterEqual(contrast(bolt.get("fill"), background), 4.5, tone)
+            self.assertGreaterEqual(contrast(plug.get("stroke"), colors["plug"]), 4.5, tone)
+            for role in roles:
+                self.assertGreaterEqual(contrast(colors[role], background), 3, (tone, role))
+                self.assertGreaterEqual(contrast(colors["batteryFilledInk"], colors[role]), 4.5, (tone, role))
+            for role in roles[:-1]:
+                self.assertGreaterEqual(contrast(filled_bolt.get("fill"), colors[role]), 4.5, (tone, role))
         d = palette("day")
-        background = "#C3DDD9"  # Darker than the top of the day sky.
-        # Icon strokes: 3:1. Small percentage text: 4.5:1.
-        for role in ("batteryFill", "lowFill", "criticalFill", "plug"):
-            self.assertGreaterEqual(contrast(d[role], background), 3, role)
-        for role in ("batteryFill", "lowFill", "criticalFill"):
-            self.assertGreaterEqual(contrast(d["batteryFilledInk"], d[role]), 4.5, role)
         for name, role in (("status-battery-low-day", "lowFill"),
                            ("status-battery-critical-day", "criticalFill"),
                            ("status-plug-day", "plug")):
             self.assertIn(d[role], {e.get("stroke") for e in artwork(name).iter()})
-        bolt = artwork("status-bolt-day")[0]
-        self.assertGreaterEqual(contrast(bolt.get("fill"), background), 4.5)
-        for role in ("batteryFill", "lowFill", "criticalFill"):
-            self.assertGreaterEqual(contrast(bolt.get("stroke"), d[role]), 4.5)
-        bolt_line = next(line for line in qml("Battery").splitlines() if 'artwork: "status-bolt"' in line)
-        self.assertIn("theme: battery.theme", bolt_line)
 
     def test_clock_visibility(self):
         self.assertIn("visible: opacity > 0", qml("SvgLabel"))
         self.assertIn('visible: root.screenName === "home"', qml("Main"))
         self.assertNotIn("panel.live.clock", qml("Home"))
         status = qml("StatusBar")
-        for name, condition in (("statusClock", "panel.isApps"),
-                                ("homeClock", "!panel.isApps")):
+        for name, condition in (("statusClock", "panel.compactClock && !panel.clockAnimating"),
+                                ("homeClock", "!panel.compactClock || panel.clockAnimating")):
             marker = f'objectName: "{name}"'
             self.assertEqual(status.count(marker), 1)
             block = status.split(marker, 1)[1].split("\n    }", 1)[0]
             self.assertIn("anchorX: 384;", block)
-            self.assertIn("text: panel.live.clock; shown: " + condition, block)
+            self.assertIn("text: panel.live.clock", block)
+            self.assertIn("shown: " + condition, block)
             self.assertIn("centered: true", block)
-        self.assertIn("clockTop: 17 + smallInk.tightBoundingRect.y", status)
-        self.assertIn("baselineY: panel.clockTop - largeInk.tightBoundingRect.y", status)
-        self.assertIn('isApps: root.screenName !== "home"', qml("Main"))
+        self.assertIn("clockTop: 17 + panel.inkOffset + smallInk.tightBoundingRect.y", status)
+        self.assertIn("homeClockTop: largeStyle ? 62 : 48", status)
+        self.assertIn("baselineY: panel.homeClockTop - largeInk.tightBoundingRect.y", status)
+        self.assertIn('!homeWorkspace || presentedScreen !== "home"', qml("Main"))
 
     def test_dynamic_status_original_geometry(self):
         original = artwork("status-symbols")
         group = original[0]
         for name, indices in (
-            ("status-bell",[0]),("status-notification",[1]),("status-mail",[2,3]),
             ("status-muted",[4]),("status-bt",[5]),("status-wifi-dot",[7]),
             ("status-battery-outline",[8,9]),("status-gear",[10,11]),
         ):
@@ -253,7 +257,13 @@ class DesignTests(unittest.TestCase):
                 self.assertNotIn("settingsRequested", qml("StatusBar"))
                 self.assertIn('icon: "gear", app_id: "sklo-settings"', qml("Apps"))
             else:
-                self.assertIn(f'artwork: "{name}"', qml("Battery") if "battery" in name else qml("StatusBar"))
+                if "battery" in name:
+                    # 101: the capsule is drawn natively; only the glyphs are art.
+                    self.assertIn('objectName: "batteryFrame"', qml("Battery"))
+                else:
+                    self.assertIn(f'artwork: "{name}"', qml("StatusBar")+qml("SoundGlyph"))
+        for name in ("status-bell","status-mail","status-notification"):
+            self.assertNotIn(name,qml("StatusBar"))
         expected = group[6].get("d")
         arcs = re.findall(r"M[^M]+", expected)
         for i in range(1,4):
@@ -330,24 +340,24 @@ class DesignTests(unittest.TestCase):
         # Original app/dock SVG paths and colours are still tested
         # separately; only the baked outline rx changes (test_outline).
         dock=qml("Dock")
-        self.assertIn("iconSize: 73.6",dock)
-        self.assertIn("iconRadius: iconSize * theme.iconCornerFraction",dock)
-        self.assertIn("radius: panel.iconRadius + panel.field",dock)
+        self.assertIn("iconSize: 56*fitScale",dock)
+        self.assertIn("iconRadius: iconSize * 0.25",dock)
+        self.assertIn("radius: panel.iconRadius+3",dock)
         self.assertIn("panelY: height - theme.gestureInset - panelHeight",dock)
         self.assertIn("visible: panel.hasExtra",dock)
         self.assertEqual(dock.count("tileSize: panel.iconSize; corner: panel.iconRadius"),2)
         apps=qml("Apps")
-        self.assertIn("tileSize: 76; corner: tileSize*panel.theme.iconCornerFraction",apps)
-        self.assertIn("(index%5)*panel.cellWidth",apps)
-        self.assertIn("Math.floor(index/5)*130",apps)
-        self.assertIn("metric: panel.theme.typeScale.caption1",apps)
+        self.assertIn("tileSize: 66; corner: tileSize*0.25",apps)
+        self.assertIn("columns: 4",apps)
+        self.assertIn("Math.floor(index/panel.columns)*panel.rowPitch",apps)
+        self.assertIn("size:14, line:18",apps)
         self.assertIn("iconCornerFraction: 0.224",qml("Theme"))
 
-    def test_overlay_and_toggle(self):
-        self.assertIn('x: 0; y: panel.theme.statusHeight; width: 768; height: 864; color: panel.theme.colorFor("overlay"); opacity: panel.theme.overlayOpacity',qml("Apps"))
-        self.assertEqual(palette("night")["overlay"],"#0B1722")
-        self.assertIn("overlayOpacity: .78 * (1-blend) + .68 * blend",qml("Theme"))
-        self.assertIn("width: 83.2; height: 89.6",qml("Dock"))
+    def test_shared_background_and_toggle(self):
+        self.assertEqual(qml("Main").count("Background {"),1)
+        self.assertNotIn('colorFor("overlay")',qml("Apps"))
+        self.assertNotIn("overlayOpacity",qml("Theme"))
+        self.assertIn("width: 64*panel.fitScale; height: 72*panel.fitScale",qml("Dock"))  # 1б: ціль кнопки сітки, не менша за 44
         self.assertIn('root.screenName === "home" ? "apps" : "home"',qml("Main"))
 
     def test_artwork_no_text_or_external_resources(self):

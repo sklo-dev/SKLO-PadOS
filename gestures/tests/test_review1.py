@@ -4,8 +4,8 @@ from contextlib import ExitStack
 import copy
 import io
 import json
+import random
 import struct
-import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
@@ -84,6 +84,77 @@ class SwipeThresholdTests(unittest.TestCase):
 
 
 class ProtocolTests(unittest.TestCase):
+    def assert_clean(self, f):
+        self.assertTrue(all(s.tracking == -1 for s in f.stream.slots.values()))
+        self.assertEqual(f.stream.previous, {})
+        self.assertFalse(f.stream.bad)
+        self.assertFalse(f.stream.changed)
+        self.assertFalse(f.stream.dropped)
+        self.assertFalse(f.stream.needs_snapshot)
+        self.assertIsNone(f.stream.pending_since)
+        self.assertFalse(f.rec.blocked)
+        self.assertEqual(f.rec.contacts, {})
+        self.assertEqual(f.rec.previous, set())
+        self.assertEqual(f.rec.lift_points, {})
+        self.assertIsNone(f.rec.first)
+        self.assertIsNone(f.rec.first_lift)
+        self.assertIsNone(f.rec.last)
+
+    def test_new_contact_after_first_lift_recovers(self):
+        for slot, tracking, lifted in ((1, 24, 1), (2, 159, 0)):
+            with self.subTest(key=(slot, tracking)):
+                f = Fixture()
+                f.down(0, SwipeThresholdTests.points[:3])
+                f.up(150, [lifted])
+                # Slot 1 was released. Slot 2 is replaced without a -1.
+                f.frame(160, [(3,47,slot), (3,57,tracking)], split=True)
+                self.assertTrue(f.rec.blocked)
+                self.assertEqual(f.rec.contacts, {})
+                self.assertEqual(f.rec.lift_points, {})
+                f.up(180, [0, 1, 2])
+                self.assert_clean(f)
+                self.assertEqual(f.calls, [])
+                f.swipe(3, -300, 0)
+                self.assertEqual(f.commands, ["workspace next_on_output"])
+
+    def test_incomplete_lift_snapshot_discards_candidate(self):
+        f = Fixture()
+        f.down(0, SwipeThresholdTests.points[:3])
+        f.up(150, [0])
+        del f.rec.lift_points[(1, 101)]
+        f.up(180, [1, 2])
+        self.assert_clean(f)
+        self.assertEqual(f.calls, [])
+
+    def test_random_protocol_frames_clear_on_all_up(self):
+        for seed in range(32):
+            with self.subTest(seed=seed):
+                rng, f = random.Random(seed), Fixture()
+                for ms in range(120):
+                    events = []
+                    for _ in range(rng.randrange(6)):
+                        events.append((3, 47, rng.choice([0, 1, 2, 3, 4, 5])))
+                        code, value = rng.choice([
+                            (57, rng.choice([-2, -1, -1, 24, 159, 160, 161])),
+                            (53, rng.choice([-1, 400, 800, 1537])),
+                            (54, rng.choice([-1, 500, 1000, 2049])),
+                        ])
+                        events.append((3, code, value))
+                    if rng.randrange(20) == 0:
+                        events.insert(rng.randrange(len(events) + 1), (0, 3, 0))
+                    f.frame(ms, events, split=rng.choice([True, False]))
+                    if f.stream.needs_snapshot:
+                        slots = {i: g.Slot(rng.choice([-1, -1, 24, 159]), 400, 500)
+                                 for i in range(5)}
+                        f.stream.resync(rng.randrange(5), slots)
+                    if all(s.tracking == -1 for s in f.stream.slots.values()):
+                        self.assert_clean(f)
+                f.up(120, range(5))
+                self.assert_clean(f)
+                f.calls.clear()
+                f.swipe(3, -300, 0)
+                self.assertEqual(f.commands, ["workspace next_on_output"])
+
     def test_current_slot_and_retained_coordinates_on_reuse(self):
         f = Fixture()
         # Current slot initially zero, and remains one after this frame.
@@ -159,12 +230,11 @@ class ProtocolTests(unittest.TestCase):
         slots = {i:g.Slot() for i in range(5)}
         with patch.object(g.os, "read", side_effect=[data, b"queued stale data", BlockingIOError()]) as read, \
              patch.object(g, "snapshot", return_value=(0,slots)) as snap, \
-             patch.object(g.select, "select", return_value=([],[],[])), \
-             patch.object(g.time, "monotonic", side_effect=[10,11]), patch.object(g, "log"):
+             patch.object(g.select, "select", return_value=([],[],[])), patch.object(g, "log"):
             device.read()
         self.assertEqual(read.call_count, 3)
         snap.assert_called_once_with(42,0,4)
-        self.assertEqual(device.last_read, 11)
+        self.assertIsNone(f.stream.pending_since)
         self.assertFalse(f.rec.blocked)
         self.assertFalse(f.stream.needs_snapshot)
         self.assertEqual(f.stream.buffer, b"")
@@ -174,34 +244,35 @@ class ProtocolTests(unittest.TestCase):
 
 
 class IPCAndConfigTests(unittest.TestCase):
-    def test_timeout_and_invalid_json_are_private_and_recoverable(self):
-        for failure in (subprocess.TimeoutExpired(["sensitive"],1.5,output="private"), "{private"):
+    def test_transport_failure_is_private_and_recoverable(self):
+        for sent in (False,True):
             for stage in ("geometry", "set", "press"):
-                with self.subTest(failure=type(failure).__name__, stage=stage):
+                with self.subTest(sent=sent,stage=stage):
                     f = Fixture()
-                    normal = f.sway.runner
-                    def run(args, **kwargs):
-                        failing = ((stage == "geometry" and "-t" in args)
-                                   or (stage != "geometry" and f"cursor {stage}" in args[-1]))
+                    normal = f.request
+                    def request(kind,value=""):
+                        failing = ((stage == "geometry" and kind == g.GET_OUTPUTS)
+                                   or (stage != "geometry" and f"cursor {stage}" in value))
                         if failing:
-                            f.calls.append(args)
-                            if isinstance(failure, Exception):
-                                raise failure
-                            return subprocess.CompletedProcess(args,0,failure,"")
-                        return normal(args, **kwargs)
-                    f.sway.runner = run
+                            f.calls.append((kind,value))
+                            raise g.IPCError(sent)
+                        return normal(kind,value)
+                    f.request = request
                     f.tap()
                     if stage == "geometry":
                         self.assertEqual(f.commands, [])
+                        self.assertEqual(len(f.calls),2)
                     elif stage == "set":
-                        self.assertEqual(len(f.commands), 1)
+                        self.assertEqual(len(f.commands),1 if sent else 2)
                     else:
                         self.assertEqual(f.commands[-1], "seat seat0 cursor release button3")
-                    self.assertIn("помилка swaymsg; служба продовжує роботу", f.logs)
-                    self.assertNotIn("private", " ".join(f.logs))
+                        self.assertEqual(sum("cursor press" in c for c in f.commands),1 if sent else 2)
+                    expected = ("результат команди sway невідомий; без повтору"
+                                if sent and stage!="geometry" else "помилка IPC sway; служба продовжує роботу")
+                    self.assertIn(expected,f.logs)
                     self.assertNotIn("sensitive", " ".join(f.logs))
                     f.calls.clear()
-                    f.sway.runner = normal
+                    f.request = normal
                     f.down(200, [(384,512), (768,1024)])
                     f.up(350, [0,1])
                     self.assertEqual(len(f.commands), 3)
@@ -254,7 +325,9 @@ class LoopDevice:
     _resnapshot = g.Device.resnapshot
 
     def __init__(self, fixture, clock, states):
-        self.fd, self.stream, self.last_read = 42, fixture.stream, clock.now
+        self.fd, self.stream = 42, fixture.stream
+        if self.stream.pending_since is not None:
+            self.stream.pending_since = clock.now
         self.read = Mock()
         self.close = Mock()
         self.snapshots = 0
@@ -287,6 +360,7 @@ class ServeTests(unittest.TestCase):
             stack.enter_context(patch.object(g, "Device", side_effect=devices))
             find = stack.enter_context(patch.object(g, "find_device", side_effect=paths))
             stack.enter_context(patch.object(g, "Sway"))
+            worker = stack.enter_context(patch.object(g, "ActionWorker")).return_value
             stack.enter_context(patch.object(g, "log", side_effect=logs.append))
             stack.enter_context(patch.object(g.time, "monotonic", side_effect=clock.monotonic))
             stack.enter_context(patch.object(g.time, "clock_gettime", side_effect=clock.boottime))
@@ -296,7 +370,7 @@ class ServeTests(unittest.TestCase):
             stack.enter_context(patch.object(g, "snapshot", side_effect=snap))
             with self.assertRaises(KeyboardInterrupt):
                 g.serve(CONFIG)
-        return logs, find, sleep
+        return logs, find, sleep, worker
 
     @staticmethod
     def empty():
@@ -308,8 +382,8 @@ class ServeTests(unittest.TestCase):
         a, b = [LoopDevice(f,clock,[]) for _ in range(2)]
         a.read.side_effect = OSError("private path")
         b.read.side_effect = f.tap
-        logs, find, sleep = self.run_loop([a,b], [None,"old","new"],clock,
-                                         [(0.1,0,True), (0.1,0,True)])
+        logs, find, sleep, worker = self.run_loop([a,b], [None,"old","new"],clock,
+                                                 [(0.1,0,True), (0.1,0,True)])
         self.assertEqual(find.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
         a.close.assert_called_once()
@@ -318,19 +392,21 @@ class ServeTests(unittest.TestCase):
         self.assertIn("сенсор зник або стан недоступний; повторний пошук", logs)
         self.assertNotIn("private", " ".join(logs))
         self.assertEqual(len(f.commands), 3)
+        worker.discard_pending.assert_called_once_with()
 
     def test_resume_snapshots_before_reading_and_allows_next_gesture(self):
         clock, f = Clock(), Fixture()
         f.down(0, [(384,512), (768,1024)])
         device = LoopDevice(f,clock,[self.empty()])
         device.read.side_effect = f.tap
-        logs, _, _ = self.run_loop([device],["sensor"],clock,
-                                   [(0.1,1,True), (0.1,0,True)])
+        logs, _, _, worker = self.run_loop([device],["sensor"],clock,
+                                           [(0.1,1,True), (0.1,0,True)])
         self.assertEqual(device.snapshots, 1)
         device.read.assert_called_once()
         self.assertIn("відновлення після сну", logs)
         self.assertEqual(len(f.commands), 3)
         device.close.assert_called_once()
+        worker.discard_pending.assert_called_once_with()
 
     def test_hidden_release_timeout_for_active_blocked_and_stale_slots(self):
         for state in ("active", "blocked", "slots", "blocked_without_slots"):
@@ -343,7 +419,7 @@ class ServeTests(unittest.TestCase):
                     f.rec.reset()
                 elif state == "blocked_without_slots":
                     f.stream.resync(*self.empty())
-                    f.rec.reset(blocked=True)
+                    f.stream.feed(f.event(30, g.EV_SYN, g.SYN_DROPPED, 0))
                 device = LoopDevice(f,clock,[self.empty()])
                 def next_gesture():
                     self.assertFalse(f.rec.blocked)
@@ -353,7 +429,80 @@ class ServeTests(unittest.TestCase):
                 self.run_loop([device],["sensor"],clock,[(1.3,0,False),(0.1,0,True)])
                 self.assertEqual(device.snapshots, 1)
                 self.assertEqual(len(f.commands), 3)
-                self.assertEqual(device.last_read, 1.3)
+                self.assertIsNone(f.stream.pending_since)
+
+    def test_continuous_input_does_not_postpone_stale_slot_snapshot(self):
+        for state in ("active", "blocked"):
+            with self.subTest(state=state):
+                clock, f = Clock(), Fixture()
+                f.down(0, [(384,512)], first=4)
+                if state == "blocked":
+                    f.frame(30, [(3,57,222)])
+                    self.assertTrue(f.rec.blocked)
+                device = LoopDevice(f, clock, [self.empty()])
+
+                def read():
+                    if device.snapshots:
+                        f.swipe(3, -300, 0)
+                    else:
+                        # The observed slot never lifts, and the fd stays readable.
+                        f.frame(clock.now*1000, [(3,47,4), (3,53,400)])
+
+                device.read.side_effect = read
+                self.run_loop([device], ["sensor"], clock, [(0.23,0,True)] * 7)
+                self.assertEqual(device.snapshots, 1)
+                self.assertEqual(device.read.call_count, 7)
+                self.assertIsNone(f.stream.pending_since)
+                self.assertEqual(f.commands, ["workspace next_on_output"])
+
+    def test_unexpected_recognition_exception_resnapshots_and_continues(self):
+        for error in (KeyError("private input"), OSError("private input")):
+            with self.subTest(error=type(error).__name__):
+                clock, f = Clock(), Fixture()
+                f.down(0, [(384,512), (768,1024)])
+                device = LoopDevice(f, clock, [self.empty()])
+
+                def broken_read():
+                    with patch.object(f.rec, "frame", side_effect=error):
+                        f.up(150, [0, 1])
+
+                def read():
+                    if device.snapshots:
+                        f.swipe(3, -300, 0)
+                    else:
+                        broken_read()
+
+                device.read.side_effect = read
+                logs, find, _, _ = self.run_loop([device], ["sensor"], clock,
+                                                [(0.1,0,True), (0.1,0,True)])
+                self.assertIn(f"помилка розпізнавання жесту ({type(error).__name__}); "
+                              "відновлення стану", logs)
+                self.assertNotIn("private", " ".join(logs))
+                self.assertEqual(device.snapshots, 1)
+                find.assert_called_once()
+                self.assertEqual(f.commands, ["workspace next_on_output"])
+
+    def test_device_error_during_recognition_recovery_reconnects(self):
+        clock, first, second = Clock(), Fixture(), Fixture()
+        a = LoopDevice(first, clock, [])
+        b = LoopDevice(second, clock, [])
+        a.resnapshot = Mock(side_effect=OSError("private sensor error"))
+
+        def broken_read():
+            with patch.object(first.rec, "frame", side_effect=KeyError("private input")):
+                first.down(0, [(384,512)])
+
+        a.read.side_effect = broken_read
+        b.read.side_effect = lambda: second.swipe(3, -300, 0)
+        logs, find, _, _ = self.run_loop([a, b], ["old", "new"], clock,
+                                        [(0.1,0,True), (0.1,0,True)])
+        self.assertIn("помилка розпізнавання жесту (KeyError); відновлення стану", logs)
+        self.assertIn("сенсор зник або стан недоступний; повторний пошук", logs)
+        self.assertNotIn("private", " ".join(logs))
+        a.resnapshot.assert_called_once()
+        a.close.assert_called_once()
+        self.assertEqual(find.call_count, 2)
+        self.assertEqual(second.commands, ["workspace next_on_output"])
 
     def test_held_contact_refreshes_timeout_instead_of_polling_every_tick(self):
         clock, f = Clock(), Fixture()
@@ -363,7 +512,7 @@ class ServeTests(unittest.TestCase):
         self.run_loop([device],["sensor"],clock,[(1.3,0,False), (0.25,0,False),
                       (0.25,0,False), (0.25,0,False), (0.25,0,False), (0.3,0,False)])
         self.assertEqual(device.snapshots, 2)
-        self.assertAlmostEqual(device.last_read, 2.6)
+        self.assertAlmostEqual(f.stream.pending_since, 2.6)
         self.assertTrue(f.rec.blocked)
         self.assertEqual(f.calls, [])
 
@@ -377,7 +526,8 @@ class ServeTests(unittest.TestCase):
         logs = []
         with patch.object(g, "Device", side_effect=PermissionError("private path")), \
              patch.object(g, "find_device", return_value="private path"), \
-             patch.object(g, "Sway"), patch.object(g, "log", side_effect=logs.append), \
+             patch.object(g, "Sway"), patch.object(g, "ActionWorker"), \
+             patch.object(g, "log", side_effect=logs.append), \
              patch.object(g.time, "sleep", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 g.serve(CONFIG)

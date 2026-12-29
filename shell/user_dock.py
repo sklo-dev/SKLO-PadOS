@@ -7,6 +7,7 @@ import sys
 import tempfile
 from copy import deepcopy
 from pathlib import Path
+from builtin_programs import migrate_app_ids
 
 
 def unique_pairs(pairs):
@@ -19,11 +20,14 @@ def unique_pairs(pairs):
 
 
 class UserDock:
-    def __init__(self, config, path=None, log=lambda msg: print(msg, file=sys.stderr)):
+    def __init__(self, config, path=None, log=lambda msg: print(msg, file=sys.stderr), *, builtin_tiles=()):
         self.config = deepcopy(config)
         self.path = Path(path) if path is not None else Path.home()/".config/sklo-shell/user.json"
         self.log = log
         self.by_id = {a["app_id"]: a for a in config["apps"]}
+        # Built-ins are trusted catalog entries, never executable commands.
+        self.by_id.update({a["app_id"]: deepcopy(a) for a in builtin_tiles
+                           if a["app_id"] not in self.by_id})
         self.defaults = [a["app_id"] for a in config["dock"]["apps"] if a["app_id"] in self.by_id]
         self.styles = {a["app_id"]: a for a in config["dock"]["apps"]}
         self.pins = self.load()
@@ -56,7 +60,9 @@ class UserDock:
                     and all(type(i) is str for i in obj["pinned"])
                     and len(set(obj["pinned"])) == len(obj["pinned"])):
                 raise ValueError("bad pins")
-            ids = [i for i in obj["pinned"] if i in self.by_id]
+            if len(obj["pinned"])>5:
+                raise ValueError("bad pins")
+            ids = migrate_app_ids(obj["pinned"],self.by_id)
             if not self.valid(ids):
                 raise ValueError("bad pins")
             return ids

@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 SHELL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SHELL))
 from dock_model import decorated_dock, menu_entries, RunningOrder
-from launcher import empty_active_workspace, title_for
+from launcher import title_for
 from user_dock import UserDock
 from test_launcher import Fixture, TERM, FILES, CONFIG, tree
 
@@ -166,12 +166,13 @@ class UserTests(unittest.TestCase):
 
 class LifecycleTests(unittest.TestCase):
     def test_empty_active_workspace_and_unknown_window(self):
-        self.assertTrue(empty_active_workspace(workspace("Термінал")))
-        self.assertFalse(empty_active_workspace(workspace("дім")))
-        self.assertFalse(empty_active_workspace(workspace("Термінал",(1,"unknown"))))
-        self.assertFalse(empty_active_workspace(workspace("Термінал",focused=False)))
-        t=workspace("Термінал",(1,None))
-        self.assertFalse(empty_active_workspace(t))
+        for tree_state in (workspace("дім"), workspace("Термінал",(1,"unknown")),
+                           workspace("Термінал",focused=False), workspace("Термінал",(1,None)),
+                           workspace("__i3_scratch")):
+            with self.subTest(tree_state=tree_state):
+                f=Fixture([])
+                self.assertFalse(f.launcher.return_home(tree_state))
+                self.assertFalse(f.commands)
         f=Fixture([workspace("Термінал")])
         self.assertEqual(f.launcher.observe(RunningOrder(["qterminal"])),[])
         self.assertEqual(f.commands,['workspace "дім"'])
@@ -184,6 +185,7 @@ class LifecycleTests(unittest.TestCase):
                    workspace("Термінал",(42,"qterminal")), workspace("Термінал")])
         self.assertTrue(f.launcher.quit_app(TERM))
         self.assertEqual(f.commands,['[con_id=42] kill; [con_id=43] kill','workspace "дім"'])
+        self.assertEqual((f.calls[-1][0],f.calls[-1][-1]),("dbus-send","boolean:false"))
         self.assertFalse(f.launcher.closing)
         self.assertAlmostEqual(f.now,.4)
         f=Fixture([workspace("Термінал",(42,"qterminal"),(43,"other")),
@@ -333,7 +335,7 @@ app=QGuiApplication([])
 view=QQuickView()
 view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
 view.resize(768,1024)
-config=load_config(HERE/"config/shell.example.json")
+config=load_config(HERE/"tests/legacy-shell.json")
 live={"clock":"12:34","date":"Субота, 5 грудня","today":{"day":"5","month":"Грудень","weekday":"Субота"},"tone":"night",
       "battery":{"state":"battery","percent":84,"severity":"normal"},"wifi":{"state":"up","arcs":3},"bluetooth":"on"}
 snapshot={"windows":{"qterminal":[{"id":11,"title":"First"},{"id":12,"title":"Second"}]}}
@@ -373,7 +375,7 @@ def hold(point):
     QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
     until(visible_menu,2)
     QTest.mouseRelease(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,point)
-    QTest.qWait(10)
+    QTest.qWait(80)  # меню розкладається з наступним кадром
     assert visible_menu(),"release dismissed held menu"
 def back():
     QTest.keyClick(view,Qt.Key.Key_Back)
@@ -382,6 +384,17 @@ def action(key,index=0):
     rows=[o for o in named("dockMenuRow") if o.isVisible() and o.property("actionKey")==key]
     assert len(rows)>index,(key,len(rows))
     tap(pos(rows[index]))
+def confirm_menu_ready(key):
+    if not named("dockContextMenu")[0].property("confirming"):
+        return False
+    scroll=named("dockMenuList")[0]
+    rows={row.property("actionKey"):row for row in named("dockMenuRow") if row.isVisible()}
+    if not {"confirm","cancel"}<=rows.keys() or scroll.height()<=0:
+        return False
+    confirm,cancel=rows["confirm"],rows["cancel"]
+    row=rows[key]
+    center=row.mapToItem(scroll,QPointF(row.width()/2,row.height()/2))
+    return confirm.height()>0 and cancel.y()>=confirm.y()+confirm.height() and 0<center.y()<scroll.height()
 def legacy_point(x,y): return QPoint(round(x*1.6),round(y*1.6))
 term=legacy_point(240,593)
 tap(term)
@@ -391,8 +404,8 @@ assert root.property("dockMenuApp")=="qterminal"
 assert len(events)==1
 surface=named("dockMenuSurface")[0]
 assert 0<=surface.x() and surface.x()+surface.width()<=768.000001
-assert 0<=surface.y() and surface.y()+surface.height()<=888.400001
-assert 250<=surface.width()<=320 and surface.property("radius")==26
+assert 0<=surface.y() and surface.y()+surface.height()<=908.000001  # panelY 918 - 10
+assert 250<=surface.width()<=320 and surface.property("radius")==16
 assert all(o.height()>=44 for o in named("dockMenuRow"))
 header=named("dockMenuHeading")[0]
 assert header.property("font").pixelSize()==17 and header.property("font").weight()==600
@@ -418,10 +431,13 @@ assert not visible_menu() and len(events)==2,events
 # Force requires explicit confirmation, cancel is inert.
 root.setProperty("dockModel",decorated_dock(config,["qterminal"],{"states":{"qterminal":"force"}}))
 hold(term);action("force")
+until(lambda:confirm_menu_ready("cancel"))
 assert visible_menu() and len(events)==2
 action("cancel")
 assert not visible_menu() and len(events)==2
-hold(term);action("force");action("confirm")
+hold(term);action("force")
+until(lambda:confirm_menu_ready("confirm"))
+action("confirm")
 assert events[-1]==("force","qterminal") and not visible_menu()
 # Menu toggle is not a pinnable application.
 QTest.mousePress(view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,legacy_point(184,593))
@@ -433,7 +449,8 @@ root.setProperty("screenName","apps")
 back()
 assert root.property("screenName")=="home"
 root.setProperty("screenName","apps")
-tap(QPoint(384,158))
+until(lambda:named("appsPanel")[0].property("searchOpacity")==1)
+tap(QPoint(476,169))  # 101: third tile of the four-column grid
 assert root.property("screenName")=="settings"
 back()
 assert root.property("screenName")=="apps"
@@ -452,13 +469,15 @@ wide=copy.deepcopy(config)
 wide["apps"] += [dict(config["apps"][0],app_id="fixture"+str(i),name="Fixture"+str(i)) for i in range(3)]
 wide["dock"]["apps"]=wide["apps"]
 root.setProperty("dockModel",decorated_dock(wide,[],{}))
-for point in (legacy_point(156,593),legacy_point(380,593)):
+QTest.qWait(80)
+tiles=sorted((pos(o) for o in named("dockAppTile")),key=lambda p:p.x())
+for point in (tiles[0],tiles[-1]):
     hold(point)
     surface=named("dockMenuSurface")[0]
     assert 23.999999<=surface.x() and surface.x()+surface.width()<=744.000001
     assert surface.property("color").alphaF()==1.0
     before=len(events)
-    tap(legacy_point(212,593))
+    tap(tiles[len(tiles)//2])
     assert not visible_menu() and len(events)==before
 # Long window lists scroll inside the bounded surface.
 root.setProperty("dockModel",decorated_dock(config,["qterminal"],{"windows":{"qterminal":[{"id":i+1,"title":str(i)} for i in range(20)]}}))
@@ -475,6 +494,7 @@ back()
 # Confirmation resets when force disappears while the menu stays open.
 root.setProperty("dockModel",decorated_dock(config,["qterminal"],{"states":{"qterminal":"force"}}))
 hold(term);action("force")
+until(lambda:confirm_menu_ready("confirm"))
 root.setProperty("dockModel",decorated_dock(config,[],{}))
 QTest.qWait(20)
 assert not named("dockContextMenu")[0].property("confirming")

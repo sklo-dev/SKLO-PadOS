@@ -25,15 +25,13 @@ Item {
                 GradientStop { position: .55; color: panel.palette.skyMid }
                 GradientStop { position: 1; color: panel.palette.skyEnd }
             }
-            startX: 12.8; startY: 0
-            PathLine { x: 755.2; y: 0 }
-            PathArc { x: 768; y: 12.8; radiusX: 12.8; radiusY: 12.8 }
+            startX: 0; startY: 0
+            PathLine { x: 768; y: 0 }
             PathLine { x: 768; y: 1011.2 }
             PathArc { x: 755.2; y: 1024; radiusX: 12.8; radiusY: 12.8 }
             PathLine { x: 12.8; y: 1024 }
             PathArc { x: 0; y: 1011.2; radiusX: 12.8; radiusY: 12.8 }
-            PathLine { x: 0; y: 12.8 }
-            PathArc { x: 12.8; y: 0; radiusX: 12.8; radiusY: 12.8 }
+            PathLine { x: 0; y: 0 }
         }
     }
     // A circular normalized radial gradient scaled into the SVG ellipse.

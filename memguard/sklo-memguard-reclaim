@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Dedicated 020б service; the 018 user service retains its own privileges."""
+import os
+from dataclasses import replace
+from pathlib import Path
+import pwd
+import select
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+from policy import decode, load_config, read_small, user_preferences, valid_pid
+from reclaim import Cgroups, Processes, Reclaimer, parse_view, restore_root
+from reclaim_view import bounded_output
+
+RUNTIME="/run/sklo-shell"
+CONFIG="/etc/sklo/memguard.json"
+BACKLIGHT="/sys/class/backlight/lcd-backlight/"
+MAX_VIEW=1024*1024
+
+
+class Reader:
+    def __init__(self,user,log=lambda msg:print(msg,flush=True)):
+        self.user,self.log=user,log
+        self.child=None
+        self.generation=0
+        self.retiring=False
+        self.close_warned=False
+
+    def close(self):
+        child=self.child
+        if child is None:return True
+        self.retiring=True
+        try:
+            if not child.stdin.closed:child.stdin.close()
+            try:child.wait(timeout=.5)
+            except subprocess.TimeoutExpired:
+                # The root service deliberately has no CAP_KILL. Signal as
+                # the child's real UID; restore root even on failure.
+                previous,previous_gid=os.geteuid(),os.getegid()
+                try:
+                    os.seteuid(self.user.pw_uid)
+                    child.kill()
+                finally:restore_root(previous,previous_gid,self.log)
+                child.wait(timeout=.5)
+        except (OSError,subprocess.TimeoutExpired):
+            if child.poll() is None:
+                if not self.close_warned:
+                    self.log("020б: попередній читач не завершився; новий не запускається")
+                    self.close_warned=True
+                return False
+        # wait/poll confirms exit before releasing the only reference.
+        child.stdout.close()
+        self.child=None
+        self.retiring=False
+        self.close_warned=False
+        return True
+
+    def start(self):
+        if self.child is not None:raise OSError("reader already exists")
+        info=os.lstat(RUNTIME)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=self.user.pw_uid
+                or stat.S_IMODE(info.st_mode)!=0o700):
+            raise ValueError("runtime directory")
+        # No inherited environment, shell, Python path, arbitrary executable
+        # or privileges from the root service.
+        env={"PATH":"/usr/bin:/bin","HOME":self.user.pw_dir,"USER":self.user.pw_name,
+             "LOGNAME":self.user.pw_name,"XDG_RUNTIME_DIR":RUNTIME,"LANG":"C.UTF-8"}
+        self.child=subprocess.Popen(
+            ["/usr/bin/python3","-BS",str(Path(__file__).absolute().with_name("reclaim_view.py"))],
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+            close_fds=True,bufsize=0,user=self.user.pw_uid,group=self.user.pw_gid,
+            extra_groups=[],env=env)
+        self.generation+=1
+
+    def query(self,command,timeout):
+        try:
+            if self.retiring and not self.close():return None
+            if self.child is None:self.start()
+            if self.child.poll() is not None:raise OSError("reader stopped")
+            self.child.stdin.write(command)
+            deadline=time.monotonic()+timeout
+            data=bytearray()
+            while True:
+                left=deadline-time.monotonic()
+                if left<=0 or not select.select([self.child.stdout],[],[],left)[0]:
+                    raise TimeoutError("reader deadline")
+                part=os.read(self.child.stdout.fileno(),min(65536,MAX_VIEW+1-len(data)))
+                if not part:raise OSError("reader EOF")
+                data.extend(part)
+                if len(data)>MAX_VIEW:raise ValueError("reader size")
+                if b"\n" in data:
+                    if not data.endswith(b"\n") or data.count(b"\n")!=1:
+                        raise ValueError("reader framing")
+                    return decode(data)
+        except (OSError,ValueError,TypeError,RecursionError,subprocess.TimeoutExpired):
+            self.close()
+            return None
+
+    def view(self):
+        obj=self.query(b"view\n",10)
+        if obj is None:return None
+        try:
+            view=parse_view(obj)
+            return replace(view,generation=(self.generation,view.generation[1]))
+        except (ValueError,TypeError,OverflowError):
+            self.close()
+            return None
+
+    def audio(self):
+        obj=self.query(b"audio\n",4)
+        if (type(obj) is not list or len(obj)>4096 or
+                any(type(stream) is not list or not 1<=len(stream)<=3 or
+                    not all(valid_pid(x) for x in stream) for stream in obj)):
+            return None
+        return [set(stream) for stream in obj]
+
+    def epoch(self):
+        obj=self.query(b"epoch\n",1)
+        if (type(obj) is not list or len(obj)!=4 or
+                any(type(v) is not int or v<0 for v in obj)):
+            return None
+        history,dev,ino,epoch=obj
+        return ((self.generation,history),(dev,ino),epoch)
+
+
+def screen_on():
+    try:
+        # Powerkey writes brightness=0 before bl_power=4. Treat either
+        # dark/unknown observation as unsafe, even during that transition.
+        power=read_small(BACKLIGHT+"bl_power",32).strip()
+        brightness=read_small(BACKLIGHT+"brightness",32).strip()
+        return power==b"0" and brightness.isdigit() and int(brightness)>0
+    except (OSError,ValueError):return False
+
+
+def power_safe():
+    try:
+        # Never contend with the ordinary dark-screen suspend path.
+        if not screen_on():return False
+        state=bounded_output(["/usr/bin/busctl","--system","--timeout=1s","get-property",
+            "org.freedesktop.login1","/org/freedesktop/login1","org.freedesktop.login1.Manager",
+            "PreparingForSleep"],timeout=2,limit=128)
+        return state.strip()==b"b false" and screen_on()
+    except (OSError,ValueError,subprocess.TimeoutExpired):
+        return False
+
+
+def main():
+    if len(sys.argv)!=1 or os.getuid()!=0 or os.geteuid()!=0 or os.getegid()!=0:
+        print("020б: потрібна окрема системна служба",file=sys.stderr)
+        return 2
+    try:
+        info=os.lstat(CONFIG)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022):
+            raise ValueError("system config")
+        cfg=load_config(CONFIG)
+        user=pwd.getpwnam("andriy")
+        if user.pw_uid<=0:raise ValueError("session user")
+    except (OSError,ValueError,KeyError,RecursionError):
+        print("020б: невалідні системні налаштування",file=sys.stderr)
+        return 2
+    reader=Reader(user)
+    proc=Processes(user.pw_uid)
+    os.setgroups([])  # migration uses no inherited root group permissions
+    cg=Cgroups(user.pw_uid,proc,gid=user.pw_gid)
+    prefs=Path(user.pw_dir)/".config/sklo-shell/memguard.json"
+    stopping=False
+    def stop(*_):
+        nonlocal stopping
+        stopping=True
+    signal.signal(signal.SIGTERM,stop)
+    signal.signal(signal.SIGINT,stop)
+    def enabled():
+        return not stopping and user_preferences(prefs,cfg,uid=user.pw_uid)[0]["enabled"]
+    guard=Reclaimer(cfg,cg,reader.view,reader.audio,power_safe,enabled,
+                    log=lambda msg:print(msg,flush=True),power_fast=screen_on,epoch=reader.epoch)
+    try:
+        while not stopping:
+            guard.step()
+            deadline=time.monotonic()+cfg["interval_s"]
+            while not stopping and time.monotonic()<deadline:
+                time.sleep(min(.25,max(0,deadline-time.monotonic())))
+    finally:reader.close()
+    return 0
+
+
+if __name__=="__main__":
+    sys.exit(main())

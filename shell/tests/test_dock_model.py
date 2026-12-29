@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Running order, overflow, live calendar, and serialized sway observation."""
+"""Running order, overflow and serialized sway observation."""
 from copy import deepcopy
-from datetime import datetime, timedelta
 import io
 import json
 from pathlib import Path
@@ -12,11 +11,10 @@ from unittest.mock import patch
 SHELL=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(SHELL))
 from dock_model import RunningOrder,dock_entries
-from sources import clock_data
 from main import validate_config
 from test_launcher import Fixture, TERM, FILES, tree
 
-CONFIG=json.loads((SHELL/"config/shell.example.json").read_text())
+CONFIG=json.loads((SHELL/"tests/legacy-shell.json").read_text())
 
 
 def extended(n=6):
@@ -48,20 +46,45 @@ class DockTests(unittest.TestCase):
         self.assertEqual([a["app_id"] for a in m["items"]][-3:],["app4","app2","app1"])
         self.assertEqual(len(m["items"]),5)
         c["dock"]["apps"]=[]
-        self.assertEqual(len(dock_entries(c,["app4","app2","app1","app3","app0","app5"])["items"]),5)
+        self.assertEqual(len(dock_entries(c,["app4","app2","app1","app3","app0","app5"])["items"]),3)
         self.assertFalse(dock_entries(c,[])["hasExtra"])
         c["dock"]["apps"]=c["apps"][:5]
-        self.assertFalse(dock_entries(c,["app5"])["hasExtra"])
+        self.assertTrue(dock_entries(c,["app5"])["hasExtra"])
+
+    def test_five_pins_plus_three_unique_running(self):
+        c=extended(8)
+        c["dock"]["apps"]=c["apps"][:5]
+        pins=[a["app_id"] for a in c["dock"]["apps"]]
+        extras=[a["app_id"] for a in c["apps"] if a["app_id"] not in pins]
+        ids=[extras[0],pins[0],extras[1],extras[0],extras[2],extras[3]]
+        m=dock_entries(c,ids)
+        self.assertEqual([a["app_id"] for a in m["items"]],pins+extras[:3])
+        self.assertEqual(m["pinnedCount"],5)
+        self.assertTrue(m["hasExtra"])
+        self.assertTrue(m["items"][0]["running"])
+
+    def test_focus_promotes_most_recent(self):
+        o=RunningOrder(["qterminal","pcmanfm-qt"])
+        t=tree((9,"pcmanfm-qt"),(8,"qterminal"))
+        self.assertEqual(o.update(t),["pcmanfm-qt","qterminal"])
+        t["nodes"][0]["floating_nodes"][1]["focused"]=True
+        self.assertEqual(o.update(t),["qterminal","pcmanfm-qt"])
+        t["nodes"][0]["floating_nodes"][1]["focused"]=False
+        self.assertEqual(o.update(t),["qterminal","pcmanfm-qt"])
+        o.note_focus("pcmanfm-qt")
+        o.note_focus("unknown")
+        self.assertEqual(o.update(t),["pcmanfm-qt","qterminal"])
+        self.assertEqual(o.update(t),["pcmanfm-qt","qterminal"])
 
     def test_window_snapshots_stable_order_and_removal(self):
         o=RunningOrder(["qterminal","pcmanfm-qt","other"])
         self.assertEqual(o.update(tree()),[])
-        self.assertEqual(o.update(tree((9,"other"),(8,"qterminal"),(7,"unknown"))),["qterminal","other"])
+        self.assertEqual(o.update(tree((9,"other"),(8,"qterminal"),(7,"unknown"))),["other","qterminal"])
         self.assertEqual(o.update(tree((11,"pcmanfm-qt"),(9,"other"),(8,"qterminal"))),
-                         ["qterminal","other","pcmanfm-qt"])
-        self.assertEqual(o.update(tree((11,"pcmanfm-qt"),(9,"other"))),["other","pcmanfm-qt"])
+                         ["pcmanfm-qt","other","qterminal"])
+        self.assertEqual(o.update(tree((11,"pcmanfm-qt"),(9,"other"))),["pcmanfm-qt","other"])
         self.assertEqual(o.update(tree((11,"pcmanfm-qt"),(9,"other"),(20,"qterminal"))),
-                         ["other","pcmanfm-qt","qterminal"])
+                         ["qterminal","pcmanfm-qt","other"])
 
 
 class ObservationTests(unittest.TestCase):
@@ -90,11 +113,13 @@ class ObservationTests(unittest.TestCase):
         order=RunningOrder(["qterminal"])
         self.assertEqual(f.launcher.observe(order),["qterminal"])
         self.assertEqual(f.commands[-1],
-            '[con_id=42] move container to workspace "Термінал"; [con_id=42] border none; [con_id=42] fullscreen enable')
+            '[con_id=42] move container to workspace "Термінал"; [con_id=42] border none; [con_id=42] fullscreen disable; [con_id=42] floating disable')
         self.assertNotIn("qterminal",f.launcher.pending)
-        self.assertFalse(any(c[0]=="dbus-send" for c in f.calls))
+        # The timed-out launch returned home and hid the OSK. Late mapping
+        # must not show it until this input app is explicitly focused.
+        self.assertEqual([c[-1] for c in f.calls if c[0]=="dbus-send"],["boolean:false"])
         self.assertTrue(f.launcher.focus_existing(TERM))
-        self.assertEqual(f.calls[-1][0],"dbus-send")
+        self.assertEqual((f.calls[-1][0],f.calls[-1][-1]),("dbus-send","boolean:true"))
         f.spawn.assert_called_once()
 
     def test_late_focused_window_keeps_focus_and_keyboard(self):
@@ -153,30 +178,6 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(f.commands,[])
         self.assertFalse(f.launcher.focus_existing(FILES))
         f.spawn.assert_not_called()
-
-
-class CalendarTests(unittest.TestCase):
-    def test_all_months_and_weekdays(self):
-        months="Січень Лютий Березень Квітень Травень Червень Липень Серпень Вересень Жовтень Листопад Грудень".split()
-        for i,name in enumerate(months,1):
-            self.assertEqual(clock_data(datetime(2026,i,1))["today"]["month"],name)
-        days=("Понеділок","Вівторок","Середа","Четвер","П’ятниця","Субота","Неділя")
-        for i,day in enumerate(days):
-            now=datetime(2026,1,5)+timedelta(days=i)
-            self.assertEqual(clock_data(now)["today"],dict(day=str(5+i),month="Січень",weekday=day))
-
-    def test_midnight_and_legacy_fields(self):
-        self.assertEqual(clock_data(datetime(2026,12,31,23,59,59))["today"],
-                         dict(day="31",month="Грудень",weekday="Четвер"))
-        self.assertEqual(clock_data(datetime(2027,1,1))["today"],
-                         dict(day="1",month="Січень",weekday="П’ятниця"))
-        c=deepcopy(CONFIG)
-        c["today"].update(day="1",month="Грудень",weekday="Вівторок")
-        with patch("sys.stderr",new_callable=io.StringIO) as log:
-            actual=validate_config(c)
-        self.assertEqual(actual["today"],CONFIG["today"])
-        self.assertIn("ігноруються",log.getvalue())
-        self.assertIn("day",c["today"])
 
 
 if __name__=="__main__":

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <rect x="6" y="6" width="52" height="52" rx="9" fill="#20272F" stroke="#56606C" stroke-width="1.5"/>
+  <rect x="9" y="10" width="46" height="10" rx="3" fill="#B8C6C7"/>
+  <path d="M38 15H49 M38 17H49" stroke="#3D5056" stroke-width="1.4" stroke-linecap="round"/>
+  <rect x="9" y="24" width="10" height="9" rx="2.2" fill="#616B78"/>
+  <rect x="21" y="24" width="10" height="9" rx="2.2" fill="#616B78"/>
+  <rect x="33" y="24" width="10" height="9" rx="2.2" fill="#616B78"/>
+  <rect x="45" y="24" width="10" height="9" rx="2.2" fill="#E9A44B"/>
+  <rect x="9" y="35" width="10" height="9" rx="2.2" fill="#616B78"/>
+  <rect x="21" y="35" width="10" height="9" rx="2.2" fill="#616B78"/>
+  <rect x="33" y="35" width="10" height="9" rx="2.2" fill="#616B78"/>
+  <rect x="45" y="35" width="10" height="9" rx="2.2" fill="#E9A44B"/>
+  <rect x="9" y="46" width="10" height="9" rx="2.2" fill="#616B78"/>
+  <rect x="21" y="46" width="10" height="9" rx="2.2" fill="#616B78"/>
+  <rect x="33" y="46" width="10" height="9" rx="2.2" fill="#616B78"/>
+  <rect x="45" y="46" width="10" height="9" rx="2.2" fill="#E9A44B"/>
+  <g stroke="#F5F6F6" stroke-width="1.35" stroke-linecap="round" fill="none">
+    <path d="M12 28.5H16 M24 28.5H28 M36 28.5H40 M12 39.5H16 M24 39.5H28 M36 39.5H40 M12 50.5H16 M24 50.5H28 M36 50.5H40"/>
+  </g>
+  <g stroke="#33291F" stroke-width="1.5" stroke-linecap="round" fill="none">
+    <path d="M48 28.5H52 M50 26.5V30.5 M48 39.5H52 M48 48.8H52 M48 51.8H52"/>
+  </g>
+</svg>

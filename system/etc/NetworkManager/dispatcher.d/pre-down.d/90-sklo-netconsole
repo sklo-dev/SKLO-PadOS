@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -u
+# NetworkManager only delivers pre-down to this dedicated directory.
+[ "${2:-}" = pre-down ] || exit 0
+root=${SKLO_NETCONSOLE_ROOT:-/}
+case "$root" in /*) ;; *) exit 0;; esac
+"${root%/}/etc/NetworkManager/dispatcher.d/90-sklo-netconsole" "$@" || :
+exit 0

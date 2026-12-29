@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=SKLO Pad OS: finish an incomplete Plymouth boot handoff
+Conflicts=plymouth-poweroff.service plymouth-reboot.service plymouth-halt.service plymouth-kexec.service
+Before=plymouth-poweroff.service plymouth-reboot.service plymouth-halt.service plymouth-kexec.service
+
+[Service]
+Type=oneshot
+ExecStart=-/bin/sh -c 'if /usr/bin/timeout -k 1s 2s /usr/bin/plymouth --ping; then /usr/bin/timeout -k 1s 3s /usr/bin/plymouth quit; fi'
+TimeoutStartSec=8s

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <rect x="6" y="10" width="52" height="44" rx="7" fill="#171D25" stroke="#627181" stroke-width="1.5"/>
+  <path d="M7 17H57" stroke="#627181" stroke-width="1.5"/>
+  <circle cx="12" cy="13.5" r="1.4" fill="#94A4B3"/>
+  <circle cx="17" cy="13.5" r="1.4" fill="#94A4B3"/>
+  <path d="M15 26L25 34L15 42M31 42H44" fill="none" stroke="#B5E4D9" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

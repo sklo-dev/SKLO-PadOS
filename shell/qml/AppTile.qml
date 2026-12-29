@@ -8,13 +8,32 @@ Item {
     required property string tileKind
     required property var tileData
     required property real renderScale
+    property bool asyncAssets: true
+    property string externalSource: ""
+    readonly property var ownIcons: ["house", "sunburst", "prompt", "shield", "server", "remote", "layers", "folder", "compass", "gear", "sklo-notes", "sklo-calculator", "sklo-converter", "sklo-clock", "sklo-video", "sklo-stopwatch", "sklo-timer", "sklo-alarm", "sklo-calendar", "sklo-reminders", "sklo-merge", "sklo-mines", "sklo-cards", "sklo-snake", "sklo-scanner", "sklo-vault", "sklo-viewer"]
+    readonly property string builtinIcon: tileKind === "dock" && tileData.icon === "grid" ? "grid" :
+        ownIcons.includes(tileData.fallback_icon) ? tileData.fallback_icon :
+        ownIcons.includes(tileData.icon) ? tileData.icon : "prompt"
+    // Shared local artwork and identical geometry in Apps, Dock and switcher.
+    readonly property var tilePalette: ({"gear":"#1C3942", "sklo-notes":"#F5F0DC",
+        "sklo-calculator":"#343B45", "sklo-converter":"#1C3942", "sklo-clock":"#222831", "folder":"#1C3942",
+        "prompt":"#313C48", "sklo-video":"#305C65",
+        "sklo-stopwatch":"#345663", "sklo-timer":"#53636A", "sklo-alarm":"#895247", "sklo-calendar":"#F6F4EF","sklo-reminders":"#F6F4EF","sklo-merge":"#2A6D67","sklo-mines":"#1B313D","sklo-cards":"#1B5E63","sklo-snake":"#14303A","sklo-scanner":"#345663","sklo-vault":"#1C3942","sklo-viewer":"#1C3942"})
+    readonly property bool redesigned: tilePalette[builtinIcon] !== undefined
+    readonly property bool showFallback: !externalSource || externalImage.status === Image.Error
+    readonly property color tileBackground: !showFallback ? "#F6F7F9" :
+        redesigned ? tilePalette[builtinIcon] : tileData.color
     property bool clickable: false
     signal activated()
     signal held()
+    // Catalog style: a plain thin border instead of the baked outline.
+    property bool framed: false
+    readonly property alias pressed: touch.pressed
     property bool holdEnabled: false
     property bool didHold: false
     activeFocusOnTab: clickable
     TapHandler {
+        id: touch
         enabled: tile.clickable
         gesturePolicy: TapHandler.DragThreshold
         longPressThreshold: 0.5
@@ -40,7 +59,7 @@ Item {
     Rectangle {
         anchors.fill: parent
         radius: tile.corner
-        color: tile.tileData.color
+        color: tile.tileBackground
         antialiasing: true
     }
     // SVG strokes are centered on the outline. Keep the original stroke
@@ -50,13 +69,65 @@ Item {
         x: -tile.outlineInset; y: -tile.outlineInset
         width: tile.width + 2 * tile.outlineInset; height: tile.height + 2 * tile.outlineInset
         artwork: tile.tileKind + "-outline"
+        visible: !tile.framed
         renderScale: tile.renderScale
     }
     SvgArt {
         width: tile.width; height: tile.height
-        artwork: (tile.tileKind === "dock" &&
-                  ["grid", "house", "sunburst", "prompt", "folder", "compass"].indexOf(tile.tileData.icon) < 0
-                  ? "app" : tile.tileKind) + "-" + tile.tileData.icon
+        cacheSmall: tile.tileKind === "app"
+        artwork: tile.redesigned ? "tile-" + tile.builtinIcon : (tile.tileKind === "dock" &&
+                  ["grid", "house", "sunburst", "prompt", "folder", "compass"].indexOf(tile.builtinIcon) < 0
+                  ? "app" : tile.tileKind) + "-" + tile.builtinIcon
+        visible: tile.showFallback && tile.builtinIcon !== "sklo-reminders"
         renderScale: tile.renderScale
+    }
+    Item {
+        anchors.fill:parent
+        visible:tile.showFallback && tile.builtinIcon==="sklo-reminders"
+        Repeater {
+            model:["#CF6D64","#D8A64F","#4E8FA0"]
+            Item {
+                required property int index;required property string modelData
+                x:tile.width*.20;y:tile.height*(.21+index*.23);width:tile.width*.62;height:tile.height*.13
+                Rectangle {width:parent.height;height:width;radius:width/2;color:"transparent";border.width:Math.max(1,width*.18);border.color:modelData}
+                Rectangle {anchors.right:parent.right;anchors.verticalCenter:parent.verticalCenter;width:parent.width*.68;height:Math.max(1,parent.height*.24);radius:height/2;color:"#53636A"}
+            }
+        }
+    }
+    Image {
+        id: externalImage
+        objectName: "systemAppIcon"
+        anchors.centerIn: parent
+        width: tile.tileSize * 0.78; height: width
+        // The 78% inset square lies wholly within the common rounded tile.
+        source: tile.visible ? tile.externalSource : ""
+        sourceSize: Qt.size(Math.min(192, Math.ceil(width * tile.renderScale)),
+                            Math.min(192, Math.ceil(height * tile.renderScale)))
+        fillMode: Image.PreserveAspectFit
+        cache: true; smooth: true; asynchronous: tile.asyncAssets
+        visible: status === Image.Ready
+    }
+    Rectangle {
+        objectName: "tileFrame"
+        anchors.fill: parent
+        radius: tile.corner
+        visible: tile.framed
+        color: "transparent"
+        border.width: 1
+        border.color: {
+            const base = tile.tileBackground
+            const brightness = 0.2126 * base.r + 0.7152 * base.g + 0.0722 * base.b
+            return brightness > 0.55 ? "#1f14213a" : "#387fe2cc"
+        }
+    }
+    Rectangle {
+        anchors.fill: parent
+        radius: tile.corner
+        color: {
+            const base = tile.tileBackground
+            const brightness = 0.2126 * base.r + 0.7152 * base.g + 0.0722 * base.b
+            return brightness > 0.55 ? "#38000000" : "#38FFFFFF"
+        }
+        visible: tile.holdEnabled && touch.pressed
     }
 }

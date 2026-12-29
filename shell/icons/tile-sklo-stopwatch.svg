@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <rect x="26" y="4" width="12" height="6" rx="2.5" fill="#D6E4E6"/>
+  <path d="M32 10V15 M45 14L49 10" stroke="#B6D1D5" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="32" cy="35" r="23" fill="#F4F7F5" stroke="#97C0C7" stroke-width="2"/>
+  <g stroke="#345663" stroke-width="2.2" stroke-linecap="round">
+    <path d="M32 16V21 M51 35H46 M32 54V49 M13 35H18"/>
+    <path d="M19 22L22 25 M45 22L42 25 M45 48L42 45 M19 48L22 45" stroke-width="1.5"/>
+  </g>
+  <path d="M32 35L41 22" stroke="#E69C4C" stroke-width="3.5" stroke-linecap="round"/>
+  <circle cx="32" cy="35" r="3" fill="#345663"/>
+  <path d="M24 43H40" stroke="#97C0C7" stroke-width="2.2" stroke-linecap="round"/>
+</svg>

@@ -4,66 +4,6 @@
   "day_lux": 40,
   "night_lux": 10,
   "hold_s": 20,
-  "status": {
-    "muted": true,
-    "notification": true,
-    "mail": true
-  },
-  "weather": {
-    "city": "Місто",
-    "temperature": "+4°",
-    "description": "Мінлива хмарність"
-  },
-  "today": {
-    "heading": "СЬОГОДНІ",
-    "description": "Найближчі справи"
-  },
-  "home": {
-    "heading": "Розумний дім",
-    "indicators": [
-      {
-        "label": "Мережа",
-        "value": "Онлайн"
-      },
-      {
-        "label": "Безпека",
-        "value": "У нормі"
-      },
-      {
-        "label": "Сервер",
-        "value": "Активний"
-      },
-      {
-        "label": "Температура",
-        "value": "22°"
-      }
-    ]
-  },
-  "projects": {
-    "heading": "Мої проєкти",
-    "items": [
-      {
-        "name": "Проєкт 1",
-        "status": "Розробка",
-        "color": "#7FE2CC"
-      },
-      {
-        "name": "Проєкт 2",
-        "status": "Активна",
-        "color": "#7FE2CC"
-      },
-      {
-        "name": "Проєкт 3",
-        "status": "Розробка",
-        "color": "#7FE2CC"
-      },
-      {
-        "name": "Проєкт 4",
-        "status": "У роботі",
-        "color": "#EAC17A"
-      }
-    ]
-  },
   "search": "Пошук програм",
   "apps": [
     {

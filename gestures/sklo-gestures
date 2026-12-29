@@ -10,8 +10,11 @@ import os
 from pathlib import Path
 import re
 import select
+import stat
 import struct
-import subprocess
+import socket
+import queue
+import threading
 import sys
 import time
 
@@ -31,14 +34,21 @@ DEFAULTS = {
     "swipe_each_fraction": 0.5,
     "width_mm": 120, "height_mm": 160,
 }
+LOG_LOCK = threading.Lock()
 
 
 class ConfigError(ValueError):
     pass
 
 
+class RecognitionError(Exception):
+    """Failure within frame recognition or candidate handling."""
+
+
 def log(message):
-    print(message, file=sys.stderr, flush=True)
+    with LOG_LOCK:
+        sys.stderr.write(message + "\n")
+        sys.stderr.flush()
 
 
 def unique_pairs(pairs):
@@ -220,6 +230,7 @@ class Candidate:
     starts: tuple
     ends: tuple
     tap: bool = False
+    finished_at: int | None = None  # kernel event time, microseconds
 
 
 class Recognizer:
@@ -241,7 +252,6 @@ class Recognizer:
         self.first_lift = None
         self.lift_points = {}
         self.peak = 0
-        self.invalid = False
         self.last = None
 
     def reject(self, reason):
@@ -252,13 +262,16 @@ class Recognizer:
         dx, dy = delta(a, b)
         return math.hypot(dx*self.t["width_mm"], dy*self.t["height_mm"])
 
+    def discard(self, active):
+        self.reset(blocked=bool(active))
+        self.reject("неоднозначна кількість або послідовність контактів")
+
     def frame(self, now, active, ended, bad=False):
         """active/ended: (slot, tracking id) -> normalized (x,y)."""
         if self.last is not None and now < self.last:
             self.reset(blocked=bool(active))
             self.reject("час подій змінився")
             return None
-        self.last = now
         if self.blocked:
             if not active:
                 self.reset()
@@ -267,24 +280,23 @@ class Recognizer:
             if not active:
                 return None
             self.first = now
-        if bad or len({key[1] for key in active}) != len(active):
-            self.invalid = True
+        self.last = now
         current = set(active)
+        if bad or len({key[1] for key in current}) != len(current):
+            return self.discard(current)
         new, lifted = current - self.previous, self.previous - current
-        if (new and lifted) or (new and self.first_lift is not None):
-            self.invalid = True
-        # Only the initial touchdown of a contact may create its identity.
+        # Reject changes to an already frozen set before creating contacts.
+        if new and (lifted or self.first_lift is not None or new & self.contacts.keys()):
+            return self.discard(current)
+        if len(self.contacts) + len(new) > 4:
+            return self.discard(current)
         for key in new:
-            if key in self.contacts:
-                self.invalid = True
-            else:
-                self.contacts[key] = Contact(now, active[key], active[key])
+            self.contacts[key] = Contact(now, active[key], active[key])
         # Include final positions from the frame that lifts a finger.
         for key, p in (active | ended).items():
             c = self.contacts.get(key)
             if c is None:
-                self.invalid = True
-                continue
+                return self.discard(current)
             c.current = p
             c.max_mm = max(c.max_mm, self.mm(c.start, p))
             # Retain only a few aggregate motion values, not the trajectory.
@@ -304,20 +316,20 @@ class Recognizer:
                     c.reversed_or_turned = True
                 c.projection_max = max(c.projection_max, projection)
         self.peak = max(self.peak, len(current))
-        if len(self.contacts) > 4:
-            self.invalid = True
         # Starting after existing fingers already moved is not a shared swipe.
         if new and any(self.contacts[k].max_mm >= self.t["swipe_direction_mm"]
                        for k in self.previous if k in self.contacts):
-            self.invalid = True
+            return self.discard(current)
         if lifted and self.first_lift is None:
             self.first_lift = now
             self.lift_points = {k: c.current for k, c in self.contacts.items()}
+        if self.first_lift is not None and self.lift_points.keys() != self.contacts.keys():
+            return self.discard(current)
         if self.first_lift is not None and len(self.contacts) > 2:
             # The swipe distance must already be reached at the first lift.
             # Allow brief coasting in that direction as the others lift.
             if now - self.first_lift > self.t["swipe_release_ms"]*1000:
-                self.invalid = True
+                return self.discard(current)
             for k, c in self.contacts.items():
                 p = self.lift_points[k]
                 dx, dy = delta(p, c.current)
@@ -328,13 +340,7 @@ class Recognizer:
                         or (length(coast) > self.t["swipe_reverse_mm"]
                             and not aligned(coast, axis, math.cos(math.radians(
                                 self.t["swipe_turn_angle_deg"]))))):
-                    self.invalid = True
-        if self.invalid:
-            # Drop the entire ambiguous cycle, including its accumulated
-            # contact identities. Do not retain an unbounded invalid history.
-            self.reset(blocked=bool(current))
-            self.reject("неоднозначна кількість або послідовність контактів")
-            return None
+                    return self.discard(current)
         self.previous = current
         if current:
             return None
@@ -344,7 +350,7 @@ class Recognizer:
 
     def finish(self, now):
         count = len(self.contacts)
-        if self.invalid or count not in (2, 3, 4) or self.peak != count or self.first_lift is None:
+        if count not in (2, 3, 4) or self.peak != count or self.first_lift is None:
             self.reject("неоднозначна кількість або послідовність контактів")
             return None
         duration = now - self.first
@@ -372,7 +378,7 @@ class Recognizer:
                 or not all(aligned(v, avg, cos_min) for v in vectors)):
             self.reject("різні напрямки руху")
             return None
-        return Candidate(count, starts, ends)
+        return Candidate(count, starts, ends, finished_at=now)
 
 
 @dataclass
@@ -386,22 +392,60 @@ class EventStream:
     """Decode native struct input_event; dispatch only complete SYN_REPORTs.
 
     After a dropped frame, the caller drains and snapshots the device before
-    resuming. No partial data or already-held contacts can become a gesture.
+    resuming. Only an existing unambiguous swipe may survive a lost frame.
     """
     def __init__(self, axes, low, high, recognizer, callback):
         self.axes, self.low, self.high = axes, low, high
         self.recognizer, self.callback = recognizer, callback
         self.resync(low, {i: Slot() for i in range(low, high+1)})
 
-    def resync(self, slot, slots):
+    def resync(self, slot, slots, preserve=False):
+        occupied = any(s.tracking >= 0 for s in slots.values())
+        recovered = False
+        rec = self.recognizer
+        if preserve and self.recoverable and self.recovery_time is not None:
+            try:
+                active = {(i,s.tracking):self.axes.normalized((s.x,s.y))
+                          for i,s in slots.items() if s.tracking >= 0}
+                if (set(active) == set(self.previous) == rec.previous == set(rec.contacts)
+                        and len(active) in (3,4) and not rec.blocked
+                        and rec.first_lift is None and rec.last <= self.recovery_time
+                        and self.recovery_time-rec.first <= rec.t["swipe_duration_ms"]*1000):
+                    rec.frame(self.recovery_time, active, {})
+                    recovered = (not rec.blocked and rec.previous == set(active)
+                                 and not any(c.reversed_or_turned for c in rec.contacts.values()))
+            except (ValueError,TypeError):
+                pass
+            except Exception as error:
+                # A failed recovery must never leave a partially updated swipe.
+                self.recognizer.reject("помилка відновлення ("+type(error).__name__+")")
         self.slot, self.slots = slot, slots
-        self.previous = {}
-        self.recognizer.reset(blocked=any(v.tracking >= 0 for v in slots.values()))
+        if recovered:
+            self.previous = active
+            # Retain original stale-cycle deadline; never extend a swipe.
+            if self.pending_since is None:
+                self.pending_since = time.monotonic()
+        else:
+            self.previous = {}
+            rec.reset(blocked=occupied)
+            self.pending_since = time.monotonic() if occupied else None
         self.buffer = b""
         self.dropped = False
+        self.recoverable = False
+        self.recovery_time = None
         self.needs_snapshot = False
         self.changed = set()
         self.bad = False
+
+    def inspect_discarded(self, data):
+        # Even when the final snapshot matches, an observed contact change
+        # in discarded records contradicts continuity. No raw data retained.
+        if self.recoverable:
+            if len(data)%EVENT.size or any(
+                    (typ == EV_ABS and code == ABS_MT_TRACKING_ID)
+                    or (typ == EV_SYN and code == SYN_DROPPED)
+                    for _,_,typ,code,_ in EVENT.iter_unpack(data)):
+                self.recoverable = False
 
     def feed(self, data):
         self.buffer += data
@@ -410,11 +454,24 @@ class EventStream:
             sec, usec, typ, code, val = EVENT.unpack_from(self.buffer, offset)
             offset += EVENT.size
             if typ == EV_SYN and code == SYN_DROPPED:
+                if not self.dropped:
+                    rec = self.recognizer
+                    self.recoverable = (not self.bad and not self.changed
+                        and not rec.blocked and rec.first_lift is None
+                        and len(rec.contacts) in (3,4)
+                        and set(self.previous) == rec.previous == set(rec.contacts))
+                else:
+                    self.recoverable = False
                 self.dropped = True
-                self.recognizer.reset(blocked=True)
+                if not self.recoverable:
+                    self.recognizer.reset(blocked=True)
             if self.dropped:
+                if typ == EV_ABS and code == ABS_MT_TRACKING_ID:
+                    self.recoverable = False
                 if typ == EV_SYN and code == SYN_REPORT:
+                    self.recovery_time = sec*1_000_000+usec if 0<=usec<1_000_000 else None
                     self.needs_snapshot = True
+                    self.inspect_discarded(self.buffer[offset:])
                     self.buffer = b""
                     return
                 continue
@@ -422,6 +479,7 @@ class EventStream:
                 if code == ABS_MT_SLOT:
                     if val not in self.slots:
                         self.dropped = True
+                        self.recoverable = False
                         self.recognizer.reset(blocked=True)
                     else:
                         self.slot = val
@@ -430,6 +488,7 @@ class EventStream:
                     if code == ABS_MT_TRACKING_ID:
                         if val < -1:
                             self.dropped = True
+                            self.recoverable = False
                             self.recognizer.reset(blocked=True)
                             continue
                         if self.slot in self.changed or (s.tracking >= 0 and val >= 0 and s.tracking != val):
@@ -443,9 +502,18 @@ class EventStream:
             if typ == EV_SYN and code == SYN_REPORT:
                 self.report(sec * 1_000_000 + usec, 0 <= usec < 1_000_000)
         self.buffer = self.buffer[offset:]
+        # Time the unfinished cycle even when unrelated input keeps arriving.
+        if self.pending_since is None and (self.recognizer.blocked or
+                any(s.tracking >= 0 for s in self.slots.values())):
+            self.pending_since = time.monotonic()
 
     def report(self, now, valid_time):
         active, ended = {}, {}
+        occupied = any(s.tracking >= 0 for s in self.slots.values())
+        if not occupied:
+            self.pending_since = None
+        elif self.pending_since is None:
+            self.pending_since = time.monotonic()
         try:
             for i, s in self.slots.items():
                 if s.tracking >= 0:
@@ -457,7 +525,7 @@ class EventStream:
                                   if s.tracking < 0 else prev)
         except (ValueError, TypeError):
             # Missing/invalid coordinates: do not infer them.
-            self.recognizer.reset(blocked=any(s.tracking >= 0 for s in self.slots.values()))
+            self.recognizer.reset(blocked=occupied)
             self.previous = {}
             self.changed.clear()
             self.bad = False
@@ -465,33 +533,216 @@ class EventStream:
         if not valid_time:
             self.recognizer.reset(blocked=bool(active))
         else:
-            candidate = self.recognizer.frame(now, active, ended, self.bad)
-            if candidate is not None:
-                self.callback(candidate)
+            try:
+                candidate = self.recognizer.frame(now, active, ended, self.bad)
+                if candidate is not None:
+                    self.callback(candidate)
+            except Exception as error:
+                raise RecognitionError from error
         self.previous = active
         self.changed.clear()
         self.bad = False
 
 
-class Sway:
-    def __init__(self, cfg, dry_run=False, verbose=False, runner=subprocess.run, logger=log):
-        self.cfg, self.dry_run, self.verbose = cfg, dry_run, verbose
-        self.runner, self.log = runner, logger
+GESTURE_DEFAULTS = dict(tap2=True,swipe3_left=False,swipe3_right=False,swipe4_up=False)
 
-    def request(self, args):
+
+def gesture_preferences(path=None):
+    """Read the small user file at every candidate, never rewrite root config."""
+    path = Path(path) if path is not None else Path.home()/".config/sklo-shell/gestures.json"
+    try:
+        # Open the directory and then the leaf relative to its fd. Atomic
+        # replacement is visible on the next read, without restart/inotify.
+        fd = os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
         try:
-            result = self.runner(["swaymsg", "-r", *args], capture_output=True,
-                                 text=True, timeout=1.5, check=False)
-            if result.returncode != 0:
-                raise ValueError("IPC failure")
-            return json.loads(result.stdout)
-        except (OSError, subprocess.SubprocessError, ValueError, UnicodeError, RecursionError):
-            # Never log subprocess output/errors or a command with coordinates.
-            self.log("помилка swaymsg; служба продовжує роботу")
-            return None
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:
+                return dict(GESTURE_DEFAULTS)
+            leaf = os.open(path.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd)
+            with os.fdopen(leaf,"rb") as stream:
+                info=os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+                        or stat.S_IMODE(info.st_mode)!=0o600):
+                    return dict(GESTURE_DEFAULTS)
+                data=stream.read(4097)
+        finally:
+            os.close(fd)
+        if len(data)>4096:
+            return dict(GESTURE_DEFAULTS)
+        obj=json.loads(data,object_pairs_hook=unique_pairs,parse_constant=invalid_constant)
+        if type(obj) is dict and obj.keys()==GESTURE_DEFAULTS.keys() and all(type(v) is bool for v in obj.values()):
+            return obj
+    except (OSError,ValueError,RecursionError):
+        pass
+    return dict(GESTURE_DEFAULTS)
+
+
+RUN_COMMAND, GET_OUTPUTS = 0, 3
+IPC_HEADER = struct.Struct("<6sII")
+IPC_MAX_REPLY = 1024*1024
+IPC_TIMEOUT = 5
+SWAY_SOCKET_DIR = Path("/run/sklo-shell")
+
+
+class IPCError(OSError):
+    """Transport failure; sent means a command may have reached sway."""
+    def __init__(self, sent=False):
+        super().__init__("sway IPC failure")
+        self.sent = sent
+
+
+class IPCClient:
+    """One persistent, sequential UNIX connection; one deadline per exchange."""
+    def __init__(self, path=None, timeout=IPC_TIMEOUT):
+        self.path = path
+        self.timeout = timeout
+        self.sock = None
+
+    def close(self):
+        sock, self.sock = self.sock, None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def remaining(self, deadline):
+        left = deadline-time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        self.sock.settimeout(left)
+
+    def receive(self, size, deadline):
+        data = bytearray()
+        while len(data) < size:
+            self.remaining(deadline)
+            part = self.sock.recv(size-len(data))
+            if not part:
+                raise OSError("IPC closed")
+            data.extend(part)
+        return bytes(data)
+
+    def connect(self, path, deadline):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.remaining(deadline)
+            self.sock.connect(str(path))
+        except OSError:
+            self.close()
+            raise
+
+    def reconnect_paths(self, preferred):
+        directory = preferred.parent if preferred is not None else SWAY_SOCKET_DIR
+        uid = os.getuid()
+        candidates = []
+        for path in directory.glob("sway-ipc.*.sock"):
+            if path == preferred:
+                continue
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISSOCK(info.st_mode) and info.st_uid == uid:
+                candidates.append((info.st_mtime_ns, path))
+        candidates.sort(key=lambda candidate: candidate[0], reverse=True)
+        return [path for _, path in candidates]
+
+    def open(self, deadline):
+        path = self.path if self.path is not None else os.environ.get("SWAYSOCK")
+        preferred = Path(path) if path else None
+        if preferred is not None:
+            try:
+                self.connect(preferred, deadline)
+                return
+            except OSError:
+                pass
+        if time.monotonic() < deadline:
+            try:
+                paths = self.reconnect_paths(preferred)
+            except OSError:
+                paths = []
+            for path in paths:
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    self.connect(path, deadline)
+                    return
+                except OSError:
+                    continue
+        raise OSError("sway IPC connection failed")
+
+    def request(self, kind, value=""):
+        sent = False
+        deadline = time.monotonic()+self.timeout
+        try:
+            if self.sock is None:
+                self.open(deadline)
+            else:
+                # A closed or unexpectedly readable idle socket cannot carry
+                # a new request safely. No subscription/event traffic here.
+                if select.select([self.sock],[],[],0)[0]:
+                    raise OSError("stale IPC connection")
+            body = value.encode("utf-8")
+            packet = IPC_HEADER.pack(b"i3-ipc",len(body),kind)+body
+            # send() exposes partial writes, unlike sendall(). Do not replay a
+            # non-idempotent command after any bytes may have been delivered.
+            view = memoryview(packet)
+            while view:
+                self.remaining(deadline)
+                count = self.sock.send(view)
+                if count <= 0:
+                    raise OSError("IPC closed")
+                sent = True
+                view = view[count:]
+            magic,size,reply_kind = IPC_HEADER.unpack(self.receive(IPC_HEADER.size,deadline))
+            if magic != b"i3-ipc" or reply_kind != kind or size > IPC_MAX_REPLY:
+                raise ValueError("IPC header")
+            return json.loads(self.receive(size,deadline).decode("utf-8"))
+        except (OSError,ValueError,UnicodeError,RecursionError,struct.error):
+            self.close()
+            raise IPCError(sent) from None
+
+
+
+class SwipeGuard:
+    """Reject duplicate accepted three-finger completions within 350 ms."""
+    def __init__(self):
+        self.last = None
+
+    def accept(self, finished_at):
+        now = time.monotonic_ns() // 1000 if finished_at is None else finished_at
+        if self.last is not None and 0 <= now - self.last < 350_000:
+            return False
+        self.last = now
+        return True
+
+
+class Sway:
+    def __init__(self, cfg, dry_run=False, verbose=False, client=None, logger=log,
+                 preferences=gesture_preferences):
+        self.cfg, self.dry_run, self.verbose = cfg, dry_run, verbose
+        self.client, self.log = client if client is not None else IPCClient(), logger
+        self.preferences = preferences
+        self.swipe_guard = SwipeGuard()
+
+    def close(self):
+        self.client.close()
+
+    def request(self, kind, value=""):
+        for attempt in range(2):
+            try:
+                return self.client.request(kind,value)
+            except IPCError as error:
+                if kind == RUN_COMMAND and error.sent:
+                    self.log("результат команди sway невідомий; без повтору")
+                    return None
+                if attempt == 0:
+                    self.log("перепідключення IPC sway; повторна спроба")
+        self.log("помилка IPC sway; служба продовжує роботу")
+        return None
 
     def geometry(self):
-        data = self.request(["-t", "get_outputs"])
+        data = self.request(GET_OUTPUTS)
         if data is None:
             return None
         try:
@@ -501,7 +752,7 @@ class Sway:
             return None
 
     def command(self, value):
-        data = self.request(["--", value])
+        data = self.request(RUN_COMMAND,value)
         if (isinstance(data, list) and data
                 and all(isinstance(item, dict) and item.get("success") is True for item in data)):
             return True
@@ -511,9 +762,10 @@ class Sway:
 
     def handle(self, candidate):
         t = self.cfg["thresholds"]
-        if candidate.tap and "tap2" not in self.cfg["actions"]:
+        enabled = self.preferences()
+        if candidate.tap and ("tap2" not in self.cfg["actions"] or not enabled["tap2"]):
             return
-        if not candidate.tap and not any(k.startswith(f"swipe{candidate.count}_") for k in self.cfg["actions"]):
+        if not candidate.tap and not any(k.startswith(f"swipe{candidate.count}_") and enabled.get(k,True) for k in self.cfg["actions"]):
             return
         geometry = self.geometry()
         if geometry is None:
@@ -536,8 +788,14 @@ class Sway:
                     self.log("відкинуто: недостатній або неоднозначний свайп")
                 return
             name = f"swipe{candidate.count}_{direct}"
-        self.log(name)
+        if not enabled.get(name,True):
+            return
         action = self.cfg["actions"].get(name)
+        if (candidate.count == 3 and not candidate.tap and action is not None
+                and not self.swipe_guard.accept(candidate.finished_at)):
+            self.log("повторний трипальцевий свайп пропущено")
+            return
+        self.log(name)
         if action is None:
             return
         if action == "rightclick":
@@ -559,6 +817,92 @@ class Sway:
             self.log("dry-run: " + action)
         else:
             self.command(action)
+
+
+class ActionWorker:
+    """Keep evdev draining while a slow compositor responds. Bounded FIFO."""
+    STOP = object()
+    MAX_QUEUE_AGE = 1.5
+    JOIN_TIMEOUT = 2 * IPC_TIMEOUT + 1
+
+    def __init__(self, sway, logger=log):
+        self.sway,self.log = sway,logger
+        self.jobs = queue.Queue(maxsize=4)
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+        self.dead_logged = False
+        self.thread = threading.Thread(target=self.run,name="gesture-ipc",daemon=True)
+
+    def start(self):
+        with self.lock:
+            if not self.stopping.is_set():
+                self.thread.start()
+
+    def handle(self, candidate):
+        with self.lock:
+            if self.stopping.is_set():
+                return
+            if not self.thread.is_alive():
+                if not self.dead_logged:
+                    self.dead_logged = True
+                    self.log("потік IPC sway зупинився; жести пропускаються")
+                return
+            try:
+                self.jobs.put_nowait((time.monotonic(), candidate))
+            except queue.Full:
+                self.log("черга жестів заповнена; дію пропущено")
+
+    def discard_pending(self):
+        with self.lock:
+            if not self.stopping.is_set():
+                self._discard_pending()
+
+    def _discard_pending(self):
+        while True:
+            try:
+                self.jobs.get_nowait()
+            except queue.Empty:
+                return
+            self.jobs.task_done()
+
+    def run(self):
+        try:
+            try:
+                self.sway.geometry()
+            except Exception as error:
+                self.log("помилка запуску IPC ("+type(error).__name__+")")
+            while True:
+                job = self.jobs.get()
+                try:
+                    if job is self.STOP:
+                        return
+                    if self.stopping.is_set():
+                        continue
+                    queued_at, candidate = job
+                    if time.monotonic() - queued_at > self.MAX_QUEUE_AGE:
+                        self.log("жест застарів у черзі; дію пропущено")
+                    else:
+                        self.sway.handle(candidate)
+                except Exception as error:
+                    self.sway.close()
+                    self.log("помилка обробки дії ("+type(error).__name__+")")
+                finally:
+                    self.jobs.task_done()
+        finally:
+            self.sway.close()
+
+    def close(self):
+        with self.lock:
+            if not self.stopping.is_set():
+                self.stopping.set()
+                self._discard_pending()
+                if self.thread.is_alive():
+                    self.jobs.put_nowait(self.STOP)
+        # The worker owns its socket, even if an action outlasts the join.
+        if self.thread.ident is not None:
+            self.thread.join(timeout=self.JOIN_TIMEOUT)
+            if self.thread.is_alive():
+                self.log("потік IPC sway не завершився вчасно")
 
 
 def ioctl_read(number, size):
@@ -629,25 +973,26 @@ class Device:
         except (OSError, ValueError, UnicodeError, struct.error):
             os.close(self.fd)
             raise OSError("sensor initialization failed") from None
-        self.last_read = time.monotonic()
 
-    def resnapshot(self):
+    def resnapshot(self, preserve=False):
         # Discard stale queued data before the read-only kernel snapshot.
         # If a new frame appears during the multiple ioctl queries, retry
         # rather than combine potentially inconsistent slot/axis values.
         for _ in range(4):
             for _ in range(64):
                 try:
-                    if not os.read(self.fd, EVENT.size*64):
+                    discarded = os.read(self.fd, EVENT.size*64)
+                    if not discarded:
                         raise OSError("device gone")
+                    if preserve:
+                        self.stream.inspect_discarded(discarded)
                 except BlockingIOError:
                     break
             else:
                 raise OSError("queue did not settle")
             state = snapshot(self.fd, self.stream.low, self.stream.high)
             if not select.select([self.fd], [], [], 0)[0]:
-                self.stream.resync(*state)
-                self.last_read = time.monotonic()
+                self.stream.resync(*state, preserve=preserve)
                 return
         raise OSError("sensor snapshot did not settle")
 
@@ -658,18 +1003,19 @@ class Device:
             return
         if not data:
             raise OSError("device gone")
-        self.last_read = time.monotonic()
         self.stream.feed(data)
         if self.stream.needs_snapshot:
             log("втрата подій сенсора; відновлення стану")
-            self.resnapshot()
+            self.resnapshot(preserve=True)
 
     def close(self):
         os.close(self.fd)
 
 
 def serve(cfg, dry_run=False, verbose=False):
-    sway = Sway(cfg, dry_run, verbose)
+    sway = ActionWorker(Sway(cfg, dry_run, verbose))
+    thresholds = cfg["thresholds"]
+    snapshot_after = max(thresholds["tap_duration_ms"], thresholds["swipe_duration_ms"])/1000 + 0.25
     device, absent_logged = None, None
     log("sklo-gestures: запуск")
     if verbose:
@@ -681,7 +1027,7 @@ def serve(cfg, dry_run=False, verbose=False):
     sleep_mark = sleep_delta()
     # Read geometry at startup and again for every candidate. A missing
     # compositor is nonfatal, including when started before the session.
-    sway.geometry()
+    sway.start()
     try:
         while True:
             if device is None:
@@ -707,20 +1053,24 @@ def serve(cfg, dry_run=False, verbose=False):
                 slept = sleep_delta()
                 if slept - sleep_mark > 0.5:
                     sleep_mark = slept
+                    sway.discard_pending()
                     device.resnapshot()
                     log("відновлення після сну")
                     continue
                 if ready:
-                    device.read()
-                elif ((device.stream.recognizer.first is not None
-                       or device.stream.recognizer.blocked
-                       or any(s.tracking >= 0 for s in device.stream.slots.values()))
-                      and time.monotonic() - device.last_read >
-                      cfg["thresholds"]["swipe_duration_ms"]/1000 + 0.25):
-                    # An exclusive reader may have hidden a release while
-                    # the screen was off. Never keep a stale cycle indefinitely.
+                    try:
+                        device.read()
+                    except RecognitionError as error:
+                        log("помилка розпізнавання жесту "
+                            f"({type(error.__cause__).__name__}); відновлення стану")
+                        device.resnapshot()
+                        continue
+                pending_since = device.stream.pending_since
+                if pending_since is not None and time.monotonic() - pending_since > snapshot_after:
+                    # Check stale slots even if movement keeps the fd readable.
                     device.resnapshot()
             except (OSError, ValueError, struct.error):
+                sway.discard_pending()
                 device.close()
                 device = None
                 log("сенсор зник або стан недоступний; повторний пошук")
@@ -728,6 +1078,7 @@ def serve(cfg, dry_run=False, verbose=False):
     finally:
         if device is not None:
             device.close()
+        sway.close()
 
 
 def main(argv=None):

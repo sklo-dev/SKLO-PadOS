@@ -20,7 +20,7 @@ class BeforeQt(Exception):
 
 class RendererTests(unittest.TestCase):
     def at_qt_import(self, renderer, env, screenshot=None):
-        config = load_config(SHELL / 'config/shell.example.json')
+        config = load_config(SHELL / 'tests/legacy-shell.json')
         config['renderer'] = renderer
         original_import = builtins.__import__
         observed = {}
@@ -71,7 +71,7 @@ class RendererTests(unittest.TestCase):
     def test_validate_only_does_not_configure_renderer(self):
         with patch.dict(os.environ, {}, clear=True), patch('main.run_qt') as run:
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(main(['--config', str(SHELL / 'config/shell.example.json'),
+                self.assertEqual(main(['--config', str(SHELL / 'tests/legacy-shell.json'),
                                        '--validate-only']), 0)
             run.assert_not_called()
             self.assertNotIn('QT_QUICK_BACKEND', os.environ)
