@@ -74,8 +74,7 @@ class StartupUnits(unittest.TestCase):
         lines = [line.strip() for line in SWAY.read_text().splitlines()
                  if line.strip() and not line.startswith("#")]
         self.assertEqual(lines[0], "seat seat0 xcursor_theme sklo-start-transparent 24")
-        self.assertEqual(lines[1], "output * bg /opt/sklo-shell/shell/startup/splash.png fill #000000")
-        self.assertTrue((SWAY.parent.parent / "startup/splash.png").is_file())
+        self.assertEqual(lines[1], "output * bg /run/sklo-shell/start.png fill #000000")
         self.assertIn("seat seat0 hide_cursor 1000", lines)
         self.assertFalse(any("cursor move" in line for line in lines))
         watcher = lines.index("exec_always /usr/bin/python3 -B /opt/sklo-shell/shell/bin/startup-display.py --cursor")
