@@ -11,7 +11,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtTest import QTest
 from settings_model import SettingsModel, EMPTY
-from external_keyboard import ExternalKeyboard, TouchIntent, touch_allows_show, touch_refusal, read_touch, decode_message, MAX_QUEUED
+from external_keyboard import ExternalKeyboard, TapIntent, TouchIntent, touch_allows_show, touch_refusal, read_touch, decode_message, MAX_QUEUED
 from shell_config_mode import load_external_keyboard, save_external_keyboard, startup_mode
 from window_observer import WindowObserver, external_focus_details
 
@@ -34,8 +34,8 @@ class TouchPolicyTests(unittest.TestCase):
         now = 2_000_000_000
         def accepts(touch, observed=target, activated=now, floor=0, exclusions=()):
             return touch_allows_show(touch, ident, observed, activated, now, floor, exclusions)
-        self.assertTrue(accepts(TouchIntent(now-400_000_000)))
-        self.assertFalse(accepts(TouchIntent(now-400_000_001)))
+        self.assertTrue(accepts(TouchIntent(now-500_000_000)))
+        self.assertFalse(accepts(TouchIntent(now-500_000_001)))
         self.assertFalse(accepts(TouchIntent(now+1)))
         self.assertFalse(accepts(TouchIntent(now), activated=now-1))
         self.assertFalse(accepts(TouchIntent(now), floor=now))
@@ -55,8 +55,8 @@ class TouchPolicyTests(unittest.TestCase):
         # Ordinary tap: 180 ms press + 80 ms Chrome; slow executor adds 150 ms.
         self.assertIsNone(refusal(base,base+260_000_000,base+410_000_000))
         # Correlation bound is activation - touch, not now - touch.
-        self.assertIsNone(refusal(base,base+400_000_000,base+400_000_000))
-        self.assertEqual(refusal(base,base+400_000_001,base+400_000_001),"touch-expired")
+        self.assertIsNone(refusal(base,base+500_000_000,base+500_000_000))
+        self.assertEqual(refusal(base,base+500_000_001,base+500_000_001),"touch-expired")
         # Page autofocus 600 ms after a tap on a link.
         self.assertEqual(refusal(base,base+600_000_000,base+620_000_000),"touch-expired")
         # Freshness of the check is a separate bound after activation.
@@ -257,6 +257,88 @@ class FocusTests(unittest.TestCase):
         finally:
             helper.stop()
             observer.stopped=True
+
+    def tapped(self):
+        """Page focused its field by itself; the keyboard stayed hidden."""
+        class Executor:
+            def submit(self,fn,*args):fn(*args)
+        env=SimpleNamespace(now=1_000_000_000,touch=None,tap=None,tree=tree())
+        directory=self.enterContext(tempfile.TemporaryDirectory())
+        helper=ExternalKeyboard(clock=lambda:env.now,touch_reader=lambda:env.touch,
+                                tap_reader=lambda:env.tap,tap_dir=directory)
+        helper._socket=Mock()
+        helper._write_frame=lambda line:True
+        launcher=SimpleNamespace(clock=lambda:env.now/1e9,checked_tree=lambda:env.tree)
+        observer=WindowObserver(launcher,Executor(),SimpleNamespace(),None,external_keyboard=helper)
+        def finish():
+            helper.stop(); observer.stopped=True
+        self.addCleanup(finish)
+        helper._apply(dict(v=3,type="ready"))
+        helper.set_allowed(True)
+        observer.external_focus_observed(("focus",external_focus_details(tree())[0]))
+        env.now+=3_000_000_000
+        helper._apply(state(1,1,env.now))
+        self.app.processEvents()
+        self.assertFalse(helper.visible)
+        def tap(settle=True):
+            env.now+=1_000_000_000
+            env.touch,env.tap=TouchIntent(env.now),TapIntent(env.now)
+            env.now+=90_000_000
+            helper._tap_changed()
+            if settle:self.settle(env,helper)
+        env.helper,env.make_tap,env.directory=helper,tap,directory
+        return env
+
+    def settle(self,env,helper):
+        self.assertTrue(helper._tap_settle.isActive())
+        helper._tap_settle.stop()
+        env.now+=350_000_000
+        helper._tap_settled()
+        self.app.processEvents()
+
+    def test_tap_into_already_focused_field_shows(self):
+        env=self.tapped()
+        env.make_tap()
+        self.assertTrue(env.helper.visible)
+        env.helper.hide()
+        env.helper._tap_changed()  # the same tap is never used twice
+        self.assertFalse(env.helper._tap_settle.isActive())
+        env.make_tap()  # and the field can be reopened after the hide key
+        self.assertTrue(env.helper.visible)
+
+    def test_tap_outside_scroll_or_other_window_does_not_show(self):
+        env=self.tapped(); helper=env.helper
+        env.make_tap(False)
+        helper._apply(state(2,2,active=False))  # page took focus away
+        self.settle(env,helper)
+        self.assertFalse(helper.visible)
+        helper._apply(state(3,3,env.now))
+        env.make_tap(False)
+        env.touch=TouchIntent(env.now+1)  # next contact began
+        self.settle(env,helper)
+        self.assertFalse(helper.visible)
+        env.make_tap(False)
+        env.tree=tree(10)
+        self.settle(env,helper)
+        self.assertFalse(helper.visible)
+
+    def test_tap_is_ignored_while_blocked_or_without_a_field(self):
+        env=self.tapped(); helper=env.helper
+        helper.set_allowed(False)
+        env.make_tap(False)
+        self.assertFalse(helper._tap_settle.isActive())
+        helper.set_allowed(True)
+        helper._tap_changed()  # tapped before the overlay closed
+        self.assertFalse(helper._tap_settle.isActive())
+        helper._apply(state(2,2,active=False))
+        env.make_tap(False)
+        self.assertFalse(helper._tap_settle.isActive())
+
+    def test_tap_directory_is_watched_while_a_field_is_active(self):
+        env=self.tapped()
+        seen=QSignalSpy(env.helper._tap_watch.directoryChanged)
+        (Path(env.directory)/"tap").write_text("1\n")
+        self.assertTrue(seen.count() or seen.wait(2000))
 
     def test_029zh_hide_menu_recovers_stale_focus(self):
         class Executor:

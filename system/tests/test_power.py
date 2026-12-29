@@ -60,6 +60,37 @@ class TouchPublicationTests(unittest.TestCase):
             os.chmod(tmp, 0o777)
             self.assertFalse(powerkey.publish_touch(999))
 
+    def test_tap_file_is_separate(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(powerkey, 'REQUEST_DIR', tmp):
+            os.chmod(tmp, 0o755)
+            self.assertTrue(powerkey.publish_touch(1))
+            self.assertTrue(powerkey.publish_tap(2))
+            self.assertEqual({p.name: p.read_bytes() for p in Path(tmp).iterdir()},
+                             {'touch': b'1\n', 'tap': b'2\n'})
+
+    def test_only_a_short_still_single_finger_is_a_tap(self):
+        def play(*events):
+            touch, taps = powerkey.Touch(123), []
+            for usec, frame in events:
+                for typ, code, value in (*frame, (0, 0, 0)):
+                    touch.event(typ, code, value)
+                    touch.track_tap(typ, code, value, 10, usec)
+                    if touch.tap_down is not None:
+                        taps.append(touch.tap_down)
+            return taps
+        down = lambda ident, x, y: ((3, 57, ident), (3, 53, x), (3, 54, y), (1, 330, 1))
+        up = ((3, 57, -1), (1, 330, 0))
+        first = (1000, down(1, 500, 900))
+        self.assertEqual(play(first, (90_000, up)), [(10, 1000)])
+        self.assertEqual(play(first, (50_000, ((3, 53, 520),)), (90_000, up)), [(10, 1000)])
+        self.assertEqual(play(first, (50_000, ((3, 54, 800),)), (90_000, up)), [])  # scroll
+        self.assertEqual(play(first, (400_000, up)), [])  # hold
+        self.assertEqual(play(first, (30_000, ((3, 47, 1), (3, 57, 2))),
+                              (60_000, ((3, 57, -1),)), (90_000, ((3, 47, 0), *up))), [])
+        # A new contact elsewhere is not movement of the previous one.
+        self.assertEqual(play(first, (90_000, up), (300_000, down(2, 100, 100)), (350_000, up)),
+                         [(10, 1000), (10, 300_000)])
+
     def test_rate_dark_grab_and_pending(self):
         from types import SimpleNamespace
         clock = [1_000_000_000]

@@ -128,6 +128,7 @@ class WindowObserver(QObject):
         if external_keyboard is not None:
             external_keyboard.contextChanged.connect(self.external_context_changed)
             external_keyboard.activationRequested.connect(self.request_external_auto)
+            external_keyboard.tapRequested.connect(self.request_external_tap)
             external_keyboard.authorizationRequested.connect(self.request_external_input)
 
     def start(self):
@@ -263,7 +264,13 @@ class WindowObserver(QObject):
             self._reset_external_focus(identity, probe=identity is None)
 
     @Slot(object)
-    def request_external_auto(self, activation):
+    def request_external_tap(self, pending):
+        # The field was focused before the tap: same focus and tree checks.
+        epoch, tap = pending
+        self.request_external_auto((epoch, tap.stamp), lambda: tap)
+
+    @Slot(object)
+    def request_external_auto(self, activation, reader=None):
         # The IM protocol has no app_id: require an independently known
         # compositor identity before activation and a fresh GET_TREE after it.
         if self.stopped or self.osk_blocked:
@@ -297,7 +304,7 @@ class WindowObserver(QObject):
         self.external_pending = token
         self.external_pending_kind = "auto"
         self._auto_inflight = token
-        reader = self.external_keyboard.touch_reader
+        reader = reader or self.external_keyboard.touch_reader
         def confirm():
             try:
                 observed = external_focus_details(self.launcher.checked_tree())

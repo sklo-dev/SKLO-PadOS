@@ -148,6 +148,8 @@ MENU_COMMAND_BUDGET = 4.0
 TOUCH_QUIET_S, TOUCH_RESYNC_S = 10, 5
 TOUCH_PUBLISH_NS = 100_000_000
 TOUCH_MAX_AGE_NS = 700_000_000
+ABS_MT_POSITION = (53, 54)  # X, Y
+TAP_MAX_US, TAP_SLOP = 350_000, 40  # raw panel pixels, about 3 mm
 
 
 def evread_ioctl(number, size):
@@ -180,6 +182,35 @@ class Touch:
         self.last_event = time.monotonic()
         self.last_snapshot = float('-inf')
         self.contact_started = False
+        self.position = {}
+        self.tap = None  # [down stamp in us, first position or None]
+        self.tap_down = None  # (sec, usec) of a tap completed by this event
+
+    def track_tap(self, typ, code, value, sec, usec):
+        """Recognise a short, still, single-finger tap. Call after event()."""
+        self.tap_down = None
+        stamp = sec * 1_000_000 + usec
+        if self.dropped:
+            self.tap = None
+            return
+        if self.contact_started:
+            self.tap = [stamp, None]
+        elif (typ == EV_ABS and code == ABS_MT_TRACKING_ID and value >= 0 and
+                sum(v >= 0 for v in self.slots.values()) > 1):
+            self.tap = None  # second finger
+        if typ == EV_ABS and code in ABS_MT_POSITION:
+            self.position[code] = value
+            if (self.tap and self.tap[1] is not None and
+                    abs(value - self.tap[1].get(code, value)) > TAP_SLOP):
+                self.tap = None  # scrolling
+        if typ == 0 and code == 0 and self.tap:
+            if self.touching():
+                if self.tap[1] is None:
+                    self.tap[1] = dict(self.position)
+            else:
+                down, self.tap = self.tap[0], None
+                if 0 <= stamp - down <= TAP_MAX_US:
+                    self.tap_down = divmod(down, 1_000_000)
 
     def touching(self):
         return (bool(self.keys_down) or self.button is True or
@@ -676,14 +707,14 @@ def touch_stamp(sec, usec, *, wall_ns=None, boot_ns=None):
     return boot_ns - age
 
 
-def publish_touch(stamp):
+def publish_touch(stamp, target='touch'):
     """Ephemeral single decimal BOOTTIME nanosecond stamp, no log/fsync.
     Only called by the worker, never by the evdev/power event loop."""
     directory = None
     temporary = None
     try:
         directory = power_menu_directory()
-        name = '.touch-' + secrets.token_hex(16)
+        name = f'.{target}-' + secrets.token_hex(16)
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600, dir_fd=directory)
         temporary = name
@@ -691,7 +722,7 @@ def publish_touch(stamp):
             stream.write((str(stamp) + '\n').encode('ascii'))
             stream.flush()
             os.fchmod(stream.fileno(), 0o644)
-        os.replace(temporary, 'touch', src_dir_fd=directory, dst_dir_fd=directory)
+        os.replace(temporary, target, src_dir_fd=directory, dst_dir_fd=directory)
         temporary = None
         return True
     except OSError:
@@ -702,6 +733,11 @@ def publish_touch(stamp):
                 try: os.unlink(temporary, dir_fd=directory)
                 except OSError: pass
             os.close(directory)
+
+
+def publish_tap(stamp):
+    """Down stamp of a completed tap, for a field that already has focus."""
+    return publish_touch(stamp, 'tap')
 
 
 class TouchPublisher:
@@ -743,7 +779,15 @@ class TouchPublisher:
                 self.busy = False
 
     def offer(self, tracker, screen_on, sec, usec):
-        if self.closed or self.busy or not screen_on or tracker.grabbed or not tracker.contact_started:
+        if not tracker.contact_started:
+            return False
+        return self.publish(tracker, screen_on, sec, usec)
+
+    def offer_tap(self, tracker, screen_on):
+        return tracker.tap_down is not None and self.publish(tracker, screen_on, *tracker.tap_down)
+
+    def publish(self, tracker, screen_on, sec, usec):
+        if self.closed or self.busy or not screen_on or tracker.grabbed:
             return False
         try:
             now = self.clock()
@@ -1284,13 +1328,15 @@ class ScreenshotChord:
 
 def run_loop(queue_volume_step, volume_busy):
     touch_publisher = TouchPublisher()
+    tap_publisher = TouchPublisher(writer=publish_tap)
     try:
-        return _run_loop(queue_volume_step, volume_busy, touch_publisher)
+        return _run_loop(queue_volume_step, volume_busy, touch_publisher, tap_publisher)
     finally:
         touch_publisher.close()
+        tap_publisher.close()
 
 
-def _run_loop(queue_volume_step, volume_busy, touch_publisher):
+def _run_loop(queue_volume_step, volume_busy, touch_publisher, tap_publisher):
     now = time.monotonic()
     config = PowerConfig(log=log)
     config.reload(now)
@@ -1489,8 +1535,10 @@ def _run_loop(queue_volume_step, volume_busy, touch_publisher):
                         break
                     # Independent best-effort signal, only for delivered awake
                     # contacts; publication failures cannot affect power state.
-                    touch_publisher.offer(tracker, scr.on and state.on and
-                                          not menu.active and now >= ignore_until, sec, usec)
+                    delivered = scr.on and state.on and not menu.active and now >= ignore_until
+                    touch_publisher.offer(tracker, delivered, sec, usec)
+                    tracker.track_tap(typ, code, val, sec, usec)
+                    tap_publisher.offer_tap(tracker, delivered)
                     continue
                 if typ == 0 and code == 3:  # lost key transitions
                     device['key_dropped'] = True
