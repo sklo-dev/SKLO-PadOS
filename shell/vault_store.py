@@ -820,6 +820,21 @@ class VaultStore:
                               period=30, algorithm="SHA1", otpInvalid=True)
         return result
 
+    def card(self, ident, kind):
+        """Картка перегляду: без самого секрету, його видає лише copy_value."""
+        if kind not in ("password", "key"):
+            raise VaultError("Невідомий тип запису")
+        e = self._entry(ident, kind)
+        secret = e.password or ""
+        try:
+            updated = e.mtime.astimezone().strftime("%d.%m.%Y")
+        except Exception:
+            updated = ""
+        return dict(id=ident, kind=kind, title=e.title or "", login=e.username or "",
+                    url=e.url or "", note=e.notes or "",
+                    keyType=e.get_custom_property("SkloKeyType") or KEY_TYPES[-1],
+                    hasSecret=bool(secret), strength=password_strength(secret[:256]), updated=updated)
+
     def save_entry(self, kind, fields):
         if kind not in GROUPS:
             raise VaultError("Невідомий тип запису")
@@ -879,6 +894,8 @@ class VaultStore:
             return totp_code(e.otp)[0]
         if kind == "password" and field == "login":
             return e.username or ""
+        if kind == "password" and field == "url":
+            return e.url or ""
         if kind in ("key", "password") and field == "secret":
             return e.password or ""
         raise VaultError("Непідтримуване поле")
@@ -900,4 +917,13 @@ class VaultStore:
         if e.get_custom_property("SkloKind") not in GROUPS:
             raise VaultError("Невідомий тип запису")
         self.db.delete_entry(e)
+        self._commit()
+
+    def empty_trash(self):
+        """Лише записи цього редактора; чужі дані кошика KeePass не чіпаємо."""
+        entries = [e for e in self._entries("trash") if e.get_custom_property("SkloKind") in GROUPS]
+        if not entries:
+            return
+        for e in entries:
+            self.db.delete_entry(e)
         self._commit()

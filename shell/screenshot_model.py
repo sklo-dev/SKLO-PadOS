@@ -145,7 +145,7 @@ class ScreenshotModel(QObject):
 
     @Slot()
     def openFailed(self):
-        self._report("Не вдалося відкрити знімок у Файлах")
+        self._report("Не вдалося відкрити знімок у «Перегляді»")
         self.changed.emit()
 
     def _play(self):

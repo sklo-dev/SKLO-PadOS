@@ -78,6 +78,8 @@ class PrintModel(QObject, Worker):
         self._index = -1
         self._source = None
         self._note = None
+        self._preview = None
+        self._title = ""
         self._image = False
         self._pages = 0
         self._media = "A4"
@@ -179,6 +181,12 @@ class PrintModel(QObject, Worker):
     def image(self): return self._image
 
     @Property(str, notify=changed)
+    def title(self): return self._title
+
+    @Property(QUrl, notify=changed)
+    def preview(self): return QUrl.fromLocalFile(str(self._preview)) if self._preview else QUrl()
+
+    @Property(str, notify=changed)
     def media(self): return self._media
 
     @Property(str, notify=changed)
@@ -192,7 +200,8 @@ class PrintModel(QObject, Worker):
             self._temp.cleanup()
         self._temp = None
         self._active = False
-        self._source = self._note = None
+        self._source = self._note = self._preview = None
+        self._title = ""
         self._rows, self._index, self._pages = [], -1, 0
         self._stage, self._job, self._options = "", "", None
         self._pass, self._closing = 0, False
@@ -216,21 +225,28 @@ class PrintModel(QObject, Worker):
         return True
 
     def _prepared(self, value):
-        self._source, self._pages, self._image = value
+        self._source, self._pages, self._image, self._preview = value
         self.refresh()
+
+    def _prepare(self, work):
+        def with_preview(cancel):
+            value = work(cancel)
+            return (*value, backend.page_preview(value[0], cancel))
+        self._submit(with_preview, self._prepared)
 
     @Slot(str)
     def beginNote(self, text):
         if not self._begin():
             return
         self._note = text
+        self._title = next((line.strip() for line in text[:4096].splitlines() if line.strip()), "Нотатка")[:80]
         path = Path(self._temp.name) / "note.pdf"
         def work(cancel):
             backend.checkpoint(cancel)
             count = backend.note_pdf(text, path, "A4", cancel)
             backend.checkpoint(cancel)
             return path, count, False
-        self._submit(work, self._prepared)
+        self._prepare(work)
 
     def begin_file(self, store, folder, row):
         if not self._begin():
@@ -240,7 +256,18 @@ class PrintModel(QObject, Worker):
         def work(cancel):
             suffix = backend.copy_source(store, folder, row, path, cancel)
             return path, backend.pdf_pages(path, cancel) if suffix == ".pdf" else 1, suffix != ".pdf"
-        self._submit(work, self._prepared)
+        self._title = row["name"]
+        self._prepare(work)
+
+    def begin_scan(self, paths):
+        if not paths or not self._begin():
+            return
+        self._title = "Скановані сторінки"
+        folder = Path(self._temp.name)
+        def work(cancel):
+            path, count = backend.scan_pdf(paths, folder, cancel)
+            return path, count, False
+        self._prepare(work)
 
     @Slot()
     def refresh(self):
@@ -279,10 +306,13 @@ class PrintModel(QObject, Worker):
             backend.checkpoint(cancel)
             count = backend.note_pdf(text, path, media, cancel)
             backend.checkpoint(cancel)
-            return count
-        def ready(count):
-            old = self._source
-            self._source, self._pages, self._media = path, count, media
+            return count, backend.page_preview(path, cancel)
+        def ready(value):
+            old, picture = self._source, self._preview
+            self._source, self._media = path, media
+            self._pages, self._preview = value
+            if picture is not None and picture != old:
+                picture.unlink(missing_ok=True)
             if old is not None and old != path:
                 old.unlink(missing_ok=True)
         self._submit(work, ready)
@@ -470,6 +500,7 @@ class ScanModel(QObject, Worker):
     _done = Signal(object)
     folderRequested = Signal(str)
     exitReady = Signal(bool)
+    printRequested = Signal(object)
     def __init__(self, parent, home):
         QObject.__init__(self, parent)
         self._init_worker()
@@ -477,6 +508,9 @@ class ScanModel(QObject, Worker):
         self._cache = None
         self._temp = None
         self._pages = []
+        self._info = {}
+        self._serial = 0
+        self._activity = ""
         self._result = ""
         self._active = False
         self._close_pending = False
@@ -501,6 +535,15 @@ class ScanModel(QObject, Worker):
 
     @Property(QUrl, notify=changed)
     def preview(self): return QUrl.fromLocalFile(str(self._pages[-1])) if self._pages else QUrl()
+
+    @Property("QVariantList", notify=changed)
+    def pages(self):
+        # The query changes after a turn, so the picture is read again.
+        return [dict(self._info[p], url=QUrl.fromLocalFile(str(p)).toString() + "?r=" + str(self._info[p]["turns"]))
+                for p in self._pages]
+
+    @Property(str, notify=changed)
+    def activity(self): return self._activity if self.busy else ""
 
     @Property(str, notify=changed)
     def result(self): return self._result
@@ -561,6 +604,7 @@ class ScanModel(QObject, Worker):
 
     def _clear(self):
         self._pages = []
+        self._info = {}
         self._result = ""
         self._dirty = False
         self._unconfirmed = None
@@ -588,6 +632,7 @@ class ScanModel(QObject, Worker):
         def ready(rows):
             self._cache = rows
             self._message = "" if rows else "Canon не знайдено"
+        self._activity = "discover"
         self._submit(backend.discover_scanners, ready)
 
     @Slot(int, int, str)
@@ -605,7 +650,8 @@ class ScanModel(QObject, Worker):
                 self._message = "Не вдалося створити приватну теку сканування"
                 self.changed.emit()
                 return
-        path = Path(self._temp.name) / ("page-" + str(len(self._pages) + 1) + ".jpg")
+        self._serial += 1
+        path = Path(self._temp.name) / ("page-" + str(self._serial) + ".jpg")
         device = self.scanners[index]["device"]
         current_bytes = sum(p.stat().st_size for p in self._pages)
         def work(cancel):
@@ -615,19 +661,45 @@ class ScanModel(QObject, Worker):
                 raise backend.PrintError("Досягнуто межі сканів")
             return path
         def ready(path):
+            self._info[path] = dict(dpi=dpi, mode=mode, turns=0)
             self._pages.append(path)
             self._dirty = True
             self._result = ""
             self._message = "Сторінку отримано"
+        self._activity = "scan"
         self._submit(work, ready)
 
     @Slot()
     def removeLast(self):
-        if not self.busy and not self.unconfirmed and self._pages:
-            self._pages.pop().unlink(missing_ok=True)
+        self.removePage(len(self._pages) - 1)
+
+    @Slot(int)
+    def removePage(self, index):
+        if not self.busy and not self.unconfirmed and 0 <= index < len(self._pages):
+            path = self._pages.pop(index)
+            self._info.pop(path, None)
+            path.unlink(missing_ok=True)
             self._dirty = bool(self._pages)
             self._result = ""
             self.changed.emit()
+
+    @Slot(int)
+    def rotatePage(self, index):
+        if not self._active or self.busy or self.unconfirmed or not 0 <= index < len(self._pages):
+            return
+        path = self._pages[index]
+        def ready(_):
+            self._info[path]["turns"] += 1
+            self._dirty = True
+            self._result = ""
+            self._message = "Сторінку повернуто"
+        self._activity = "rotate"
+        self._submit(lambda cancel: backend.rotate_jpeg(path, cancel), ready)
+
+    @Slot()
+    def printScan(self):
+        if self._active and not self.busy and not self._close_pending and self._pages:
+            self.printRequested.emit(tuple(self._pages))
 
     @Slot(str)
     def save(self, fmt):
@@ -642,6 +714,7 @@ class ScanModel(QObject, Worker):
                 self._unconfirmed = None
                 self._dirty = False
                 self._message = "Збережено"
+        self._activity = "save"
         if self._unconfirmed is not None:
             result = self._unconfirmed
             self._submit(lambda cancel: backend.confirm_save(self.store, result, cancel), ready)

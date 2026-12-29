@@ -181,7 +181,7 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         assert abs(center_y(item)-center_y(row))<0.6,(key,control,center_y(item),center_y(row))
     def commands():
         return [c for c in calls if c[0]=="fixture-power" and c[1] in ("power","reboot-kernel")]
-    def abandon_queued_pair(button):
+    def abandon_queued_pair(leave):
         blue.hold=Event()
         blue.entered.clear()
         try:
@@ -192,7 +192,7 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
             assert controller._queued_action is not None
             prompt=controller._pair
             assert prompt is not None
-            tap(button)
+            leave()
             assert controller._queued_action is None
             assert controller._pair is None and prompt.cancelled
         finally:
@@ -401,7 +401,7 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         page("wifi")
         assert one("settingRow-unavailable")
         assert one("settingToggle-wifi")
-        tap("settingsBack")
+        back()
         page("root")
         tap("settingRow-bluetooth",70)
         page("bluetooth")
@@ -413,8 +413,15 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         assert ("bluetooth","disconnect","/fixture/device1") in calls
         tap("settingRow-/fixture/device2",one("settingRow-/fixture/device2").width()-35)
         ready()
+        assert one("settingsLocalConfirm")
+        assert ("bluetooth","forget","/fixture/device2") not in calls
+        tap("uiDialogReject")
+        assert not named("settingsLocalConfirm") and ("bluetooth","forget","/fixture/device2") not in calls
+        tap("settingRow-/fixture/device2",one("settingRow-/fixture/device2").width()-35)
+        tap("uiDialogAccept")
+        ready()
         assert ("bluetooth","forget","/fixture/device2") in calls
-        abandon_queued_pair("settingsBack")
+        abandon_queued_pair(back)
         page("root")
         assert ("stopDiscovery",) in calls
         assert (bus.starts,bus.stops)==(1,0)
@@ -488,8 +495,10 @@ with patch("power_model.subprocess.Popen",side_effect=fake_popen):
         assert (bus.starts,bus.stops)==(2,1) and bus.callback is not None
         tap("settingRow-bluetooth",70)
         page("bluetooth")
-        abandon_queued_pair("settingsClose")
-        wait(lambda:root.property("screenName")=="apps")
+        def leave():
+            root.longBack();QTest.qWait(40)
+        abandon_queued_pair(leave)
+        wait(lambda:root.property("screenName")=="home")
         assert (bus.starts,bus.stops)==(2,2) and bus.callback is None
         assert root.findChild(type(root),"settingsPanel") is None
         assert not named("settingsPanel")

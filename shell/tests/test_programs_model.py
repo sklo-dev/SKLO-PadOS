@@ -159,9 +159,10 @@ class ModelTests(unittest.TestCase):
         service=self.model.converter.service
         service.record={"sources":{}}
         self.model.converter._rates={"USD":1}
-        self.assertTrue(self.model.begin_storage("sklo-calculator"))
+        self.assertFalse(self.model.begin_storage("sklo-calculator"))
+        self.assertTrue(self.model.begin_storage("sklo-converter"))
         self.assertFalse(self.model.begin_storage("sklo-notes"))
-        self.assertFalse(self.model.open("sklo-calculator"))
+        self.assertFalse(self.model.open("sklo-converter"))
         self.model.end_storage()
         self.assertIsNone(service.record)
         self.assertEqual(self.model.converter._rates,{})

@@ -64,7 +64,8 @@ Item {
     property string presentedScreen: ""
     property bool animateDesktop: false
     onScreenNameChanged: {
-        if (screenName !== "settings" && vaultSectionOpen) programModel.closeVaultSection()
+        // Сховище не переживає відхід з екрана програми.
+        if (screenName !== "program" && vaultSectionOpen) programModel.close()
         closeDockOverlay(); presentScreen()
     }
     Component.onCompleted: {
@@ -121,6 +122,12 @@ Item {
         shadeOpen = false
         screenshotModel.request()
     }
+    function openSettingsFromShade() {
+        shadeOpen = false
+        if (oskBlocked || pendingDockAction || pendingScreenshot || programCloseTarget !== "") return
+        pendingDockAction = {kind:"launch", appId:"sklo-settings", conId:""}
+        Qt.callLater(root.continueDockSelection)
+    }
     function openScreenshot(path) {
         closeDockOverlay()
         cancelDockSelection()
@@ -137,7 +144,7 @@ Item {
     function continueScreenshot() {
         if (!pendingScreenshot || !homeWorkspace || oskBlocked || programCloseTarget !== "") return
         screenshotNavigationDeadline.stop()
-        if (screenName === "program" && programId !== "sklo-files") {
+        if (screenName === "program" && programId !== "sklo-files" && programId !== "sklo-viewer") {
             closeProgram("apps")
             return
         }
@@ -145,15 +152,13 @@ Item {
             const previous = screenName === "settings" ? returnScreen : screenName
             keyboard.hide()
             screenName = "apps"
-            showProgram("sklo-files")
-            if (programId === "sklo-files") returnScreen = previous === "home" ? "home" : "apps"
+            showProgram("sklo-viewer")
+            if (programId === "sklo-viewer") returnScreen = previous === "home" ? "home" : "apps"
         }
-        if (programId === "sklo-files" && programLoader.item)
-            programLoader.item.prepareScreenshot()
+        if (programLoader.item) programLoader.item.prepareScreenshot()
         const path = pendingScreenshot
         pendingScreenshot = ""
-        if (programId !== "sklo-files" || !programModel.files ||
-                !programModel.files.openScreenshot(path)) {
+        if (!programModel.viewScreenshot(path)) {
             if (screenshotModel) screenshotModel.openFailed()
         }
     }
@@ -438,8 +443,14 @@ Item {
         }
     }
     function showProgram(appId) { openProgram(appId, false) }
-    function openProgram(appId, fromManagement) {
-        const fromDock = screenName === "home" && displayDockModel.items.some(row => row.app_id === appId)
+    // Home hub widgets open their program and return to Home.
+    function openFromHome(appId) {
+        if (screenName !== "home") return false
+        openProgram(appId, false, true)
+        return programId === appId
+    }
+    function openProgram(appId, fromManagement, fromHub) {
+        const fromDock = screenName === "home" && (fromHub === true || displayDockModel.items.some(row => row.app_id === appId))
         if ((screenName !== "apps" && !fromDock && !(fromManagement && screenName==="settings")) || !programModel || oskBlocked ||
                 !programTiles.some(tile => tile.app_id === appId)) return
         if (!programModel.open(appId)) return
@@ -497,6 +508,12 @@ Item {
         function onCloseReady(success) { root.finishProgramClose(success) }
         function onFileNoteRequested(ident) { Qt.callLater(root.openNoteFromFiles, ident) }
         function onScanFolderRequested(path) { Qt.callLater(root.openExternalFolder, path) }
+        function onProgramSwitched(appId) {
+            if (root.screenName !== "program") return
+            keyboard.hide()
+            root.programId = appId
+            root.restoreFocus()
+        }
     }
     Connections {
         target:root.programModel?root.programModel.calendar:null
@@ -615,11 +632,23 @@ Item {
             }
         }
         Connections{target:root;function onScreenNameChanged(){keyboard.hide()}}
+        Wallpaper {
+            theme: shellTheme
+            catalog: root.screenName === "apps"
+            visible: root.screenName === "home" || root.screenName === "apps"
+        }
         Home {
             settings: root.settings
             theme: shellTheme
             live: root.live
+            controller: root.programModel
+            clockLarge: root.timePrefs.style !== "compact"
             visible: root.screenName === "home"
+            enabled: !root.shadeOpen && !root.switcherOpen && !root.dockOverlayOpen && dock.menuAppId === "" &&
+                     !(root.settingsModel && root.settingsModel.menuOpen)
+            onOpenRequested: function(appId) { root.openFromHome(appId) }
+            onNewNoteRequested: if (root.openFromHome("sklo-notes")) root.programModel.newNote()
+            onNoteRequested: function(ident) { if (root.openFromHome("sklo-notes")) root.programModel.selectNote(ident) }
         }
         Apps {
             id: appsPanel
@@ -645,11 +674,11 @@ Item {
             id: settingsLoader
             objectName: "settingsLoader"
             active: root.screenName === "settings"
-            enabled: !root.shadeOpen && !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen) &&
-                     (!root.vaultSectionOpen || (root.homeWorkspace && !root.oskBlocked))
+            enabled: !root.shadeOpen && !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             sourceComponent: Component {
                 SettingsPanel {
                     settings: root.settings; theme: shellTheme
+                    live: root.live
                     availableHeight:root.keyboardAvailableHeight
                     keyboardController:keyboard
                     controller: root.settingsModel
@@ -660,6 +689,10 @@ Item {
                     iconSources:root.iconSources
                     renderScale:root.rasterScale
                     onOpenApp: function(appId) {root.openManagedApp(appId)}
+                    onOpenVaultRequested: {
+                        keyboard.hide()
+                        root.openProgram("sklo-vault", true)
+                    }
                     onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { if(!root.oskBlocked)keyboard.request(field,purpose,enterLabel,terminalTarget) }
                     onKeyboardHideRequested: keyboard.hide()
                     onCloseRequested: {
@@ -677,7 +710,8 @@ Item {
             objectName: "programLoader"
             active: root.screenName === "program" && !!root.programModel
             visible: !root.layered || root.homeWorkspace
-            enabled: visible && !root.oskBlocked
+            // Сховище блокується й тоді, коли оболонку перекрито чужим робочим простором.
+            enabled: visible && !root.oskBlocked && (!root.vaultSectionOpen || root.homeWorkspace)
             sourceComponent: Component {
                 ProgramPanel {
                     settings: root.settings; theme: shellTheme
@@ -697,6 +731,9 @@ Item {
             settings: root.settings; renderScale: root.rasterScale; theme: shellTheme
             live: root.live
             timePrefs: root.timePrefs
+            notificationCount: root.notificationModel && root.notificationModel.items ? root.notificationModel.items.length : 0
+            timerSeconds: root.programModel && root.programModel.timerRunning === true ? root.programModel.remaining : 0
+            hintVisible: !clipboardWarning.visible
             visible: !root.layered || root.homeWorkspace
             enabled: !root.switcherOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             volume: root.settingsModel ? root.settingsModel.volume : (root.live.volume === undefined ? -1 : root.live.volume)
@@ -710,6 +747,7 @@ Item {
         }
         // A non-interactive warning within the status strip, not navigation.
         Rectangle {
+            id: clipboardWarning
             objectName: "shellClipboardWarning"
             readonly property var vaultModel: root.programModel && root.programModel.vault !== undefined ? root.programModel.vault : null
             readonly property string warningText: vaultModel ? vaultModel.clipboardWarning : ""
@@ -743,6 +781,7 @@ Item {
             renderScale: root.rasterScale
             height: root.screenName==="apps" && keyboard.opened ? root.keyboardAvailableHeight : 1024
             visible: root.screenName !== "settings" && root.screenName !== "program"
+            pageName: root.screenName === "home" || root.screenName === "apps" ? root.screenName : ""
             onLaunchRequested: function(appId) {
                 appsPanel.finishSearch()
                 if (appId === "sklo-settings") root.showSettings()
@@ -783,6 +822,9 @@ Item {
                     screenshotAvailable: !!root.screenshotModel && !root.vaultSectionOpen
                     screenshotBusy: !!root.screenshotModel && root.screenshotModel.busy
                     onScreenshotRequested: root.screenshotFromShade()
+                    switcherAvailable: !!root.switcherModel
+                    onSwitcherRequested: root.switcherModel.toggle()
+                    onSettingsRequested: root.openSettingsFromShade()
                     onCloseRequested: root.shadeOpen = false
                 }
             }
@@ -797,6 +839,7 @@ Item {
                 AppSwitcher {
                     theme: shellTheme; typeface: root.settings.font
                     controller: root.switcherModel; renderScale: root.rasterScale
+                    concealed: root.vaultSectionOpen
                     iconSources: root.iconSources
                 }
             }
@@ -808,7 +851,7 @@ Item {
             onLoaded: root.restoreFocus()
             onActiveChanged: if (!active) Qt.callLater(root.restoreFocus)
             sourceComponent: Component {
-                PowerMenu { theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel }
+                PowerMenu { theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel; concealed: root.vaultSectionOpen }
             }
         }
         Loader {

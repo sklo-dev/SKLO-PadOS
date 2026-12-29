@@ -40,6 +40,13 @@ class VaultFixture:
         i=fields.get("id") or str(len(self.items)+1)
         self.items[i]=(kind,dict(fields,id=i,kind=kind),False)
     def detail(self,ident,kind):return dict(self.items[ident][1])
+    def card(self,ident,kind):
+        v=self.items[ident][1]
+        return dict(id=ident,kind=kind,title=v["title"],login=v.get("login",""),url=v.get("url",""),
+                    note=v.get("note",""),keyType=v.get("keyType",""),hasSecret=bool(v.get("secret")),
+                    strength=1,updated="01.01.2026")
+    def empty_trash(self):
+        self.items={i:row for i,row in self.items.items() if not row[2]}
     def copy_value(self,kind,ident,field):
         if kind=="totp":return "123456"
         return self.items[ident][1].get(field,"")

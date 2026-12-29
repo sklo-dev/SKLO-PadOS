@@ -85,6 +85,9 @@ class TerminalModel(QObject):
         self._active = False
         self._hint_seen = False
         self._close_index = -1
+        self._activity = {}  # label -> (name, busy) of the foreground process
+        self._scan_at = 0.0
+        self._running = ""
         self._timer = QTimer(self)
         self._timer.setInterval(50)
         self._timer.timeout.connect(self.poll)
@@ -117,6 +120,34 @@ class TerminalModel(QObject):
         if self._confirm == "tab" and 0 <= self._close_index < len(self._sessions):
             return str(self._sessions[self._close_index][0])
         return ""
+
+    @Property(str, notify=changed)
+    def runningLabel(self):
+        """Назви вкладок, заради яких питаємо підтвердження («1: ping»)."""
+        return self._running if self._confirm in ("tab", "exit") else ""
+
+    def _title(self, number):
+        name = self._activity.get(number, ("", False))[0]
+        return f"{number}: {name}" if name else str(number)
+
+    @staticmethod
+    def _needs_confirmation(session):
+        if not session.state()[1]:
+            return False
+        check = getattr(session, "running", None)
+        return True if check is None else bool(check())
+
+    def _scan_activity(self):
+        # Раз на секунду: назва процесу переднього плану без пробудження робочих потоків.
+        now = time.monotonic()
+        if now < self._scan_at:
+            return
+        self._scan_at = now + 1
+        for number, session in self._sessions:
+            read = getattr(session, "activity", None)
+            info = read() if read else None
+            if info:
+                self._activity[number] = (info[0], info[1])
 
     @Property(int, notify=positionChanged)
     def cursorX(self):
@@ -160,6 +191,8 @@ class TerminalModel(QObject):
             session.close()
             self._retiring.append(session)
         self._sessions.clear()
+        self._activity.clear()
+        self._scan_at = 0.0
         self._index = -1
         self._tabs = []
         self._close_index = -1
@@ -189,10 +222,13 @@ class TerminalModel(QObject):
             if not self._retiring:
                 self._timer.stop()
             return
+        self._scan_activity()
         tabs = []
         for number, session in self._sessions:
             _, alive, status, _ = session.state()
-            tabs.append({"label": str(number), "alive": alive, "status": status})
+            name, busy = self._activity.get(number, ("", False))
+            tabs.append({"label": str(number), "alive": alive, "status": status,
+                         "name": name, "busy": alive and busy})
         if tabs != self._tabs or old != len(self._retiring):
             self._tabs = tabs
             self.changed.emit()
@@ -238,6 +274,7 @@ class TerminalModel(QObject):
             return
         self._counter += 1
         self._sessions.append((self._counter, session))
+        self._scan_at = 0.0
         self.select(len(self._sessions)-1)
 
     @Slot(int)
@@ -277,6 +314,12 @@ class TerminalModel(QObject):
     def page(self, direction):
         if not self._confirm and self.current() and direction in (-1, 0, 1):
             self.current().page(direction)
+
+    @Slot()
+    def clearScreen(self):
+        clear = getattr(self.current(), "clear", None)
+        if not self._confirm and clear:
+            clear()
 
     @Slot(int, int)
     def copyRows(self, first, last):
@@ -320,8 +363,11 @@ class TerminalModel(QObject):
     def requestCloseTab(self, index):
         if self._confirm or not 0 <= index < len(self._sessions):
             return
-        session = self._sessions[index][1]
-        if session.state()[1]:
+        number, session = self._sessions[index]
+        if self._needs_confirmation(session):
+            self._scan_at = 0.0
+            self._scan_activity()
+            self._running = self._title(number)
             self._close_index = index
             self._confirm = "tab"
             self.changed.emit()
@@ -331,7 +377,8 @@ class TerminalModel(QObject):
     def _remove(self, index):
         if not 0 <= index < len(self._sessions):
             return
-        _, session = self._sessions.pop(index)
+        number, session = self._sessions.pop(index)
+        self._activity.pop(number, None)
         session.close()
         self._retiring.append(session)
         if index == self._index:
@@ -343,7 +390,11 @@ class TerminalModel(QObject):
             self.changed.emit()
 
     def prepareExit(self):
-        if any(s.state()[1] for _, s in self._sessions):
+        running = [number for number, s in self._sessions if self._needs_confirmation(s)]
+        if running:
+            self._scan_at = 0.0
+            self._scan_activity()
+            self._running = ", ".join(self._title(number) for number in running)
             self._paste = None
             self._close_index = -1
             self._confirm = "exit"

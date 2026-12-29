@@ -10,7 +10,6 @@ Item {
     required property var controller
     signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal keyboardHideRequested()
-    signal backRequested()
     property var keyboardController:null
     readonly property alias keyboardInputArea:display
     property bool menuOpen: false
@@ -22,8 +21,10 @@ Item {
     property int fontSize: 18
     property int firstRow: -1
     property int lastRow: -1
-    readonly property color ink: theme.colorFor("primary")
-    readonly property color paper: theme.colorFor("backdrop")
+    readonly property color ink: theme.ink
+    readonly property color paper: theme.day ? theme.surface : theme.canvasDeep
+    property bool stickyCtrl: false
+    readonly property int selectedTab: controller ? controller.selected : -1
     readonly property int rowCount: controller ? controller.rows.count : 0
     readonly property bool confirming: !!controller && controller.confirmation !== ""
     readonly property real cell: grid && grid.measuredCell > 0 ? grid.measuredCell : Math.max(1,Math.ceil(metrics ? metrics.advanceWidth("M") : fontSize))
@@ -57,10 +58,31 @@ Item {
     function key(name, physicalCtrl, physicalAlt) {
         if (!controller || confirming || menuOpen) return
         clearSelection()
-        controller.key(name, physicalCtrl || (keyboardActive&&keyboardController.ctrl), physicalAlt || (keyboardActive&&keyboardController.alt))
+        controller.key(name, physicalCtrl || stickyCtrl || (keyboardActive&&keyboardController.ctrl), physicalAlt || (keyboardActive&&keyboardController.alt))
+        stickyCtrl = false
         clearModifiers()
         if (keyboardWanted) input.forceActiveFocus()
     }
+    function showMenu(point) {
+        menuPoint=point
+        showHint=false
+        menuOpen=true
+    }
+    function newTab() {
+        clearSelection(); clearModifiers(); stickyCtrl=false
+        controller.add()
+        if (keyboardWanted) input.forceActiveFocus()
+    }
+    function chooseTab(index) {
+        clearSelection(); clearModifiers(); stickyCtrl=false
+        controller.choose(index)
+        if (keyboardWanted) input.forceActiveFocus()
+    }
+    function closeTab(index) {
+        clearSelection(); clearModifiers(); stickyCtrl=false
+        controller.requestCloseTab(index)
+    }
+    onSelectedTabChanged: stickyCtrl=false
     function copy() {
         if (controller && firstRow >= 0) controller.copyRows(firstRow,lastRow)
         clearSelection()
@@ -86,7 +108,7 @@ Item {
         onTriggered: if (terminal.controller && grid.measuredPixels===terminal.fontSize && grid.measuredCell>0) terminal.controller.resize(
             Math.floor((display.width-12)/terminal.cell), Math.floor((display.height-12)/terminal.line))
     }
-    FontMetrics { id: metrics; font.family: "DejaVu Sans Mono"; font.pixelSize: terminal.fontSize; font.kerning: false }
+    FontMetrics { id: metrics; font.family: terminal.theme.monoFamily; font.pixelSize: terminal.fontSize; font.kerning: false }
     Connections {
         target: terminal.controller ? terminal.controller.rows : null
         function onDataChanged(first, last) {
@@ -101,80 +123,75 @@ Item {
     Item {
         id: layout
         width: terminal.width
-        // The shell uses fixed 1024-point design coordinates. External OSK
-        // may overlay rather than resize the layer surface. Reserve space
-        // while requested; actual smaller viewport is also honored.
+        // Висота вже зменшена на клавіатуру: панель клавіш стає одразу над нею.
         height: terminal.height
         enabled: !terminal.confirming
-        Item {
-            id:header; objectName:"terminalHeader"
-            width:parent.width;height:56
-            SettingButton {
-                objectName:"terminalBack"
-                anchors.left:parent.left;anchors.verticalCenter:parent.verticalCenter
-                theme:terminal.theme;typeface:terminal.typeface;label:"‹ Назад"
-                onClicked:terminal.backRequested()
-            }
-            SettingText {
-                anchors.centerIn:parent;width:parent.width-240;height:52
-                theme:terminal.theme;typeface:terminal.typeface;metric:theme.typeScale.title2
-                horizontalAlignment:Text.AlignHCenter;text:"Термінал"
-            }
-            SettingButton {
-                objectName:"terminalAdd"
-                anchors.right:parent.right;anchors.verticalCenter:parent.verticalCenter
-                theme:terminal.theme;typeface:terminal.typeface;label:"+";width:56;height:52
-                enabled:!!terminal.controller&&terminal.controller.canAdd
-                onClicked:{
-                    terminal.clearSelection();terminal.clearModifiers()
-                    terminal.controller.add()
-                    if(terminal.keyboardWanted)input.forceActiveFocus()
-                }
-            }
-        }
         Row {
             id:tabs;objectName:"terminalTabs"
-            y:header.height+4;width:parent.width;spacing:6
-            visible:terminal.sessionCount>1;height:visible?48:0
+            x:8;y:4;height:48;spacing:4
+            readonly property real tabWidth: Math.min(184,(layout.width-16-96-spacing*terminal.sessionCount)/Math.max(1,terminal.sessionCount))
             Repeater {
-                model:terminal.controller?terminal.controller.tabs:[]
+                // Модель — кількість: назва чи позначка не перестворюють вкладку під пальцем.
+                model:terminal.sessionCount
                 delegate:Rectangle {
+                    id: chip
                     required property int index
-                    required property var modelData
-                    width:Math.min(176,(tabs.width-6*Math.max(0,terminal.sessionCount-1))/Math.max(1,terminal.sessionCount))
-                    height:48;radius:12
-                    color:terminal.theme.colorFor(index===terminal.controller.selected?"accentSoft":"card")
-                    SettingButton {
+                    readonly property var modelData: (terminal.controller&&terminal.controller.tabs[index]) || ({label:"",name:"",alive:true,busy:false})
+                    readonly property bool current: index===terminal.selectedTab
+                    readonly property string title: modelData.label+(modelData.name?": "+modelData.name:"")
+                    readonly property string mark: !modelData.alive?"завершено":modelData.busy?"активний":""
+                    width:tabs.tabWidth;height:48;radius:terminal.theme.radiusControl
+                    color:current?terminal.theme.accentSoft:terminal.theme.surface
+                    border.width:1;border.color:current?terminal.theme.accent:terminal.theme.border
+                    Item {
                         objectName:"terminalTab"
-                        width:parent.width-48;height:48
-                        theme:terminal.theme;typeface:terminal.typeface
-                        label:modelData.label+(modelData.alive?"":" · ×")
-                        onClicked:{
-                            terminal.clearSelection();terminal.clearModifiers()
-                            terminal.controller.choose(index)
-                            if(terminal.keyboardWanted)input.forceActiveFocus()
+                        readonly property string label: chip.title
+                        readonly property string state_: chip.mark
+                        width:parent.width-44;height:48
+                        TnText {
+                            x:10;y:chip.mark?5:0;width:parent.width-12;height:chip.mark?22:48
+                            theme:terminal.theme;mono:true;size:13;weight:chip.current?Font.Bold:Font.Normal
+                            text:chip.title
                         }
+                        TnText {
+                            x:10;y:27;width:parent.width-12;height:16;visible:chip.mark!==""
+                            theme:terminal.theme;size:11;color:chip.modelData.alive?terminal.theme.accent:terminal.theme.inkMuted
+                            text:chip.mark
+                        }
+                        TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; onTapped: terminal.chooseTab(chip.index) }
+                        Accessible.role:Accessible.Button; Accessible.name:"Вкладка "+chip.title
                     }
-                    SettingButton {
+                    TnButton {
                         objectName:"terminalTabClose"
-                        property int tabIndex:index
-                        x:parent.width-48;width:48;height:48
-                        theme:terminal.theme;typeface:terminal.typeface;label:"×"
-                        Accessible.name:"Закрити сеанс "+modelData.label
-                        onClicked:{
-                            terminal.clearSelection();terminal.clearModifiers()
-                            terminal.controller.requestCloseTab(index)
-                        }
+                        property int tabIndex:chip.index
+                        x:parent.width-44;y:2;width:44;theme:terminal.theme;kind:"plain";icon:"close"
+                        accessibleName:"Закрити вкладку "+chip.title
+                        onClicked:terminal.closeTab(chip.index)
                     }
                 }
+            }
+            TnButton {
+                objectName:"terminalAdd"
+                width:44;y:2;theme:terminal.theme;icon:"plus";accessibleName:"Нова вкладка"
+                enabled:!!terminal.controller&&terminal.controller.canAdd
+                onClicked:terminal.newTab()
+            }
+        }
+        TnButton {
+            id:menuButton;objectName:"terminalMenuButton"
+            x:layout.width-width-8;y:6;width:44;theme:terminal.theme;accessibleName:"Меню"
+            onClicked:terminal.showMenu(Qt.point(layout.width,56))
+            Column {
+                anchors.centerIn:parent;spacing:3
+                Repeater { model:3; Rectangle { width:5;height:5;radius:2.5;color:terminal.theme.ink } }
             }
         }
         Rectangle {
             id: display
             objectName: "terminalDisplay"
-            x:0; y:tabs.visible?tabs.y+tabs.height+6:header.height+6; width:parent.width
-            height:Math.max(80,parent.height-y-(status.visible?status.height+4:0))
-            color: terminal.paper; radius: 12; border.width: 1; border.color: terminal.theme.colorFor("line")
+            x:8; y:58; width:parent.width-16
+            height:Math.max(80,keys.y-6-y-(status.visible?status.height+2:0))
+            color: terminal.paper; radius: terminal.theme.radiusControl; border.width: 1; border.color: terminal.theme.border
             clip: true
             onWidthChanged: terminal.dimensionsChanged()
             onHeightChanged: terminal.dimensionsChanged()
@@ -190,7 +207,8 @@ Item {
                 property real step: terminal.cell
                 property real measuredCell: 0
                 property int measuredPixels: 0
-                readonly property string fontFamily: "DejaVu Sans Mono"
+                property string fontFamily: terminal.theme.monoFamily
+                onFontFamilyChanged: { measuredPixels=0; repaintAll() }
                 property real widestAdvance: 0
                 function fontString(bold,italic) {
                     return GridMetrics.fontString(pixels,fontFamily,bold,italic)
@@ -376,7 +394,7 @@ Item {
                 x: 6; width: grid.width
                 y: 6 + Math.min(terminal.firstRow, terminal.lastRow)*terminal.line
                 height: (Math.abs(terminal.firstRow-terminal.lastRow)+1)*terminal.line
-                color: "transparent"; border.color: terminal.theme.colorFor("accent"); border.width: 1
+                color: "transparent"; border.color: terminal.theme.accent; border.width: 1
                 visible: terminal.firstRow >= 0
             }
             Rectangle {
@@ -388,9 +406,9 @@ Item {
                 visible: !!terminal.controller && !terminal.controller.cursorHidden &&
                     terminal.controller.cursorX >= 0 && terminal.controller.cursorY >= 0
             }
-            SettingText {
+            TnText {
                 anchors.centerIn: parent; width: parent.width-20
-                theme: terminal.theme; typeface: terminal.typeface; role: "muted"
+                theme: terminal.theme; color: terminal.theme.inkMuted; wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignHCenter; visible: terminal.rowCount === 0
                 text: terminal.controller && terminal.controller.message ? terminal.controller.message : "Немає сеансу. Натисніть +"
             }
@@ -404,9 +422,7 @@ Item {
                     held = true
                     const i=Math.floor((point.position.y-6)/terminal.line)
                     if (terminal.firstRow<0 && i>=0 && i<terminal.rowCount) {terminal.firstRow=i;terminal.lastRow=i}
-                    terminal.menuPoint=display.mapToItem(layout,point.position.x,point.position.y)
-                    terminal.showHint=false
-                    terminal.menuOpen=true
+                    terminal.showMenu(display.mapToItem(layout,point.position.x,point.position.y))
                 }
                 onTapped: {
                     if (held || terminal.menuOpen) return
@@ -438,21 +454,23 @@ Item {
                 onActiveChanged: if (active) startSize=terminal.fontSize
                 onActiveScaleChanged: if (active) terminal.fontSize=Math.max(12,Math.min(30,Math.round(startSize*activeScale)))
             }
-            SettingButton {
+            TnButton {
                 id: toEndButton
                 objectName:"terminalToEnd"
                 anchors.right:parent.right;anchors.bottom:parent.bottom;anchors.margins:12
-                width:52;height:52;radius:26;filled:true
-                theme:terminal.theme;typeface:terminal.typeface;label:"⌄"
-                Accessible.name:"До кінця"
+                width:52;height:52;radius:26;kind:"primary"
+                theme:terminal.theme;accessibleName:"До кінця"
                 visible:!!terminal.controller&&terminal.controller.historyView
                 onClicked:{terminal.clearSelection();terminal.controller.page(0)}
+                TnIcon { anchors.centerIn:parent;name:"left";rotation:-90;ink:terminal.theme.accentInk }
             }
             // IME commits go directly to PTY; no local echo or command history.
             // Keep a visible input item with transparent ink for Wayland IME.
             TextInput {
                 id: input; property string keyboardPurpose: "terminal"; property string keyboardEnter: "↵"
                 objectName: "terminalInput"
+                // Дотики по Терміналу (вкладки, клавіші) не ховають клавіатуру.
+                property var keyboardCompanion: layout
                 x: 6; y: Math.min(display.height-24,Math.max(6,6+(terminal.controller ? terminal.controller.cursorY : 0)*terminal.line))
                 width: 12; height: 20; color: "transparent"; cursorVisible: false
                 activeFocusOnTab: false; maximumLength: 64
@@ -488,65 +506,194 @@ Item {
                 }
             }
         }
-        SettingText {
+        TnText {
             id:status;objectName:"terminalMessage"
-            y:display.y+display.height+4;width:parent.width;height:32
-            theme:terminal.theme;typeface:terminal.typeface;role:"muted"
-            elide:Text.ElideRight;wrapMode:Text.NoWrap
+            x:16;y:display.y+display.height+2;width:parent.width-32;height:26
+            theme:terminal.theme;size:13;color:terminal.theme.inkMuted
             visible:terminal.rowCount>0&&text.length>0
             text:terminal.controller?(terminal.controller.message||(terminal.showHint?"Утримуйте поле, щоб відкрити меню":"")):""
+        }
+        Row {
+            id:keys;objectName:"terminalKeys"
+            x:8;y:layout.height-height-6;height:52;spacing:4
+            readonly property real keyWidth:(layout.width-16-spacing*11)/12
+            enabled:terminal.selectedTab>=0
+            Repeater {
+                model:[
+                    {name:"Esc",label:"Esc",key:"Esc"},{name:"Tab",label:"Tab",key:"Tab"},
+                    {name:"Ctrl",label:"Ctrl"},{name:"^C",label:"^C"},
+                    {name:"←",turn:0},{name:"↓",turn:-90},{name:"↑",turn:90},{name:"→",turn:180},
+                    {name:"|",label:"|",key:"|"},{name:"/",label:"/",key:"/"},{name:"~",label:"~",key:"~"},
+                    {name:"keyboard"}
+                ]
+                delegate:TnButton {
+                    id:special
+                    required property var modelData
+                    objectName:"terminalKey"
+                    readonly property string keyName:modelData.name
+                    readonly property bool latched:modelData.name==="Ctrl"&&terminal.stickyCtrl||
+                        modelData.name==="keyboard"&&terminal.keyboardWanted
+                    width:keys.keyWidth;height:52;theme:terminal.theme
+                    kind:latched?"primary":"surface"
+                    accessibleName:modelData.name==="keyboard"?"Клавіатура":modelData.name==="^C"?"Перервати (Ctrl+C)":modelData.name
+                    onClicked:{
+                        if(modelData.name==="Ctrl")terminal.stickyCtrl=!terminal.stickyCtrl
+                        else if(modelData.name==="^C"){terminal.stickyCtrl=false;terminal.key("c",true,false)}
+                        else if(modelData.name==="keyboard"){
+                            if(terminal.keyboardWanted)terminal.hideInput()
+                            else terminal.focusInput()
+                        } else terminal.key(modelData.key||modelData.name,false,false)
+                    }
+                    TnText {
+                        anchors.centerIn:parent;visible:!!special.modelData.label
+                        theme:terminal.theme;mono:true;size:15;weight:Font.DemiBold
+                        color:special.ink;text:special.modelData.label||""
+                    }
+                    TnIcon {
+                        anchors.centerIn:parent;visible:special.modelData.turn!==undefined
+                        name:"left";rotation:special.modelData.turn||0;ink:special.ink
+                    }
+                    Item {
+                        anchors.centerIn:parent;width:26;height:18;visible:special.modelData.name==="keyboard"
+                        Rectangle { anchors.fill:parent;radius:3;color:"transparent";border.width:2;border.color:special.ink }
+                        Row { x:5;y:5;spacing:3; Repeater { model:4; Rectangle { width:2;height:2;color:special.ink } } }
+                        Rectangle { x:7;y:11;width:12;height:2;color:special.ink }
+                    }
+                }
+            }
         }
         Loader {
             anchors.fill:parent;z:20
             active:terminal.menuOpen&&!terminal.confirming
-            sourceComponent:DockContextMenu {
+            sourceComponent:Item {
+                id:menu
                 objectName:"terminalContextMenu"
-                title:"Термінал";theme:terminal.theme;typeface:terminal.typeface
-                takeFocus:false;anchorX:terminal.menuPoint.x
-                bottomLimit:Math.min(height-8,Math.max(440,terminal.menuPoint.y+220))
-                rows:[
-                    {action:"rows",label:"Вибрати рядки",enabled:terminal.firstRow>=0,conId:""},
-                    {action:"all",label:"Виділити все",enabled:terminal.rowCount>0,conId:""},
-                    {action:"copy",label:"Копіювати",enabled:terminal.firstRow>=0,conId:""},
-                    {action:"paste",label:"Вставити",enabled:!!terminal.controller&&terminal.controller.selected>=0,conId:""},
-                    {action:"smaller",label:"Аа: менше",enabled:terminal.fontSize>12,conId:""},
-                    {action:"larger",label:"Аа: більше",enabled:terminal.fontSize<30,conId:""},
-                    {action:"closeTab",label:"Закрити сеанс…",enabled:terminal.sessionCount===1,conId:""}
-                ]
-                onDismissed:terminal.menuOpen=false
-                onChosen:function(action,conId){
+                function choose(action) {
                     terminal.menuOpen=false
                     if(action==="all"){terminal.firstRow=0;terminal.lastRow=terminal.rowCount-1}
                     else if(action==="copy")terminal.copy()
                     else if(action==="paste"){terminal.clearSelection();terminal.controller.requestPaste()}
+                    else if(action==="clear"){terminal.clearSelection();terminal.controller.clearScreen()}
                     else if(action==="smaller")terminal.fontSize=Math.max(12,terminal.fontSize-1)
                     else if(action==="larger")terminal.fontSize=Math.min(30,terminal.fontSize+1)
-                    else if(action==="closeTab")terminal.controller.requestClose()
+                    else if(action==="newTab")terminal.newTab()
+                    else if(action==="closeTab")terminal.closeTab(terminal.selectedTab)
+                }
+                MouseArea { anchors.fill:parent; onClicked:terminal.menuOpen=false }
+                Rectangle {
+                    id:card
+                    width:280;height:Math.min(menu.height-16,list.height+16)
+                    x:Math.max(8,Math.min(terminal.menuPoint.x-width/2,menu.width-width-8))
+                    y:Math.max(8,Math.min(terminal.menuPoint.y,menu.height-height-8))
+                    radius:terminal.theme.radiusPanel;color:terminal.theme.surfaceRaised
+                    border.width:1;border.color:terminal.theme.borderStrong
+                    // Виняткове захоплення: дотик по меню не доходить до поля й клавіш під ним.
+                    TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds }
+                    Flickable {
+                        anchors.fill:parent;anchors.margins:8;clip:true
+                        contentHeight:list.height;boundsBehavior:Flickable.StopAtBounds
+                        Column {
+                            id:list;width:parent.width;spacing:2
+                            Repeater {
+                                model:[
+                                    {action:"copy",label:"Копіювати",enabled:terminal.firstRow>=0},
+                                    {action:"paste",label:"Вставити",enabled:terminal.selectedTab>=0},
+                                    {action:"rows",label:"Вибрати рядки",enabled:terminal.firstRow>=0},
+                                    {action:"all",label:"Виділити все",enabled:terminal.rowCount>0},
+                                    {action:"clear",label:"Очистити екран",enabled:terminal.selectedTab>=0}
+                                ]
+                                delegate:TnButton {
+                                    required property var modelData
+                                    objectName:"terminalMenuRow"
+                                    readonly property string actionKey:modelData.action
+                                    readonly property bool actionEnabled:modelData.enabled
+                                    width:list.width;theme:terminal.theme;kind:"plain";label:modelData.label
+                                    enabled:actionEnabled;onClicked:menu.choose(actionKey)
+                                }
+                            }
+                            Rectangle { width:list.width;height:1;color:terminal.theme.border }
+                            Row {
+                                width:list.width;height:44;spacing:8
+                                TnButton {
+                                    objectName:"terminalMenuRow";readonly property string actionKey:"smaller"
+                                    readonly property bool actionEnabled:terminal.fontSize>12
+                                    width:64;theme:terminal.theme;kind:"alt";label:"Аа−";accessibleName:"Менший шрифт"
+                                    enabled:actionEnabled;onClicked:menu.choose(actionKey)
+                                }
+                                TnText {
+                                    objectName:"terminalFontSize"
+                                    width:list.width-144;height:44;horizontalAlignment:Text.AlignHCenter
+                                    theme:terminal.theme;size:14;color:terminal.theme.inkMuted
+                                    text:"Шрифт "+terminal.fontSize
+                                }
+                                TnButton {
+                                    objectName:"terminalMenuRow";readonly property string actionKey:"larger"
+                                    readonly property bool actionEnabled:terminal.fontSize<30
+                                    width:64;theme:terminal.theme;kind:"alt";label:"Аа+";accessibleName:"Більший шрифт"
+                                    enabled:actionEnabled;onClicked:menu.choose(actionKey)
+                                }
+                            }
+                            Rectangle { width:list.width;height:1;color:terminal.theme.border }
+                            TnButton {
+                                objectName:"terminalMenuRow";readonly property string actionKey:"newTab"
+                                readonly property bool actionEnabled:!!terminal.controller&&terminal.controller.canAdd
+                                width:list.width;theme:terminal.theme;kind:"plain";label:"Нова вкладка"
+                                enabled:actionEnabled;onClicked:menu.choose(actionKey)
+                            }
+                            TnButton {
+                                objectName:"terminalMenuRow";readonly property string actionKey:"closeTab"
+                                readonly property bool actionEnabled:terminal.selectedTab>=0
+                                width:list.width;theme:terminal.theme;kind:"plain";label:"Закрити вкладку"
+                                enabled:actionEnabled;onClicked:menu.choose(actionKey)
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    Rectangle {
-        anchors.fill: parent; color: "#99000000"; visible: terminal.confirming
-        TapHandler { onTapped: {} }
+    Item {
+        id: confirmLayer
+        anchors.fill: parent; visible: terminal.confirming
+        readonly property string kind: terminal.controller ? terminal.controller.confirmation : ""
+        readonly property string names: terminal.controller && terminal.controller.runningLabel ? terminal.controller.runningLabel : ""
+        Rectangle { anchors.fill: parent; color: terminal.theme.scrim }
+        MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
         Rectangle {
-            width: Math.min(560,parent.width-24); height: 194; anchors.horizontalCenter: parent.horizontalCenter
-            y: Math.min(130, Math.max(0,parent.height-height)); radius: terminal.theme.cardRadius
-            color: terminal.theme.colorFor("card")
-            SettingText {
-                x: 20; y: 12; width: parent.width-40; height: 110
-                theme: terminal.theme; typeface: terminal.typeface; wrapMode: Text.Wrap
-                text: !terminal.controller ? "" : terminal.controller.confirmation==="exit" ?
-                    "Закрити всі сеанси? Незавершені команди можуть бути перервані." :
-                    terminal.controller.confirmation==="tab" ? "Завершити сеанс "+terminal.controller.closeLabel+"? Незавершені команди можуть бути перервані." :
-                    "Вставити вміст буфера? Він може виконати команди, зокрема кілька рядків."
-            }
-            Row {
-                x: 20; y: 130; spacing: 12
-                SettingButton { theme: terminal.theme; typeface: terminal.typeface; label: "Скасувати"; onClicked: terminal.controller.cancel() }
-                SettingButton { theme: terminal.theme; typeface: terminal.typeface; filled: true
-                    label: terminal.controller && terminal.controller.confirmation==="paste" ? "Вставити" : "Завершити"
-                    onClicked: terminal.controller.accept() }
+            objectName: "terminalConfirmCard"
+            width: Math.min(520,parent.width-48); height: confirmColumn.height+40
+            anchors.centerIn: parent; radius: terminal.theme.radiusDialog
+            color: terminal.theme.surface; border.width: 1; border.color: terminal.theme.borderStrong
+            Column {
+                id: confirmColumn
+                x: 20; y: 20; width: parent.width-40; spacing: 20
+                TnText {
+                    objectName: "terminalConfirmText"
+                    width: parent.width; theme: terminal.theme; size: 18; weight: Font.Bold
+                    horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap; maximumLineCount: 6
+                    text: confirmLayer.kind==="paste" ?
+                        "Вставити вміст буфера? Він може виконати команди, зокрема кілька рядків." :
+                        confirmLayer.kind==="tab" ?
+                        "Вкладка «" + (confirmLayer.names || terminal.controller.closeLabel) + "» ще виконує процес. Незавершені команди буде перервано." :
+                        confirmLayer.kind==="exit" ?
+                        "Ще виконуються: " + (confirmLayer.names || "сеанси") + ". Незавершені команди буде перервано." : ""
+                }
+                Row {
+                    width: parent.width; spacing: 12
+                    TnButton {
+                        objectName: "terminalStay"
+                        width: (confirmColumn.width-12)/2; height: 52; theme: terminal.theme; kind: "alt"
+                        label: confirmLayer.kind==="paste" ? "Скасувати" : "Залишитися"
+                        onClicked: terminal.controller.cancel()
+                    }
+                    TnButton {
+                        objectName: "terminalConfirm"
+                        width: (confirmColumn.width-12)/2; height: 52; theme: terminal.theme
+                        kind: confirmLayer.kind==="paste" ? "primary" : "danger"
+                        label: confirmLayer.kind==="paste" ? "Вставити" : "Завершити і закрити"
+                        onClicked: terminal.controller.accept()
+                    }
+                }
             }
         }
     }

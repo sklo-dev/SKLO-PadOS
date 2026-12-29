@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SKLO Pad OS: повзунок яскравості. Оболонка працює службою без seat, тож logind їй відмовляє;
+# рівень (лише brightness, не bl_power) може змінювати група video.
+ACTION=="add|change", SUBSYSTEM=="backlight", KERNEL=="lcd-backlight", RUN+="/usr/bin/chgrp video /sys%p/brightness", RUN+="/usr/bin/chmod 664 /sys%p/brightness"

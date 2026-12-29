@@ -22,28 +22,40 @@ from alarm_ring import DEFAULT_MELODY, MELODIES, SNOOZE_MINUTES
 TILES = (
     dict(name="Нотатки", color="#8A672C", icon="sklo-notes", app_id="sklo-notes"),
     dict(name="Калькулятор", color="#426275", icon="sklo-calculator", app_id="sklo-calculator"),
+    dict(name="Конвертер", color="#1C3942", icon="sklo-converter", app_id="sklo-converter"),
     dict(name="Секундомір", color="#345663", icon="sklo-stopwatch", app_id="sklo-stopwatch"),
     dict(name="Таймер", color="#53636A", icon="sklo-timer", app_id="sklo-timer"),
     dict(name="Будильник", color="#895247", icon="sklo-alarm", app_id="sklo-alarm"),
     dict(name="Календар", color="#F6F4EF", icon="sklo-calendar", app_id="sklo-calendar"),
     dict(name="Нагадування", color="#F6F4EF", icon="sklo-reminders", app_id="sklo-reminders"),
-    dict(name="Ігри", color="#345663", icon="sklo-games", app_id="sklo-games"),
+    dict(name="Злиття", color="#2A6D67", icon="sklo-merge", app_id="sklo-merge"),
+    dict(name="Сапер", color="#1B313D", icon="sklo-mines", app_id="sklo-mines"),
+    dict(name="Пасьянс", color="#1B5E63", icon="sklo-cards", app_id="sklo-cards"),
+    dict(name="Змійка", color="#14303A", icon="sklo-snake", app_id="sklo-snake"),
     dict(name="Сканер", color="#345663", icon="sklo-scanner", app_id="sklo-scanner"),
+    dict(name="Паролі й ключі", color="#1C3942", icon="sklo-vault", app_id="sklo-vault"),
     dict(name="Файли", color="#327AA7", icon="folder", app_id="sklo-files"),
+    dict(name="Перегляд", color="#1C3942", icon="sklo-viewer", app_id="sklo-viewer"),
     dict(name="Термінал", color="#313C48", icon="prompt", app_id="sklo-terminal"),
 )
 BUILTIN_IDS = frozenset(t["app_id"] for t in TILES)
 # 058: retired external applications are only migration inputs.
 LEGACY_FILE_APPS = {"pcmanfm-qt":"sklo-files", "qterminal":"sklo-terminal"}
+# Чотири ігри замість спільної «Ігри»: app_id -> вид партії в games.json.
+GAME_APPS = {"sklo-merge":"merge", "sklo-mines":"mines",
+             "sklo-cards":"cards", "sklo-snake":"snake"}
+# Старе закріплення чи запис нещодавніх займає те саме місце плиткою «Злиття».
+LEGACY_GAME_APPS = {"sklo-games": "sklo-merge"}
+LEGACY_APPS = {**LEGACY_FILE_APPS, **LEGACY_GAME_APPS}
 
 
 def migrate_app_ids(ids, allowed):
     """Keep actual pin/history order, never add an unpinned application."""
     return list(dict.fromkeys(target for old in ids
-        if (target := (old if old in allowed else LEGACY_FILE_APPS.get(old,old))) in allowed))
+        if (target := (old if old in allowed else LEGACY_APPS.get(old,old))) in allowed))
 
 CLOCK_IDS = frozenset({"sklo-stopwatch", "sklo-timer", "sklo-alarm"})
-RETIRED_IDS = frozenset({"sklo-clock", "sklo-vault"})
+RETIRED_IDS = frozenset({"sklo-clock", "sklo-games"})
 MAX_TEXT = 64 * 1024
 MAX_NOTES = 256
 MAX_TRASH = 64
@@ -225,9 +237,17 @@ class Notes:
 
     def _summary(self, name, info, text, query):
         title = next((line.strip() for line in text.splitlines() if line.strip()), "Без назви")
-        row = dict(id=name[:-4], title=title[:100], preview=text[:150])
+        row = dict(id=name[:-4], title=title[:100], preview=text[:150], updated=info.st_mtime_ns // 1000000)
         matches = query in title.casefold() or query in text.casefold()
         return self._file_key(info), row, matches
+
+    def trash_count(self):
+        """Кількість файлів у «Нещодавно видалених» (без читання вмісту)."""
+        try:
+            with directory(self.home, self.parts + (".Trash",)) as fd:
+                return sum(name.endswith(".txt") for name in os.listdir(fd))
+        except (OSError, ValueError):
+            return 0
 
     def listing(self, query):
         warning=self.purge_expired()
@@ -493,7 +513,15 @@ class Calculator:
     def __init__(self):
         self.history = []
 
-    def evaluate(self, expression):
+    def preview(self, expression):
+        """Результат незавершеного вводу без запису в історію; "" — ще нема чого показати."""
+        try:
+            value = self.evaluate(expression, remember=False)
+        except ProgramError:
+            return ""
+        return "" if value == expression else value
+
+    def evaluate(self, expression, remember=True):
         if not isinstance(expression, str) or len(expression) > 160:
             raise ProgramError("Вираз завеликий")
         source = expression.translate(str.maketrans({"×": "*", "÷": "/", "−": "-", ",": "."}))
@@ -529,7 +557,8 @@ class Calculator:
             if type(error).__name__ in ("DivisionByZero", "InvalidOperation"):
                 raise ProgramError("Ділення на нуль або невизначений результат") from None
             raise ProgramError("Переповнення") from None
-        self.history = ([dict(expression=expression, result=value)] + self.history)[:30]
+        if remember:
+            self.history = ([dict(expression=expression, result=value)] + self.history)[:30]
         return value
 
     def peek(self):
@@ -624,6 +653,17 @@ class Countdown:
 
     def remaining(self):
         return self.left if self.deadline is None else max(0.0, self.deadline - self.clock())
+
+    def extend(self, seconds):
+        """Add time to an active or paused countdown, within the start limit."""
+        if self.remaining() <= 0:
+            return 0
+        added = min(seconds, max(0, 86399 - self.remaining()))
+        if self.deadline is not None:
+            self.deadline += added
+        else:
+            self.left += added
+        return added
 
     def toggle(self):
         if self.deadline is not None:

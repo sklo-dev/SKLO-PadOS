@@ -14,7 +14,7 @@ FocusScope {
             e.accepted=true
         }
     }
-    Rectangle { anchors.fill: parent; color: "#33000000" }
+    Rectangle { anchors.fill: parent; color: overlay.theme.scrim }
     MouseArea {
         objectName: "dockOutside"
         anchors.fill: parent
@@ -32,9 +32,27 @@ FocusScope {
             else overlay.host.closeDockOverlay()
         }
     }
+    Rectangle {
+        objectName: "dockOverlayCaption"
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: overlayDock.panelY - height - 10
+        width: caption.implicitWidth + 2*overlay.theme.spaceLg; height: 32; radius: 16
+        color: overlay.theme.surface; border.width: 1; border.color: overlay.theme.border
+        visible: overlayDock.menuAppId === ""
+        Text {
+            id: caption
+            anchors.centerIn: parent
+            text: "Закріплені й нещодавні · позначка знизу — запущена"
+            textFormat: Text.PlainText
+            color: overlay.theme.inkMuted
+            font.family: overlay.theme.fontFamily; font.pixelSize: overlay.theme.fontCaption
+        }
+    }
     Dock {
+        id: overlayDock
         objectName: "overlayDock"
         overlay: true
+        currentAppId: overlay.host.homeWorkspace && overlay.host.screenName === "program" ? overlay.host.programId : ""
         settings: overlay.host.settings
         iconSources: overlay.host.iconSources
         model: overlay.host.displayDockModel

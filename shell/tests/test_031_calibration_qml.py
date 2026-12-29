@@ -111,6 +111,8 @@ try:
     fixture.power.fail_refresh=False
     model.poll()
     tap("calibrationStart")
+    assert model.data["stage"] in ("idle","cancelled")
+    tap("uiDialogAccept")
     until(lambda:model.data["stage"]=="charge" and not model.busy)
     assert fixture.power.mode=="travel"
     root.back()
@@ -121,6 +123,10 @@ try:
     assert named("calibrationStep").property("text")=="Зарядіть до 100 %"
     root.setProperty("live",dict(live,tone="day"))
     tap("calibrationCancel")
+    tap("uiDialogReject")
+    assert model.data["stage"]=="charge"
+    tap("calibrationCancel")
+    tap("uiDialogAccept")
     until(lambda:model.data["stage"]=="cancelled" and not model.busy)
     assert fixture.power.mode=="perm"
     root.back()
@@ -128,6 +134,8 @@ try:
 
     tap("settingRow-calibration")
     tap("calibrationStart")
+    assert model.data["stage"] in ("idle","cancelled")
+    tap("uiDialogAccept")
     until(lambda:model.data["stage"]=="charge" and not model.busy)
     root.back()
     root.back()

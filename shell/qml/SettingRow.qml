@@ -58,7 +58,7 @@ Item {
         width: row.width-(row.hasToggle ? 92 : 0)-(extra.visible ? extra.width+12 : 0)-(info.visible ? info.width+12 : 0)
         height: parent.height
         activeFocusOnTab: row.actionable && row.usable
-        TapHandler { id: mainHit; enabled: row.actionable && row.usable; onTapped: row.activated(row.spec) }
+        TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; id: mainHit; enabled: row.actionable && row.usable; onTapped: row.activated(row.spec) }
         Keys.onPressed: function(event) {
             if (event.key===Qt.Key_Return || event.key===Qt.Key_Enter || event.key===Qt.Key_Space) {
                 if (row.actionable && row.usable) row.activated(row.spec)
@@ -98,7 +98,7 @@ Item {
                 width: 26; height: 26; radius: 13; color: "#FFFFFF"
             }
         }
-        TapHandler { enabled: toggle.enabled; onTapped: row.toggled(row.spec,!row.spec.toggle) }
+        TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; enabled: toggle.enabled; onTapped: row.toggled(row.spec,!row.spec.toggle) }
         Keys.onPressed: function(event) {
             if (event.key===Qt.Key_Return || event.key===Qt.Key_Enter || event.key===Qt.Key_Space) {
                 row.toggled(row.spec,!row.spec.toggle); event.accepted=true

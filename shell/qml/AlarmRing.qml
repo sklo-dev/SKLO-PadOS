@@ -9,69 +9,64 @@ FocusScope {
     required property string typeface
     property bool format24:true
     required property var controller
+    // Пробний показ зі сторінки будильника: Назад і Escape його закривають.
+    property bool test: false
     readonly property var record: controller ? controller.ringingAlarm : ({})
     anchors.fill: parent
-    Rectangle {anchors.fill: parent;color: card.theme.colorFor("backdrop")}
+    Rectangle {anchors.fill: parent;color: card.theme.canvas}
     MouseArea {anchors.fill: parent;acceptedButtons: Qt.AllButtons}
     Keys.onPressed: function(e) {
+        if (card.test && (e.key===Qt.Key_Escape || e.key===Qt.Key_Back)) return
         if (e.key===Qt.Key_VolumeUp || e.key===Qt.Key_VolumeDown || e.key===Qt.Key_VolumeMute)
             card.controller.silenceAlarm()
         e.accepted=true
     }
     Column {
         anchors.centerIn: parent
-        width: Math.min(parent.width-48,640); spacing: 24
-        Canvas {
-            id: bell
+        width: Math.min(parent.width-48,640); spacing: 20
+        Rectangle {
             anchors.horizontalCenter: parent.horizontalCenter
-            width: 96;height: 96
-            onPaint: {
-                const c=getContext("2d");c.clearRect(0,0,width,height)
-                c.strokeStyle=card.theme.colorFor("accent");c.fillStyle=c.strokeStyle
-                c.lineWidth=5;c.lineCap="round";c.lineJoin="round"
-                c.beginPath();c.moveTo(20,66);c.lineTo(27,57);c.lineTo(27,38)
-                c.bezierCurveTo(27,9,69,9,69,38);c.lineTo(69,57);c.lineTo(76,66)
-                c.closePath();c.stroke();c.beginPath();c.arc(48,77,6,0,Math.PI*2);c.fill()
-                c.beginPath();c.moveTo(13,36);c.quadraticCurveTo(14,20,25,12)
-                c.moveTo(83,36);c.quadraticCurveTo(82,20,71,12);c.stroke()
-            }
-            Connections {target:card.theme;function onBlendChanged(){bell.requestPaint()}}
+            width: 112; height: 112; radius: 56; color: card.theme.accentSoft
+            TnIcon { anchors.centerIn: parent; width: 60; name: "bell"; ink: card.theme.accent }
         }
-        SettingText {
+        TnText {
+            width:parent.width;height:28;visible:card.test
+            theme:card.theme;color:card.theme.accent;weight:Font.DemiBold
+            text:"Пробний дзвінок";horizontalAlignment:Text.AlignHCenter
+        }
+        TnText {
             width:parent.width;height:112
-            theme:card.theme;typeface:card.typeface;horizontalAlignment:Text.AlignHCenter
-            metric:({size:88,line:104,tracking:0,weight:400})
+            theme:card.theme;horizontalAlignment:Text.AlignHCenter
+            mono:true;size:84;weight:Font.Bold;fontSizeMode:Text.HorizontalFit
             objectName:"alarmRingTime";text:TimeDisplay.format(card.record.ring_time || (card.record.hour===undefined?"":String(card.record.hour).padStart(2,"0")+":"+String(card.record.minute).padStart(2,"0")),card.format24)
         }
-        SettingText {
-            width:parent.width;height:88;theme:card.theme;typeface:card.typeface
-            metric:theme.typeScale.largeTitle;horizontalAlignment:Text.AlignHCenter
-            text:card.record.title||"Будильник";maximumLineCount:2;elide:Text.ElideRight
+        TnText {
+            width:parent.width;height:80;theme:card.theme;size:32;weight:Font.Bold
+            horizontalAlignment:Text.AlignHCenter;wrapMode:Text.Wrap
+            text:card.record.title||"Будильник";maximumLineCount:2
         }
-        SettingText {
-            width:parent.width;height:54;theme:card.theme;typeface:card.typeface
-            role:"muted";horizontalAlignment:Text.AlignHCenter
+        TnText {
+            width:parent.width;height:32;theme:card.theme
+            color:card.theme.inkMuted;horizontalAlignment:Text.AlignHCenter
             text:"Відкладень: "+(card.record.snooze_count||0)
         }
-        SettingText {
-            width:parent.width;height:80;theme:card.theme;typeface:card.typeface
-            role:"muted";horizontalAlignment:Text.AlignHCenter
+        TnText {
+            width:parent.width;height:80;theme:card.theme
+            color:card.theme.inkMuted;horizontalAlignment:Text.AlignHCenter;wrapMode:Text.Wrap
             text:card.controller.dismissPending?"Збереження вимкнення…":card.controller.snoozePending?"Збереження відкладення та налаштування пробудження…":
                  card.controller.ringAudioError || (card.controller.ringMuted?"Звук вимкнено":"")
-            maximumLineCount:3;elide:Text.ElideRight
+            maximumLineCount:3
         }
-        SettingButton {
+        TnButton {
             objectName:"alarmSnooze"
-            width:parent.width;height:88;theme:card.theme;typeface:card.typeface
-            metric:theme.typeScale.title2;filled:true
+            width:parent.width;height:88;radius:card.theme.radiusLarge;theme:card.theme;size:22;kind:"primary"
             label:"Відкласти "+(card.record.snooze_minutes||9)+" хв"
             enabled:!card.controller.alarmSaving&&!card.controller.snoozePending&&!card.controller.dismissPending
             onClicked:card.controller.snoozeAlarm()
         }
-        SettingButton {
+        TnButton {
             objectName:"alarmDismiss"
-            width:parent.width;height:88;theme:card.theme;typeface:card.typeface
-            metric:theme.typeScale.title2;filled:true;role:"criticalFill"
+            width:parent.width;height:88;radius:card.theme.radiusLarge;theme:card.theme;size:22;kind:"danger"
             label:"Вимкнути";enabled:!card.controller.snoozePending&&!card.controller.dismissPending
             onClicked:card.controller.dismissAlarm()
         }

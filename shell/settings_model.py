@@ -12,6 +12,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from PySide6.QtCore import QObject,Property,Signal,Slot,QTimer,Qt
 from rfkill_model import RfkillModel,RadioError
+from backlight import Backlight,BacklightError,MINIMUM_PERCENT
 from power_model import PowerModel,PowerError,MODES,action_allowed
 from dbus_adapter import GioAdapter,BusError,BLUEZ,NM
 from bluez_model import BluezModel
@@ -22,7 +23,9 @@ from desktop_state import DEFAULT_ICONS, DEFAULT_GESTURES, PowerMenuState, volum
 RADIO_PAGES=("root","wifi","bluetooth")
 CHARGE_PAGES=("power","battery")
 POWER_PAGES=CHARGE_PAGES+("shutdown","advanced")
-PAGES=RADIO_PAGES+POWER_PAGES+("calibration","volume","status","gestures","programs","datetime","keyboard","vault")
+PAGES=RADIO_PAGES+POWER_PAGES+("calibration","volume","status","gestures","programs","datetime","keyboard","vault","display")
+BRIGHTNESS_PAGES=("root","display")
+TONE_MODES=("auto","day","night")
 RADIO_READ_ERROR="Стан радіомодулів недоступний"
 EMPTY={
     "radio":{"airplane":False,"airplaneAvailable":False,"wifi":False,"wifiAvailable":False,
@@ -34,6 +37,8 @@ EMPTY={
     "timePrefs":dict(TIME_DEFAULT),
     "externalKeyboard":"squeekboard", "externalKeyboardActive":"squeekboard",
     "externalKeyboardAvailable":False, "externalKeyboardError":"",
+    "toneMode":"auto", "toneAvailable":False, "toneError":"",
+    "idle":{}, "sun":{},
 }
 MODE_ROWS=[{"id":k,"label":v} for k,v in MODES.items()]
 
@@ -52,6 +57,8 @@ def fixture_state():
         dict(id="/fixture/device3",label="Динамік",paired=False,connected=False)])
     result["power"]=dict(available=True,mode="default",kernel="6.12.118-sklocp1",volume=11,
                          kernels=[dict(id="cp1",label="SKLO CP1"),dict(id="debian",label="Debian")])
+    result["idle"]={"off":120,"sleep":300}
+    result["sun"]={"rise":"07:48","set":"16:04","source":"zone"}
     result["time"].update(available=True,ntp=True,synchronized=True,timezone="Europe/Berlin",utc=1796820000)
     return result
 
@@ -69,11 +76,26 @@ class SettingsModel(QObject):
     saveIconsRequested=Signal(dict)
     saveGesturesRequested=Signal(dict)
     radioChanged=Signal()
+    brightnessChanged=Signal()
+    toneModeChanged=Signal(str)
+    _brightness_done=Signal(object)
 
     def __init__(self,parent=None,*,fixture=False,radio=None,power=None,bluez=None,nm=None,bus=None,read_volume=volume_level,audio_enabled=None,audio_send=send_audio,time_client=None,time_home=None,
-                 external_keyboard_mode="squeekboard",external_keyboard_save=None,external_keyboard_error=""):
+                 external_keyboard_mode="squeekboard",external_keyboard_save=None,external_keyboard_error="",backlight=None,
+                 tone_mode="auto",tone_save=None,tone_error="",sun=None):
         super().__init__(parent)
         self.fixture=fixture
+        self.backlight=backlight or Backlight()
+        self._brightness=80 if fixture else -1
+        self._brightness_auto=False
+        self._brightness_error=""
+        self._brightness_wanted=None
+        self._brightness_future=None
+        self._brightness_executor=None
+        self._brightness_timer=QTimer(self)
+        self._brightness_timer.setInterval(1000)
+        self._brightness_timer.timeout.connect(self._read_brightness)
+        self._brightness_done.connect(self._brightness_finished,Qt.ConnectionType.QueuedConnection)
         self.read_volume=read_volume
         self._audio_enabled = os.environ.get('SKLO_AUDIO_PIPEWIRE') == '1' if audio_enabled is None else audio_enabled
         self._audio_send = audio_send
@@ -130,6 +152,11 @@ class SettingsModel(QObject):
                           externalKeyboardError=external_keyboard_error)
         self._external_keyboard_save=external_keyboard_save
         self._external_keyboard_job=False
+        self._data.update(toneMode=tone_mode,toneAvailable=fixture or tone_save is not None,
+                          toneError=tone_error)
+        self._tone_save=tone_save
+        self._sun=sun
+        self._tone_job=False
         self.time_client=time_client
         self._applied_timezone=None
         self.time_prefs=TimePrefs(time_home) if time_home is not None else None
@@ -250,7 +277,7 @@ class SettingsModel(QObject):
 
     @Slot(bool,str)
     def setTimeDisplay(self,format24,style):
-        if self._page!="datetime" or self.busy or self._dialog or style not in ("large","compact"):return
+        if self._page not in ("datetime","display") or self.busy or self._dialog or style not in ("large","compact"):return
         if self._time_prefs_error:
             self._set_error(self._time_prefs_error);return
         value=dict(format24=format24,style=style)
@@ -282,6 +309,72 @@ class SettingsModel(QObject):
         self._external_keyboard_job=True
         if not self._submit(save):
             self._external_keyboard_job=False
+
+    @Slot(str)
+    def setToneMode(self,mode):
+        if (self._closed or self._page!="display" or self.busy or self._dialog
+                or mode not in TONE_MODES or not self._data["toneAvailable"]
+                or self._data["toneMode"]==mode):
+            return
+        if self.fixture:
+            self._apply_tone(mode)
+            return
+        def save():
+            try:
+                self._tone_save(mode)
+            except (OSError,ValueError,TypeError,RecursionError,ProgramError):
+                return {"toneError":"Не вдалося зберегти тему"},""
+            return {"toneMode":mode,"toneError":""},""
+        self._tone_job=True
+        if not self._submit(save):
+            self._tone_job=False
+
+    def _apply_tone(self,mode):
+        self._update_data({"toneMode":mode,"toneError":""})
+        self.toneModeChanged.emit(mode)
+
+    @Property(int,notify=brightnessChanged)
+    def brightness(self):return self._brightness
+    @Property(bool,notify=brightnessChanged)
+    def brightnessAuto(self):return self._brightness_auto
+    @Property(str,notify=brightnessChanged)
+    def brightnessError(self):return self._brightness_error
+
+    def _set_brightness_state(self,value,auto,error):
+        if (value,auto,error)!=(self._brightness,self._brightness_auto,self._brightness_error):
+            self._brightness,self._brightness_auto,self._brightness_error=value,auto,error
+            self.brightnessChanged.emit()
+
+    def _read_brightness(self):
+        if self._closed or self.fixture or self._brightness_future is not None:return
+        self._set_brightness_state(self.backlight.read(),self.backlight.auto(),self._brightness_error)
+
+    @Slot(int)
+    def setBrightness(self,percent):
+        if self._closed or self._brightness<0 or not MINIMUM_PERCENT<=percent<=100:return
+        self._set_brightness_state(percent,self._brightness_auto,"")
+        if self.fixture:return
+        # Під час протягування важить лише останнє значення.
+        self._brightness_wanted=percent
+        self._write_brightness()
+
+    def _write_brightness(self):
+        if self._brightness_future is not None or self._brightness_wanted is None:return
+        percent,self._brightness_wanted=self._brightness_wanted,None
+        if self._brightness_executor is None:
+            self._brightness_executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="sklo-brightness")
+        self._brightness_future=self._brightness_executor.submit(self.backlight.write,percent)
+        self._brightness_future.add_done_callback(self._brightness_done.emit)
+
+    @Slot(object)
+    def _brightness_finished(self,future):
+        if self._closed:return
+        self._brightness_future=None
+        try:future.result()
+        except BacklightError as exc:
+            self._brightness_wanted=None
+            self._set_brightness_state(self.backlight.read(),self._brightness_auto,str(exc))
+        else:self._write_brightness()
 
     @Property("QVariantList",constant=True)
     def modes(self):return MODE_ROWS
@@ -542,6 +635,12 @@ class SettingsModel(QObject):
         self._quick=opened
         if not self.fixture:
             if opened:
+                self._brightness_error=""
+                self._read_brightness()
+                self._brightness_timer.start()
+            elif self._page!="display":self._brightness_timer.stop()
+        if not self.fixture:
+            if opened:
                 self.bus.watch(self._busChanged.emit)
                 self._fallback.start()
                 if self._pending_refresh is None:
@@ -609,6 +708,9 @@ class SettingsModel(QObject):
                 result["bluetooth"]=self.bluez.refresh()
             elif page in POWER_PAGES:
                 result["power"]=dict(available=True,**self.power.refresh())
+            elif page=="display":
+                result["idle"]=self.backlight.timeouts()
+                result["sun"]=self._sun.info() if self._sun is not None else {}
             elif page=="datetime":
                 result["time"]=dict(available=True,**self.time_client.status()) if self.time_client is not None else dict(EMPTY["time"])
         except TimeError as exc:
@@ -627,7 +729,7 @@ class SettingsModel(QObject):
         was_radio=self._page in RADIO_PAGES
         if self._page=="bluetooth" and page!="bluetooth":
             self._stop_scan=True
-        if not (self._volume_job or self._external_keyboard_job):self._queued_action=None
+        if not (self._volume_job or self._external_keyboard_job or self._tone_job):self._queued_action=None
         self._cancel_pair()
         self._page=page
         calibration_page = self._calibration is not None and page in (*CHARGE_PAGES, "calibration")
@@ -636,6 +738,12 @@ class SettingsModel(QObject):
             self._calibration.visible(calibration_page)
         if page=="datetime" and not self.fixture:self._time_timer.start()
         else:self._time_timer.stop()
+        if not self.fixture:
+            if page in BRIGHTNESS_PAGES:
+                self._brightness_error=""
+                self._read_brightness()
+            if page=="display":self._brightness_timer.start()
+            elif not self._quick:self._brightness_timer.stop()
         self._generation+=1
         self._set_dialog({})
         self.power.pending=None
@@ -665,8 +773,9 @@ class SettingsModel(QObject):
         if self._calibration is not None:
             self._calibration.visible(False)
         self._time_timer.stop()
+        if not self._quick:self._brightness_timer.stop()
         self._generation+=1
-        if not (self._volume_job or self._external_keyboard_job):self._queued_action=None
+        if not (self._volume_job or self._external_keyboard_job or self._tone_job):self._queued_action=None
         self._pending_refresh="background" if self._quick else None
         if not self._quick:self._fallback.stop()
         self._debounce.stop()
@@ -766,7 +875,9 @@ class SettingsModel(QObject):
             if "desktopVolume" in values:
                 self._volume_sample(values.pop("desktopVolume"),False)
             radio_read="radio" in values
+            tone=values.get("toneMode")
             self._apply_readings(values)
+            if tone is not None:self.toneModeChanged.emit(tone)
             if radio_read and kind=="action":self.radioChanged.emit()
         except (RadioError,PowerError,BusError) as exc:
             error=str(exc)
@@ -774,6 +885,8 @@ class SettingsModel(QObject):
             error="Не вдалося виконати дію"
         if kind=="action" and self._external_keyboard_job:
             self._external_keyboard_job=False
+        if kind=="action" and self._tone_job:
+            self._tone_job=False
         if kind=="action" and self._volume_job:
             self._volume_job=False
             if generation==self._generation:
@@ -940,6 +1053,11 @@ class SettingsModel(QObject):
         self._audio_error_timer.stop()
         self._menu_timer.stop()
         self._menu_watchdog.stop()
+        self._brightness_timer.stop()
+        self._brightness_wanted=None
+        if self._brightness_executor is not None:
+            self._brightness_executor.shutdown(wait=False,cancel_futures=True)
+            self._brightness_executor=None
         self._pending_refresh=None
         self._queued_action=None
         self.bus.stop()

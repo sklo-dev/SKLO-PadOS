@@ -100,7 +100,9 @@ class DesignTests(unittest.TestCase):
         for pattern in ("weather-*","calendar-*","home-card*","home-chevron*","indicator-*","project-tile-*","projects-*","status-bell*","status-notification*","status-mail*"):
             self.assertFalse(list((SHELL/"icons").glob(pattern)),pattern)
         self.assertFalse((SHELL/"qml/WidgetCard.qml").exists())
-        for term in ("WidgetCard","SvgArt","Repeater","Rectangle"):
+        # 101: Home is a hub with its own cards, so repeaters and rectangles
+        # are expected; the removed widget artwork must stay removed.
+        for term in ("WidgetCard","SvgArt"):
             self.assertNotIn(term,qml("Home"))
         self.assertEqual(qml("Home").count("SvgLabel"),1)
         for term in ("widgetStart","widgetEnd","widgetLine","projectFill","projectColor"):
@@ -149,7 +151,7 @@ class DesignTests(unittest.TestCase):
         for name in ("weatherCard","calendarCard","homeCard","projectsCard"):
             self.assertNotIn(name,qml("Home"))
         self.assertNotIn('artwork: "dock-panel"',qml("Dock"))
-        self.assertIn('artwork: "search-glyph"',qml("Apps"))
+        self.assertIn('UiSearchField {',qml("Apps"))
 
     def test_text_geometry(self):
         source=qml("Theme")
@@ -232,7 +234,8 @@ class DesignTests(unittest.TestCase):
             self.assertIn("shown: " + condition, block)
             self.assertIn("centered: true", block)
         self.assertIn("clockTop: 17 + panel.inkOffset + smallInk.tightBoundingRect.y", status)
-        self.assertIn("baselineY: panel.clockTop - largeInk.tightBoundingRect.y", status)
+        self.assertIn("homeClockTop: largeStyle ? 62 : 48", status)
+        self.assertIn("baselineY: panel.homeClockTop - largeInk.tightBoundingRect.y", status)
         self.assertIn('!homeWorkspace || presentedScreen !== "home"', qml("Main"))
 
     def test_dynamic_status_original_geometry(self):
@@ -254,7 +257,11 @@ class DesignTests(unittest.TestCase):
                 self.assertNotIn("settingsRequested", qml("StatusBar"))
                 self.assertIn('icon: "gear", app_id: "sklo-settings"', qml("Apps"))
             else:
-                self.assertIn(f'artwork: "{name}"', qml("Battery") if "battery" in name else qml("StatusBar")+qml("SoundGlyph"))
+                if "battery" in name:
+                    # 101: the capsule is drawn natively; only the glyphs are art.
+                    self.assertIn('objectName: "batteryFrame"', qml("Battery"))
+                else:
+                    self.assertIn(f'artwork: "{name}"', qml("StatusBar")+qml("SoundGlyph"))
         for name in ("status-bell","status-mail","status-notification"):
             self.assertNotIn(name,qml("StatusBar"))
         expected = group[6].get("d")
@@ -333,24 +340,24 @@ class DesignTests(unittest.TestCase):
         # Original app/dock SVG paths and colours are still tested
         # separately; only the baked outline rx changes (test_outline).
         dock=qml("Dock")
-        self.assertIn("iconSize: 73.6",dock)
-        self.assertIn("iconRadius: iconSize * theme.iconCornerFraction",dock)
-        self.assertIn("radius: panel.iconRadius + panel.field",dock)
+        self.assertIn("iconSize: 56*fitScale",dock)
+        self.assertIn("iconRadius: iconSize * 0.25",dock)
+        self.assertIn("radius: panel.iconRadius+3",dock)
         self.assertIn("panelY: height - theme.gestureInset - panelHeight",dock)
         self.assertIn("visible: panel.hasExtra",dock)
         self.assertEqual(dock.count("tileSize: panel.iconSize; corner: panel.iconRadius"),2)
         apps=qml("Apps")
-        self.assertIn("tileSize: 76; corner: tileSize*panel.theme.iconCornerFraction",apps)
-        self.assertIn("(index%5)*panel.cellWidth",apps)
-        self.assertIn("Math.floor(index/5)*130",apps)
-        self.assertIn("metric: panel.theme.typeScale.caption1",apps)
+        self.assertIn("tileSize: 66; corner: tileSize*0.25",apps)
+        self.assertIn("columns: 4",apps)
+        self.assertIn("Math.floor(index/panel.columns)*panel.rowPitch",apps)
+        self.assertIn("size:14, line:18",apps)
         self.assertIn("iconCornerFraction: 0.224",qml("Theme"))
 
     def test_shared_background_and_toggle(self):
         self.assertEqual(qml("Main").count("Background {"),1)
         self.assertNotIn('colorFor("overlay")',qml("Apps"))
         self.assertNotIn("overlayOpacity",qml("Theme"))
-        self.assertIn("width: 83.2*panel.fitScale; height: 89.6*panel.fitScale",qml("Dock"))  # 045: same size at fitScale 1
+        self.assertIn("width: 64*panel.fitScale; height: 72*panel.fitScale",qml("Dock"))  # 1б: ціль кнопки сітки, не менша за 44
         self.assertIn('root.screenName === "home" ? "apps" : "home"',qml("Main"))
 
     def test_artwork_no_text_or_external_resources(self):

@@ -4,13 +4,13 @@ import QtQuick
 Rectangle {
     id: thumbnail
     objectName: "screenshotThumbnail"
-    width: 184; height: 248; radius: 12
+    width: 184; height: 248; radius: theme.radiusPanel
     required property var theme
     required property string typeface
     required property var controller
     signal openRequested(string path)
-    color: theme.colorFor("card")
-    border.width: 2; border.color: theme.colorFor("line")
+    color: theme.surface
+    border.width: 2; border.color: theme.borderStrong
     clip: true
     Image {
         anchors.fill: parent; anchors.margins: 5
@@ -20,9 +20,11 @@ Rectangle {
         sourceSize.width: 184; sourceSize.height: 248
         asynchronous: true; cache: false
     }
-    SettingText {
+    Text {
         anchors.fill: parent; anchors.margins: 10
-        theme: thumbnail.theme; typeface: thumbnail.typeface
+        textFormat: Text.PlainText; wrapMode: Text.Wrap; verticalAlignment: Text.AlignVCenter
+        color: thumbnail.theme.ink
+        font.family: thumbnail.theme.fontFamily; font.pixelSize: thumbnail.theme.fontSecondary
         visible: thumbnail.controller && !!thumbnail.controller.error
         text: thumbnail.controller ? thumbnail.controller.error : ""
         horizontalAlignment: Text.AlignHCenter

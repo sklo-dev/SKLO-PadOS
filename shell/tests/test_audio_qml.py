@@ -73,15 +73,20 @@ try:
 
     root.setProperty('shadeOpen', True)
     QTest.qWait(150)
-    shade = named('shadeVolume')
-    assert shade
-    shade_volume = named('volumeSlider', shade)
-    assert shade_volume and shade_volume.isEnabled()
+    # 1б: повзунка гучності в шторці немає (рішення власника), лишається плитка тиші.
+    assert named('quickShade') and not named('shadeVolume') and not named('volumeSlider', named('quickShade'))
+    mute_tile = named('shadeTile-mute')
+    assert mute_tile and mute_tile.isEnabled()
     model._set_dialog({'source':'power'})
-    assert not shade_volume.isEnabled()
+    assert not mute_tile.isEnabled()
     model._set_dialog({})
-    click(shade_volume, .75)
-    assert model.volume == 12 and not model.popup
+    QTest.qWait(100)
+    level = model.volume
+    assert not model.muted
+    click(mute_tile)
+    assert model.muted and not model.popup, (model.muted, model.popup)
+    click(mute_tile)
+    assert not model.muted and model.volume == level and not model.popup
     root.setProperty('shadeOpen', False)
     sample(active=SPEAKER, muted=True, error='Помилка звуку')
     QTest.qWait(200)

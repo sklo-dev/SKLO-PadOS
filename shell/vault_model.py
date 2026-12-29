@@ -26,6 +26,9 @@ class VaultModel(QObject):
     rowsChanged = Signal()
     codesChanged = Signal()
     draftChanged = Signal()
+    cardChanged = Signal()
+    clipChanged = Signal()
+    tickChanged = Signal()
     resetRequested = Signal()
     _done = Signal(object)
     _conflicts_done = Signal(object)
@@ -48,6 +51,10 @@ class VaultModel(QObject):
             self._available = True
         self._tab, self._query = "password", ""
         self._rows, self._codes, self._draft = [], {}, {}
+        self._card, self._card_reload = {}, None
+        self._lock_seconds = 0
+        self._clip_label = self._next_label = "Значення"
+        self._clip_state = (False, 0, "")
         self._error = self._notice = ""
         self._clipboard_warning = ""
         self._idle = 5
@@ -164,6 +171,36 @@ class VaultModel(QObject):
     @Property("QVariantMap", notify=draftChanged)
     def draft(self): return self._draft
 
+    @Property("QVariantMap", notify=cardChanged)
+    def card(self): return self._card
+
+    @Property(int, notify=tickChanged)
+    def lockSeconds(self): return self._lock_seconds
+
+    @Property(bool, notify=clipChanged)
+    def clipboardActive(self): return self._clip_state[0]
+
+    @Property(int, notify=clipChanged)
+    def clipboardSeconds(self): return self._clip_state[1]
+
+    @Property(str, notify=clipChanged)
+    def clipboardLabel(self): return self._clip_state[2]
+
+    def _sync_clip(self):
+        active = bool(self._clip_marker)
+        left = self._clip_deadline - self._clock()
+        seconds = max(0, min(30, math.ceil(left))) if active and not self._clip_retries and math.isfinite(left) else 0
+        state = (active, seconds, self._clip_label if active else "")
+        if state != self._clip_state:
+            self._clip_state = state
+            self.clipChanged.emit()
+
+    def _sync_lock_seconds(self):
+        seconds = max(0, math.ceil(self._idle*60 - (self._clock()-self._last_use))) if self._unlocked else 0
+        if seconds != self._lock_seconds:
+            self._lock_seconds = seconds
+            self.tickChanged.emit()
+
     @Property("QStringList", constant=True)
     def keyTypes(self): return list(KEY_TYPES)
 
@@ -249,6 +286,7 @@ class VaultModel(QObject):
             self.lock()
             return
         self._last_use = now
+        self._sync_lock_seconds()
 
     @Slot(str, result=int)
     def strength(self, value):
@@ -275,9 +313,11 @@ class VaultModel(QObject):
         self._unlocked = False
         self._tab, self._query = "password", ""
         self._rows, self._codes, self._draft = [], {}, {}
+        self._card, self._card_reload = {}, None
         self._last_codes = None
         self._error = ""
         self._notice=""
+        self._sync_lock_seconds()
         if self._job is not None:
             self._job[1].cancel()
         if not self._closed:
@@ -286,6 +326,7 @@ class VaultModel(QObject):
         self.rowsChanged.emit()
         self.codesChanged.emit()
         self.draftChanged.emit()
+        self.cardChanged.emit()
         self.changed.emit()
 
     @Slot()
@@ -296,6 +337,8 @@ class VaultModel(QObject):
         self._screen_transition()
         if self._clip_marker and now >= self._clip_deadline:
             self._clear_clipboard()
+        self._sync_clip()
+        self._sync_lock_seconds()
         cooldown = max(0, math.ceil(self._auth.retry_at - now))
         auth_state=(self._auth.ready,self._auth.error,self._auth.pending is not None)
         if auth_state != self._auth_state:
@@ -412,8 +455,9 @@ class VaultModel(QObject):
         self._tab = tab
         self._query = ""
         self._rows, self._codes, self._draft = [], {}, {}
+        self._card, self._card_reload = {}, None
         self._last_codes = None
-        self.rowsChanged.emit(); self.codesChanged.emit(); self.draftChanged.emit()
+        self.rowsChanged.emit(); self.codesChanged.emit(); self.draftChanged.emit(); self.cardChanged.emit()
         self._refresh()
 
     @Slot(str)
@@ -436,10 +480,44 @@ class VaultModel(QObject):
         self._codes = {}
         self.codesChanged.emit(); self.draftChanged.emit(); self.changed.emit()
 
+    @Slot(str, str, str)
+    def setDraftKind(self, kind, title, note):
+        """Лише для нового запису: Пароль чи Ключ, назва й нотатка зберігаються."""
+        if (kind not in ("password", "key") or self._draft.get("id", "x")
+                or self._draft.get("kind") not in ("password", "key") or not self._guard()):
+            return
+        self._draft = dict(self._draft, kind=kind, title=title[:65536], note=note[:65536],
+                           login="", secret="", url="")
+        self.draftChanged.emit()
+
     @Slot(str, str)
     def editEntry(self, kind, ident):
         if kind in GROUPS and self._guard():
+            self.hideSecret()
             self._submit("detail", self.store.detail, ident, kind)
+
+    @Slot(str, str)
+    def viewEntry(self, kind, ident):
+        if kind in ("password", "key") and self._guard():
+            self._submit("card", self.store.card, ident, kind)
+
+    @Slot()
+    def revealSecret(self):
+        if self._card and not self._draft and self._guard():
+            self._submit("reveal", self.store.copy_value, self._card["kind"], self._card["id"], "secret")
+
+    @Slot()
+    def hideSecret(self):
+        if "secret" in self._card:
+            self._card = {k: v for k, v in self._card.items() if k != "secret"}
+            self.cardChanged.emit()
+
+    @Slot()
+    def closeCard(self):
+        self._card, self._card_reload = {}, None
+        self._error = self._notice = ""
+        self.cardChanged.emit(); self.changed.emit()
+        self.touch()
 
     @Slot()
     def cancelEditor(self):
@@ -468,6 +546,8 @@ class VaultModel(QObject):
     @Slot(str, str, str)
     def copy(self, kind, ident, field):
         if kind in GROUPS and self._guard():
+            self._next_label = {"login": "Логін", "url": "Адреса", "code": "Код 2FA"}.get(
+                field, "Ключ" if kind == "key" else "Пароль")
             self._submit("copy", self.store.copy_value, kind, ident, field)
 
     @Slot(str, str)
@@ -484,6 +564,20 @@ class VaultModel(QObject):
     def deleteForever(self, ident):
         if self._tab == "trash" and self._guard():
             self._submit("delete", self.store.delete, ident)
+
+    @Slot()
+    def emptyTrash(self):
+        if self._tab == "trash" and self._guard():
+            self._submit("delete", self.store.empty_trash)
+
+    @Slot()
+    def clearClipboardNow(self):
+        # Захисна дія: доступна й на замкненому екрані. Чуже значення не чіпаємо.
+        if self._closed:
+            return
+        self._pending_copy = None
+        self._restart_clip_cleanup()
+        self._sync_clip()
 
     def _mine(self):
         # True: own value, False: different value, None: cannot verify.
@@ -511,6 +605,7 @@ class VaultModel(QObject):
                             "Очищення попереднього значення перед копіюванням"):
             self._notice=""
         if not self._active:self._timer.stop()
+        self._sync_clip()
         self.changed.emit()
         pending,self._pending_copy=self._pending_copy,None
         if pending is not None:
@@ -554,6 +649,7 @@ class VaultModel(QObject):
         self._clip_marker=secrets.token_bytes(24)
         self._clip_digest=hashlib.sha256(self._clip_marker+text.encode("utf-8")).digest()
         self._clip_deadline=self._clock()+30
+        self._clip_label=self._next_label
         mime=QMimeData()
         mime.setText(text)
         mime.setData(MIME,QByteArray(self._clip_marker))
@@ -571,6 +667,7 @@ class VaultModel(QObject):
         else:
             self._forget_clip()
             self._error="Нове значення не скопійовано: буфер не підтверджено"
+        self._sync_clip()
         self.changed.emit()
 
     def _restart_clip_cleanup(self):
@@ -676,6 +773,16 @@ class VaultModel(QObject):
         elif kind == "rows":
             self._rows = value
             self.rowsChanged.emit()
+            reload, self._card_reload = self._card_reload, None
+            if reload and self._card:
+                self._submit("card", self.store.card, *reload)
+        elif kind == "card":
+            self._card = value
+            self.cardChanged.emit()
+        elif kind == "reveal":
+            if self._card and not self._draft:
+                self._card = dict(self._card, secret=value)
+                self.cardChanged.emit()
         elif kind == "codes":
             if self._tab == "totp" and not self._query and not self._draft:
                 self._codes = value
@@ -692,6 +799,11 @@ class VaultModel(QObject):
         else:
             if self._draft:
                 self.resetRequested.emit()
+            if kind == "save" and self._card and self._draft.get("id") == self._card["id"]:
+                self._card_reload = (self._card["id"], self._draft["kind"])
+            elif kind == "trash" and self._card:
+                self._card = {}
+                self.cardChanged.emit()
             self._draft = {}
             self._last_codes = None
             self.draftChanged.emit()

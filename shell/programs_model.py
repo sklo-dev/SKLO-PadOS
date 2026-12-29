@@ -14,7 +14,8 @@ from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer, QProcess, QS
 from PySide6.QtGui import QGuiApplication
 from builtin_programs import (Notes, Calculator, Stopwatch, Countdown, AlarmStore,
                               AlarmScheduler, LocalZone, ProgramError, MAX_ALARMS,
-                              BUILTIN_IDS, CLOCK_IDS, boottime, alarm_occurrences, boot_identity)
+                              BUILTIN_IDS, CLOCK_IDS, GAME_APPS, boottime, alarm_occurrences, boot_identity,
+                              next_alarm)
 from time_client import WAKE_HORIZON, WAKE_LEAD, occurrence_id
 from calendar_model import CalendarModel
 from vault_auth import UnlockThrottle
@@ -31,7 +32,10 @@ class ProgramsModel(QObject):
     changed = Signal()
     opened = Signal(str)
     noteChanged = Signal()
+    noteStateChanged = Signal()
     closeReady = Signal(bool)
+    # «Файли» ↔ «Перегляд»: заміна вбудованої програми без закриття.
+    programSwitched = Signal(str)
     fileNoteRequested = Signal(str)
     scanFolderRequested = Signal(str)
     _note_done = Signal(object)
@@ -53,6 +57,7 @@ class ProgramsModel(QObject):
         self._files_home = home
         self._files_provider = files_provider
         self._files = None
+        self._viewer_from_files = False
         self._printing = None
         self._scanner = None
         self._terminal_home = home
@@ -70,6 +75,7 @@ class ProgramsModel(QObject):
         self.calc = Calculator()
         self._converter = ConverterModel(self, home=home, service=rate_service)
         self.watch = Stopwatch(**({"clock": monotonic} if monotonic else {}))
+        self._timer_total = 0
         self.countdown = Countdown(**({"clock": countdown_clock} if countdown_clock else {}))
         self._timer_fd = None
         self._timer_notifier = None
@@ -154,6 +160,7 @@ class ProgramsModel(QObject):
             on_notice=lambda body,sent:self._present_alert("sklo-reminders","Нагадування",body,sent))
         self._reminders.scheduleSaved.connect(self._wake_changed)
         self._app = ""
+        self._hub = None
         self._storage_locked = False
         self._notes, self._query, self._selected, self._text = [], "", "", ""
         self._trash_rows=[]
@@ -163,6 +170,9 @@ class ProgramsModel(QObject):
         self._notes_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="notes")
         self._note_done.connect(self._complete_note, Qt.ConnectionType.QueuedConnection)
         self._note_job = self._note_request = None
+        self._trash_count = 0
+        self.changed.connect(self.noteStateChanged.emit)
+        self.noteChanged.connect(self.noteStateChanged.emit)
         self._list_requested = self._save_requested = self._closing = False
         self._expression = ""
         self._result = ""
@@ -186,6 +196,13 @@ class ProgramsModel(QObject):
 
     @Property(QObject, constant=True)
     def calendar(self):return self._calendar
+
+    @Property(QObject, constant=True)
+    def hub(self):
+        if self._hub is None:
+            from home_model import HomeSummary
+            self._hub = HomeSummary(self)
+        return self._hub
 
     @Property(QObject,constant=True)
     def reminders(self):return self._reminders
@@ -268,7 +285,7 @@ class ProgramsModel(QObject):
         if app_id=="sklo-notes":
             if self._note_job is not None or self._note_request is not None or self._dirty or self._save_requested:
                 return False
-        elif app_id=="sklo-calculator":
+        elif app_id=="sklo-converter":
             if self._converter.active or self._converter.busy:
                 return False
         else:return False
@@ -277,26 +294,28 @@ class ProgramsModel(QObject):
 
     def end_storage(self):
         # Cleared rate cache must not survive in memory; converter is idle while locked.
-        if self._storage_locked=="sklo-calculator":
+        if self._storage_locked=="sklo-converter":
             self._converter.clear_rates()
         self._storage_locked=False
 
     @Slot(str, result=bool)
     def open(self, app_id):
-        if self.stopped or self._storage_locked or self._vault_section_active or app_id not in BUILTIN_IDS:
+        if self.stopped or self._storage_locked or app_id not in BUILTIN_IDS:
+            return False
+        if self._vault_section_active and not (app_id == "sklo-vault" and self._app == app_id):
             return False
         if app_id == self._app:
             self.opened.emit(app_id)
             return True
         if self._app:
             return False
-        if app_id == "sklo-files":
-            if self._files is None:
-                from files_model import FilesModel
-                self._files = FilesModel(self, home=self._files_home, provider=self._files_provider)
-                self._files.noteRequested.connect(self.fileNoteRequested.emit)
-                self._files.printRequested.connect(self._print_file)
-            self._files.activate()
+        if app_id == "sklo-vault":
+            if not self._activate_vault():
+                return False
+        elif app_id == "sklo-files":
+            self._ensure_files().activate()
+        elif app_id == "sklo-viewer":
+            self._viewer_from_files = False
         elif app_id == "sklo-terminal":
             if self._terminal is None:
                 from terminal_model import TerminalModel
@@ -308,11 +327,13 @@ class ProgramsModel(QObject):
                 from print_model import ScanModel
                 self._scanner = ScanModel(self, self._files_home)
                 self._scanner.folderRequested.connect(self.scanFolderRequested.emit)
+                self._scanner.printRequested.connect(self._print_scan)
                 self._scanner.exitReady.connect(self.closeReady.emit)
             self._scanner.activate()
-        elif app_id == "sklo-games":
+        elif app_id in GAME_APPS:
             from games_model import GamesModel
-            self._games = GamesModel(self, home=self._games_home, screen_on=self._vault_screen_on)
+            self._games = GamesModel(self, home=self._games_home, screen_on=self._vault_screen_on,
+                                     kind=GAME_APPS[app_id])
             self._games.closeReady.connect(self.closeReady.emit)
         self._app = app_id
         if app_id=="sklo-reminders":self._reminders.set_active(True)
@@ -324,6 +345,61 @@ class ProgramsModel(QObject):
         self.changed.emit()
         self.opened.emit(app_id)
         return True
+
+    def _ensure_files(self):
+        if self._files is None:
+            from files_model import FilesModel
+            self._files = FilesModel(self, home=self._files_home, provider=self._files_provider)
+            self._files.noteRequested.connect(self.fileNoteRequested.emit)
+            self._files.printRequested.connect(self._print_file)
+            self._files.previewChanged.connect(self._file_previewed)
+        return self._files
+
+    @Slot()
+    def _file_previewed(self):
+        # Документ, відкритий із «Файлів», показує «Перегляд»; стан «Файлів» лишається.
+        if self._app == "sklo-files" and self._files.preview and not self.stopped:
+            self._viewer_from_files = True
+            self._app = "sklo-viewer"
+            self.changed.emit()
+            self.programSwitched.emit(self._app)
+
+    @Property(bool, notify=changed)
+    def viewerFromFiles(self):
+        return self._viewer_from_files
+
+    @Slot(result=bool)
+    def returnToFiles(self):
+        """«Назад» у «Перегляді», відкритому з «Файлів»; False — просто закрити програму."""
+        if self._app != "sklo-viewer" or not self._viewer_from_files:
+            return False
+        if self._files.busy:
+            self._files.cancel()
+        self._files.closePreview()
+        self._app = "sklo-files"
+        self.programSwitched.emit(self._app)
+        self.changed.emit()
+        return True
+
+    @Slot()
+    def openFilesFromViewer(self):
+        if self._app != "sklo-viewer" or self.stopped:
+            return
+        files = self._ensure_files()
+        files.deactivate()
+        files.activate()
+        self._app = "sklo-files"
+        self.programSwitched.emit(self._app)
+        self.changed.emit()
+
+    @Slot(str, result=bool)
+    def viewScreenshot(self, path):
+        if self.stopped or self._app not in ("sklo-files", "sklo-viewer"):
+            return False
+        files = self._ensure_files()
+        if not files.active:
+            files.activate(scan=False)
+        return files.openScreenshot(path)
 
     @Property(QObject, notify=changed)
     def printing(self): return self._printing
@@ -345,8 +421,13 @@ class ProgramsModel(QObject):
 
     @Slot(str, object)
     def _print_file(self, folder, row):
-        if self._app == "sklo-files" and self._files and not self.stopped:
+        if self._app in ("sklo-files", "sklo-viewer") and self._files and not self.stopped:
             self._ensure_printing().begin_file(self._files.store, folder, row)
+
+    @Slot(object)
+    def _print_scan(self, paths):
+        if self._app == "sklo-scanner" and not self.stopped:
+            self._ensure_printing().begin_scan(paths)
 
     @Property(QObject, notify=changed)
     def games(self):
@@ -371,8 +452,8 @@ class ProgramsModel(QObject):
     def vault_active(self):
         return self._vault_section_active
 
-    @Slot(result=bool)
-    def openVaultSection(self):
+    def _activate_vault(self):
+        # Лише з open("sklo-vault"): сховище живе рівно стільки, скільки програма.
         if self.stopped or self._app or self._storage_locked or not self._vault_can_open():
             return False
         if self._vault_section_active:
@@ -382,27 +463,26 @@ class ProgramsModel(QObject):
             self._vault = VaultModel(self, home=self._vault_home, screen_on=self._vault_screen_on, auth=self._vault_auth,screen_generation=self._vault_screen_generation)
         self._vault_section_active = True
         self._vault.activate()
-        self.changed.emit()
         return True
 
-    @Slot()
-    def closeVaultSection(self):
+    def _deactivate_vault(self):
         if not self._vault_section_active:
             return
         self._vault.deactivate()
         self._vault_section_active = False
-        self.changed.emit()
 
     @Slot(result=bool)
     def prepareClose(self):
         if self._printing is not None and self._printing.active and not self._printing.dismiss():
             self.closeReady.emit(False)
             return False
-        if self._app == "sklo-games" and self._games is not None:
+        if self._app in GAME_APPS and self._games is not None:
             return self._games.prepare_close()
         if self._app == "sklo-scanner":
             return self._scanner.prepare_close()
-        if self._app == "sklo-files":
+        if self._app == "sklo-vault":
+            return True
+        if self._app in ("sklo-files", "sklo-viewer"):
             return True
         if self._app == "sklo-terminal" and self._terminal is not None:
             return self._terminal.prepareExit()
@@ -417,7 +497,7 @@ class ProgramsModel(QObject):
 
     @Slot()
     def cancelClose(self):
-        if self._app == 'sklo-games' and self._games is not None:
+        if self._app in GAME_APPS and self._games is not None:
             self._games.cancel_close()
             return
         if self._app == "sklo-scanner" and self._scanner is not None:
@@ -444,10 +524,12 @@ class ProgramsModel(QObject):
         if self._app=="sklo-calendar" and self._calendar._caldav is not None:
             self._calendar._caldav.setActive(False)
         if self._app=="sklo-reminders":self._reminders.set_active(False)
-        if self._app == "sklo-files" and self._files is not None:
+        if self._app in ("sklo-files", "sklo-viewer") and self._files is not None:
             self._files.deactivate()
-        if self._app == "sklo-calculator":
+        self._viewer_from_files = False
+        if self._app == "sklo-converter":
             self._converter.deactivate()
+        self._deactivate_vault()
         if self._app == "sklo-terminal" and self._terminal is not None:
             self._terminal.deactivate()
         self._autosave.stop()
@@ -482,6 +564,19 @@ class ProgramsModel(QObject):
     def noteText(self):
         return self._text
 
+    @Property(bool, notify=noteStateChanged)
+    def noteSaved(self):
+        """Вибрана нотатка збігається із записаною на диск."""
+        return bool(self._selected) and not self._dirty and not (self._note_job and self._note_job[0] == "save")
+
+    @Property(int, notify=changed)
+    def trashCount(self):
+        return self._trash_count
+
+    def _listing(self, query):
+        rows, warning = self.notes.listing(query)
+        return rows, warning, self.notes.trash_count()
+
     @Property(bool, notify=changed)
     def noteBusy(self):
         return self._closing or self._note_request is not None
@@ -513,6 +608,7 @@ class ProgramsModel(QObject):
             return
         self._text = text
         self._autosave.start()
+        self.noteStateChanged.emit()
 
     @Slot()
     def flush(self):
@@ -613,7 +709,7 @@ class ProgramsModel(QObject):
             self.closeReady.emit(True)
         elif self._list_requested:
             self._list_requested = False
-            self._submit_note("list", self.notes.listing, self._query)
+            self._submit_note("list", self._listing, self._query)
 
     def _trash_listing(self):
         rows=self.notes.trash_listing()
@@ -662,7 +758,7 @@ class ProgramsModel(QObject):
                 self.failure(error)
         else:
             if action == "list":
-                self._notes, self._notes_warning = result
+                self._notes, self._notes_warning, self._trash_count = result
             elif action!="trash-list":
                 self._error = (result or "") if action in ("trash","restore","delete-trash","clear") else ""
             if action == "save":
@@ -703,6 +799,24 @@ class ProgramsModel(QObject):
     @Property("QVariantList", notify=changed)
     def history(self):
         return self.calc.history
+
+    @Property(str, notify=changed)
+    def preview(self):
+        if self._result or not self._expression:
+            return ""
+        return self.calc.preview(self._expression)
+
+    @Slot(result=bool)
+    def copyResult(self):
+        value = self._result or self.preview or self._expression
+        if value:
+            QGuiApplication.clipboard().setText(value)
+        return bool(value)
+
+    @Slot()
+    def clearHistory(self):
+        self.calc.history = []
+        self.changed.emit()
 
     @Slot(str)
     def calcKey(self, key):
@@ -821,6 +935,7 @@ class ProgramsModel(QObject):
             if self.countdown.tick():
                 self._clock_alert("sklo-timer", "Час вичерпано")
             self.countdown.start(seconds)
+            self._timer_total = seconds
             self._arm_countdown()
             self.clockChanged.emit()
             self._error = ""
@@ -847,6 +962,44 @@ class ProgramsModel(QObject):
         self._clock_alerts["sklo-timer"] = ""
         self.clockChanged.emit()
         self.changed.emit()
+
+    @Property(int, notify=clockChanged)
+    def timerTotal(self):
+        return max(self._timer_total, self.remaining)
+
+    @Slot()
+    def timerAddMinute(self):
+        if self.countdown.tick():
+            self._clock_alert("sklo-timer", "Час вичерпано")
+        else:
+            self._timer_total += math.ceil(self.countdown.extend(60))
+        self._arm_countdown()
+        self.clockChanged.emit()
+        self.changed.emit()
+
+    @Slot(result=str)
+    def timerFinish(self):
+        """Місцевий час завершення запущеного таймера, ГГ:ХХ."""
+        zone = self._calendar.zone()
+        if self.countdown.deadline is None or zone is None:
+            return ""
+        return datetime.fromtimestamp(self._calendar.wall() + self.countdown.remaining(), zone).strftime("%H:%M")
+
+    @Slot(result="QVariantMap")
+    def nextAlarm(self):
+        """Найближчий увімкнений будильник (з відкладенням) і час до нього."""
+        zone = self.scheduler.zone() if self.scheduler else None
+        if zone is None:
+            return {}
+        now = self.scheduler.wall()
+        stamps = [stamp for stamp in (next_alarm(row, now, zone) for row in self.scheduler.rows) if stamp is not None]
+        if not stamps:
+            return {}
+        stamp = min(stamps)
+        total = max(1, math.ceil((stamp - now) / 60))
+        days, hours, minutes = total // 1440, total // 60 % 24, total % 60
+        parts = [f"{value} {unit}" for value, unit in ((days, "дн"), (hours, "год"), (minutes, "хв")) if value]
+        return dict(time=datetime.fromtimestamp(stamp, zone).strftime("%H:%M"), text="через " + " ".join(parts))
 
     @Property("QVariantList", notify=alarmsChanged)
     def alarms(self):
@@ -1256,7 +1409,8 @@ class ProgramsModel(QObject):
     def tick(self):
         if self._games is not None:
             self._games.refresh_screen()
-        if self.countdown.tick():
+        finished = self.countdown.tick()
+        if finished:
             self._clock_alert("sklo-timer", "Час вичерпано")
         if self.scheduler:
             due = self.scheduler.tick()
@@ -1290,8 +1444,11 @@ class ProgramsModel(QObject):
         if available != self._zone_available:
             self._zone_available = available
             self.alarmsChanged.emit()
-        if self._app in CLOCK_IDS:
+        # Home and the status strip also show a running countdown.
+        if self._app in CLOCK_IDS or finished or self.countdown.deadline is not None:
             self.clockChanged.emit()
+        if self._hub is not None:
+            self._hub.tick()
 
     def _save_after_failed_trash(self, trash, ident, text):
         try:
@@ -1343,7 +1500,7 @@ class ProgramsModel(QObject):
         self._alarm_player.stop()
         self._release_alarm_keys()
         if self._vault is not None:
-            self.closeVaultSection()
+            self._deactivate_vault()
             self._vault.stop()
         if self._files is not None:
             self._files.stop()

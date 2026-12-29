@@ -10,15 +10,15 @@ Item {
     required property real renderScale
     property bool asyncAssets: true
     property string externalSource: ""
-    readonly property var ownIcons: ["house", "sunburst", "prompt", "shield", "server", "remote", "layers", "folder", "compass", "gear", "sklo-notes", "sklo-calculator", "sklo-clock", "sklo-video", "sklo-stopwatch", "sklo-timer", "sklo-alarm", "sklo-calendar", "sklo-reminders", "sklo-games", "sklo-scanner"]
+    readonly property var ownIcons: ["house", "sunburst", "prompt", "shield", "server", "remote", "layers", "folder", "compass", "gear", "sklo-notes", "sklo-calculator", "sklo-converter", "sklo-clock", "sklo-video", "sklo-stopwatch", "sklo-timer", "sklo-alarm", "sklo-calendar", "sklo-reminders", "sklo-merge", "sklo-mines", "sklo-cards", "sklo-snake", "sklo-scanner", "sklo-vault", "sklo-viewer"]
     readonly property string builtinIcon: tileKind === "dock" && tileData.icon === "grid" ? "grid" :
         ownIcons.includes(tileData.fallback_icon) ? tileData.fallback_icon :
         ownIcons.includes(tileData.icon) ? tileData.icon : "prompt"
     // Shared local artwork and identical geometry in Apps, Dock and switcher.
-    readonly property var tilePalette: ({"gear":"#B9C1CA", "sklo-notes":"#F5F0DC",
-        "sklo-calculator":"#343B45", "sklo-clock":"#222831", "folder":"#F5F8FC",
+    readonly property var tilePalette: ({"gear":"#1C3942", "sklo-notes":"#F5F0DC",
+        "sklo-calculator":"#343B45", "sklo-converter":"#1C3942", "sklo-clock":"#222831", "folder":"#1C3942",
         "prompt":"#313C48", "sklo-video":"#305C65",
-        "sklo-stopwatch":"#345663", "sklo-timer":"#53636A", "sklo-alarm":"#895247", "sklo-calendar":"#F6F4EF","sklo-reminders":"#F6F4EF","sklo-games":"#345663","sklo-scanner":"#345663"})
+        "sklo-stopwatch":"#345663", "sklo-timer":"#53636A", "sklo-alarm":"#895247", "sklo-calendar":"#F6F4EF","sklo-reminders":"#F6F4EF","sklo-merge":"#2A6D67","sklo-mines":"#1B313D","sklo-cards":"#1B5E63","sklo-snake":"#14303A","sklo-scanner":"#345663","sklo-vault":"#1C3942","sklo-viewer":"#1C3942"})
     readonly property bool redesigned: tilePalette[builtinIcon] !== undefined
     readonly property bool showFallback: !externalSource || externalImage.status === Image.Error
     readonly property color tileBackground: !showFallback ? "#F6F7F9" :
@@ -26,6 +26,9 @@ Item {
     property bool clickable: false
     signal activated()
     signal held()
+    // Catalog style: a plain thin border instead of the baked outline.
+    property bool framed: false
+    readonly property alias pressed: touch.pressed
     property bool holdEnabled: false
     property bool didHold: false
     activeFocusOnTab: clickable
@@ -66,6 +69,7 @@ Item {
         x: -tile.outlineInset; y: -tile.outlineInset
         width: tile.width + 2 * tile.outlineInset; height: tile.height + 2 * tile.outlineInset
         artwork: tile.tileKind + "-outline"
+        visible: !tile.framed
         renderScale: tile.renderScale
     }
     SvgArt {
@@ -102,6 +106,19 @@ Item {
         fillMode: Image.PreserveAspectFit
         cache: true; smooth: true; asynchronous: tile.asyncAssets
         visible: status === Image.Ready
+    }
+    Rectangle {
+        objectName: "tileFrame"
+        anchors.fill: parent
+        radius: tile.corner
+        visible: tile.framed
+        color: "transparent"
+        border.width: 1
+        border.color: {
+            const base = tile.tileBackground
+            const brightness = 0.2126 * base.r + 0.7152 * base.g + 0.0722 * base.b
+            return brightness > 0.55 ? "#1f14213a" : "#387fe2cc"
+        }
     }
     Rectangle {
         anchors.fill: parent

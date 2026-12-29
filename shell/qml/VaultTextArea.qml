@@ -36,28 +36,34 @@ Item {
         clearing=false
     }
     property string fieldName: ""
+    function dismissMenu(){
+        if(!hold.opened)return false
+        hold.dismiss()
+        return true
+    }
     signal keyboardRequested(var field, string purpose, string enterLabel, var terminalTarget)
     signal activity()
     width: parent ? parent.width : 720
     height: tooLong ? 266 : 230
-    SettingText {
-        width: parent.width-290; height: 56
-        theme: area.theme; typeface: area.typeface; text: area.label; role:"muted"
+    TnText {
+        width: parent.width-200; height: 52
+        theme: area.theme; text: area.label; color: area.theme.inkMuted
+        size: 15; weight: Font.DemiBold
     }
-    SettingButton {
+    TnButton {
         anchors.right: showButton.left; anchors.rightMargin: 8
-        width: 120; height: 52; theme: area.theme; typeface: area.typeface; label: "Вставити"
+        width: 120; height: 52; theme: area.theme; kind: "alt"; label: "Вставити"
         onClicked: {input.paste(); area.activity()}
     }
     Rectangle {
         id:showButton;objectName:area.fieldName+"Eye"
         anchors.right:parent.right;width:area.secret?56:0;height:52;radius:12
-        visible:area.secret;color:area.theme.colorFor("accentSoft")
+        visible:area.secret;color:area.theme.accentSoft
         Canvas {
             id:eye;anchors.centerIn:parent;width:30;height:24
             onPaint:{
                 const ctx=getContext("2d");ctx.clearRect(0,0,width,height)
-                ctx.strokeStyle=area.theme.colorFor("primary");ctx.lineWidth=2
+                ctx.strokeStyle=area.theme.ink;ctx.lineWidth=2
                 ctx.beginPath();ctx.moveTo(2,12);ctx.quadraticCurveTo(15,-3,28,12)
                 ctx.quadraticCurveTo(15,27,2,12);ctx.stroke()
                 ctx.beginPath();ctx.arc(15,12,4,0,Math.PI*2);ctx.stroke()
@@ -66,21 +72,22 @@ Item {
             Connections{target:area;function onRevealedChanged(){eye.requestPaint()}}
             Connections{target:area.theme;function onBlendChanged(){eye.requestPaint()}}
         }
-        TapHandler{onTapped:{area.revealed=!area.revealed;area.activity()}}
+        TapHandler{ gesturePolicy: TapHandler.ReleaseWithinBounds;onTapped:{area.revealed=!area.revealed;area.activity()}}
         Accessible.role:Accessible.Button
         Accessible.name:area.revealed?"Приховати ключ":"Показати ключ"
     }
-    SettingText {
-        y:230;width:parent.width;height:36;visible:area.tooLong
-        theme:area.theme;typeface:area.typeface;role:"criticalFill"
+    TnText {
+        y:232;width:parent.width;height:32;visible:area.tooLong
+        theme:area.theme;color:area.theme.danger;size:15
         text:"Перевищено межу: "+area.limit+" символів"
     }
     Rectangle {
-        y:60; width:parent.width;height:170;radius:12
-        color:area.theme.colorFor("card");border.color:area.theme.colorFor(area.tooLong?"criticalFill":"line")
-        SettingText {
+        y:60; width:parent.width;height:170;radius:area.theme.radiusControl
+        color:area.theme.surfaceAlt
+        border.width:1;border.color:area.tooLong?area.theme.danger:input.activeFocus?area.theme.accent:area.theme.borderStrong
+        TnText {
             anchors.fill: parent; anchors.margins: 12
-            theme:area.theme;typeface:area.typeface;role:"muted"
+            theme:area.theme;color:area.theme.inkMuted;wrapMode:Text.WordWrap
             visible:area.secret&&!area.revealed
             text:input.text.length?"Значення приховано":"Вставте ключ або відкрийте поле для введення"
         }
@@ -97,8 +104,10 @@ Item {
                 property string keyboardEnter: "↵"
                 property var keyboardCompanion:showButton
                 width:scroll.width;height:Math.max(scroll.height,implicitHeight)
-                color:area.theme.colorFor("primary")
-                font.family:area.typeface;font.pixelSize:20
+                color:area.theme.ink
+                selectionColor:area.theme.accent
+                selectedTextColor:area.theme.accentInk
+                font.family:area.secret?area.theme.monoFamily:area.typeface;font.pixelSize:18
                 textFormat:TextEdit.PlainText;wrapMode:TextEdit.Wrap
                 inputMethodHints:Qt.ImhSensitiveData|Qt.ImhNoPredictiveText
                 selectByMouse:false

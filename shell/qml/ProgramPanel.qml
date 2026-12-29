@@ -19,9 +19,39 @@ FocusScope {
     readonly property string typeface: settings.font
     readonly property bool filesOpen: appId === "sklo-files"
     readonly property bool terminalOpen: appId === "sklo-terminal"
+    readonly property bool viewerOpen: appId === "sklo-viewer"
+    // «Файли» під «Переглядом» лишаються: тека, сортування, пошук і прокрутка не губляться.
+    // Напряму від appId: проміжні filesOpen/viewerOpen оновлюються по черзі й знищили б сторінку.
+    readonly property bool filesKept: appId === "sklo-files" ||
+        (appId === "sklo-viewer" && !!controller && controller.viewerFromFiles)
+    // Новий вигляд: програма займає все місце під смугою стану (768 завширшки),
+    // сама малює заголовок і поля; верхньої «‹ Назад» немає.
+    readonly property var redesigned: [
+        "sklo-vault",
+        "sklo-calculator",
+        "sklo-converter",
+        "sklo-scanner",
+        "sklo-stopwatch",
+        "sklo-timer",
+        "sklo-alarm",
+        "sklo-calendar",
+        "sklo-reminders",
+        "sklo-notes",
+        "sklo-files",
+        "sklo-viewer",
+        "sklo-terminal",
+        "sklo-merge",
+        "sklo-mines",
+        "sklo-cards",
+        "sklo-snake",
+    ]
+    readonly property bool gameOpen: ["sklo-merge","sklo-mines","sklo-cards","sklo-snake"].includes(appId)
+    readonly property bool ownHeader: redesigned.includes(appId)
     readonly property var titles: ({
         "sklo-notes": "Нотатки", "sklo-calculator": "Калькулятор", "sklo-stopwatch": "Секундомір",
-        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-terminal": "Термінал", "sklo-calendar": "Календар", "sklo-reminders": "Нагадування", "sklo-games": "Ігри", "sklo-scanner": "Сканер"
+        "sklo-timer": "Таймер", "sklo-alarm": "Будильник", "sklo-calendar": "Календар", "sklo-reminders": "Нагадування", "sklo-scanner": "Сканер",
+        "sklo-merge": "Злиття", "sklo-mines": "Сапер", "sklo-cards": "Пасьянс", "sklo-snake": "Змійка",
+        "sklo-converter": "Конвертер"
     })
     function openCalendarEvent(ident,day) {
         if(panel.appId==="sklo-calendar" && page.item)page.item.openEvent(ident,day)
@@ -29,12 +59,17 @@ FocusScope {
     function prepareScreenshot() {
         if (filesOpen && page.item) page.item.prepareScreenshot()
     }
+    function leaveViewer() {
+        if (!controller.returnToFiles()) closeRequested()
+        else restoreFocus()
+    }
     function restoreFocus() {
         panel.forceActiveFocus()
     }
     function back() {
         if (controller && controller.printing && controller.printing.active) { controller.printing.dismiss(); return }
         if (keyboardController && keyboardController.opened) {keyboardController.hide();return}
+        if (viewerOpen) { leaveViewer(); return }
         if (page.item && page.item.back && page.item.back()) return
         closeRequested()
     }
@@ -51,40 +86,65 @@ FocusScope {
             event.accepted = true
         }
     }
-    Rectangle { anchors.fill: parent; color: theme.colorFor("backdrop") }
+    Rectangle { anchors.fill: parent; color: panel.ownHeader ? panel.theme.canvas : panel.theme.colorFor("backdrop") }
     SettingButton {
         x: 24; y: panel.theme.statusHeight + 8
-        visible: !panel.filesOpen && !panel.terminalOpen
-        height: panel.appId === "sklo-games" ? 48 : 44
+        visible: !panel.ownHeader
+        height: 44
         theme: panel.theme; typeface: panel.typeface; label: "‹ Назад"
         onClicked: panel.back()
     }
     SettingText {
         x: 24; y: panel.theme.statusHeight + 60; width: 720; height: 48
-        visible: !panel.filesOpen && !panel.terminalOpen
+        visible: !panel.ownHeader
         theme: panel.theme; typeface: panel.typeface; metric: theme.typeScale.largeTitle
         text: panel.titles[panel.appId] || ""
     }
     Loader {
         id: page
-        enabled: !panel.controller || !panel.controller.printing || !panel.controller.printing.active
+        enabled: !panel.viewerOpen && (!panel.controller || !panel.controller.printing || !panel.controller.printing.active)
+        visible: !panel.viewerOpen
         objectName: "programPageLoader"
-        x: 24; y: (panel.filesOpen || panel.terminalOpen) ? panel.theme.statusHeight + 8 : 145
-        width: 720
-        height: Math.max(220, Math.min(945-y, panel.availableHeight-y-15))
-        sourceComponent: panel.appId === "sklo-notes" ? notesPage :
+        x: panel.ownHeader ? 0 : 24
+        y: panel.ownHeader ? panel.theme.statusHeight : 145
+        width: panel.ownHeader ? panel.width : 720
+        height: panel.ownHeader ? Math.max(220, panel.availableHeight-y) :
+                Math.max(220, Math.min(945-y, panel.availableHeight-y-15))
+        sourceComponent: panel.appId === "sklo-vault" ? vaultPage :
+                         panel.appId === "sklo-notes" ? notesPage :
                          panel.appId === "sklo-calculator" ? calcPage :
+                         panel.appId === "sklo-converter" ? converterPage :
                          ["sklo-stopwatch", "sklo-timer", "sklo-alarm"].includes(panel.appId) ? clockPage :
-                         panel.filesOpen ? filesPage :
+                         panel.filesKept ? filesPage :
                          panel.terminalOpen ? terminalPage : panel.appId === "sklo-calendar" ? calendarPage :
                          panel.appId === "sklo-reminders" ? remindersPage :
-                         panel.appId === "sklo-games" ? gamesPage : panel.appId === "sklo-scanner" ? scannerPage : null
+                         panel.gameOpen ? gamesPage : panel.appId === "sklo-scanner" ? scannerPage : null
+    }
+    Component {
+        id: vaultPage
+        VaultProgram {
+            theme: panel.theme; controller: panel.controller.vault
+            onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.showKeyboard(field,purpose,enterLabel,terminalTarget) }
+            onKeyboardHideRequested: panel.hideKeyboard()
+        }
     }
     Component {
         id: scannerPage
         ScannerProgram {
             theme: panel.theme; typeface: panel.typeface
             controller: panel.controller.scanner
+        }
+    }
+    Loader {
+        objectName: "viewerPageLoader"
+        x: 0; y: panel.theme.statusHeight
+        width: panel.width; height: Math.max(220, panel.availableHeight-y)
+        active: panel.viewerOpen
+        enabled: !panel.controller || !panel.controller.printing || !panel.controller.printing.active
+        sourceComponent: FileViewer {
+            theme: panel.theme; controller: panel.controller ? panel.controller.files : null
+            onCloseRequested: panel.back()
+            onOpenFilesRequested: panel.controller.openFilesFromViewer()
         }
     }
     Loader {
@@ -101,7 +161,7 @@ FocusScope {
         GamesProgram {
             theme: panel.theme; typeface: panel.typeface
             controller: panel.controller ? panel.controller.games : null
-            presented: panel.presented && panel.appId === "sklo-games"
+            presented: panel.presented && panel.gameOpen
             onCloseRequested: panel.closeRequested()
         }
     }
@@ -117,6 +177,12 @@ FocusScope {
         id: calcPage
         CalculatorProgram {
             theme: panel.theme; typeface: panel.typeface; controller: panel.controller
+        }
+    }
+    Component {
+        id: converterPage
+        ConverterProgram {
+            theme: panel.theme; typeface: panel.typeface; controller: panel.controller.converter
             onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.showKeyboard(field,purpose,enterLabel,terminalTarget) }
             onKeyboardHideRequested: panel.hideKeyboard()
         }
@@ -161,7 +227,6 @@ FocusScope {
         TerminalProgram {
             theme: panel.theme; typeface: panel.typeface; controller: panel.controller ? panel.controller.terminal : null
             keyboardController: panel.keyboardController
-            onBackRequested: panel.back()
             onKeyboardRequested: function(field,purpose,enterLabel,terminalTarget) { panel.showKeyboard(field,purpose,enterLabel,terminalTarget) }
             onKeyboardHideRequested: panel.hideKeyboard()
         }
@@ -169,7 +234,7 @@ FocusScope {
     SettingText {
         x: 24; y: Math.min(950,panel.height-52); width: 720; height: 52
         theme: panel.theme; typeface: panel.typeface; role: "criticalFill"; metric: theme.typeScale.callout
-        text: controller ? controller.error : ""; visible: text.length > 0
+        text: controller ? controller.error : ""; visible: text.length > 0 && panel.appId !== "sklo-calculator"
         elide: Text.ElideRight; maximumLineCount: 2
     }
     Component.onCompleted: restoreFocus()

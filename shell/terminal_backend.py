@@ -91,14 +91,32 @@ def resize_fd(fd, cols, rows):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
-def child_shell():
-    os.setsid()
-    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-    os.tcsetpgrp(0, os.getpgrp())
+def shell_path():
     shell = os.environ.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell or "/bin/bash"
     if not os.path.isabs(shell) or not os.path.isfile(shell) or not os.access(shell, os.X_OK):
         shell = "/bin/bash"
+    return shell
+
+
+def child_shell():
+    # Ігноровані сигнали успадковуються через exec: без цього ^C у вкладці міг би не діяти.
+    for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
+        signal.signal(number, signal.SIG_DFL)
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    os.tcsetpgrp(0, os.getpgrp())
+    shell = shell_path()
     os.execv(shell, [shell, "-i"])
+
+
+def process_name(pid):
+    """Kernel short name (at most 15 bytes); chosen by the process, so untrusted."""
+    try:
+        with open(f"/proc/{pid}/comm", "rb") as stream:
+            name = stream.read(64).decode("utf-8", "replace")
+    except OSError:
+        return ""
+    return "".join(c for c in name if c.isprintable())[:15]
 
 
 def report_inaccessible(pid, reported):
@@ -514,6 +532,22 @@ class Screen:
         s.dirty.update(range(s.lines))
         return True
 
+    def clear(self):
+        """Forget output and scrollback, keeping the cursor line; nothing is sent to the PTY."""
+        s = self.screen
+        if s.alternate:
+            return False
+        self.bottom()
+        line = s.buffer.get(s.cursor.y)
+        s.buffer.clear()
+        if line is not None:
+            s.buffer[0] = line
+        s.cursor.y = 0
+        s.history.top.clear()
+        s.history.bottom.clear()
+        s.dirty.update(range(s.lines))
+        return True
+
     def bottom(self):
         if self.offset:
             self.offset = 0
@@ -565,6 +599,8 @@ class Session:
         self.size = dimensions(cols, rows)
         self.pages = 0
         self.go_bottom = False
+        self.clear_screen = False
+        self.fd = None  # PTY master, only while the worker keeps it open.
         self.latest = None
         self.modes = (False, False)
         self.status = "Запуск…"
@@ -610,6 +646,43 @@ class Session:
                 self.go_bottom = True
             self.wake()
 
+    def clear(self):
+        with self.lock:
+            self.clear_screen = True
+            self.wake()
+
+    def activity(self):
+        """(name, busy, session id) of the foreground group, or None if unknown."""
+        with self.lock:
+            if self.fd is None:
+                return None
+            try:
+                group = os.tcgetpgrp(self.fd)
+            except OSError:
+                return None
+        if group <= 0:
+            return None
+        try:
+            leader = os.getsid(group)
+        except OSError:
+            return None
+        name = process_name(group)
+        busy = group != leader or name not in (os.path.basename(shell_path())[:15], "bash")
+        return name, busy, leader
+
+    def running(self):
+        """Whether closing would end anything besides an idle shell. Unsure means yes."""
+        info = self.activity()
+        if info is None:
+            return True
+        _, busy, leader = info
+        if busy:
+            return True
+        try:
+            return any(pid != leader for pid in session_members(leader, set()))
+        except OSError:
+            return True
+
     def state(self):
         with self.lock:
             return self.latest, self.alive, self.status, self.modes
@@ -637,6 +710,7 @@ class Session:
             pty = Pty(cols, rows, home)
             with self.lock:
                 self.status = ""
+                self.fd = pty.fd
             next_frame = next_read = burst_expires = 0.0
             burst_size = 0
             changed = True
@@ -645,12 +719,15 @@ class Session:
                     size = self.size
                     pages, self.pages = self.pages, 0
                     go_bottom, self.go_bottom = self.go_bottom, False
+                    clear, self.clear_screen = self.clear_screen, False
                     data = bytes(self.pending[:READ_SIZE])
                 if size != (cols, rows):
                     cols, rows = size
                     screen.resize(cols, rows)
                     pty.resize(cols, rows)
                     changed = True
+                if clear:
+                    changed = screen.clear() or changed
                 if go_bottom:
                     changed = screen.bottom() or changed
                 if pages:
@@ -708,6 +785,8 @@ class Session:
         except Exception as exc:
             status = "Помилка термінала: " + type(exc).__name__
         finally:
+            with self.lock:
+                self.fd = None  # before close: activity() must not see a reused descriptor
             if pty:
                 try:
                     if not pty.close():

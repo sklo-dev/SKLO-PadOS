@@ -54,37 +54,65 @@ Item {
     readonly property int appCount: model.items.length
     readonly property int pinnedCount: model.pinnedCount
     readonly property bool hasExtra: model.hasExtra
-    // Keep the original geometry through five apps; fit nine tiles (including the catalog) at maximum occupancy.
-    readonly property real fitScale: Math.min(1, (width-32)/(105.6+89.6*appCount+(hasExtra?6.4:0)))
-    readonly property real iconSize: 73.6*fitScale
-    readonly property real iconRadius: iconSize * theme.iconCornerFraction
-    readonly property real field: 16*fitScale
-    readonly property real pitch: iconSize + field
-    readonly property real panelHeight: iconSize + 2*field
+    // Відкрита на цьому екрані програма (локальна) та показана сторінка (home / apps).
+    property string currentAppId: ""
+    property string pageName: ""
+    // Геометрія прототипу: значки 56, проміжок 12, бічні поля 14, риска 1.
+    // fitScale лише страхує від переповнення вузького екрана.
+    readonly property real fitScale: Math.min(1, (width-32)/(28+56*(appCount+1)+12*appCount+
+        (appCount>0?13:0)+(hasExtra?13:0)))
+    readonly property real iconSize: 56*fitScale
+    readonly property real iconRadius: iconSize * 0.25
+    readonly property real gap: 12*fitScale
+    readonly property real sidePad: 14*fitScale
+    readonly property real pitch: iconSize + gap
+    // Над панеллю перемикання є ряд кнопок закриття: вони не накривають значки.
+    readonly property real topPad: overlay ? theme.touchTarget : 10*fitScale
+    readonly property real panelHeight: topPad + iconSize + 20*fitScale
     readonly property real panelY: height - theme.gestureInset - panelHeight
-    readonly property real dividerGap: hasExtra ? 6.4*fitScale : 0
-    readonly property real dockWidth: panelHeight + pitch*appCount + dividerGap
+    readonly property real iconY: panelY + topPad
+    readonly property real dividerGap: 13*fitScale
+    readonly property real dockWidth: 2*sidePad + iconSize*(appCount+1) + gap*appCount +
+        (appCount>0?dividerGap:0) + (hasExtra?dividerGap:0)
     readonly property real dockX: (width-dockWidth)/2
-    function tileX(index) { return dockX + field + pitch*index + (hasExtra && index > pinnedCount ? dividerGap : 0) }
+    function tileX(index) {
+        return dockX + sidePad + pitch*index + (index>0 ? dividerGap : 0) +
+            (hasExtra && index > pinnedCount ? dividerGap : 0)
+    }
 
     Rectangle {
         objectName: "compactDockPanel"
         x: panel.dockX; y: panel.panelY; width: panel.dockWidth; height: panel.panelHeight
-        radius: panel.iconRadius + panel.field; antialiasing: true
-        color: panel.theme.dockFill
-        border.color: panel.theme.dockLine
-        border.width: 1.6
+        radius: 24; antialiasing: true
+        color: panel.theme.dockBg
+        border.color: panel.overlay ? panel.theme.borderStrong : panel.theme.border
+        border.width: 1
         // The unused panel space must not dismiss the overlay or hit the window beneath it.
         MouseArea { anchors.fill: parent; enabled: panel.overlay }
     }
-    AppTile { objectName: "dockMenuTile"; x: panel.tileX(0); y: panel.panelY+panel.field; tileSize: panel.iconSize; corner: panel.iconRadius; tileKind: "dock"; tileData: panel.settings.dock.menu; renderScale: panel.renderScale }
+    Rectangle {
+        objectName: "dockMenuOutline"
+        visible: panel.pageName === "apps"
+        x: panel.tileX(0)-3; y: panel.iconY-3; width: panel.iconSize+6; height: width
+        radius: panel.iconRadius+3; color: "transparent"
+        border.width: 2; border.color: panel.theme.accent
+    }
+    AppTile { objectName: "dockMenuTile"; x: panel.tileX(0); y: panel.iconY; tileSize: panel.iconSize; corner: panel.iconRadius; framed: true; tileKind: "dock"; tileData: panel.settings.dock.menu; renderScale: panel.renderScale }
+    Rectangle {
+        objectName: "dockMenuDivider"
+        visible: panel.appCount > 0
+        x: panel.tileX(0) + panel.iconSize + panel.gap; y: panel.iconY + 8*panel.fitScale
+        width: 1; height: 40*panel.fitScale; color: panel.theme.border
+    }
     Repeater {
         model: panel.model.items
         AppTile {
+            id: appTile
             required property int index
             required property var modelData
             objectName: "dockAppTile"
-            x: panel.tileX(index + 1); y: panel.panelY+panel.field; tileSize: panel.iconSize; corner: panel.iconRadius
+            x: panel.tileX(index + 1); y: panel.iconY; tileSize: panel.iconSize; corner: panel.iconRadius
+            framed: true
             tileKind: "dock"; tileData: modelData; renderScale: panel.renderScale
             externalSource: panel.iconSources["app:" + modelData.app_id] || ""
             asyncAssets: panel.theme.asyncAssets
@@ -103,6 +131,8 @@ Item {
             readonly property string waitState: modelData.state || ""
             readonly property bool waitingOpen: waitState === "opening" ||
                 (panel.requesting === modelData.app_id && panel.requestKind === "open")
+            readonly property bool current: panel.currentAppId === modelData.app_id
+            readonly property bool closable: (modelData.menu || []).some(row => row.action === "close" && row.enabled)
             property bool delayedOpen: false
             onWaitingOpenChanged: if (!waitingOpen) delayedOpen = false
             Timer {
@@ -110,27 +140,61 @@ Item {
                 running: waitingOpen
                 onTriggered: delayedOpen = waitingOpen
             }
+            Rectangle {
+                objectName: "currentOutline"
+                visible: appTile.current
+                x: -3; y: -3; width: appTile.width+6; height: width
+                radius: panel.iconRadius+3; color: "transparent"
+                border.width: 2; border.color: panel.theme.accent
+            }
             Loader {
                 objectName: "tileWait"
-                x: 43.2*panel.fitScale; y: 1.6*panel.fitScale; width: 28.8*panel.fitScale; height: width
+                x: panel.iconSize-22*panel.fitScale; y: 0; width: 22*panel.fitScale; height: width
                 active: waitState === "closing" || waitState === "forcing" ||
                     delayedOpen || (panel.requesting === modelData.app_id && panel.requestKind === "close")
                 sourceComponent: WaitIndicator { theme: panel.theme }
             }
             Rectangle {
                 objectName: "runningDot"
-                x: (parent.width-width)/2; y: panel.iconSize+6.4*panel.fitScale; width: 6.4*panel.fitScale; height: width; radius: width/2
-                color: panel.theme.colorFor("accent")
+                x: (parent.width-width)/2; y: panel.iconSize+6*panel.fitScale
+                width: (appTile.current ? 16 : 6)*panel.fitScale; height: 6*panel.fitScale; radius: height/2
+                color: panel.theme.accent
                 visible: modelData.running === true
+            }
+            // Кнопка закриття — та сама дія «Завершити», що й у меню утримання.
+            Item {
+                objectName: "dockCloseBadge"
+                visible: panel.overlay && appTile.closable
+                x: appTile.width - 32*panel.fitScale; y: -panel.theme.touchTarget
+                width: panel.theme.touchTarget; height: panel.theme.touchTarget
+                Rectangle {
+                    x: 14; y: 14; width: 28; height: 28; radius: 14
+                    color: closeTap.pressed ? panel.theme.dangerSoft : panel.theme.surfaceRaised
+                    border.width: 1; border.color: panel.theme.borderStrong
+                    UiGlyph { anchors.centerIn: parent; width: 16; name: "close"; stroke: 3; ink: panel.theme.danger }
+                }
+                TapHandler {
+                    id: closeTap
+                    gesturePolicy: TapHandler.ReleaseWithinBounds
+                    onTapped: panel.quitRequested(appTile.modelData.app_id)
+                }
+                Accessible.role: Accessible.Button
+                Accessible.name: "Закрити " + appTile.modelData.name
             }
         }
     }
-    SvgArt { x: panel.tileX(panel.pinnedCount + 1) - 16*panel.fitScale; y: panel.panelY+panel.field+8*panel.fitScale; width: 8*panel.fitScale; height: 57.6*panel.fitScale; artwork: "dock-divider"; renderScale: panel.renderScale; theme: panel.theme; visible: panel.hasExtra }
+    Rectangle {
+        objectName: "dockDivider"
+        visible: panel.hasExtra
+        x: panel.tileX(panel.pinnedCount + 1) - panel.dividerGap; y: panel.iconY + 8*panel.fitScale
+        width: 1; height: 40*panel.fitScale; color: panel.theme.borderStrong
+    }
     Item {
         objectName: "dockToggle"
-        x: panel.tileX(0) - 4.8*panel.fitScale; y: panel.panelY+8*panel.fitScale; width: 83.2*panel.fitScale; height: 89.6*panel.fitScale
+        x: panel.tileX(0) - 4*panel.fitScale; y: panel.iconY - 4*panel.fitScale
+        width: 64*panel.fitScale; height: 72*panel.fitScale
         activeFocusOnTab: true
-        TapHandler { onTapped: panel.toggleRequested() }
+        TapHandler { gesturePolicy: TapHandler.ReleaseWithinBounds; onTapped: panel.toggleRequested() }
         Keys.onPressed: function(event) {
             if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
                 panel.toggleRequested()

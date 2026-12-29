@@ -7,19 +7,28 @@ Column {
     required property string typeface
     required property var controller
     required property Item host
-    signal backRequested()
     signal guideRequested()
+    signal importRequested()
     signal keyboardRequested(var field,string purpose,string enterLabel,var terminalTarget)
     signal keyboardHideRequested()
     spacing:12
     property string provider:"icloud"
     property bool adding:false
     property string pendingRemove:""
+    property string picking:""
     readonly property var colors:["#426275","#2E7D59","#9E5B45","#8A672C","#785E98","#A44D79"]
+    readonly property var colorNames:["Синій","Зелений","Теракотовий","Бурштиновий","Фіолетовий","Малиновий"]
     function clear() {
         master.clear();server.clear();login.clear();password.clear()
-        pendingRemove="";adding=false
+        pendingRemove="";adding=false;picking=""
         keyboardHideRequested()
+    }
+    // Вкладені стани закриваються по одному.
+    function back() {
+        if(picking){picking="";return true}
+        if(pendingRemove){pendingRemove="";return true}
+        if(adding){clear();return true}
+        return false
     }
     function unlock() {
         if(!controller || !controller.canUnlock || !master.value || master.tooLong)return
@@ -27,6 +36,9 @@ Column {
         master.clear()
         keyboardHideRequested()
         controller.unlock(value)
+    }
+    function startAdding(kind) {
+        pendingRemove="";provider=kind;server.clear();adding=true;controller.touch()
     }
     function add() {
         if(!controller || controller.busy || !login.value || !password.value ||
@@ -42,29 +54,28 @@ Column {
         target:accountsPage.controller
         function onResetRequested(){accountsPage.clear()}
     }
-    SettingText {
-        width:parent.width;height:48;theme:accountsPage.theme;typeface:accountsPage.typeface
-        metric:theme.typeScale.title2;text:"Облікові записи"
+    TnText {
+        width:parent.width;height:44;theme:accountsPage.theme;size:24;weight:Font.Bold;text:"Облікові записи"
     }
-    SettingText {
+    TnText {
         objectName:"caldavStatus"
-        width:parent.width;theme:accountsPage.theme;typeface:accountsPage.typeface
-        text:controller?controller.status:"";role:"muted"
+        width:parent.width;theme:accountsPage.theme;color:accountsPage.theme.inkMuted;wrapMode:Text.Wrap
+        text:controller?controller.status:""
     }
-    SettingText {
+    TnText {
         objectName:"caldavScreenUnavailable"
-        width:parent.width;theme:accountsPage.theme;typeface:accountsPage.typeface
+        width:parent.width;theme:accountsPage.theme;color:accountsPage.theme.danger
         visible:!!controller&&!controller.screenReady
-        text:"Екран вимкнено або стан недоступний";role:"criticalFill"
+        text:"Екран вимкнено або стан недоступний"
     }
-    SettingText {
-        width:parent.width;theme:accountsPage.theme;typeface:accountsPage.typeface
-        text:controller?controller.cacheStatus:"";visible:!!text;role:"muted"
+    TnText {
+        width:parent.width;theme:accountsPage.theme;color:accountsPage.theme.inkMuted;wrapMode:Text.Wrap
+        text:controller?controller.cacheStatus:"";visible:!!text
     }
     Column {
-        width:parent.width;spacing:8;visible:!!controller&&!controller.unlocked
-        SettingText {
-            width:parent.width;theme:accountsPage.theme;typeface:accountsPage.typeface
+        width:parent.width;spacing:12;visible:!!controller&&!controller.unlocked
+        TnText {
+            width:parent.width;theme:accountsPage.theme;wrapMode:Text.Wrap;elide:Text.ElideNone
             text:"Потрібна наявна база «Паролі й ключі». Розблокування діє лише під час роботи Календаря та до чинної межі бездіяльності. Підписки доступні з кешу."
         }
         VaultField {
@@ -75,40 +86,40 @@ Column {
             onKeyboardRequested:function(f,p,e,t){accountsPage.keyboardRequested(f,p,e,t)}
             onAccepted:accountsPage.unlock()
         }
-        SettingButton {
-            objectName:"caldavUnlock";width:parent.width;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-            label:controller&&controller.cooldown>0?"Зачекайте "+controller.cooldown+" с":"Розблокувати";filled:true;enabled:!!controller&&controller.screenReady&&controller.canUnlock&&!!master.value&&!master.tooLong
+        TnButton {
+            objectName:"caldavUnlock";width:parent.width;height:52;theme:accountsPage.theme;kind:"primary"
+            label:controller&&controller.cooldown>0?"Зачекайте "+controller.cooldown+" с":"Розблокувати"
+            enabled:!!controller&&controller.screenReady&&controller.canUnlock&&!!master.value&&!master.tooLong
             onClicked:accountsPage.unlock()
         }
     }
     Row {
-        width:parent.width;spacing:8;visible:!!controller&&controller.unlocked
-        SettingButton {
-            objectName:"caldavAdd";width:(parent.width-8)/2;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-            label:"+ Обліковий запис";filled:true;enabled:!!controller&&!controller.busy
+        width:parent.width;spacing:12;visible:!!controller&&controller.unlocked
+        TnButton {
+            objectName:"caldavAdd";width:(parent.width-12)/2;height:52;theme:accountsPage.theme;kind:"primary"
+            label:"+ Обліковий запис";enabled:!!controller&&!controller.busy
             onClicked:{accountsPage.pendingRemove="";accountsPage.adding=!accountsPage.adding;controller.touch()}
         }
-        SettingButton {
-            width:(parent.width-8)/2;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-            label:"Заблокувати";onClicked:controller.lock()
+        TnButton {
+            width:(parent.width-12)/2;height:52;theme:accountsPage.theme;label:"Заблокувати";onClicked:controller.lock()
         }
     }
     Column {
-        width:parent.width;spacing:8;visible:!!controller&&controller.unlocked&&accountsPage.adding
+        width:parent.width;spacing:12;visible:!!controller&&controller.unlocked&&accountsPage.adding
         Row {
             width:parent.width;spacing:8
             Repeater {
                 model:[{id:"icloud",name:"iCloud"},{id:"caldav",name:"CalDAV за URL"}]
-                SettingButton {
+                TnButton {
                     required property var modelData
-                    width:(accountsPage.width-8)/2;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-                    label:modelData.name;filled:accountsPage.provider===modelData.id
+                    width:(accountsPage.width-8)/2;height:52;theme:accountsPage.theme
+                    label:modelData.name;kind:accountsPage.provider===modelData.id?"primary":"alt"
                     onClicked:{accountsPage.provider=modelData.id;server.clear();controller.touch()}
                 }
             }
         }
-        SettingText {
-            width:parent.width;theme:accountsPage.theme;typeface:accountsPage.typeface
+        TnText {
+            width:parent.width;theme:accountsPage.theme;color:accountsPage.theme.inkMuted;wrapMode:Text.Wrap;elide:Text.ElideNone
             text:accountsPage.provider==="icloud"?"Apple ID і пароль застосунку. Типовий сервер caldav.icloud.com. Якщо Apple вказує регіональний хост, введіть його окремо.":"Введіть HTTPS-адресу сервера без логіна, пароля або параметрів URL."
         }
         VaultField {
@@ -134,99 +145,151 @@ Column {
             onActivity:controller.touch()
             onKeyboardRequested:function(f,p,e,t){accountsPage.keyboardRequested(f,p,e,t)}
         }
-        SettingButton {
-            objectName:"caldavCheck";width:parent.width;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-            label:"Перевірити й додати";filled:true
-            enabled:!!controller&&!controller.busy&&!!login.value&&!!password.value&&!login.tooLong&&!password.tooLong&&!server.tooLong&&(accountsPage.provider==="icloud"||!!server.value)
-            onClicked:accountsPage.add()
+        Row {
+            width:parent.width;spacing:12
+            TnButton {
+                width:(parent.width-12)/2;height:52;theme:accountsPage.theme;label:"Скасувати";onClicked:accountsPage.clear()
+            }
+            TnButton {
+                objectName:"caldavCheck";width:(parent.width-12)/2;height:52;theme:accountsPage.theme;kind:"primary"
+                label:"Перевірити й додати"
+                enabled:!!controller&&!controller.busy&&!!login.value&&!!password.value&&!login.tooLong&&!password.tooLong&&!server.tooLong&&(accountsPage.provider==="icloud"||!!server.value)
+                onClicked:accountsPage.add()
+            }
         }
-        SettingButton {
-            width:parent.width;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-            label:"Скасувати";onClicked:accountsPage.clear()
+    }
+    // Порожній список: вибір джерела.
+    Rectangle {
+        width:parent.width;height:empty.height+40;radius:accountsPage.theme.cardRadius
+        color:accountsPage.theme.surface;border.width:1;border.color:accountsPage.theme.border
+        visible:!!controller&&controller.accounts.length===0&&!accountsPage.adding
+        Column {
+            id:empty;x:20;y:20;width:parent.width-40;spacing:12
+            TnText {width:parent.width;theme:accountsPage.theme;size:19;weight:Font.Bold;text:"Підключених облікових записів ще немає";wrapMode:Text.Wrap}
+            Grid {
+                columns:2;spacing:12
+                TnButton {
+                    objectName:"caldavSourceIcloud";width:(empty.width-12)/2;height:64;theme:accountsPage.theme;kind:"alt";label:"Apple iCloud"
+                    enabled:!!controller&&controller.unlocked&&!controller.busy;onClicked:accountsPage.startAdding("icloud")
+                }
+                TnButton {
+                    objectName:"caldavSourceUrl";width:(empty.width-12)/2;height:64;theme:accountsPage.theme;kind:"alt";label:"CalDAV за URL"
+                    enabled:!!controller&&controller.unlocked&&!controller.busy;onClicked:accountsPage.startAdding("caldav")
+                }
+                TnButton {
+                    width:(empty.width-12)/2;height:64;theme:accountsPage.theme;kind:"alt";label:"Google Календар"
+                    onClicked:{accountsPage.clear();accountsPage.guideRequested()}
+                }
+                TnButton {
+                    objectName:"caldavSourceIcs";width:(empty.width-12)/2;height:64;theme:accountsPage.theme;kind:"alt";label:"Файл .ics"
+                    onClicked:{accountsPage.clear();accountsPage.importRequested()}
+                }
+            }
         }
     }
     Repeater {
         model:controller?controller.accounts:[]
-        Column {
+        Rectangle {
             id:accountRow
             required property var modelData
-            width:accountsPage.width;spacing:8
-            SettingText {
-                width:parent.width;height:42;theme:accountsPage.theme;typeface:accountsPage.typeface
-                metric:theme.typeScale.headline;text:accountRow.modelData.label
-            }
-            Repeater {
-                model:accountRow.modelData.calendars
-                Column {
-                    id:calendarRow
-                    required property var modelData
-                    width:accountRow.width;spacing:4
-                    Row {
-                        width:parent.width;spacing:8
-                        Rectangle {width:12;height:48;radius:6;color:calendarRow.modelData.color}
-                        SettingButton {
-                            width:parent.width-132;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-                            label:(calendarRow.modelData.selected?"Показано: ":"Приховано: ")+calendarRow.modelData.name
-                            elide:Text.ElideRight;filled:calendarRow.modelData.selected
-                            enabled:!!controller&&controller.unlocked&&!controller.busy
-                            onClicked:controller.selectCalendar(accountRow.modelData.id,calendarRow.modelData.id,!calendarRow.modelData.selected,calendarRow.modelData.color)
-                        }
-                        SettingButton {
-                            width:104;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-                            label:"Колір";enabled:!!controller&&controller.unlocked&&!controller.busy
-                            onClicked:{
-                                const i=accountsPage.colors.indexOf(calendarRow.modelData.color)
-                                controller.selectCalendar(accountRow.modelData.id,calendarRow.modelData.id,calendarRow.modelData.selected,accountsPage.colors[(i+1)%accountsPage.colors.length])
+            width:accountsPage.width;height:accountColumn.height+32;radius:accountsPage.theme.cardRadius
+            color:accountsPage.theme.surface;border.width:1;border.color:accountsPage.theme.border
+            Column {
+                id:accountColumn;x:16;y:16;width:parent.width-32;spacing:10
+                TnText {
+                    width:parent.width;height:30;theme:accountsPage.theme;size:17;weight:Font.Bold;text:accountRow.modelData.label
+                }
+                Repeater {
+                    model:accountRow.modelData.calendars
+                    Column {
+                        id:calendarRow
+                        required property var modelData
+                        readonly property string key:accountRow.modelData.id+"/"+modelData.id
+                        width:accountColumn.width;spacing:6
+                        Row {
+                            width:parent.width;spacing:8
+                            Rectangle {width:6;height:44;radius:3;color:calendarRow.modelData.color}
+                            TnButton {
+                                width:parent.width-102;theme:accountsPage.theme
+                                label:(calendarRow.modelData.selected?"Показано: ":"Приховано: ")+calendarRow.modelData.name
+                                kind:calendarRow.modelData.selected?"soft":"alt"
+                                enabled:!!controller&&controller.unlocked&&!controller.busy
+                                onClicked:controller.selectCalendar(accountRow.modelData.id,calendarRow.modelData.id,!calendarRow.modelData.selected,calendarRow.modelData.color)
+                            }
+                            TnButton {
+                                objectName:"caldavColor";width:80;theme:accountsPage.theme;label:"Колір"
+                                enabled:!!controller&&controller.unlocked&&!controller.busy
+                                onClicked:{accountsPage.picking=accountsPage.picking===calendarRow.key?"":calendarRow.key;controller.touch()}
                             }
                         }
-                    }
-                    SettingText {
-                        width:parent.width;theme:accountsPage.theme;typeface:accountsPage.typeface;role:"muted"
-                        visible:calendarRow.modelData.selected
-                        text:(calendarRow.modelData.updated?"Оновлено: "+calendarRow.modelData.updated:"Ще не оновлено")+
-                             (calendarRow.modelData.skipped?" · "+calendarRow.modelData.skipped+" подій не показано":"")
+                        Row {
+                            spacing:10;visible:accountsPage.picking===calendarRow.key
+                            Repeater {
+                                model:accountsPage.colors
+                                Rectangle {
+                                    id:swatch
+                                    required property string modelData
+                                    required property int index
+                                    objectName:"caldavSwatch"
+                                    width:44;height:44;radius:22;color:modelData
+                                    border.width:calendarRow.modelData.color===modelData?3:0;border.color:accountsPage.theme.ink
+                                    TapHandler {
+                                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                                        onTapped:{
+                                            accountsPage.picking=""
+                                            controller.selectCalendar(accountRow.modelData.id,calendarRow.modelData.id,calendarRow.modelData.selected,swatch.modelData)
+                                        }
+                                    }
+                                    Accessible.role:Accessible.Button
+                                    Accessible.name:accountsPage.colorNames[index]
+                                }
+                            }
+                        }
+                        TnText {
+                            width:parent.width;theme:accountsPage.theme;size:13;color:accountsPage.theme.inkMuted;wrapMode:Text.Wrap
+                            visible:calendarRow.modelData.selected
+                            text:(calendarRow.modelData.updated?"Оновлено: "+calendarRow.modelData.updated:"Ще не оновлено")+
+                                 (calendarRow.modelData.skipped?" · "+calendarRow.modelData.skipped+" подій не показано":"")
+                        }
                     }
                 }
-            }
-            SettingButton {
-                width:parent.width;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-                label:"Видалити обліковий запис";role:"criticalFill"
-                enabled:!!controller&&controller.unlocked&&!controller.busy
-                visible:accountsPage.pendingRemove!==accountRow.modelData.id
-                onClicked:{accountsPage.pendingRemove=accountRow.modelData.id;controller.touch()}
-            }
-            Column {
-                width:parent.width;spacing:8;visible:accountsPage.pendingRemove===accountRow.modelData.id
-                SettingText {
-                    width:parent.width;theme:accountsPage.theme;typeface:accountsPage.typeface
-                    text:"Видалити запис із поточної бази KDBX та локальний кеш? Події на сервері не зміняться. Зашифровані резервні копії бази можуть містити старий запис."
+                TnButton {
+                    width:parent.width;theme:accountsPage.theme;kind:"dangerSoft";label:"Видалити обліковий запис"
+                    enabled:!!controller&&controller.unlocked&&!controller.busy
+                    visible:accountsPage.pendingRemove!==accountRow.modelData.id
+                    onClicked:{accountsPage.pendingRemove=accountRow.modelData.id;controller.touch()}
                 }
-                Row {
-                    width:parent.width;spacing:8
-                    SettingButton {
-                        width:(parent.width-8)/2;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-                        label:"Видалити";filled:true;role:"criticalFill";enabled:!!controller&&controller.unlocked&&!controller.busy
-                        onClicked:{const id=accountsPage.pendingRemove;accountsPage.pendingRemove="";controller.removeAccount(id,true)}
+                Column {
+                    width:parent.width;spacing:8;visible:accountsPage.pendingRemove===accountRow.modelData.id
+                    TnText {
+                        width:parent.width;theme:accountsPage.theme;wrapMode:Text.Wrap;elide:Text.ElideNone
+                        text:"Видалити запис із поточної бази KDBX та локальний кеш? Події на сервері не зміняться. Зашифровані резервні копії бази можуть містити старий запис."
                     }
-                    SettingButton {
-                        width:(parent.width-8)/2;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-                        label:"Скасувати";onClicked:accountsPage.pendingRemove=""
+                    Row {
+                        width:parent.width;spacing:12
+                        TnButton {
+                            width:(parent.width-12)/2;theme:accountsPage.theme;label:"Скасувати";onClicked:accountsPage.pendingRemove=""
+                        }
+                        TnButton {
+                            width:(parent.width-12)/2;theme:accountsPage.theme;kind:"danger";label:"Видалити"
+                            enabled:!!controller&&controller.unlocked&&!controller.busy
+                            onClicked:{const id=accountsPage.pendingRemove;accountsPage.pendingRemove="";controller.removeAccount(id,true)}
+                        }
                     }
                 }
             }
         }
     }
-    SettingButton {
-        objectName:"caldavRefresh";width:parent.width;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-        label:"Оновити";filled:true;enabled:!!controller&&controller.unlocked&&!controller.busy
-        onClicked:controller.sync()
-    }
-    SettingButton {
-        width:parent.width;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-        label:"Імпорт Google / Apple";onClicked:{accountsPage.clear();accountsPage.guideRequested()}
-    }
-    SettingButton {
-        width:parent.width;height:56;theme:accountsPage.theme;typeface:accountsPage.typeface
-        label:"Назад";onClicked:{accountsPage.clear();accountsPage.backRequested()}
+    Row {
+        width:parent.width;spacing:12
+        TnButton {
+            objectName:"caldavRefresh";width:(parent.width-12)/2;height:52;theme:accountsPage.theme;icon:"reset"
+            label:"Оновити";enabled:!!controller&&controller.unlocked&&!controller.busy
+            onClicked:controller.sync()
+        }
+        TnButton {
+            width:(parent.width-12)/2;height:52;theme:accountsPage.theme
+            label:"Імпорт Google / Apple";onClicked:{accountsPage.clear();accountsPage.guideRequested()}
+        }
     }
 }

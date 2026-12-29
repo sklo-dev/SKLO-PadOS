@@ -19,46 +19,46 @@ Rectangle {
     readonly property bool localActions: !!record && record.localActions === true
     readonly property bool actionVisible: actions.length > 0 && (!banner || localActions)
     height: actionVisible ? (localActions ? 204 : 196) : 144
-    radius: 20
-    color: theme.colorFor("card")
+    radius: banner ? theme.radiusLarge : theme.radiusPanel
+    color: banner ? theme.surface : theme.surfaceAlt
     border.width: 1
-    border.color: theme.colorFor("line")
+    border.color: banner ? theme.borderStrong : theme.border
     clip: true
     objectName: banner ? "notificationBanner" : "notificationCard"
 
-    SettingText {
-        x: 16; y: 8; width: parent.width - 144; height: 24
-        theme: card.theme; typeface: card.typeface
-        metric: theme.typeScale.footnote; role: "muted"
+    component Label: Text {
         textFormat: Text.PlainText
-        text: card.record ? card.record.app || "" : ""
-        wrapMode: Text.NoWrap; elide: Text.ElideRight
+        elide: Text.ElideRight
+        verticalAlignment: Text.AlignVCenter
+        font.family: card.theme.fontFamily
+        font.pixelSize: card.theme.fontSecondary
+        color: card.theme.inkMuted
     }
-    SettingText {
+
+    Label {
+        x: 16; y: 8; width: parent.width - 144; height: 24
+        font.pixelSize: card.theme.fontCaption; font.weight: Font.DemiBold
+        text: card.record ? card.record.app || "" : ""
+    }
+    Label {
         anchors.right: parent.right; anchors.rightMargin: card.banner ? 16 : 64
         y: 8; width: 60; height: 24
-        theme: card.theme; typeface: card.typeface
-        metric: theme.typeScale.footnote; role: "muted"
-        textFormat: Text.PlainText
+        font.pixelSize: card.theme.fontCaption
         text: card.record ? card.record.time || "" : ""
         horizontalAlignment: Text.AlignRight
     }
-    SettingText {
+    Label {
         x: 16; y: 35; width: parent.width - 32; height: 30
-        theme: card.theme; typeface: card.typeface
-        metric: theme.typeScale.headline
-        textFormat: Text.PlainText
+        color: card.theme.ink
+        font.pixelSize: card.theme.fontBody; font.weight: Font.Bold
         text: card.record ? card.record.summary || "" : ""
-        wrapMode: Text.NoWrap; elide: Text.ElideRight
         objectName: "notificationSummary"
     }
-    SettingText {
+    Label {
         x: 16; y: 69; width: parent.width - 32; height: 58
-        theme: card.theme; typeface: card.typeface
-        textFormat: Text.PlainText
         text: card.record ? card.record.body || "" : ""
         wrapMode: Text.Wrap
-        maximumLineCount: 2; elide: Text.ElideRight
+        maximumLineCount: 2
         verticalAlignment: Text.AlignTop
         objectName: "notificationBody"
     }
@@ -90,13 +90,8 @@ Rectangle {
     Rectangle {
         visible: !card.banner
         x: parent.width-52; y: 2; width: 44; height: 44
-        radius: 12; color: closeHit.pressed ? card.theme.colorFor("accentSoft") : "transparent"
-        SettingText {
-            anchors.fill: parent
-            theme: card.theme; typeface: card.typeface
-            text: "×"; metric: theme.typeScale.title2
-            horizontalAlignment: Text.AlignHCenter
-        }
+        radius: card.theme.radiusControl; color: closeHit.pressed ? card.theme.accentSoft : "transparent"
+        UiGlyph { anchors.centerIn: parent; width: 18; name: "close"; ink: card.theme.inkMuted }
         MouseArea {
             id: closeHit
             anchors.fill: parent
@@ -119,16 +114,15 @@ Rectangle {
             model: card.actionVisible ? card.actions : []
             Rectangle {
                 required property var modelData
-                width: (640-8*(card.actions.length-1))/Math.max(1, card.actions.length)
-                height: card.localActions ? 52 : 44; radius: 12
-                color: actionHit.pressed ? card.theme.colorFor("accentSoft") : card.theme.colorFor("backdrop")
-                SettingText {
+                width: (card.width-32-8*(card.actions.length-1))/Math.max(1, card.actions.length)
+                height: card.localActions ? 52 : 44; radius: card.theme.radiusControl
+                color: actionHit.pressed ? card.theme.accentSoft : card.banner ? card.theme.surfaceAlt : card.theme.surface
+                border.width: 1; border.color: card.theme.border
+                Label {
                     anchors.fill: parent; anchors.margins: 4
-                    theme: card.theme; typeface: card.typeface; role: "accent"
-                    textFormat: Text.PlainText
+                    color: card.theme.accent; font.weight: Font.Bold
                     text: modelData.label
                     horizontalAlignment: Text.AlignHCenter
-                    wrapMode: Text.NoWrap; elide: Text.ElideRight
                 }
                 MouseArea {
                     id: actionHit

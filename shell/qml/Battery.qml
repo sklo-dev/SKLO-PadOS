@@ -4,7 +4,8 @@ import QtQuick
 Item {
     id: battery
     objectName: "statusBatteryTarget"
-    width: 48; height: theme.statusHeight
+    // The power glyph keeps its own slot so neighbours never move.
+    width: 44; height: theme.statusHeight
     required property var dataState
     required property var theme
     required property string typeface
@@ -17,41 +18,13 @@ Item {
     readonly property string severity: known ? dataState.severity : "normal"
     readonly property string labelText: known ? dataState.percent + "%" : "?"
     readonly property string fillRole: plugged ? "plug" : severity === "critical" ? "criticalFill" : severity === "low" ? "lowFill" : "batteryFill"
-    readonly property real artScale: 46 / 42
-    readonly property real fillInset: 1.7 / 2 + 1
-    readonly property real interiorWidth: (34 - 2 * fillInset) * artScale
-    readonly property real interiorCenter: frame.x + 19 * artScale
-    SvgArt { id: frame; objectName: "batteryFrame"; x: 1; y: (battery.height-height)/2; width: 46; height: 23*battery.artScale; artwork: "status-battery-outline"; renderScale: battery.renderScale; theme: battery.theme; visible: battery.severity === "normal" || battery.plugged }
-    SvgArt { anchors.fill: frame; artwork: "status-battery-low"; renderScale: battery.renderScale; theme: battery.theme; visible: !battery.plugged && battery.severity === "low" }
-    SvgArt { anchors.fill: frame; artwork: "status-battery-critical"; renderScale: battery.renderScale; theme: battery.theme; visible: !battery.plugged && battery.severity === "critical" }
-    Rectangle {
-        id: fill
-        objectName: "batteryFill"
-        x: frame.x + (2 + battery.fillInset) * battery.artScale
-        y: frame.y + (3 + battery.fillInset) * battery.artScale
-        width: battery.known ? battery.interiorWidth * Math.max(0, Math.min(100, battery.dataState.percent)) / 100 : 0
-        height: (17 - 2 * battery.fillInset) * battery.artScale
-        radius: Math.min((4 - battery.fillInset) * battery.artScale, width / 2)
-        color: battery.theme.colorFor(battery.fillRole)
-        visible: battery.known && width > 0
-        antialiasing: true
-    }
-    // Clip the contrasting copies of the number and power glyph to the fill.
-    SvgLabel {
-        id: label
-        objectName: "batteryLabel"
-        anchorX: battery.interiorCenter - (battery.powerGlyph ? 4.5 : 0)
-        baselineY: battery.height/2 + 4
-        metric: battery.theme.typeScale.caption1; logicalSize: 12; tracking: 0
-        weight: 600; centered: true
-        color: battery.theme.colorFor("batteryEmptyInk"); typeface: battery.typeface
-        text: battery.known ? String(battery.dataState.percent) : "?"
-        visible: battery.showPercent
-    }
+    readonly property color fillColor: fillRole === "criticalFill" ? theme.danger
+        : fillRole === "lowFill" ? theme.warning : theme.accent
+    readonly property real interiorWidth: frame.width - 4
     Item {
         id: power
         objectName: battery.plugged ? "batteryPlug" : "batteryBolt"
-        x: battery.interiorCenter + (battery.showPercent ? battery.interiorWidth/2 - width : -width/2)
+        x: 10 - width
         y: (battery.height - height) / 2
         width: battery.plugged ? 10 : 7
         height: battery.plugged ? width * 21 / 22 : width * 15 / 10
@@ -62,21 +35,41 @@ Item {
             artwork: power.artwork; renderScale: battery.renderScale; theme: battery.theme
         }
     }
-    Item {
-        x: fill.x; y: fill.y; width: fill.width; height: fill.height
-        clip: true; visible: fill.visible && (label.visible || power.visible)
-        SvgLabel {
-            anchorX: label.anchorX - parent.x; baselineY: label.baselineY - parent.y
-            metric: label.metric; logicalSize: label.logicalSize; tracking: label.tracking
-            weight: label.weight; centered: true; typeface: battery.typeface
-            text: label.text; color: battery.theme.colorFor("batteryFilledInk"); visible: label.visible
-        }
-        SvgArt {
-            x: power.x - parent.x; y: power.y - parent.y
-            width: power.width; height: power.height
-            artwork: power.artwork; renderScale: battery.renderScale; theme: battery.theme
-            visible: power.visible && x < parent.width; invertTone: true
-        }
+    Rectangle {
+        id: frame
+        objectName: "batteryFrame"
+        x: 12; y: (battery.height - height) / 2
+        width: 30; height: 16; radius: 4
+        color: battery.theme.surfaceAlt
+        border.width: 1
+        border.color: battery.severity === "normal" || battery.plugged ? battery.theme.borderStrong : battery.fillColor
+    }
+    Rectangle {
+        id: fill
+        objectName: "batteryFill"
+        x: frame.x + 2; y: frame.y + 2
+        width: battery.known ? battery.interiorWidth * Math.max(0, Math.min(100, battery.dataState.percent)) / 100 : 0
+        height: frame.height - 4
+        radius: Math.min(2.5, width / 2)
+        color: battery.fillColor
+        opacity: !battery.showPercent ? 0.78 : battery.severity === "normal" ? 0.3 : 0.45
+        visible: battery.known && width > 0
+    }
+    Rectangle {
+        x: frame.x + frame.width; y: (battery.height - height) / 2
+        width: 2; height: 6; radius: 1
+        color: battery.theme.borderStrong
+    }
+    SvgLabel {
+        id: label
+        objectName: "batteryLabel"
+        anchorX: frame.x + frame.width / 2
+        baselineY: battery.height / 2 + 4
+        metric: battery.theme.typeScale.caption2; logicalSize: 11; tracking: 0
+        weight: 700; centered: true; font.features: ({"tnum": 1})
+        color: battery.theme.ink; typeface: battery.typeface
+        text: battery.known ? String(battery.dataState.percent) : "?"
+        visible: battery.showPercent
     }
     Accessible.role: Accessible.StaticText
     Accessible.name: battery.plugged ? "Живлення від мережі, " + battery.labelText : battery.charging ? "Заряджається, " + battery.labelText : "Батарея, " + battery.labelText
