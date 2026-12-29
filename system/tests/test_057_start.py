@@ -74,7 +74,7 @@ class StartupUnits(unittest.TestCase):
         lines = [line.strip() for line in SWAY.read_text().splitlines()
                  if line.strip() and not line.startswith("#")]
         self.assertEqual(lines[0], "seat seat0 xcursor_theme sklo-start-transparent 24")
-        self.assertEqual(lines[1], "output * bg #000000 solid_color")
+        self.assertEqual(lines[1], "output * bg /run/sklo-shell/start.png fill #000000")
         self.assertIn("seat seat0 hide_cursor 1000", lines)
         self.assertFalse(any("cursor move" in line for line in lines))
         watcher = lines.index("exec_always /usr/bin/python3 -B /opt/sklo-shell/shell/bin/startup-display.py --cursor")
@@ -115,6 +115,8 @@ case "$*" in
 esac
 ''',
             "chvt": '#!/bin/sh\nprintf "chvt %s\\n" "$*" >> "$CALLS"\n',
+            "setlogcons": '#!/bin/sh\nprintf "setlogcons %s\\n" "$*" >> "$CALLS"\nexit "${LOGCONS:-0}"\n',
+            "setterm": '#!/bin/sh\nprintf "setterm %s\\n" "$*" >> "$CALLS"\nprintf cleared\n',
             "setpriv": '''#!/bin/sh
 printf 'setpriv %s\\n' "$*" >> "$CALLS"
 exit "${READY:-0}"
@@ -125,18 +127,19 @@ exit "${READY:-0}"
             path.write_text(script)
             path.chmod(0o700)
 
-    def execute(self, name, key, success=True, **values):
+    def execute(self, name, key, success=True, index=-1, **values):
         # Parse the actual service command; redirect every system command
         # to a fixture before executing the shell. Never invoke live units.
         lines = (UNITS / name).read_text().splitlines()
-        value = next(line.split("=", 1)[1] for line in lines if line.startswith(key + "="))
+        value = [line.split("=", 1)[1] for line in lines if line.startswith(key + "=")][index]
         args = shlex.split(value)
         self.assertEqual(args[0].lstrip("-+"), "/bin/sh")
         self.assertEqual(args[1], "-c")
         self.assertEqual(len(args), 3)
         body = args[2].replace("$$", "$").replace("%%", "%")
         body = body.replace("/run/sklo-powerkey", str(self.root / "powerkey"))
-        for tool in ("timeout", "plymouth", "systemctl", "setpriv", "chvt"):
+        body = body.replace("/dev/tty1", str(self.root / "tty1"))
+        for tool in ("timeout", "plymouth", "systemctl", "setpriv", "chvt", "setlogcons", "setterm"):
             body = body.replace("/usr/bin/" + tool, str(self.root / tool))
         self.log.write_text("")
         result = subprocess.run(["/bin/sh", "-c", body],
@@ -145,6 +148,13 @@ exit "${READY:-0}"
         if success: self.assertEqual(result.returncode, 0, result.stderr)
         else: self.assertNotEqual(result.returncode, 0)
         return self.log.read_text().splitlines()
+
+    def test_hidden_console_is_silenced_and_cleared_first(self):
+        for code in ("0", "1"):
+            self.assertEqual(self.execute("sklo-shell.service", "ExecStartPre", index=0, LOGCONS=code),
+                             ["setterm --clear all", "setlogcons 12", "setterm --clear all"])
+            self.assertEqual((self.root / "tty1").read_text(), "cleared")
+            self.assertEqual((self.root / "tty12").read_text(), "cleared")
 
     def test_pre_no_daemon_skips_guard_and_deactivate(self):
         self.assertEqual(self.execute("sklo-shell.service", "ExecStartPre", PING="1"),

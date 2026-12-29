@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from audio_backend import (AudioController, AudioError, RUNTIME, CONTROL, STATE, KEY_EVENTS,
                            decode_request, read_keys, unavailable, write_state)
 from alarm_ring import keys_captured
+from startup_still import prepare
 
 SWAY = ('/usr/bin/sway', '-c', '/opt/sklo-shell/sway.conf')
 AUDIO = ('pipewire', 'wireplumber', 'pipewire-pulse')
@@ -525,6 +526,7 @@ def main():
     fd = os.open(RUNTIME/'audio.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     with os.fdopen(fd, 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        prepare(RUNTIME)
         return Session().run(sys.argv[1:] or list(SWAY))
 
 

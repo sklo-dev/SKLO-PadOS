@@ -151,6 +151,15 @@ class Supervisor:
                 except subprocess.TimeoutExpired:
                     log("child still alive after SIGKILL; escalating recovery")
 
+    def plain_background(self):
+        # The boot splash must not show through later on an empty workspace.
+        time.sleep(.3)  # frameSwapped precedes the frame becoming visible
+        try:
+            subprocess.run(["/usr/bin/swaymsg", "-q", "output * bg #000000 solid_color"],
+                           timeout=2, check=True, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            log("boot splash background was not replaced")
+
     def attempt(self):
         read_fd, write_fd = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
         child = None
@@ -173,6 +182,7 @@ class Supervisor:
                     if os.read(read_fd, 1) != b"1":
                         return "readiness pipe closed without first frame"
                     log("QML first frame ready")
+                    self.plain_background()
                     break
             os.close(read_fd)
             read_fd = None
