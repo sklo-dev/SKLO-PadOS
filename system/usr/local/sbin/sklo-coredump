@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SKLO Pad OS: знімок пам'яті зберігати лише для sway і не більше двох останніх.
+# Ядро запускає від root: sklo-coredump %P %u %g %s %t %c %h %d %F (50-coredump.conf).
+# Решту програм відкидаємо: у їхній пам'яті можуть бути паролі й листування.
+set -u
+root=${SKLO_COREDUMP_ROOT:-}
+collector=${SKLO_COREDUMP_COLLECTOR:-/usr/lib/systemd/systemd-coredump}
+[ "$#" -ge 9 ] || exit 0
+case $1 in ''|*[!0-9]*) exit 0 ;; esac
+comm=
+IFS= read -r comm 2>/dev/null < "$root/proc/$1/comm" || exit 0
+[ "$comm" = sway ] || exit 0
+
+# Залишити найновіший: разом із новим буде два.
+ls -1t "$root/var/lib/systemd/coredump/" 2>/dev/null | grep '^core\.sway\.' | tail -n +2 |
+while IFS= read -r name; do
+    rm -f -- "$root/var/lib/systemd/coredump/$name"
+done
+
+# Межа core у sway — 0, тож замість %c передаємо «без обмеження»; розмір тримає 60-sklo.conf.
+pid=$1 uid=$2 gid=$3 sig=$4 time=$5
+shift 6
+exec "$collector" "$pid" "$uid" "$gid" "$sig" "$time" 18446744073709551615 "$@"
