@@ -12,7 +12,7 @@ import stat
 import struct
 import time
 
-from PySide6.QtCore import QObject, Property, QProcess, QProcessEnvironment, QTimer, Signal, Slot
+from PySide6.QtCore import QFileSystemWatcher, QObject, Property, QProcess, QProcessEnvironment, QTimer, Signal, Slot
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 MAX_LINE = 4096
@@ -23,12 +23,20 @@ SOCKET_NAME = "sklo-keyboard.sock"
 HELPER = "/opt/sklo-shell/keyboard-helper/sklo-keyboard-helper"
 TOUCH_DIR = Path("/run/sklo-powerkey")
 # (a) Correlation: activation - touch. Chrome focuses a field after the
-# finger is lifted, while the stamp is the moment of touching. Provisional
-# value until measured on the tablet (see the "auto show" log lines).
-TOUCH_WINDOW_NS = 400_000_000
+# finger is lifted, while the stamp is the moment of touching. Measured on the
+# tablet: shows at 8-390 ms, wrong refusals at 407-496 ms on heavy pages,
+# page autofocus after navigation from 1286 ms.
+TOUCH_WINDOW_NS = 500_000_000
 # (b) Freshness of the evidence: now - activation, including IPC, the shared
 # executor queue and GET_TREE (request_external_input uses 300 ms).
 CHECK_WINDOW_NS = 400_000_000
+# (c) A tap into a field that already has focus gives no new IM activation.
+# Wait for the page to take focus away (tap outside the field), then show.
+TAP_SETTLE_MS = 350
+TAP_WINDOW_NS = 1_300_000_000  # tap, settling and GET_TREE together
+# "touch" and "tap" map the same contact to BOOTTIME separately; on the tablet
+# the two stamps differ by several milliseconds.
+SAME_CONTACT_NS = 50_000_000
 
 
 def boot_ns():
@@ -43,7 +51,17 @@ class TouchIntent:
     point: tuple | None = None
 
 
-def read_touch(directory=TOUCH_DIR, owner=0):
+@dataclass(frozen=True)
+class TapIntent(TouchIntent):
+    """Completed still tap while the field already had focus."""
+
+
+def read_tap(directory=TOUCH_DIR, owner=0):
+    touch = read_touch(directory, owner, "tap")
+    return None if touch is None else TapIntent(touch.stamp)
+
+
+def read_touch(directory=TOUCH_DIR, owner=0, name="touch"):
     """Read the single root-owned latest event; never follow links or wait."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     try:
@@ -52,7 +70,7 @@ def read_touch(directory=TOUCH_DIR, owner=0):
             st = os.fstat(fd)
             if st.st_uid != owner or stat.S_IMODE(st.st_mode) != 0o755:
                 return None
-            handle = os.open("touch", flags, dir_fd=fd)
+            handle = os.open(name, flags, dir_fd=fd)
             with os.fdopen(handle, "rb") as stream:
                 st = os.fstat(stream.fileno())
                 if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner
@@ -97,6 +115,16 @@ def touch_refusal(touch, expected, observed, activated, now, floor, exclusions=(
                                    any(point_in_rect(touch.point, r) for r in exclusions)):
         return "touch-point"
     return None
+
+
+def tap_refusal(tap, expected, observed, activated, now, floor):
+    if expected is None or observed is None or observed[0] != expected:
+        return "focus"
+    if tap.stamp <= floor:
+        return "touch-floor"
+    if not activated < tap.stamp <= now:
+        return "touch-order"
+    return "tap-expired" if now - tap.stamp > TAP_WINDOW_NS else None
 
 
 def touch_allows_show(touch, expected, observed, activated, now, floor, exclusions=()):
@@ -221,10 +249,12 @@ class ExternalKeyboard(QObject):
     inputBusyChanged = Signal()
     contextChanged = Signal()
     activationRequested = Signal(object)
+    tapRequested = Signal(object)
     authorizationRequested = Signal(object)
 
     def __init__(self, parent=None, *, runtime="/run/sklo-shell", argv=(HELPER,),
-                 log=lambda _msg: None, retry_ms=2000, touch_reader=read_touch, clock=boot_ns):
+                 log=lambda _msg: None, retry_ms=2000, touch_reader=read_touch, clock=boot_ns,
+                 tap_reader=read_tap, tap_dir=TOUCH_DIR):
         super().__init__(parent)
         self.runtime = Path(runtime)
         self.path = self.runtime / SOCKET_NAME
@@ -232,6 +262,15 @@ class ExternalKeyboard(QObject):
         self.log = log
         self.retry_ms = retry_ms
         self.touch_reader, self._boot_clock = touch_reader, clock
+        self._tap_reader, self._tap_dir = tap_reader, str(tap_dir)
+        self._activated = 0
+        self._tap = None  # (epoch, TapIntent) waiting for the page to settle
+        self._tap_seen = 0
+        self._tap_watch = QFileSystemWatcher(self)
+        self._tap_watch.directoryChanged.connect(self._tap_changed)
+        self._tap_settle = QTimer(self)
+        self._tap_settle.setSingleShot(True)
+        self._tap_settle.timeout.connect(self._tap_settled)
         self._touch_floor = self._boot_clock()
         self._refusal_log = {}
         self._lock = None
@@ -560,6 +599,10 @@ class ExternalKeyboard(QObject):
             # Never carry a keyboard into an unverified new IM context.
             # Missing BOOTTIME evidence means manual mode only.
             activated = obj.get("activation_ns", 0)
+            self._activated = activated if obj["active"] else 0
+            self._tap = None
+            if self._activated and not self._tap_watch.directories():
+                self._tap_watch.addPath(self._tap_dir)  # recreated with its service
             self._visible = False
             self.contextChanged.emit()
         if policy_changed and not new_context:
@@ -572,6 +615,31 @@ class ExternalKeyboard(QObject):
                 self.report_refusal("auto", "activation")
             else:
                 self.activationRequested.emit((obj["epoch"], activated))
+
+    def _tap_wanted(self):
+        return (self._allowed and self.ready and self._activated > 0
+                and self._state["active"] and not self._visible)
+
+    @Slot()
+    def _tap_changed(self):
+        if not self._tap_wanted():
+            return
+        tap = self._tap_reader()
+        if tap is None or tap.stamp <= max(self._tap_seen, self._activated, self._touch_floor):
+            return
+        self._tap_seen = tap.stamp
+        self._tap = (self._state["epoch"], tap)
+        self._tap_settle.start(TAP_SETTLE_MS)
+
+    @Slot()
+    def _tap_settled(self):
+        pending, self._tap = self._tap, None
+        if pending is None or not self._tap_wanted() or self._state["epoch"] != pending[0]:
+            return
+        touch = self.touch_reader()
+        if touch is not None and touch.stamp > pending[1].stamp + SAME_CONTACT_NS:
+            return  # already scrolling or tapping elsewhere
+        self.tapRequested.emit(pending)
 
     def report_refusal(self, mode, reason):
         # Only constant reason codes from the policy; no IPC data, titles,
@@ -611,8 +679,15 @@ class ExternalKeyboard(QObject):
             reason = "visible"
         else:
             now = self._boot_clock()
-            reason = touch_refusal(touch, expected, observed, activated,
-                                   now, max(self._touch_floor, focus_since))
+            floor = max(self._touch_floor, focus_since)
+            if isinstance(touch, TapIntent):
+                reason = tap_refusal(touch, expected, observed, self._activated, now, floor)
+                if reason is None:
+                    self.report_measure("tap-show", now - touch.stamp, 0)
+                    return self.show_manual(expected, mode="auto")
+                self.report_refusal("auto", reason)
+                return False
+            reason = touch_refusal(touch, expected, observed, activated, now, floor)
             if reason is None:
                 self._touch_floor = touch.stamp  # consume this event only once
                 shown = self.show_manual(expected, mode="auto")

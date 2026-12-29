@@ -100,6 +100,8 @@ class HomeTimingTests(unittest.TestCase):
         config = (BIN.parent / "config/sway.conf").read_text().splitlines()
         self.assertIn(f"bindsym --no-repeat Super_L {home.PRESS}", config)
         self.assertIn(f"bindsym --release Super_L {home.RELEASE}", config)
+        # KEY_MENU (139) of the panel button is XF86MenuKB, not Menu.
+        self.assertIn("bindsym --no-repeat XF86MenuKB exec /opt/sklo-shell/shell/bin/osk-toggle.sh", config)
 
 
 class ButtonTests(unittest.TestCase):
