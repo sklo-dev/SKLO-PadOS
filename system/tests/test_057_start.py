@@ -153,8 +153,9 @@ exit "${READY:-0}"
     def test_hidden_console_is_silenced_and_cleared_first(self):
         for code in ("0", "1"):
             self.assertEqual(self.execute("sklo-shell.service", "ExecStartPre", index=0, LOGCONS=code),
-                             ["setlogcons 12", "setterm --clear all"])
+                             ["setterm --clear all", "setlogcons 12", "setterm --clear all"])
             self.assertEqual((self.root / "tty1").read_text(), "cleared")
+            self.assertEqual((self.root / "tty12").read_text(), "cleared")
 
     def test_pre_no_daemon_skips_guard_and_deactivate(self):
         self.assertEqual(self.execute("sklo-shell.service", "ExecStartPre", PING="1"),
