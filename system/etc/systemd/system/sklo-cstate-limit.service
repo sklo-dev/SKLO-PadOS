@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # SKLO Pad OS: процесор у спокої — не глибше C1 (рішення Андрія 29.12.2026).
 # З дозволеними C6N/C6S (17–28.12) планшет кілька разів завис без слідів у журналі.
-# Ціна — більша витрата батареї. Відкат: systemctl disable --now sklo-cstate-limit.
+# Ціна — більша витрата батареї. При зупинці служби (отже й при вимкненні) заборона лишається:
+# ExecStop навмисно немає. Відкат: systemctl disable sklo-cstate-limit і повний перезапуск.
 [Unit]
 Description=SKLO Pad OS: limit CPU idle to C1 (Cherry Trail hangs)
 After=systemd-modules-load.service
@@ -10,7 +11,6 @@ After=systemd-modules-load.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/bin/sh -c 'for f in /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state[2-9]/disable; do [ -w "$f" ] && echo 1 > "$f"; done; exit 0'
-ExecStop=/bin/sh -c 'for f in /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state[2-9]/disable; do [ -w "$f" ] && echo 0 > "$f"; done; exit 0'
 
 [Install]
 WantedBy=multi-user.target
