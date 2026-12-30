@@ -647,6 +647,7 @@ Item {
             enabled: !root.shadeOpen && !root.switcherOpen && !root.dockOverlayOpen && dock.menuAppId === "" &&
                      !(root.settingsModel && root.settingsModel.menuOpen)
             onOpenRequested: function(appId) { root.openFromHome(appId) }
+            onLaunchRequested: function(appId) { root.launchRequested(appId) }
             onNewNoteRequested: if (root.openFromHome("sklo-notes")) root.programModel.newNote()
             onNoteRequested: function(ident) { if (root.openFromHome("sklo-notes")) root.programModel.selectNote(ident) }
         }

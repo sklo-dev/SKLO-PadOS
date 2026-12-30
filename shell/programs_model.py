@@ -51,7 +51,8 @@ class ProgramsModel(QObject):
                  monotonic=None, countdown_clock=None, wall=None, zone=None, files_provider=None, rate_service=None, wake=None,
                  vault_screen_on=lambda: True, vault_can_open=lambda: True, alarm_clock=boottime,
                  vault_screen_generation=lambda: None,
-                 capture_alarm_keys=False, alarm_player=None, reminder_notify=None, calendar_notify=None):
+                 capture_alarm_keys=False, alarm_player=None, reminder_notify=None, calendar_notify=None,
+                 news_helper=None):
         super().__init__(parent)
         home = Path.home() if home is None else Path(home)
         self._files_home = home
@@ -66,6 +67,8 @@ class ProgramsModel(QObject):
         self._games = None
         self._vault_home = home
         self._vault_screen_on = vault_screen_on
+        self._news_helper = news_helper
+        self._news = None
         self._vault_screen_generation=vault_screen_generation
         self._vault_can_open = vault_can_open
         self._vault = None
@@ -203,6 +206,13 @@ class ProgramsModel(QObject):
             from home_model import HomeSummary
             self._hub = HomeSummary(self)
         return self._hub
+
+    @Property(QObject, constant=True)
+    def news(self):
+        if self._news is None:
+            from news_model import NewsSummary
+            self._news = NewsSummary(self, helper=self._news_helper, screen_on=self._vault_screen_on)
+        return self._news
 
     @Property(QObject,constant=True)
     def reminders(self):return self._reminders
@@ -1488,6 +1498,8 @@ class ProgramsModel(QObject):
         if self.stopped:
             return
         self.stopped = True
+        if self._news is not None:
+            self._news.stop()
         if self._printing is not None:
             self._printing.stop()
         if self._scanner is not None:

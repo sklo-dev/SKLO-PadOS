@@ -14,9 +14,12 @@ Item {
     signal openRequested(string appId)
     signal newNoteRequested()
     signal noteRequested(string ident)
+    signal launchRequested(string appId)
 
     readonly property var hub: controller && controller.hub ? controller.hub : null
     readonly property var summary: hub ? hub.data : null
+    // The separately installed SKLO News takes the place of the reminders card; without it the reminders stay.
+    readonly property var news: controller && controller.news && controller.news.available ? controller.news : null
     readonly property real gridTop: clockLarge ? 236 : 148
     readonly property real gridBottom: 886
     readonly property real cardWidth: (width - 2 * theme.screenMargin - theme.spaceLg) / 2
@@ -29,8 +32,10 @@ Item {
         hub.refresh()
         hub.refreshNotes()
     }
-    onVisibleChanged: refresh()
+    onVisibleChanged: { refresh(); showNews() }
     onHubChanged: refresh()
+    onControllerChanged: showNews()
+    function showNews() { if (controller && controller.news) controller.news.setVisible(visible) }
 
     function eventsText(count) {
         if (count === 0) return "Вільний день"
@@ -257,6 +262,7 @@ Item {
             id: remindersCard
             theme: panel.theme
             objectName: "homeReminders"
+            visible: !panel.news
             width: panel.cardWidth; height: panel.topHeight
             title: "Нагадування"
             note: panel.summary && panel.summary.remindersAvailable ? panel.summary.reminderCount + " активн." : ""
@@ -316,6 +322,75 @@ Item {
                     color: panel.theme.inkMuted
                 }
                 HubButton { theme: panel.theme; text: "+ Додати нагадування"; onClicked: panel.openRequested("sklo-reminders") }
+            }
+        }
+
+        HubCard {
+            id: newsCard
+            theme: panel.theme
+            objectName: "homeNews"
+            visible: !!panel.news
+            width: panel.cardWidth; height: panel.topHeight
+            title: "SKLO News"
+            readonly property var info: panel.news ? panel.news.data : null
+            readonly property var channels: info && info.channels ? info.channels : []
+            readonly property string error: panel.news ? panel.news.error : ""
+            note: channels.length === 0 ? "" : (error !== "" ? "Немає зв’язку · " : info.stopped > 0 ? "Не вийшло " + info.stopped + " · "
+                  : info.working > 0 ? "У роботі " + info.working + " · " : "") + info.updated
+            function open() { panel.launchRequested("sklo-news") }
+            onTitleClicked: open()
+            Column {
+                id: newsRows
+                x: panel.theme.spaceLg; y: 56; width: parent.width - 2 * x
+                height: parent.height - y - panel.theme.spaceLg
+                spacing: panel.theme.spaceSm
+                Repeater {
+                    model: newsCard.channels
+                    Rectangle {
+                        id: channel
+                        required property var modelData
+                        objectName: "homeNewsChannel"
+                        width: newsRows.width; height: (newsRows.height - 2 * newsRows.spacing) / 3
+                        radius: panel.theme.radiusControl
+                        color: panel.theme.surfaceAlt
+                        Column {
+                            x: 14; width: parent.width - 28
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 2
+                            Label { theme: panel.theme; width: parent.width; text: channel.modelData.name; font.weight: Font.DemiBold }
+                            Item {
+                                width: parent.width; height: detail.height
+                                Label {
+                                    id: detail
+                                    theme: panel.theme; width: parent.width - quick.width - 8
+                                    text: channel.modelData.detail
+                                    color: channel.modelData.phase === "held" ? panel.theme.warning
+                                         : channel.modelData.phase === "published" || channel.modelData.phase === "scheduled" ? panel.theme.accent : panel.theme.inkMuted
+                                    font.pixelSize: panel.theme.fontCaption
+                                }
+                                Label {
+                                    id: quick
+                                    theme: panel.theme
+                                    anchors.right: parent.right
+                                    text: channel.modelData.paused ? "Швидкі на паузі" : "Швидкі: " + channel.modelData.quick
+                                    color: panel.theme.inkMuted; font.pixelSize: panel.theme.fontCaption
+                                }
+                            }
+                        }
+                        Press { onTapped: newsCard.open() }
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "SKLO News, " + modelData.name + ", " + modelData.detail
+                    }
+                }
+            }
+            Label {
+                theme: panel.theme
+                objectName: "homeNewsEmpty"
+                visible: newsCard.channels.length === 0
+                x: panel.theme.spaceXl; y: 56; width: parent.width - 2 * x; height: parent.height - y - panel.theme.spaceLg
+                verticalAlignment: Text.AlignVCenter; wrapMode: Text.Wrap
+                text: newsCard.error !== "" ? newsCard.error : "Отримую стан новин"
+                color: panel.theme.inkMuted
             }
         }
 

@@ -444,6 +444,7 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
     program_model = None
     if can_launch:
         from programs_model import ProgramsModel
+        from news_model import HELPER as NEWS_HELPER
         notify = (lambda summary, body: notifications.bus.submit_clock(
             summary, body, acknowledge=summary == "Календар")) if notifications is not None else None
         from files_model import PreviewProvider
@@ -456,7 +457,8 @@ def run_qt(config, screen, screenshot, fake_root=None, tone_override=None, setti
                                       vault_can_open=lambda: screenshot_model is None or not screenshot_model.busy,
                                       capture_alarm_keys=settings_model.audioEnabled,
                                       reminder_notify=notifications.bus.submit_reminder if notifications is not None else None,
-                                      calendar_notify=notifications.bus.submit_calendar if notifications is not None else None)
+                                      calendar_notify=notifications.bus.submit_calendar if notifications is not None else None,
+                                      news_helper=NEWS_HELPER)
         app.aboutToQuit.connect(program_model.stop)
     manager = None
     if can_launch or settings_page=="programs":
