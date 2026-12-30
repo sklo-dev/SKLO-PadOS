@@ -114,7 +114,7 @@ class HomeSummary(QObject):
         if not rows:
             return 0, {}, None
         first = rows[0]
-        mtime = notes._summaries[first["id"] + ".txt"][0][0] / 1e9
+        mtime = first["updated"] / 1000
         return len(rows), first, mtime
 
     @Slot()

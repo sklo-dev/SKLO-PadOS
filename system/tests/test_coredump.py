@@ -15,17 +15,21 @@ class CoredumpFilter(unittest.TestCase):
         self.store = self.root / "var/lib/systemd/coredump"
         self.store.mkdir(parents=True)
         self.collector = self.root / "collector"
-        self.collector.write_text('#!/bin/sh\necho "$*" > "$OUT"\ncat >> "$OUT"\n')
+        self.collector.write_text('#!/bin/sh\necho "$*" > "$OUT"\ncat >> "$OUT"\n'
+                                  '[ -z "${NEW:-}" ] || (sleep 1; echo x > "$NEW") > /dev/null 2>&1 &\n'
+                                  'exit "${CODE:-0}"\n')
         self.collector.chmod(0o755)
 
-    def run_for(self, comm, *args):
+    def run_for(self, comm, *args, code=0, new=""):
         (self.root / "proc/42").mkdir(parents=True, exist_ok=True)
         (self.root / "proc/42/comm").write_text(comm + "\n")
         out = self.root / "out"
         out.unlink(missing_ok=True)
-        subprocess.run([SCRIPT, *(args or "42 1000 1000 11 123 0 pad 1 3".split())], input=b"CORE", check=True,
-                       timeout=5, env=dict(os.environ, SKLO_COREDUMP_ROOT=str(self.root),
-                                           SKLO_COREDUMP_COLLECTOR=str(self.collector), OUT=str(out)))
+        subprocess.run([SCRIPT, *(args or "42 1000 1000 11 123 0 pad 1 3".split())], input=b"CORE", check=not code,
+                       timeout=10, env=dict(os.environ, SKLO_COREDUMP_ROOT=str(self.root),
+                                           SKLO_COREDUMP_COLLECTOR=str(self.collector), OUT=str(out),
+                                           SKLO_COREDUMP_WAIT="5" if new else "0", CODE=str(code),
+                                           NEW=str(self.store / new) if new else ""))
         return out.read_text() if out.exists() else None
 
     def test_only_sway_is_collected_without_core_limit(self):
@@ -35,14 +39,17 @@ class CoredumpFilter(unittest.TestCase):
         self.assertIsNone(self.run_for("sway", "../1", *"1 1 11 1 0 h 1 3".split()))
         self.assertIsNone(self.run_for("sway", "42"))
 
-    def test_keeps_only_the_newest_before_saving(self):
+    def test_removes_old_dumps_only_after_a_new_one_is_saved(self):
         for age, name in enumerate(("core.sway.new", "core.sway.mid", "core.sway.old", "core.other.x")):
             (self.store / name).write_text("x")
             os.utime(self.store / name, (1000 - age, 1000 - age))
         self.run_for("chrome")
         self.assertEqual(len(list(self.store.iterdir())), 4)
-        self.run_for("sway")
-        self.assertEqual({p.name for p in self.store.iterdir()}, {"core.sway.new", "core.other.x"})
+        self.run_for("sway", code=1)
+        self.run_for("sway")  # the collector succeeded, but no file appeared
+        self.assertEqual(len(list(self.store.iterdir())), 4)
+        self.run_for("sway", new="core.sway.next")
+        self.assertEqual({p.name for p in self.store.iterdir()}, {"core.sway.next", "core.sway.new", "core.other.x"})
 
     def test_kernel_rule_uses_the_filter(self):
         rule = (SYSTEM / "etc/sysctl.d/50-coredump.conf").read_text()
