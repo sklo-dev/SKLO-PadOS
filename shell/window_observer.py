@@ -1,31 +1,75 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """GUI-owned polling gate; snapshots share the serialized launch executor."""
 import sys
+from threading import Thread
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
+from sway_ipc import HOME_TICK, OSK_TICK
 
 
 class WindowObserver(QObject):
     result = Signal(object)
     _completed = Signal(object)
     operation_completed = Signal(object)
+    _workspace_changed = Signal(str, float)
+    _shortcut_requested = Signal(str, float)
+    home_arrived = Signal()
 
-    def __init__(self, launcher, executor, requests, order, parent=None):
+    def __init__(self, launcher, executor, requests, order, parent=None, *, workspace_watch=None):
         super().__init__(parent)
         self.launcher, self.executor = launcher, executor
         self.requests, self.order = requests, order
         self.busy = False
         self.stopped = False
         self.refresh_pending = False
+        self.workspace_thread = (Thread(target=workspace_watch,
+                                        args=(launcher.stopping,
+                                              lambda name: self._workspace_changed.emit(name, launcher.clock()),
+                                              lambda action: self._shortcut_requested.emit(action, launcher.clock())),
+                                        name="sklo-workspace") if workspace_watch else None)
         self.timer = QTimer(self)
         self.timer.setInterval(2000)
         self.timer.timeout.connect(self.collect)
         self._completed.connect(self.complete, Qt.ConnectionType.QueuedConnection)
         self.operation_completed.connect(self.operation_done, Qt.ConnectionType.QueuedConnection)
+        self._workspace_changed.connect(self.workspace_changed, Qt.ConnectionType.QueuedConnection)
+        self._shortcut_requested.connect(self.shortcut_requested, Qt.ConnectionType.QueuedConnection)
 
     def start(self):
         if not self.stopped:
+            if self.workspace_thread is not None and self.workspace_thread.ident is None:
+                self.workspace_thread.start()
             self.timer.start()
             self.collect()
+
+    @Slot(bool)
+    def show_power_menu(self, opened):
+        if not self.stopped:
+            self.executor.submit(self.launcher.show_power_menu, opened)
+
+    @Slot()
+    def hide_keyboard(self):
+        if not self.stopped:
+            self.executor.submit(self.launcher.hide_keyboard_if_home)
+
+    @Slot(str, float)
+    def workspace_changed(self, name, received_at=None):
+        if not self.stopped:
+            def focus_changed():
+                if self.launcher.workspace_focus_changed(name, received_at):
+                    self.home_arrived.emit()
+            self.executor.submit(focus_changed)
+
+    @Slot(str, float)
+    def shortcut_requested(self, action, received_at=None):
+        if self.stopped:
+            return
+        if action == HOME_TICK:
+            def go_home():
+                if self.launcher.go_home(received_at):
+                    self.home_arrived.emit()
+            self.executor.submit(go_home)
+        elif action == OSK_TICK:
+            self.executor.submit(self.launcher.toggle_keyboard)
 
     @Slot(object)
     def operation_done(self, future):
@@ -68,6 +112,8 @@ class WindowObserver(QObject):
         self.stopped = True
         self.timer.stop()
         self.launcher.stop()
+        if self.workspace_thread is not None and self.workspace_thread.ident is not None:
+            self.workspace_thread.join()
 
 
 class PinWriter(QObject):

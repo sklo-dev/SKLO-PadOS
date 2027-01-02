@@ -10,7 +10,8 @@ Item {
     property bool divider: true
     readonly property bool hasToggle: spec.toggle !== undefined
     readonly property bool actionable: !!spec.action
-    readonly property bool usable: !busy && spec.enabled !== false
+    readonly property bool available: spec.enabled !== false
+    readonly property bool usable: !busy && available
     signal activated(var entry)
     signal toggled(var entry,bool value)
     signal extraActivated(var entry)
@@ -23,12 +24,15 @@ Item {
         radius: 12
     }
     Column {
-        x: 16; y: (row.height-height)/2
+        id: caption
+        anchors.left: parent.left; anchors.leftMargin: 16
+        anchors.verticalCenter: parent.verticalCenter
         width: Math.max(0,mainArea.width-32-((row.spec.chevron || row.spec.selected) ? 22 : 0))
         spacing: 4
-        opacity: row.actionable && !row.usable ? .45 : 1
+        opacity: row.actionable && !row.available ? .45 : 1
         SettingText {
             id: primary
+            objectName: "settingLabel-"+row.spec.id
             width: parent.width
             theme: row.theme; typeface: row.typeface
             text: row.spec.label
@@ -57,22 +61,27 @@ Item {
         Accessible.name: row.spec.label
         Accessible.ignored: !row.actionable
         SettingText {
-            x: parent.width-28; width: 20; height: parent.height
+            objectName: "settingIndicator-"+row.spec.id
+            x: parent.width-28; width: 20
+            anchors.verticalCenter: parent.verticalCenter
+            height: primary.height
             theme: row.theme; typeface: row.typeface
             text: row.spec.selected ? "✓" : row.spec.chevron ? "›" : ""
             horizontalAlignment: Text.AlignHCenter; role: "accent"
-            opacity: row.actionable && !row.usable ? .45 : 1
+            opacity: caption.opacity
         }
     }
     Item {
         id: toggle
+        readonly property bool available: row.available && row.spec.toggleEnabled!==false
         objectName: "settingToggle-"+row.spec.id
         visible: row.hasToggle
-        x: row.width-width; width: 92; height: parent.height
-        enabled: row.usable && row.spec.toggleEnabled!==false
-        opacity: enabled ? 1 : .45
+        x: mainArea.width; width: 92; height: row.height
+        enabled: !row.busy && available
+        opacity: available ? 1 : .45
         activeFocusOnTab: enabled && visible
         Rectangle {
+            objectName: "settingSwitch-"+row.spec.id
             anchors.centerIn: parent
             width: 54; height: 32; radius: 16
             color: row.spec.toggle ? row.theme.colorFor("accent") : row.theme.colorFor("line")
@@ -93,6 +102,7 @@ Item {
     }
     SettingButton {
         id: extra
+        objectName: "settingExtra-"+row.spec.id
         anchors.right: parent.right; anchors.rightMargin: 8
         anchors.verticalCenter: parent.verticalCenter
         theme: row.theme; typeface: row.typeface

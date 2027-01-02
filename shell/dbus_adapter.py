@@ -42,7 +42,8 @@ class BusError(Exception):
 
 
 class GioAdapter:
-    def __init__(self):
+    def __init__(self, *, services=(BLUEZ, NM)):
+        self.services = tuple(services)
         self.Gio = self.GLib = self.connection = self.cancellable = None
         self.deadline = None
         self._lock = threading.Lock()
@@ -195,8 +196,8 @@ class GioAdapter:
                 # The refresh timer can still read state after subscription failure.
                 return
             # The first snapshot may have raced subscription setup.
-            notify(BLUEZ)
-            notify(NM)
+            for service in self.services:
+                notify(service)
             if active():
                 loop.run()
         finally:
@@ -221,17 +222,19 @@ class GioAdapter:
                 subscriptions.append(connection.signal_subscribe(
                     sender, iface, member, None, arg0, self.Gio.DBusSignalFlags.NONE, received))
 
-        for service in (BLUEZ, NM):
+        for service in self.services:
             subscribe(service, DBUS, DBUS, "NameOwnerChanged", service)
             subscribe(service, service, PROPERTIES, "PropertiesChanged")
-        for member in ("InterfacesAdded", "InterfacesRemoved"):
-            subscribe(BLUEZ, BLUEZ, OBJECT_MANAGER, member)
-        subscribe(NM, NM, NM, "StateChanged")
-        subscribe(NM, NM, NM + ".Device", "StateChanged")
-        for member in ("AccessPointAdded", "AccessPointRemoved"):
-            subscribe(NM, NM, NM + ".Device.Wireless", member)
-        for member in ("NewConnection", "ConnectionRemoved"):
-            subscribe(NM, NM, NM + ".Settings", member)
+        if BLUEZ in self.services:
+            for member in ("InterfacesAdded", "InterfacesRemoved"):
+                subscribe(BLUEZ, BLUEZ, OBJECT_MANAGER, member)
+        if NM in self.services:
+            subscribe(NM, NM, NM, "StateChanged")
+            subscribe(NM, NM, NM + ".Device", "StateChanged")
+            for member in ("AccessPointAdded", "AccessPointRemoved"):
+                subscribe(NM, NM, NM + ".Device.Wireless", member)
+            for member in ("NewConnection", "ConnectionRemoved"):
+                subscribe(NM, NM, NM + ".Settings", member)
 
     def unwatch(self):
         self._stop_watcher()

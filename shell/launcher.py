@@ -2,6 +2,7 @@
 """Local sway IPC and argv-only application launching; no Qt dependency."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -10,6 +11,9 @@ import threading
 from copy import deepcopy
 
 from sway_ipc import request, GET_TREE, RUN_COMMAND
+
+
+HOME_PAIR_WINDOW = .5
 
 
 def installed_settings(config, which=shutil.which):
@@ -66,16 +70,15 @@ def nodes(tree):
                 yield from nodes(child)
 
 
-def empty_active_workspace(tree):
+def focused_workspace(tree):
     workspaces = [node for node in nodes(tree) if node.get("type") == "workspace"
                   and any(n.get("focused") is True for n in nodes(node))]
-    if len(workspaces) != 1:
-        return False
-    ws = workspaces[0]
-    if not isinstance(ws.get("name"), str) or ws["name"] in ("дім", "__i3_scratch"):
-        return False
-    return not any(n.get("app_id") is not None or n.get("window") is not None
-                   or (type(n.get("pid")) is int and n["pid"] > 0) for n in nodes(ws))
+    return workspaces[0] if len(workspaces) == 1 else None
+
+
+def workspace_has_windows(workspace):
+    return any(n.get("app_id") is not None or n.get("window") is not None
+               or (type(n.get("pid")) is int and n["pid"] > 0) for n in nodes(workspace))
 
 
 def title_for(node, fallback):
@@ -100,6 +103,10 @@ class Launcher:
         self.closing = {}
         self.forcing = {}
         self.foreground_until = {}
+        self.power_menu_active = False
+        self.power_menu_return = None
+        self.home_focused = False
+        self._recent_home_signal = None
         self.snapshot = {"windows": {}, "states": {}}
         # A slow-starting application must not be spawned again just because
         # its window has not yet appeared. A crash permits immediate retry;
@@ -141,16 +148,35 @@ class Launcher:
             return False, None
         return True, next(windows(tree, app_id), None)
 
-    def keyboard(self):
+    def keyboard(self, visible=True):
         try:
-            result = self.run(["dbus-send", "--session", "--print-reply", "--reply-timeout=2000",
-                               "--dest=sm.puri.OSK0", "/sm/puri/OSK0",
-                               "sm.puri.OSK0.SetVisible", "boolean:true"],
-                              capture_output=True, text=True, timeout=3, check=False)
-            if result.returncode:
-                raise ValueError
+            self._osk_call("sm.puri.OSK0.SetVisible", "boolean:true" if visible else "boolean:false")
         except (OSError, ValueError, subprocess.SubprocessError):
             self.log("Помилка запуску: екранна клавіатура недоступна")
+
+    def _osk_call(self, method, *args):
+        result = self.run(["dbus-send", "--session", "--print-reply", "--reply-timeout=2000",
+                           "--dest=sm.puri.OSK0", "/sm/puri/OSK0", method, *args],
+                          capture_output=True, text=True, timeout=3, check=False)
+        if result.returncode:
+            raise ValueError
+        return result.stdout
+
+    def toggle_keyboard(self):
+        if self.stopping.is_set() or self.power_menu_active:
+            return
+        workspace = focused_workspace(self.checked_tree())
+        if workspace is None or workspace.get("name") in ("дім", "__i3_scratch") or not workspace_has_windows(workspace):
+            return
+        try:
+            reply = self._osk_call("org.freedesktop.DBus.Properties.Get", "string:sm.puri.OSK0", "string:Visible")
+            visible = re.search(r"^\s*variant\s+boolean (true|false)\s*$", reply, re.MULTILINE)
+            if visible is None:
+                raise ValueError
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.log("Помилка запуску: стан екранної клавіатури недоступний")
+        else:
+            self.keyboard(visible[1] == "false")
 
     def reap(self):
         self.children[:] = [child for child in self.children if child.poll() is None]
@@ -161,9 +187,15 @@ class Launcher:
 
     def place(self, con_id, target):
         criteria = f"[con_id={con_id}]"
-        return self.command(f"{criteria} move container to workspace {target}; "
-                            f"{criteria} border none; "
-                            f"{criteria} fullscreen enable; {criteria} focus")
+        return self._focus_app(f"{criteria} move container to workspace {target}; "
+                               f"{criteria} border none; "
+                               f"{criteria} fullscreen enable; {criteria} focus")
+
+    def _focus_app(self, command):
+        if not self.command(command):
+            return False
+        self.home_focused = False
+        return True
 
     def expire_pending(self):
         for app_id, (child, until) in list(self.pending.items()):
@@ -186,10 +218,10 @@ class Launcher:
             self.last_observation_error = True
             return None
         self.last_observation_error = False
-        self.return_home(tree)
         self.advance_closing(tree)
         self.expire_pending()
-        for app_id, (child, until) in list(self.pending.items()):
+        moved = focused_app = False
+        for app_id in list(self.pending):
             if self.stopping.is_set():
                 return None
             app = self.pending_apps.get(app_id)
@@ -201,19 +233,25 @@ class Launcher:
                 # another workspace after the request.
                 criteria = f"[con_id={con_id}]"
                 target = workspace_name(app["name"])
-                focused = (node.get("focused") is True or
-                           self.clock() < self.foreground_until.get(app_id, -1))
-                if focused:
+                focus_app = not self.power_menu_active and (
+                    node.get("focused") is True or self.clock() < self.foreground_until.get(app_id, -1))
+                if focus_app:
                     placed = self.place(con_id, target)
                 else:
                     placed = self.command(f"{criteria} move container to workspace {target}; "
                                           f"{criteria} border none; {criteria} fullscreen enable")
                 if placed:
+                    moved = True
+                    focused_app = focused_app or focus_app
                     self.pending.pop(app_id, None)
                     self.pending_apps.pop(app_id, None)
                     self.foreground_until.pop(app_id, None)
-                    if focused and app.get("keyboard", False) and not self.stopping.is_set():
+                    if focus_app and app.get("keyboard", False) and not self.stopping.is_set():
                         self.keyboard()
+        # A foreground placement already chose the workspace. A background
+        # move can empty a workspace, so use a fresh tree in that case.
+        if not focused_app:
+            self.return_home(self.checked_tree() if moved else tree)
         self.publish(tree, order.app_ids)
         return order.update(tree)
 
@@ -222,9 +260,151 @@ class Launcher:
                           self.foreground_until.items() if app_id in self.pending) else 2000
 
     def return_home(self, tree):
-        if not self.stopping.is_set() and empty_active_workspace(tree):
-            return self.command('workspace "дім"')
+        if self.stopping.is_set():
+            return False
+        workspace = focused_workspace(tree)
+        if workspace is None or not isinstance(workspace.get("name"), str):
+            return False
+        name = workspace["name"]
+        if name == "дім":
+            self.restore_home_window(workspace)
+            if not self.home_focused:
+                self.hide_home_keyboard()
+        else:
+            self.home_focused = False
+            if name != "__i3_scratch" and not workspace_has_windows(workspace):
+                return self.switch_home()
         return False
+
+    def hide_home_keyboard(self):
+        self.home_focused = True
+        self.keyboard(False)
+
+    def confirmed_home(self):
+        workspace = focused_workspace(self.checked_tree())
+        if workspace is not None and workspace.get("name") == "дім":
+            self.restore_home_window(workspace)
+            return True
+        return False
+
+    def restore_home_window(self, workspace):
+        if workspace.get("name") != "дім":
+            return
+        shell_windows = [node for node in nodes(workspace) if node.get("pid") == os.getpid()
+                         and node.get("focused") is True
+                         and (node.get("app_id") or node.get("window"))
+                         and type(node.get("id")) is int and node["id"] > 0]
+        if len(shell_windows) != 1:
+            return
+        window, = shell_windows
+        criteria = f"[con_id={window['id']}]"
+        commands = []
+        if window.get("border") in ("normal", "pixel", "csd"):
+            commands.append(f"{criteria} border none")
+        if window.get("fullscreen_mode") == 0:
+            commands.append(f"{criteria} fullscreen enable")
+        if commands:
+            self.command("; ".join(commands))
+
+    def hide_keyboard_if_home(self):
+        if not self.stopping.is_set() and self.confirmed_home():
+            self.hide_home_keyboard()
+
+    def _paired_home_signal(self, source, received_at):
+        last = self._recent_home_signal
+        if last is not None and last[0] != source and 0 <= received_at - last[1] <= HOME_PAIR_WINDOW:
+            self._recent_home_signal = None
+            return True
+        return False
+
+    def go_home(self, received_at=None):
+        if self.stopping.is_set() or self.power_menu_active:
+            return False
+        received_at = self.clock() if received_at is None else received_at
+        if self._paired_home_signal("tick", received_at):
+            return False
+        self.foreground_until.clear()
+        if self.confirmed_home():
+            self._recent_home_signal = "tick", received_at
+            self.hide_home_keyboard()
+            return True
+        # A tick-only binding can itself cause a workspace event. Pair it
+        # with the switch time even if the request waited in the queue.
+        issued_at = self.clock()
+        if self.switch_home(no_auto_back_and_forth=True):
+            self._recent_home_signal = "tick", issued_at
+            return True
+        return False
+
+    def switch_home(self, *, no_auto_back_and_forth=False):
+        flag = " --no-auto-back-and-forth" if no_auto_back_and_forth else ""
+        if not self.command(f'workspace{flag} "дім"'):
+            return False
+        self.hide_home_keyboard()
+        return True
+
+    def workspace_focus_changed(self, name, received_at=None):
+        if self.stopping.is_set():
+            return False
+        if name != "дім":
+            self.home_focused = False
+            return False
+        received_at = self.clock() if received_at is None else received_at
+        if self.power_menu_active or self._paired_home_signal("workspace", received_at):
+            return False
+        # Remember the transition even if a launch changed focus while the
+        # notification was queued. Only the UI reset needs current Home focus.
+        self._recent_home_signal = "workspace", received_at
+        if self.confirmed_home():
+            self.foreground_until.clear()
+            if not self.home_focused:
+                self.hide_home_keyboard()
+            return True
+        return False
+
+    def show_power_menu(self, opened):
+        """Switch workspaces on the same worker that controls app focus."""
+        if self.stopping.is_set():
+            return
+        if opened:
+            was_open = self.power_menu_active
+            self.power_menu_active = True
+            self.foreground_until.clear()
+            tree = self.checked_tree()
+            workspace = focused_workspace(tree)
+            name = workspace.get("name") if workspace is not None else None
+            if name == "дім":
+                self.restore_home_window(workspace)
+                self.hide_home_keyboard()
+                return
+            if (self.switch_home(no_auto_back_and_forth=True)
+                    and not was_open and isinstance(name, str) and name != "__i3_scratch"):
+                focused = next((node["id"] for node in nodes(workspace)
+                                if node.get("focused") is True and node.get("type") != "workspace"
+                                and type(node.get("id")) is int and node["id"] > 0), None)
+                self.power_menu_return = name, focused
+            return
+
+        self.power_menu_active = False
+        if self.power_menu_return is None:
+            return
+        name, focused = self.power_menu_return
+        self.power_menu_return = None
+        tree = self.checked_tree()
+        if not any(node.get("type") == "workspace" and node.get("name") == name
+                   and workspace_has_windows(node) for node in nodes(tree)):
+            return
+        if not self.command(f"workspace --no-auto-back-and-forth {workspace_name(name)}"):
+            return
+        self.home_focused = False
+        if focused is None:
+            return
+        tree = self.checked_tree()
+        workspace = focused_workspace(tree)
+        if (workspace is not None and workspace.get("name") == name
+                and any(node.get("id") == focused and node.get("focused") is not True
+                        for node in nodes(workspace))):
+            self.command(f"[con_id={focused}] focus")
 
     def checked_tree(self):
         tree = self.ipc(["-t", "get_tree"])
@@ -247,12 +427,14 @@ class Launcher:
         self.snapshot = {"windows": windows_by_app, "states": states}
 
     def focus_window(self, app, con_id):
-        if self.stopping.is_set() or not isinstance(con_id, str) or not con_id.isascii() or not con_id.isdecimal() or len(con_id) > 20:
+        if self.stopping.is_set() or self.power_menu_active:
+            return False
+        if not isinstance(con_id, str) or not con_id.isascii() or not con_id.isdecimal() or len(con_id) > 20:
             return False
         tree = self.checked_tree()
         if tree is None or int(con_id) not in set(windows(tree, app["app_id"])):
             return False
-        if not self.command(f"[con_id={int(con_id)}] focus"):
+        if not self._focus_app(f"[con_id={int(con_id)}] focus"):
             return False
         if app.get("keyboard", False):
             self.keyboard()
@@ -345,7 +527,7 @@ class Launcher:
         return self._launch(app, wait=False)
 
     def repeat_open(self, app):
-        if self.stopping.is_set():
+        if self.stopping.is_set() or self.power_menu_active:
             return False
         if app["app_id"] in self.pending:
             self.foreground_until[app["app_id"]] = self.clock() + self.opening_s
@@ -353,7 +535,7 @@ class Launcher:
 
     def focus_existing(self, app):
         """A running-only Dock tile must never launch after a stale snapshot."""
-        if self.stopping.is_set():
+        if self.stopping.is_set() or self.power_menu_active:
             return False
         self.expire_pending()
         ok, con_id = self.find(app["app_id"])
@@ -366,7 +548,7 @@ class Launcher:
             self.pending.pop(app_id, None)
             self.pending_apps.pop(app_id, None)
             self.foreground_until.pop(app_id, None)
-        elif not self.command(f"[con_id={con_id}] focus"):
+        elif not self._focus_app(f"[con_id={con_id}] focus"):
             return False
         self.closing.pop(app_id, None)
         self.forcing.pop(app_id, None)
@@ -378,14 +560,16 @@ class Launcher:
         self.stopping.set()
 
     def launch(self, app):
-        if self.stopping.is_set():
+        if self.stopping.is_set() or self.power_menu_active:
             return False
         result = self._launch(app)
         if not result and not self.stopping.is_set():
-            self.command('workspace "дім"')
+            self.switch_home()
         return result
 
     def _launch(self, app, wait=True):
+        if self.power_menu_active:
+            return False
         self.reap()
         self.expire_pending()
         app_id = app["app_id"]
@@ -402,7 +586,7 @@ class Launcher:
                 self.pending.pop(app_id, None)
                 self.pending_apps.pop(app_id, None)
                 self.foreground_until.pop(app_id, None)
-            elif not self.command(f"[con_id={con_id}] focus"):
+            elif not self._focus_app(f"[con_id={con_id}] focus"):
                 return False
             if app.get("keyboard", False):
                 self.keyboard()

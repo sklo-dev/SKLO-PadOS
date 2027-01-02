@@ -35,6 +35,7 @@ class BuiltinSettingsTests(unittest.TestCase):
                     ),
                     "PySide6.QtQuick": SimpleNamespace(QQuickView=quick_view),
                     "polling": SimpleNamespace(SourcePoller=MagicMock()),
+                    "desktop_runtime": SimpleNamespace(DesktopRuntime=MagicMock()),
                     "settings_model": SimpleNamespace(SettingsModel=MagicMock(return_value=settings)),
                 }
                 with patch.dict(sys.modules, modules), patch.dict(os.environ):

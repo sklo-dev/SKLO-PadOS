@@ -32,11 +32,11 @@ class ConfigTests(unittest.TestCase):
 
     def test_legacy_config_defaults(self):
         value = copy.deepcopy(self.example)
-        for key in ("renderer", "tone", "day_lux", "night_lux", "hold_s", "status"):
+        for key in ("renderer", "tone", "day_lux", "night_lux", "hold_s"):
             value.pop(key)
         value.update(clock="15:57", date="Вівторок, 1 грудня", batteryPercent=84)
         result = validate_config(value)
-        for key in ("renderer", "tone", "day_lux", "night_lux", "hold_s", "status"):
+        for key in ("renderer", "tone", "day_lux", "night_lux", "hold_s"):
             self.assertEqual(result[key], self.example[key])
 
     def test_renderer_values_and_errors(self):
@@ -65,16 +65,14 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(key=k, value=v):
                 self.invalid(lambda c: c.update({k:v}), k if k != "day_lux" or v != 9 else "night_lux")
 
-    def test_status_validation(self):
-        self.invalid(lambda c: c["status"].update(mail=1), "status:")
-        self.invalid(lambda c: c["status"].update(other=True), "невідоме поле")
-        self.invalid(lambda c: c["status"].pop("muted"), "відсутнє поле muted")
+    def test_status_and_widgets_ignored_for_lab_compatibility(self):
+        for status in ({"mail":1,"other":True},{"muted":False},None,[]):
+            legacy=dict(self.example,status=status,weather=[],today={"day":"1"},home=False,projects={"items":[]})
+            self.assertEqual(validate_config(legacy),self.example)
+            self.assertEqual(legacy["status"],status)
 
     def test_unknown_field(self):
         self.invalid(lambda c: c.update(extra=1), "невідоме поле extra")
-
-    def test_missing_nested(self):
-        self.invalid(lambda c: c["weather"].pop("city"), "weather: відсутнє поле city")
 
     def test_invalid_clock(self):
         self.invalid(lambda c: c.update(clock="24:00"), "clock:")
@@ -83,9 +81,6 @@ class ConfigTests(unittest.TestCase):
         for v in (True, -1, 101, 84.5, "84"):
             with self.subTest(v=v):
                 self.invalid(lambda c: c.update(batteryPercent=v), "batteryPercent:")
-
-    def test_wrong_type(self):
-        self.invalid(lambda c: c.update(weather=[]), "weather: очікується")
 
     def test_invalid_text(self):
         self.invalid(lambda c: c.update(date="line\nbreak"), "date:")
@@ -159,9 +154,6 @@ class ConfigTests(unittest.TestCase):
     def test_dock_menu(self):
         self.invalid(lambda c: c["dock"]["menu"].update(icon="house"), "dock.menu.icon:")
 
-    def test_project_count(self):
-        self.invalid(lambda c: c["projects"]["items"].pop(), "projects.items:")
-
     def test_missing_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ConfigError):
@@ -220,7 +212,7 @@ class ConfigTests(unittest.TestCase):
         config = SHELL / "config/shell.example.json"
         with tempfile.TemporaryDirectory() as tmp:
             png = Path(tmp) / "settings.png"
-            for page in ("root", "wifi", "bluetooth", "power", "battery", "shutdown"):
+            for page in ("root", "wifi", "bluetooth", "power", "battery", "shutdown", "volume", "status"):
                 with self.subTest(page=page), patch("main.run_qt", return_value=0) as run:
                     self.assertEqual(main(["--config", str(config), "--screen", "settings",
                                            "--settings-page", page, "--screenshot", str(png),

@@ -81,18 +81,6 @@ QtObject {
     readonly property real gestureInset: 20
     readonly property real touchTarget: 44
     readonly property real screenMargin: 24
-    readonly property color widgetStart: Qt.rgba((48*(1-blend)+250*blend)/255,
-        (74*(1-blend)+252*blend)/255, (86*(1-blend)+252*blend)/255, .86*(1-blend)+.90*blend)
-    readonly property color widgetEnd: Qt.rgba((20*(1-blend)+250*blend)/255,
-        (40*(1-blend)+252*blend)/255, (50*(1-blend)+252*blend)/255, .96*(1-blend)+.90*blend)
-    readonly property color widgetLine: {
-        const c = colorFor("line")
-        return Qt.rgba(c.r,c.g,c.b,.4*(1-blend)+blend)
-    }
-    readonly property color projectFill: {
-        const c = colorFor("accentSoft")
-        return Qt.rgba(c.r,c.g,c.b,.75*(1-blend)+blend)
-    }
     readonly property color searchFill: Qt.rgba((177*(1-blend)+250*blend)/255,
         (215*(1-blend)+252*blend)/255, (221*(1-blend)+252*blend)/255, .1*(1-blend)+.9*blend)
     readonly property color searchLine: Qt.rgba((145*(1-blend)+203*blend)/255,
@@ -101,10 +89,7 @@ QtObject {
     readonly property var nightPalette: ({
     "primary": "#F2F6F5",
     "date": "#C5D5DA",
-    "city": "#D1DFE3",
     "muted": "#B9CED5",
-    "amber": "#EAC17A",
-    "body": "#EDF4F4",
     "search": "#A3BBC3",
     "overlay": "#0B1722",
     "backdrop": "#060A10",
@@ -125,10 +110,7 @@ QtObject {
     readonly property var dayPalette: ({
     "primary": "#14213A",
     "date": "#49596B",
-    "city": "#49596B",
     "muted": "#49596B",
-    "amber": "#895300",
-    "body": "#14213A",
     "search": "#49596B",
     "overlay": "#FAFCFC",
     "backdrop": "#E6F1F1",
@@ -146,7 +128,7 @@ QtObject {
     "sky0": "#E6F1F1", "skyMid": "#C3DDD9", "skyEnd": "#B3CCD3",
     "skyGlow": "#FFFFFF", "skyWave": "#86ADB3"
 })
-    readonly property var dayAssets: ["background", "weather-card", "calendar-card", "home-card", "projects-card", "weather-symbol", "calendar-details", "home-chevron", "projects-chevron", "dock-panel", "dock-divider", "search-field", "search-glyph", "page-indicator", "indicator-1", "indicator-2", "indicator-3", "indicator-4", "project-tile-1", "project-tile-2", "project-tile-3", "project-tile-4", "status-bell", "status-notification", "status-mail", "status-muted", "status-sound", "status-bt", "status-bt-off", "status-wifi-1", "status-wifi-2", "status-wifi-3", "status-wifi-dot", "status-wifi-off", "status-battery-outline", "status-battery-low", "status-battery-critical", "status-plug", "status-bolt"]
+    readonly property var dayAssets: ["background", "dock-panel", "dock-divider", "search-field", "search-glyph", "page-indicator", "status-muted", "status-sound", "status-bt", "status-bt-off", "status-wifi-1", "status-wifi-2", "status-wifi-3", "status-wifi-dot", "status-wifi-off", "status-battery-outline", "status-battery-low", "status-battery-critical", "status-plug", "status-bolt"]
     function hasDay(artwork) { return dayAssets.indexOf(artwork) >= 0 }
     function channel(hex, i) { return parseInt(hex.slice(i, i + 2), 16) / 255 }
     function colorFor(role) {
@@ -154,14 +136,6 @@ QtObject {
         return Qt.rgba(channel(a, 1) * (1-t) + channel(b, 1) * t,
                        channel(a, 3) * (1-t) + channel(b, 3) * t,
                        channel(a, 5) * (1-t) + channel(b, 5) * t, 1)
-    }
-    function projectColor(value) {
-        // Preserve configured night colors; map the two original status
-        // colors to their corresponding day roles, leaving custom ones alone.
-        const v = value.toUpperCase()
-        if (v === nightPalette.accent) return colorFor("accent")
-        if (v === nightPalette.amber) return colorFor("amber")
-        return value
     }
     readonly property color dockFill: Qt.rgba((102*(1-blend)+250*blend)/255,
         (131*(1-blend)+252*blend)/255, (143*(1-blend)+252*blend)/255, .23*(1-blend)+.90*blend)

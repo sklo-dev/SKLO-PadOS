@@ -7,7 +7,8 @@ import struct
 import threading
 import unittest
 from unittest.mock import patch
-from sway_ipc import request, GET_TREE, RUN_COMMAND
+from sway_ipc import (request, watch_workspace_focus, GET_TREE, RUN_COMMAND,
+                      SUBSCRIBE, WORKSPACE_EVENT, TICK_EVENT, HOME_TICK, OSK_TICK)
 
 
 class IpcTests(unittest.TestCase):
@@ -55,6 +56,57 @@ class IpcTests(unittest.TestCase):
         self.assertEqual(self.exchange(GET_TREE,'',tree),tree)
         result=[{'success':True}]
         self.assertEqual(self.exchange(RUN_COMMAND,'workspace "дім"',result),result)
+
+    def test_subscription_delivers_workspace_focus_and_only_known_shortcuts(self):
+        client, server = socket.socketpair()
+        server.settimeout(3)
+        stopped = threading.Event()
+        events = []
+
+        class Connected:
+            def __enter__(self): return self
+            def __exit__(self, *args): client.close()
+            def connect(self, path): pass
+            def __getattr__(self, name): return getattr(client, name)
+
+        def focused(name):
+            events.append(name)
+
+        def requested(name):
+            events.append(name)
+            if name == OSK_TICK:
+                stopped.set()
+
+        with patch.dict(os.environ, SWAYSOCK="/fixture/sway.sock"), \
+                patch("sway_ipc.socket.socket", return_value=Connected()):
+            watcher = threading.Thread(target=watch_workspace_focus, args=(stopped, focused, requested))
+            watcher.start()
+            try:
+                with server.makefile("rb") as stream:
+                    magic, size, kind = struct.unpack("<6sII", stream.read(14))
+                    self.assertEqual((magic, kind), (b"i3-ipc", SUBSCRIBE))
+                    self.assertEqual(json.loads(stream.read(size)), ["workspace", "tick"])
+                for kind, body in (
+                    (SUBSCRIBE, {"success": True}),
+                    (TICK_EVENT, {"first": True, "payload": HOME_TICK}),
+                    (TICK_EVENT, {"first": False, "payload": "unrelated"}),
+                    (WORKSPACE_EVENT, {"change": "init", "current": {"name": "дім"}}),
+                    (WORKSPACE_EVENT, {"change": "focus", "current": None}),
+                    (WORKSPACE_EVENT, {"change": "focus", "current": {"name": "дім"}}),
+                    (TICK_EVENT, {"first": False, "payload": HOME_TICK}),
+                    (TICK_EVENT, {"first": False, "payload": OSK_TICK}),
+                ):
+                    payload = json.dumps(body, ensure_ascii=False).encode()
+                    packet = struct.pack("<6sII", b"i3-ipc", len(payload), kind) + payload
+                    server.sendall(packet[:7])
+                    server.sendall(packet[7:])
+                self.assertTrue(stopped.wait(2))
+                self.assertEqual(events, ["дім", HOME_TICK, OSK_TICK])
+            finally:
+                stopped.set()
+                server.close()
+                watcher.join(3)
+            self.assertFalse(watcher.is_alive())
 
     def test_invalid_magic_type_size_and_json(self):
         for magic,size,kind in ((b'badipc',2,4),(b'i3-ipc',2,0),(b'i3-ipc',33*1024*1024,4)):

@@ -2,6 +2,7 @@
 """Local launcher tests; all subprocess calls are fakes."""
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -24,6 +25,20 @@ FILES=CONFIG["apps"][1]
 def tree(*ids):
     return {"type":"root","nodes":[{"nodes":[],"floating_nodes":[
         {"id":n,"app_id":name,"nodes":[]} for n,name in ids]}]}
+
+
+def workspace(name, *windows):
+    return {"type": "workspace", "name": name, "floating_nodes": list(windows)}
+
+
+def workspace_tree(*workspaces):
+    return {"type": "root", "nodes": list(workspaces)}
+
+
+HOME = workspace("дім", {"id": 1, "app_id": "shell", "focused": True})
+TERMINAL = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"], "focused": True})
+SWITCH_HOME = 'workspace --no-auto-back-and-forth "дім"'
+SWITCH_TERMINAL = f'workspace --no-auto-back-and-forth {workspace_name(TERM["name"])}'
 
 
 class Fixture:
@@ -70,6 +85,274 @@ class Fixture:
 
 
 class LauncherTests(unittest.TestCase):
+    def test_power_menu_restores_workspace_and_previous_focus(self):
+        terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
+        terminal_other_focus = workspace(TERM["name"], *terminal_unfocused["floating_nodes"],
+                                         {"id": 43, "window": 101, "focused": True})
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME, terminal_unfocused),
+                     workspace_tree(terminal_other_focus)])
+        launcher = f.launcher
+        launcher.show_power_menu(True)
+        self.assertTrue(launcher.power_menu_active)
+        self.assertEqual(launcher.power_menu_return, (TERM["name"], 42))
+        launcher.show_power_menu(False)
+        self.assertFalse(launcher.power_menu_active)
+        self.assertIsNone(launcher.power_menu_return)
+        self.assertEqual(f.commands, [SWITCH_HOME, SWITCH_TERMINAL, "[con_id=42] focus"])
+
+    def test_power_menu_does_not_restore_missing_empty_or_unreadable_workspace(self):
+        for after in (workspace_tree(HOME), workspace_tree(HOME, workspace(TERM["name"])), {}):
+            with self.subTest(after=after):
+                f = Fixture([workspace_tree(TERMINAL), after])
+                f.launcher.show_power_menu(True)
+                f.launcher.show_power_menu(False)
+                self.assertEqual(f.commands, [SWITCH_HOME])
+                self.assertIsNone(f.launcher.power_menu_return)
+
+    def test_power_menu_restores_workspace_even_if_former_window_closed(self):
+        other_window = {"id": 43, "window": 101}
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME, workspace(TERM["name"], other_window)),
+                     workspace_tree(workspace(TERM["name"], {**other_window, "focused": True}))])
+        f.launcher.show_power_menu(True)
+        f.launcher.show_power_menu(False)
+        self.assertEqual(f.commands, [SWITCH_HOME, SWITCH_TERMINAL])
+
+    def test_power_menu_scratchpad_is_not_a_return_target(self):
+        scratch = workspace("__i3_scratch", {"id": 42, "focused": True, "pid": 231})
+        f = Fixture([workspace_tree(scratch)])
+        f.launcher.show_power_menu(True)
+        self.assertIsNone(f.launcher.power_menu_return)
+        f.launcher.show_power_menu(False)
+        self.assertEqual(f.commands, [SWITCH_HOME])
+
+    def test_power_menu_on_home_clears_foreground_intents(self):
+        f = Fixture([workspace_tree(HOME)])
+        f.launcher.foreground_until[TERM["app_id"]] = 8
+        f.launcher.show_power_menu(True)
+        self.assertTrue(f.launcher.power_menu_active)
+        self.assertFalse(f.launcher.foreground_until)
+        self.assertIsNone(f.launcher.power_menu_return)
+        f.launcher.show_power_menu(False)
+        self.assertEqual(f.commands, [])
+        self.assertEqual([(a[0], a[-1]) for a in f.calls],
+                         [("swaymsg", "get_tree"), ("dbus-send", "boolean:false")])
+
+    def test_power_open_switches_home_before_hiding_osk_and_close_does_not_show_it(self):
+        terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME, terminal_unfocused),
+                     workspace_tree(TERMINAL)])
+        f.launcher.show_power_menu(True)
+        f.launcher.show_power_menu(False)
+        hide = ["dbus-send", "--session", "--print-reply", "--reply-timeout=2000",
+                "--dest=sm.puri.OSK0", "/sm/puri/OSK0", "sm.puri.OSK0.SetVisible", "boolean:false"]
+        self.assertEqual(f.calls[:3], [["swaymsg", "-t", "get_tree"],
+                                       ["swaymsg", "--", SWITCH_HOME], hide])
+        self.assertEqual([argv for argv in f.calls if argv[0] == "dbus-send"], [hide])
+        self.assertEqual(f.commands, [SWITCH_HOME, SWITCH_TERMINAL])
+
+    def test_external_home_focus_hides_osk_once_and_ignores_stale_event(self):
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME)])
+        launcher = f.launcher
+        self.assertFalse(launcher.workspace_focus_changed("дім"))  # Stale focus notification.
+        self.assertEqual(f.calls, [["swaymsg", "-t", "get_tree"]])
+        launcher.workspace_focus_changed(TERM["name"])
+        self.assertTrue(launcher.workspace_focus_changed("дім"))  # Four-finger swipe in the compositor.
+        launcher.workspace_focus_changed("дім")
+        launcher.return_home(workspace_tree(HOME))  # Regular observation of the same workspace.
+        self.assertEqual([(a[0], a[-1]) for a in f.calls],
+                         [("swaymsg", "get_tree"), ("swaymsg", "get_tree"), ("dbus-send", "boolean:false"),
+                          ("swaymsg", "get_tree")])
+
+    def test_home_navigation_switches_even_while_terminal_has_a_window(self):
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME)])
+        self.assertTrue(f.launcher.go_home())
+        self.assertEqual(f.commands, [SWITCH_HOME])
+        self.assertTrue(f.launcher.go_home())
+        self.assertEqual(f.commands, [SWITCH_HOME])
+        self.assertEqual([a[-1] for a in f.calls if a[0]=="dbus-send"], ["boolean:false","boolean:false"])
+
+    def test_late_home_tick_does_not_cancel_new_launch_or_focus(self):
+        terminal_unfocused = workspace(TERM["name"], {"id": 42, "app_id": TERM["app_id"]})
+        f = Fixture([workspace_tree(HOME, terminal_unfocused), workspace_tree(TERMINAL)])
+        launcher = f.launcher
+        f.now = 12  # The worker is already delayed relative to the socket.
+        self.assertTrue(launcher.workspace_focus_changed("дім", 10))
+        self.assertTrue(launcher.begin_launch(TERM))
+        launcher.workspace_focus_changed(TERM["name"], 10.1)
+        launcher.foreground_until["another-app"] = 20
+        before = list(f.calls)
+        f.now = 15
+        self.assertFalse(launcher.go_home(10.3))
+        self.assertEqual(f.calls, before)
+        self.assertEqual(launcher.foreground_until, {"another-app": 20})
+        # A later independent tick can still return from the application.
+        self.assertTrue(launcher.go_home(15))
+        self.assertEqual(f.commands, ["[con_id=42] focus", SWITCH_HOME])
+
+    def test_tick_first_pairs_workspace_event_with_the_actual_switch_time(self):
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME)])
+        f.now = 15
+        self.assertTrue(f.launcher.go_home(10))
+        before = list(f.calls)
+        self.assertFalse(f.launcher.workspace_focus_changed("дім", 15.1))
+        self.assertEqual(f.calls, before)
+
+    def test_workspace_notification_queued_behind_a_launch_still_pairs(self):
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(TERMINAL)])
+        self.assertFalse(f.launcher.workspace_focus_changed("дім", 10))
+        self.assertFalse(f.launcher.go_home(10.3))
+        self.assertFalse(f.commands)
+        # A separate transition followed by a tick outside the pairing window.
+        self.assertFalse(f.launcher.workspace_focus_changed("дім", 11))
+        self.assertTrue(f.launcher.go_home(11.6))
+        self.assertEqual(f.commands, [SWITCH_HOME])
+
+    def test_power_modal_ignores_home_and_manual_osk(self):
+        f = Fixture([workspace_tree(HOME)])
+        f.launcher.power_menu_active = True
+        self.assertFalse(f.launcher.go_home())
+        self.assertFalse(f.launcher.workspace_focus_changed("дім"))
+        f.launcher.toggle_keyboard()
+        self.assertFalse(f.calls)
+
+    def test_home_restores_only_the_shell_surface_border_and_fullscreen(self):
+        own = {"id": 14, "app_id": "python3", "pid": os.getpid(),
+               "border": "normal", "fullscreen_mode": 0, "focused": True}
+        foreign = {**own, "id": 22, "pid": os.getpid() + 1, "focused": False}
+        f = Fixture([workspace_tree(workspace("дім", own, foreign))])
+        self.assertTrue(f.launcher.workspace_focus_changed("дім"))
+        self.assertEqual(f.commands, ["[con_id=14] border none; [con_id=14] fullscreen enable"])
+        f.launcher.return_home(workspace_tree(workspace(
+            "дім", {**own, "border": "none", "fullscreen_mode": 1}, foreign)))
+        self.assertEqual(len(f.commands), 1)
+
+    def test_home_does_not_fullscreen_its_window_over_a_focused_dialog(self):
+        own = {"id": 14, "app_id": "python3", "pid": os.getpid(),
+               "border": "normal", "fullscreen_mode": 0, "focused": False}
+        dialog = {"id": 22, "app_id": "polkit", "pid": os.getpid()+1, "focused": True}
+        f = Fixture([workspace_tree(workspace("дім", own, dialog))])
+        f.launcher.return_home(f.trees[0])
+        self.assertTrue(f.launcher.workspace_focus_changed("дім"))
+        self.assertFalse(f.commands)
+
+    def test_pending_foreground_placement_does_not_use_stale_home_focus(self):
+        from dock_model import RunningOrder
+
+        own = {"id": 14, "app_id": "python3", "pid": os.getpid(),
+               "border": "normal", "fullscreen_mode": 0, "focused": True}
+        terminal = {"id": 42, "app_id": TERM["app_id"], "focused": False}
+        f = Fixture([workspace_tree(workspace("дім", own))])
+        self.assertTrue(f.launcher.begin_launch(TERM))
+        f.trees = [workspace_tree(workspace("дім", own, terminal))]
+        self.assertEqual(f.launcher.observe(RunningOrder([TERM["app_id"]])), [TERM["app_id"]])
+        self.assertEqual(len(f.commands), 1)
+        self.assertTrue(f.commands[0].endswith("[con_id=42] focus"))
+        self.assertEqual([a[-1] for a in f.calls if a[0]=="dbus-send"], ["boolean:true"])
+        self.assertFalse(f.launcher.home_focused)
+
+    def test_pending_background_move_rechecks_current_workspace_after_placement(self):
+        from dock_model import RunningOrder
+
+        f = Fixture([workspace_tree(HOME)])
+        self.assertTrue(f.launcher.begin_launch(TERM))
+        f.launcher.foreground_until.clear()
+        terminal = {"id": 42, "app_id": TERM["app_id"], "focused": False}
+        f.trees = [workspace_tree({**workspace("порожній", terminal), "focused": True}),
+                   workspace_tree({**workspace("порожній"), "focused": True})]
+        f.launcher.observe(RunningOrder([TERM["app_id"]]))
+        self.assertEqual(len(f.commands), 2)
+        self.assertIn("[con_id=42] move container", f.commands[0])
+        self.assertEqual(f.commands[1], 'workspace "дім"')
+
+    def test_manual_osk_toggle_in_terminal_reads_its_real_state_and_ignores_home(self):
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(TERMINAL), workspace_tree(HOME)])
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            state = "false" if len(calls) == 1 else "true"
+            return SimpleNamespace(returncode=0, stdout=f"method return\n   variant       boolean {state}\n")
+
+        f.launcher.run = run
+        f.launcher.toggle_keyboard()
+        f.launcher.toggle_keyboard()
+        f.launcher.toggle_keyboard()
+        self.assertEqual([argv[-1] for argv in calls],
+                         ["string:Visible", "boolean:true", "string:Visible", "boolean:false"])
+
+    def test_manual_osk_toggle_with_invalid_or_failed_read_does_not_set_visibility(self):
+        for returncode, output in ((0, "variant string false"), (1, "variant boolean false")):
+            with self.subTest(returncode=returncode):
+                f = Fixture([workspace_tree(TERMINAL)])
+                f.launcher.run = Mock(return_value=SimpleNamespace(returncode=returncode, stdout=output))
+                f.launcher.toggle_keyboard()
+                f.launcher.run.assert_called_once()
+                self.assertEqual(f.launcher.run.call_args.args[0][-1], "string:Visible")
+                self.assertTrue(f.logs)
+
+    def test_poll_hides_osk_when_sway_already_returned_home_after_close(self):
+        from dock_model import RunningOrder
+
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(HOME)])
+        order = RunningOrder([TERM["app_id"]])
+        for _ in range(3):
+            f.launcher.observe(order)
+        self.assertFalse(f.commands)
+        self.assertEqual([a[-1] for a in f.calls if a[0] == "dbus-send"], ["boolean:false"])
+
+    def test_power_menu_reopen_returns_home_without_replacing_saved_focus(self):
+        files = workspace(FILES["name"], {"id": 51, "app_id": FILES["app_id"], "focused": True})
+        f = Fixture([workspace_tree(TERMINAL), workspace_tree(files)])
+        f.launcher.show_power_menu(True)
+        f.launcher.foreground_until[FILES["app_id"]] = 8
+        f.launcher.show_power_menu(True)
+        self.assertEqual(f.commands, [SWITCH_HOME, SWITCH_HOME])
+        self.assertEqual(f.launcher.power_menu_return, (TERM["name"], 42))
+        self.assertFalse(f.launcher.foreground_until)
+
+    def test_power_menu_rejects_launch_and_focus_queued_behind_open(self):
+        from main import LaunchRequests
+
+        f = Fixture([workspace_tree(HOME)])
+        launcher = f.launcher
+        launcher.pending[TERM["app_id"]] = (f.child, 60)
+        queued = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(queued.wait, 2)
+            try:
+                opened = executor.submit(launcher.show_power_menu, True)
+                requests = LaunchRequests(launcher, executor, {TERM["app_id"]: TERM})
+                requests.launch_requested(TERM["app_id"])
+                launch = requests.launch_future
+                requests.focus_requested(TERM["app_id"])
+                repeat = requests.launch_future
+                focus = executor.submit(launcher.focus_existing, TERM)
+                focus_window = executor.submit(launcher.focus_window, TERM, "42")
+                self.assertIsNot(launch, repeat)
+            finally:
+                queued.set()
+            opened.result(1)
+            for operation in (launch, repeat, focus, focus_window):
+                self.assertIs(operation.result(1), False)
+        self.assertEqual([(a[0], a[-1]) for a in f.calls],
+                         [("swaymsg", "get_tree"), ("dbus-send", "boolean:false")])
+        self.assertFalse(launcher.foreground_until)
+        f.spawn.assert_not_called()
+
+    def test_power_menu_close_allows_launch_and_focus_again(self):
+        f = Fixture([workspace_tree(HOME, TERMINAL)])
+        launcher = f.launcher
+        launcher.show_power_menu(True)
+        self.assertFalse(launcher.begin_launch(FILES))
+        self.assertFalse(launcher.focus_existing(TERM))
+        f.spawn.assert_not_called()
+
+        launcher.show_power_menu(False)
+        self.assertTrue(launcher.begin_launch(FILES))
+        f.spawn.assert_called_once()
+        self.assertTrue(launcher.focus_existing(TERM))
+        self.assertEqual(f.commands[-1], "[con_id=42] focus")
+
     def test_only_installed_configured_apps(self):
         actual=installed_settings(CONFIG,lambda name:"/bin/"+name if name=="qterminal" else None)
         self.assertEqual([a["app_id"] for a in actual["apps"]],["qterminal"])
@@ -78,10 +361,12 @@ class LauncherTests(unittest.TestCase):
 
     def test_new_terminal_argv_workspace_fullscreen_and_keyboard(self):
         f=Fixture([tree(),tree((42,"qterminal"))])
+        f.launcher.home_focused=True
         app=copy.deepcopy(TERM)
         args=["a b","; touch /forbidden", "$(literal)", "'\"\\|&"]
         app["command"]=["qterminal",*args]
         self.assertTrue(f.launcher.launch(app))
+        self.assertFalse(f.launcher.home_focused)
         self.assertEqual(f.spawn.call_args.args[0],["/fixture/qterminal",*args])
         self.assertIs(f.spawn.call_args.kwargs["shell"],False)
         self.assertEqual(f.commands,[

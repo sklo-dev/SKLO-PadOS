@@ -15,7 +15,23 @@ Item {
     property var dockModel: ({items: settings.dock.apps, pinnedCount: settings.dock.apps.length, hasExtra: false})
     property string screenName: "home"
     property string returnScreen: "home"
+    property string presentedScreen: ""
+    property bool animateDesktop: false
+    onScreenNameChanged: presentScreen()
+    Component.onCompleted: presentScreen()
+    function presentScreen() {
+        if (presentedScreen === screenName) return
+        animateDesktop = (presentedScreen === "home" && screenName === "apps") ||
+                         (presentedScreen === "apps" && screenName === "home")
+        if (presentedScreen !== "" && screenName === "home") hideKeyboardRequested()
+        presentedScreen = screenName
+    }
     property var settingsModel: null
+    property bool shadeOpen: false
+    onShadeOpenChanged: {
+        if (settingsModel) settingsModel.quickOpen(shadeOpen)
+        if (shadeOpen) hideKeyboardRequested()
+    }
     property string settingsPage: "root"
     signal launchRequested(string appId)
     signal focusRequested(string appId)
@@ -23,21 +39,50 @@ Item {
     signal quitRequested(string appId)
     signal forceRequested(string appId)
     signal pinRequested(string appId)
+    signal hideKeyboardRequested()
     property string requesting: ""
     property string requestKind: ""
     property alias dockMenuApp: dock.menuAppId
+    property bool homeKeyPressed: false
     focus: true
+    function restoreFocus() {
+        if (powerMenuLoader.item) powerMenuLoader.item.forceActiveFocus()
+        else if (shadeLoader.item) shadeLoader.item.forceActiveFocus()
+        else if (settingsLoader.item) settingsLoader.item.restoreFocus()
+        else root.forceActiveFocus()
+    }
     function back() {
-        if (dock.menuAppId !== "") dock.dismissMenu()
+        if (settingsModel && settingsModel.menuOpen) settingsModel.closeMenu()
+        else if (shadeOpen) shadeOpen = false
+        else if (dock.menuAppId !== "") dock.dismissMenu()
         else if (screenName === "settings") {
             if (settingsLoader.item) settingsLoader.item.back()
             else screenName = returnScreen
         }
         else if (screenName === "apps") screenName = "home"
     }
+    function goHome() {
+        if (powerMenuLoader.active) return
+        shadeOpen = false
+        if (dock.menuAppId !== "") dock.dismissMenu()
+        returnScreen = "home"
+        screenName = "home"
+        root.forceActiveFocus()
+    }
+    function isHomeKey(key) {
+        return key === Qt.Key_Super_L || key === Qt.Key_Meta || key === Qt.Key_HomePage
+    }
     Keys.onPressed: function(event) {
+        if (!event.isAutoRepeat) homeKeyPressed = isHomeKey(event.key)
         if (event.key === Qt.Key_Back) {
             root.back()
+            event.accepted = true
+        }
+    }
+    Keys.onReleased: function(event) {
+        if (!event.isAutoRepeat && isHomeKey(event.key) && homeKeyPressed) {
+            homeKeyPressed = false
+            root.goHome()
             event.accepted = true
         }
     }
@@ -52,7 +97,10 @@ Item {
     // SVG sourceSize uses the physical scale, while the QML tree uses logical scale.
     readonly property real rasterScale: designScale * Screen.devicePixelRatio
 
-    Rectangle { anchors.fill: parent; color: shellTheme.colorFor("backdrop") }
+    Rectangle {
+        anchors.fill: parent
+        color: settingsModel && settingsModel.menuOpen ? "#000000" : shellTheme.colorFor("backdrop")
+    }
     Item {
         id: scene
         width: 768
@@ -63,7 +111,6 @@ Item {
         Home {
             settings: root.settings
             theme: shellTheme
-            renderScale: root.rasterScale
             live: root.live
             visible: root.screenName === "home"
         }
@@ -71,7 +118,10 @@ Item {
             settings: root.settings
             theme: shellTheme
             renderScale: root.rasterScale
-            visible: root.screenName === "apps"
+            opened: root.presentedScreen === "apps"
+            animate: root.animateDesktop
+            visible: !settingsLoader.active && (opened || searchOpacity > 0)
+            enabled: opened && !root.shadeOpen && !powerMenuLoader.active
             onLaunchRequested: function(appId) { root.launchRequested(appId) }
             onSettingsRequested: root.showSettings()
         }
@@ -79,6 +129,7 @@ Item {
             id: settingsLoader
             objectName: "settingsLoader"
             active: root.screenName === "settings"
+            enabled: !root.shadeOpen && !(root.settingsModel && root.settingsModel.menuOpen)
             sourceComponent: Component {
                 SettingsPanel {
                     settings: root.settings; theme: shellTheme
@@ -93,10 +144,21 @@ Item {
         }
         StatusBar {
             settings: root.settings; renderScale: root.rasterScale; theme: shellTheme
-            live: root.live; isApps: root.screenName !== "home"
+            live: root.live; compactClock: root.presentedScreen !== "home"
+            animateClock: root.animateDesktop
+            enabled: !powerMenuLoader.active
+            volume: root.settingsModel ? root.settingsModel.volume : (root.live.volume === undefined ? -1 : root.live.volume)
+            icons: root.settingsModel ? root.settingsModel.icons : ({volume:true,bluetooth:true,wifi:true,percent:true})
+            onShadeRequested: {
+                if (root.settingsModel && root.settingsModel.dialog.source) return
+                dock.dismissMenu()
+                root.shadeOpen=true
+            }
         }
         Dock {
             id: dock
+            objectName: "shellDock"
+            enabled: !powerMenuLoader.active
             settings: root.settings
             model: root.dockModel
             requesting: root.requesting
@@ -111,6 +173,47 @@ Item {
             onForceRequested: function(appId) { root.forceRequested(appId) }
             onPinRequested: function(appId) { root.pinRequested(appId) }
             onToggleRequested: root.screenName = root.screenName === "home" ? "apps" : "home"
+        }
+        Loader {
+            id: shadeLoader
+            active: root.shadeOpen
+            enabled: !powerMenuLoader.active
+            onLoaded: root.restoreFocus()
+            onActiveChanged: if (!active) Qt.callLater(root.restoreFocus)
+            sourceComponent: Component {
+                QuickShade {
+                    theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel
+                    onCloseRequested: root.shadeOpen = false
+                }
+            }
+        }
+        Loader {
+            id: powerMenuLoader
+            z: 1
+            active: root.settingsModel ? root.settingsModel.menuOpen : false
+            onLoaded: root.restoreFocus()
+            onActiveChanged: if (!active) Qt.callLater(root.restoreFocus)
+            sourceComponent: Component {
+                PowerMenu { theme: shellTheme; typeface: root.settings.font; controller: root.settingsModel }
+            }
+        }
+        Loader {
+            objectName: "volumePopup"
+            enabled: false
+            anchors.right: parent.right
+            anchors.rightMargin: 12
+            y: shellTheme.touchTarget + 8
+            width: 82; height: 228
+            active: root.settingsModel ? root.settingsModel.popup : false
+            visible: active
+            onLoaded: item.level = Qt.binding(() => root.settingsModel ? root.settingsModel.volume : -1)
+            sourceComponent: Component {
+                VolumePopup {
+                    theme: shellTheme; typeface: root.settings.font
+                    renderScale: root.rasterScale
+                    level: root.settingsModel ? root.settingsModel.popupStartVolume : -1
+                }
+            }
         }
     }
 }

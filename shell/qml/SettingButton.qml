@@ -8,11 +8,14 @@ Rectangle {
     required property string label
     property string role: "accent"
     property bool filled: false
+    property alias metric: caption.metric
+    property alias textColor: caption.color
+    readonly property alias pressed: hit.pressed
     signal clicked()
     width: Math.max(44,caption.implicitWidth+24)
     height: 44
     radius: 12
-    color: filled || hit.pressed ? theme.colorFor("accentSoft") : "transparent"
+    color: filled || pressed ? theme.colorFor("accentSoft") : "transparent"
     opacity: enabled ? 1 : .45
     activeFocusOnTab: enabled
     SettingText {
